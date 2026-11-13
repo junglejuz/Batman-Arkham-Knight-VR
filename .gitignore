@@ -2,6 +2,8 @@
 build/
 build-*/
 out/
+**/bin/
+**/obj/
 *.dll
 *.exe
 *.pdb

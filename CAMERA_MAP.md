@@ -17,14 +17,19 @@ the base ourselves via AOB scan + hook, and read the fields below.
 | Pos X   | `0x574` | float | world units |
 | Pos Y   | `0x578` | float | (table label "Y Axie") |
 | Pos Z   | `0x57C` | float | |
-| Yaw     | `0x580` | int32 | UE3 rotator: 65536 = 360 deg |
-| Pitch   | `0x584` | int32 | UE3 rotator |
+| Pitch   | `0x580` | int32 | UE3 rotator: 65536 = 360 deg |
+| Yaw     | `0x584` | int32 | UE3 rotator |
 | Roll    | `0x588` | int32 | UE3 rotator (table label "Tilt") |
 | FOV     | `0x58C` | float | degrees |
 
 Nearby: `0x570` is a float compared in the read hook; the game copies the
 `0x570` block into a `0x590` block each frame (desired->live). Watch during M2
 to confirm which block our head-pose write must target.
+
+2026-11-09 source audit: the old table transposed pitch and yaw. The table above
+now matches `OFF_PITCH`/`OFF_YAW` in `src/camera.cpp`. This is a documentation
+correction, not a new runtime measurement. See `docs/REVERSE_ENGINEERING.md` for
+the current executable identity and evidence limits.
 
 ## Write suppression — making our values stick (M3)
 

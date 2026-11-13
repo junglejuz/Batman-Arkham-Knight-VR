@@ -7,10 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # so everything links. Needs the VC++ redist, which the game + dev machine have.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
-# Reference repos live in the sibling ../references folder (cloned by Claude).
+# Reference repositories live in the sibling ../references folder; see CONTRIBUTING.md.
 set(REFS "${CMAKE_CURRENT_SOURCE_DIR}/../references")
 if(NOT EXISTS "${REFS}/minhook/CMakeLists.txt")
-    message(FATAL_ERROR "Expected sibling folder ../references with minhook/imgui clones. Run the reference-clone step first.")
+    message(FATAL_ERROR "Expected sibling folder ../references with the pinned dependencies. See CONTRIBUTING.md for setup.")
 endif()
 
 # --- MinHook (from reference clone, built static) ---
@@ -60,6 +60,13 @@ add_library(akvr SHARED
     src/camera.cpp
     src/akn_link.cpp
     src/xr.cpp
+    src/input/openxr_input.cpp
+    src/input/gameplay_bridge.cpp
+    src/input/roomscale_bridge.cpp
+    src/input/body_follow.cpp
+    src/ik/arm_input.cpp
+    src/core/input_log.cpp
+    src/core/input_trace.cpp
     src/openvr_beacon.cpp
     src/gamepad.cpp
     src/mouse_block.cpp
@@ -74,10 +81,43 @@ target_link_libraries(akvr PRIVATE minhook imgui_dx11 openxr_loader d3d11 dxgi x
     "${REFS}/openvr/lib/win64/openvr_api.lib")
 set_target_properties(akvr PROPERTIES OUTPUT_NAME "${AKVR_PROXY}" PREFIX "")
 
+# Explicit opt-in executable: never injects into or deploys to the game.
+add_executable(controller_runtime_probe EXCLUDE_FROM_ALL
+    tools/controller_runtime_probe.cpp src/input/openxr_input.cpp src/core/input_log.cpp src/core/input_trace.cpp)
+target_link_libraries(controller_runtime_probe PRIVATE openxr_loader d3d11 dxgi)
+
+# Explicit test targets only. Reuse Khronos' test runtime without editing its
+# source, then add scripted controller signals in a separate fixture DLL.
+add_library(akvr_simulated_runtime SHARED EXCLUDE_FROM_ALL tests/simulated_openxr_runtime.cpp)
+target_include_directories(akvr_simulated_runtime PRIVATE
+    "${REFS}/OpenXR-SDK-Source/src/tests/test_runtimes"
+    "${REFS}/OpenXR-SDK-Source/src/common" "${REFS}/OpenXR-SDK-Source/src")
+target_link_libraries(akvr_simulated_runtime PRIVATE OpenXR::headers)
+target_compile_definitions(akvr_simulated_runtime PRIVATE _CRT_SECURE_NO_WARNINGS XR_USE_PLATFORM_WIN32)
+add_dependencies(akvr_simulated_runtime xr_global_generated_files)
+add_executable(simulated_openxr_host EXCLUDE_FROM_ALL tests/simulated_openxr_host.cpp
+    src/input/openxr_input.cpp src/core/input_log.cpp src/core/input_trace.cpp)
+target_link_libraries(simulated_openxr_host PRIVATE openxr_loader)
+add_dependencies(simulated_openxr_host akvr_simulated_runtime)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/sim-runtime/$<CONFIG>/runtime.json"
+    CONTENT "{\"file_format_version\":\"1.0.0\",\"runtime\":{\"library_path\":\"$<TARGET_FILE:akvr_simulated_runtime>\"}}\n")
+enable_testing()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME simulated_openxr_loader_lifecycle
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_simulated_openxr.py"
+    "$<TARGET_FILE:simulated_openxr_host>" "$<TARGET_FILE:akvr_simulated_runtime>"
+    "${CMAKE_BINARY_DIR}/sim-runtime/$<CONFIG>/runtime.json")
+set_tests_properties(simulated_openxr_loader_lifecycle PROPERTIES TIMEOUT 55)
+
+add_executable(input_pose_viewer WIN32 EXCLUDE_FROM_ALL tools/input_pose_viewer.cpp)
+target_link_libraries(input_pose_viewer PRIVATE OpenXR::headers comdlg32 comctl32 gdi32 shell32)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/Open-Input-Lab-$<CONFIG>.cmd"
+    CONTENT "@echo off\r\nstart \"\" \"$<TARGET_FILE:input_pose_viewer>\" \"${CMAKE_BINARY_DIR}/sim-runtime/$<CONFIG>/simulated-input.aktrace\"\r\n")
+
 # Optional: auto-copy the DLL to the game folder after every successful build.
 # Set AKVR_GAME_DIR to your Batman Arkham Knight Win64 folder, or leave it empty
 # to skip the copy. The game must NOT be running or the copy will fail.
-set(AKVR_GAME_DIR "E:/Games/Steam/steamapps/common/Batman Arkham Knight/Binaries/Win64"
+set(AKVR_GAME_DIR ""
     CACHE PATH "Path to BatmanAK.exe's folder (for post-build copy)")
 if(AKVR_GAME_DIR AND EXISTS "${AKVR_GAME_DIR}")
     if(AKVR_PROXY STREQUAL "version")

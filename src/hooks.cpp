@@ -29,6 +29,9 @@ extern "C" int akvr_shader_save(unsigned long long h, const wchar_t* path);   //
 #include "kiero/kiero.h"
 #include "camera.h"
 #include "xr.h"
+#include "input/openxr_input.h"
+#include "core/input_log.h"
+#include "core/input_trace.h"
 #include "present_probe.h"
 #include "frameid.h"
 #include "geo11conv.h"
@@ -36,6 +39,11 @@ extern "C" int akvr_shader_save(unsigned long long h, const wchar_t* path);   //
 #include "hudsplit.h"   // HUDSPLIT: the one HUD draw, watched
 #include "openvr_beacon.h"
 #include "gamepad.h"
+#include "input/gameplay_bridge.h"
+#include "input/roomscale_bridge.h"
+#include "input/body_follow.h"
+#include "ik/arm_input.h"
+#include "ik/limb_orientation.h"
 #include "mouse_block.h"   // PANELMOUSE: the game's DirectInput mouse is still under the panel
 #include <mutex>
 #include <string>
@@ -938,6 +946,33 @@ namespace
         FILE* f = _wfopen(path.c_str(), L"wb");
         if (!f) return;
         fprintf(f, "worldscale=%.4f\n", akvr_head_stereo() / kStereoAt1);
+        fprintf(f, "motiongamepad=%d\n", akvr_gameplay_enabled()?1:0);
+        fprintf(f, "motiondirection=%d\n", akvr_gameplay_direction());
+        fprintf(f, "motiondirection_deadzone=%.4f\n", akvr_gameplay_movement_deadzone());
+        fprintf(f, "roomscale=%d\n",akvr_roomscale_enabled()?1:0);
+        fprintf(f, "roomscale_lean=%.3f\n",akvr_roomscale_radius());
+        fprintf(f, "bodyfollow=%d\n",akvr_body_follow_enabled()?1:0);
+        fprintf(f, "armik_preview=%d\n",akvr_arm_ik_enabled()?1:0);
+        fprintf(f, "arm_forearm_twist_deg=%.1f,%.1f\n", akvr_arm_forearm_twist(0), akvr_arm_forearm_twist(1));
+        fprintf(f, "arm_upper_roll_deg=%.1f,%.1f\n", akvr_arm_upper_roll(0), akvr_arm_upper_roll(1));
+        akvr::ik::ArmCalibration armCalibration{};
+        if (akvr_arm_calibration_get(armCalibration)) {
+            fprintf(f, "arm_calibration_v1=%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
+                armCalibration.arms[0].span, armCalibration.arms[0].gripForearm, armCalibration.arms[0].wristOffset,
+                armCalibration.arms[1].span, armCalibration.arms[1].gripForearm, armCalibration.arms[1].wristOffset);
+            if (armCalibration.hasNeutralGrip) {
+                const auto& l = armCalibration.neutralGrip[0];
+                const auto& r = armCalibration.neutralGrip[1];
+                fprintf(f, "arm_calibration_grip_v1=%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f\n",
+                    l.x,l.y,l.z,l.w,r.x,r.y,r.z,r.w);
+            }
+            if (armCalibration.hasNeutralGrip == 2) {
+                const auto& l = armCalibration.forwardGrip[0];
+                const auto& r = armCalibration.forwardGrip[1];
+                fprintf(f, "arm_calibration_forward_v1=%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+                    l.x,l.y,l.z,r.x,r.y,r.z);
+            }
+        }
         fprintf(f, "geoscale=%.4f\n", akvr_geo11conv_scale());
         fprintf(f, "eyeview=%d\n", g_eyeViewSaved ? 1 : 0);
         fprintf(f, "eyek=%.4f\n", akvr_xr_eye_k_setting());
@@ -1034,6 +1069,7 @@ namespace
         fprintf(f, "fp_forward_cm=%.1f\n", akvr_fp_fwd());
         fprintf(f, "fp_up_cm=%.1f\n", akvr_fp_up());
         fprintf(f, "fp_head=%d\n", akvr_fp_head() ? 1 : 0);
+        fprintf(f, "fp_remove_locomotion_bob=%d\n", akvr_fp_remove_locomotion_bob() ? 1 : 0);
         fprintf(f, "fp_head_smooth=%.3f\n", akvr_fp_smooth());
         fprintf(f, "afwmode=%d\n",      g_afwModeSet);
         fprintf(f, "engineshape=%d\n",  akvr_engine_shape());
@@ -1093,12 +1129,61 @@ namespace
             if (sscanf(line, "fp_forward_cm=%f", &v) == 1) akvr_fp_fwd_set(v);
             if (sscanf(line, "fp_up_cm=%f", &v) == 1) akvr_fp_up_set(v);
             if (sscanf(line, "fp_head=%d", &iv) == 1) akvr_fp_head_set(iv != 0);
+            if (sscanf(line, "fp_remove_locomotion_bob=%d", &iv) == 1) akvr_fp_remove_locomotion_bob_set(iv != 0);
             if (sscanf(line, "fp_head_smooth=%f", &v) == 1) akvr_fp_smooth_set(v);
             if (sscanf(line, "flareoff=%d", &iv) == 1) akvr_flareoff_set(iv);   // FLAREOFF3
             if (sscanf(line, "tonetest=%d", &iv) == 1) g_toneTest = iv != 0;   // TONETEST
             // "worldscale" is the current unit; "depth" is the old raw one, still read
             // so an existing settings file keeps working.
-            if      (sscanf(line, "worldscale=%f", &v) == 1) akvr_head_stereo_set(v * kStereoAt1);
+            if (sscanf(line, "roomscale=%d", &iv) == 1) akvr_roomscale_enable(iv!=0);
+            if (sscanf(line, "roomscale_lean=%f", &v) == 1) akvr_roomscale_radius_set(v);
+            if (sscanf(line, "bodyfollow=%d", &iv) == 1) akvr_body_follow_enable(iv!=0);
+            if (sscanf(line, "armik_preview=%d", &iv) == 1) akvr_arm_ik_enable(iv!=0);
+            float leftTwist, rightTwist;
+            if (sscanf(line, "arm_forearm_twist_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
+                akvr_arm_forearm_twist_set(0, leftTwist);
+                akvr_arm_forearm_twist_set(1, rightTwist);
+            }
+            if (sscanf(line, "arm_upper_roll_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
+                akvr_arm_upper_roll_set(0, leftTwist);
+                akvr_arm_upper_roll_set(1, rightTwist);
+            }
+            if (strncmp(line, "arm_calibration_v1=", 19) == 0) {
+                akvr::ik::ArmCalibration profile{};
+                if (sscanf(line + 19, "%f,%f,%f,%f,%f,%f",
+                    &profile.arms[0].span, &profile.arms[0].gripForearm, &profile.arms[0].wristOffset,
+                    &profile.arms[1].span, &profile.arms[1].gripForearm, &profile.arms[1].wristOffset) == 6 &&
+                    akvr::ik::valid_calibration(profile))
+                    akvr_arm_calibration_set(profile);
+            }
+            constexpr char gripCalibrationKey[] = "arm_calibration_grip_v1=";
+            if (strncmp(line, gripCalibrationKey, sizeof(gripCalibrationKey)-1) == 0) {
+                akvr::ik::ArmCalibration profile{};
+                auto& l = profile.neutralGrip[0];
+                auto& r = profile.neutralGrip[1];
+                if (akvr_arm_calibration_get(profile) &&
+                    sscanf(line + sizeof(gripCalibrationKey)-1, "%f,%f,%f,%f,%f,%f,%f,%f",
+                        &l.x,&l.y,&l.z,&l.w,&r.x,&r.y,&r.z,&r.w) == 8) {
+                    profile.hasNeutralGrip = 1;
+                    if (akvr::ik::valid_calibration(profile)) akvr_arm_calibration_set(profile);
+                }
+            }
+            constexpr char forwardCalibrationKey[] = "arm_calibration_forward_v1=";
+            if (strncmp(line, forwardCalibrationKey, sizeof(forwardCalibrationKey)-1) == 0) {
+                akvr::ik::ArmCalibration profile{};
+                auto& l = profile.forwardGrip[0];
+                auto& r = profile.forwardGrip[1];
+                if (akvr_arm_calibration_get(profile) && profile.hasNeutralGrip &&
+                    sscanf(line + sizeof(forwardCalibrationKey)-1, "%f,%f,%f,%f,%f,%f",
+                        &l.x,&l.y,&l.z,&r.x,&r.y,&r.z) == 6) {
+                    profile.hasNeutralGrip = 2;
+                    if (akvr::ik::valid_calibration(profile)) akvr_arm_calibration_set(profile);
+                }
+            }
+            if      (sscanf(line, "motiongamepad=%d", &iv) == 1) akvr_gameplay_enable(iv!=0);
+            else if (sscanf(line, "motiondirection=%d", &iv) == 1) akvr_gameplay_direction_set(iv);
+            else if (sscanf(line, "motiondirection_deadzone=%f", &v) == 1) akvr_gameplay_movement_deadzone_set(v);
+            else if (sscanf(line, "worldscale=%f", &v) == 1) akvr_head_stereo_set(v * kStereoAt1);
             else if (sscanf(line, "geoscale=%f",   &v) == 1) akvr_geo11conv_scale_set(v);
             else if (sscanf(line, "eyeview=%d", &iv) == 1) { g_eyeViewSaved = iv != 0; akvr_xr_eye_view_set(g_eyeViewSaved); }
             else if (sscanf(line, "eyek=%f", &v) == 1) akvr_xr_eye_k_set(v);
@@ -1619,19 +1704,18 @@ namespace
 
     void process_hotkeys()
     {
+        akvr_gamepad_install();
+        akvr_gamepad_poll_menu();
+
         // F8 edge-detect toggle (no input hook needed). Hiding the overlay ALSO forces
         // menu mode off, so the game can never be left with a blanked pad behind a
         // hidden panel â€” the invariant is "pad is blanked only while the panel shows."
         static bool f8Held = false;
         bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        if (f8Down && !f8Held) { g_showOverlay = !g_showOverlay; if (!g_showOverlay) akvr_gamepad_set_menu(false); }
+        if (f8Down && !f8Held) { g_showOverlay = !g_showOverlay; akvr_gamepad_set_menu(g_showOverlay); }
         f8Held = f8Down;
 
-        // Gamepad Menu+View (Start+Back together) = open/close the interactive
-        // settings MENU. While the menu is open the controller drives the panel and
-        // the game ignores the pad (so Batman doesn't move while you tune). Close it
-        // to hand control back. Reads the REAL pad even while the game is blanked.
-        akvr_gamepad_install();   // lazy + idempotent: hooks the controller reads once loaded
+        // Hold both stick clicks to open or close the interactive settings panel.
         // PANELTEST 2026-10-07 (JJ, engine stereo: "I can't open the VR overlay with the double stick click"): the AKN
         // test script opens/closes the panel exactly like the chord (akvr_panel_set below) and reads its state
         const LONG pc = InterlockedExchange(&g_panelCmd, 0);
@@ -1653,6 +1737,8 @@ namespace
         bool f4Down = (GetAsyncKeyState(VK_F4) & 0x8000) != 0;
         if (f4Down && !f4Held) akvr_gamepad_set_menu(false);
         f4Held = f4Down;
+        if (akvr_arm_calibration_active() && (!g_showOverlay || !akvr_gamepad_menu())) akvr_arm_calibration_cancel();
+        if (akvr_arm_calibration_saved()) settings_save();
 
         // F2 = the logs AND the pictures (was F1 for the logs). geo-11 0.7.11 binds
         // Ctrl+F1, and this key never checked Ctrl, so both fired (JJ, 2026-09-26).
@@ -1662,6 +1748,18 @@ namespace
         bool f2Down = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
         if (f2Down && !f2Held) capture_all();   // (Shift+F2 sweep removed, CLEANTESTS)
         f2Held = f2Down;
+
+        static bool f6Held = false;
+        const bool f6Down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        if (f6Down && !f6Held && akvr_engine_stereo()) {
+            SYSTEMTIME stamp{};
+            GetLocalTime(&stamp);
+            char command[40];
+            snprintf(command, sizeof(command), "pairshot %02u%02u%02u_%02u%02u%02u",
+                     stamp.wMonth, stamp.wDay, stamp.wHour, stamp.wMinute, stamp.wSecond, stamp.wMilliseconds / 10);
+            akn_command(command);
+        }
+        f6Held = f6Down;
 
         // F3 = toggle keep-focus (the "don't pause when backgrounded by VR" override)
         static bool f3Held = false;
@@ -1773,13 +1871,7 @@ namespace
     // the keyboard arrows, with its own repeat (350 ms, then every 70 ms).
     int panel_tweak_dir()
     {
-        int dir = 0;
-        const GamepadDiag gd = akvr_gamepad_diag();
-        if (gd.connected)
-        {
-            if ((gd.buttons & XINPUT_GAMEPAD_DPAD_RIGHT) || gd.lx > 16000) dir += 1;
-            if ((gd.buttons & XINPUT_GAMEPAD_DPAD_LEFT)  || gd.lx < -16000) dir -= 1;
-        }
+        int dir = akvr_gamepad_menu_tweak_direction();
         if (ImGui::IsKeyDown(ImGuiKey_RightArrow)) dir += 1;
         if (ImGui::IsKeyDown(ImGuiKey_LeftArrow))  dir -= 1;
         return dir > 0 ? 1 : (dir < 0 ? -1 : 0);
@@ -1938,7 +2030,7 @@ namespace
         {
             static bool s_wasMenu = false;
             bool menu = akvr_gamepad_menu();
-            if (menu && !s_wasMenu) ImGui::SetWindowFocus();
+            if (menu && (!s_wasMenu || ImGui::IsWindowAppearing())) ImGui::SetWindowFocus();
             s_wasMenu = menu;
         }
 
@@ -1992,7 +2084,7 @@ namespace
         if (g_traceRows || g_modeRows)
         { ImGui::SameLine(); ImGui::TextColored(kGreen, "saved"); }
         if (akvr_gamepad_menu())
-            ImGui::TextDisabled("controller: left stick = move, A = select / change, B = back, both stick clicks = close");
+            ImGui::TextDisabled("Left stick: navigate or adjust   A: select or finish adjusting   B: close");
         else
             ImGui::TextDisabled("both stick clicks (L3 + R3) = use this menu with the controller");
 
@@ -2097,10 +2189,12 @@ namespace
                 if (fp)
                 {
                     float f = akvr_fp_fwd(), u = akvr_fp_up();
-                    if (SliderStep("   camera in front of his face (cm)", &f, -20.0f, 80.0f, "%.0f")) { akvr_fp_fwd_set(f); s_fpDirty = true; }
-                    if (SliderStep("   camera up / down (cm)", &u, -40.0f, 40.0f, "%.0f")) { akvr_fp_up_set(u); s_fpDirty = true; }
+                    if (SliderStep("Camera forward / back (cm)", &f, kAkvrFpForwardMinCm, kAkvrFpForwardMaxCm, "%.0f")) { akvr_fp_fwd_set(f); s_fpDirty = true; }
+                    if (SliderStep("Camera height offset (cm)", &u, kAkvrFpUpMinCm, kAkvrFpUpMaxCm, "%.0f")) { akvr_fp_up_set(u); s_fpDirty = true; }
                     bool hf = akvr_fp_head();
                     if (ImGui::Checkbox("   camera follows his head (gliding, animations)", &hf)) { akvr_fp_head_set(hf); settings_save(); }
+                    bool removeBob = akvr_fp_remove_locomotion_bob();
+                    if (ImGui::Checkbox("   Remove locomotion head bob", &removeBob)) { akvr_fp_remove_locomotion_bob_set(removeBob); settings_save(); }
                     if (hf)
                     {
                         float sm = akvr_fp_smooth();
@@ -2715,6 +2809,161 @@ namespace
             }
         }
 
+        // Controller acceptance checks must be accessible without advancedpanel.
+        if(ImGui::CollapsingHeader("Motion controller arm IK")) {
+            bool preview=akvr_arm_ik_enabled();
+            if(ImGui::Checkbox("Inventory arm rig and preview IK solve",&preview)) { if(preview) akvr_xr_input_enable(true); akvr_arm_ik_enable(preview); settings_save(); }
+            bool drive = akvr_arm_ik_drive_enabled();
+            if (ImGui::Checkbox("Track both arms", &drive)) {
+                if (drive) akvr_xr_input_enable(true);
+                akvr_arm_ik_drive_enable(drive);
+            }
+            float leftTwist = akvr_arm_forearm_twist(0), rightTwist = akvr_arm_forearm_twist(1);
+            constexpr float trimLimit = akvr::ik::maxArmTrimDeg;
+            if (SliderStep("Left forearm twist (deg)", &leftTwist, -trimLimit, trimLimit, "%.0f")) {
+                akvr_arm_forearm_twist_set(0, leftTwist);
+                settings_save();
+            }
+            if (SliderStep("Right forearm twist (deg)", &rightTwist, -trimLimit, trimLimit, "%.0f")) {
+                akvr_arm_forearm_twist_set(1, rightTwist);
+                settings_save();
+            }
+            float leftRoll = akvr_arm_upper_roll(0), rightRoll = akvr_arm_upper_roll(1);
+            if (SliderStep("Left upper-arm roll (deg)", &leftRoll, -trimLimit, trimLimit, "%.0f")) {
+                akvr_arm_upper_roll_set(0, leftRoll);
+                settings_save();
+            }
+            if (SliderStep("Right upper-arm roll (deg)", &rightRoll, -trimLimit, trimLimit, "%.0f")) {
+                akvr_arm_upper_roll_set(1, rightRoll);
+                settings_save();
+            }
+            using CalibrationStage = akvr::ik::ArmCalibrationCapture::Stage;
+            const auto stage = akvr_arm_calibration_stage();
+            if (akvr_arm_calibration_active()) {
+                ImGui::TextWrapped("Look straight ahead. Extend both arms to the sides, palms down and thumbs forward. Hold both triggers.");
+                ImGui::TextUnformatted(!akvr_arm_calibration_tracking_ready() ? "Waiting for headset and both controllers" :
+                    !akvr_arm_calibration_armed() ? "Release both triggers to begin this pose" : "Hold both triggers and stay still");
+                ImGui::ProgressBar(akvr_arm_calibration_progress());
+                if (ImGui::Button("Cancel calibration")) akvr_arm_calibration_cancel();
+            } else {
+                if (ImGui::Button("Calibrate arms")) {
+                    akvr_xr_input_enable(true);
+                    akvr_gamepad_set_menu(true);
+                    akvr_arm_calibration_start();
+                }
+                if (stage == CalibrationStage::Retry)
+                    ImGui::TextWrapped("Pose did not match. Look ahead and follow the pose shown for the selected calibration.");
+                akvr::ik::ArmCalibration profile{};
+                if (akvr_arm_calibration_get(profile)) {
+                    ImGui::Text("Arm profile active: L %.0f cm / R %.0f cm", profile.arms[0].span * 100, profile.arms[1].span * 100);
+                    if (!profile.hasNeutralGrip) ImGui::TextWrapped("Recalibrate to align wrist rotation.");
+                    for (unsigned side = 0; side < 2; ++side) {
+                        float offset = profile.arms[side].wristOffset * 100;
+                        if (ImGui::SliderFloat(side ? "Right wrist offset (cm)" : "Left wrist offset (cm)", &offset, 0, 12, "%.1f")) {
+                            profile.arms[side].wristOffset = offset * .01f;
+                            akvr_arm_calibration_set(profile);
+                        }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
+                    }
+                    if (ImGui::Button("Reset arm calibration")) {
+                        akvr_arm_calibration_set({});
+                        akvr_arm_calibration_cancel();
+                        settings_save();
+                    }
+                } else ImGui::TextWrapped("No arm profile applied. Batman's arm lengths are in use.");
+            }
+            ImGui::TextWrapped("%s | rig mask %u | solves %u | clamped %u",akvr_arm_ik_status(),akvr_arm_ik_rig_mask(),akvr_arm_ik_solves(),akvr_arm_ik_clamps());
+            for(unsigned side=0;side<2;++side) {
+                akvr::ik::Target t{}; const bool ok=akvr_arm_ik_target(side,t);
+                ImGui::Text("%s grip: %s | head-relative game units %.1f %.1f %.1f",side?"Right":"Left",ok?"tracked":"inactive",t.headRelative.x,t.headRelative.y,t.headRelative.z);
+            }
+        }
+        if(ImGui::CollapsingHeader("Roomscale body follow (experimental)")) {
+            bool follow=akvr_body_follow_enabled();
+            if(ImGui::Checkbox("Body faces HMD + stick heading (experimental)",&follow)) { akvr_body_follow_enable(follow); settings_save(); }
+            ImGui::TextWrapped("Body yaw: %s | verified updates %u | errors %u. HMD free look: %d degrees to either side.",akvr_body_follow_status(),akvr_body_follow_requests(),akvr_body_follow_errors(),akvr::body::freeLookDegrees);
+            ImGui::Text("Automatic transition: %s | native animations disabled: %s",akvr_body_follow_animating()?"active":"idle",akvr_body_follow_animation_disabled()?"yes":"no");
+            bool room=akvr_roomscale_enabled();
+            if(ImGui::Checkbox("Move body after physical steps",&room)) { akvr_roomscale_enable(room); settings_save(); }
+            float lean=akvr_roomscale_radius()*100;
+            if(ImGui::SliderFloat("Lean zone (cm)",&lean,0,50,"%.0f")) akvr_roomscale_radius_set(lean*.01f);
+            if(ImGui::IsItemDeactivatedAfterEdit()) settings_save();
+            ImGui::TextWrapped("Starts with 25 cm for leaning. Zero follows immediately. Requires the roomscale BmSDK helper, first person and level horizon.");
+            const auto age=akvr_roomscale_heartbeat_age();
+            ImGui::Text("Helper %s | body steps %u | errors %u",age<1000?"active":"not ticking",akvr_roomscale_moves(),akvr_roomscale_errors());
+            ImGui::Text("Game gate: %s | physics %d",akvr_roomscale_helper_gate(),akvr_roomscale_physics());
+            ImGui::TextWrapped("Tracking: %s",akvr_roomscale_sample_gate());
+            ImGui::Text("Solver: %s | lean %.1f cm",akvr_roomscale_solver_gate(),akvr_roomscale_lean_cm());
+        }
+        if(ImGui::CollapsingHeader("Motion controller gameplay")) {
+            bool mapped=akvr_gameplay_enabled();
+            if(ImGui::Checkbox("Use OpenXR controllers as gamepad",&mapped)) {
+                if(mapped) akvr_xr_input_enable(true);
+                akvr_gameplay_enable(mapped); settings_save();
+            }
+            ImGui::TextWrapped("Xbox layout: A/B/X/Y, left stick move, right stick camera, triggers LT/RT, grips LB/RB.");
+            int direction=akvr_gameplay_direction();
+            if(ImGui::RadioButton("Native movement",direction==0)) { akvr_gameplay_direction_set(0); settings_save(); }
+            if(ImGui::RadioButton("Head-oriented movement (first person, on foot)",direction==1)) { akvr_gameplay_direction_set(1); settings_save(); }
+            if(direction==1) {
+                bool response=akvr_gameplay_movement_deadzone()>0;
+                if(ImGui::Checkbox("Improve small head-turn response",&response)) {
+                    akvr_gameplay_movement_deadzone_set(response?.3f:0); settings_save();
+                }
+            }
+            ImGui::TextWrapped("Head-oriented mode uses horizontal look direction. Vehicles, menus and native head-aim retain native movement. Recenter resets forward.");
+            ImGui::TextWrapped("Exclusive pad 0. Turn off Virtual Desktop gamepad emulation for this test. Both stick clicks hold: VR menu. F8 remains available.");
+            ImGui::TextWrapped("Pause, map and D-pad shortcuts are not mapped yet; use keyboard for these in this first test.");
+        }
+        if (ImGui::CollapsingHeader("Motion controller diagnostics"))
+        {
+            bool recording = akvr::trace::enabled();
+            ImGui::BeginDisabled(!akvr_xr_input_enabled());
+            if (ImGui::Checkbox("Record diagnostic trace (up to 2 minutes)", &recording))
+                akvr::trace::enable(recording);
+            ImGui::EndDisabled();
+            ImGui::Text("trace frames %u | dropped %u | file error %d",
+                akvr::trace::written(), akvr::trace::dropped(), akvr::trace::error());
+            bool enabled = akvr_xr_input_enabled();
+            if (ImGui::Checkbox("Sample controllers (observation only)", &enabled))
+                akvr_xr_input_enable(enabled);
+            const auto& input = akvr_xr_input_snapshot();
+            ImGui::Text("ready %d focused %d frame %llu time %lld | %.1f us | result %d",
+                input.ready, input.focused, input.sequence, input.time, input.sampleUs, input.result);
+            ImGui::Text("input log %s | dropped %u", akvr::log::available() ? "active" : "unavailable", akvr::log::dropped());
+            ImGui::TextDisabled("Pose flags: position/orientation valid (P/O), tracked (p/o)");
+            for (unsigned h = 0; h < 2; ++h) {
+                const auto& hand = input.hands[h];
+                ImGui::PushID(static_cast<int>(h));
+                ImGui::Text("%s: %s", h ? "Right" : "Left", hand.profileName[0] ? hand.profileName : "no active profile");
+                const akvr::input::Pose* poses[] = {&hand.grip, &hand.aim};
+                for (unsigned p = 0; p < 2; ++p) {
+                    const auto& pose = *poses[p];
+                    const auto flags = pose.flags;
+                    ImGui::Text("%s active %d [%c%c%c%c] xyz %.3f %.3f %.3f m",
+                        p ? "aim " : "grip", pose.active,
+                        flags & XR_SPACE_LOCATION_POSITION_VALID_BIT ? 'P' : '-',
+                        flags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT ? 'O' : '-',
+                        flags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT ? 'p' : '-',
+                        flags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT ? 'o' : '-',
+                        pose.value.position.x, pose.value.position.y, pose.value.position.z);
+                    ImGui::Text("  quaternion %.3f %.3f %.3f %.3f", pose.value.orientation.x,
+                        pose.value.orientation.y, pose.value.orientation.z, pose.value.orientation.w);
+                }
+                ImGui::Text("trigger %.2f (%d) squeeze %.2f (%d) stick %.2f %.2f (%d)",
+                    hand.trigger.value, hand.trigger.active, hand.squeeze.value, hand.squeeze.active,
+                    hand.stick.value.x, hand.stick.value.y, hand.stick.active);
+                const akvr::input::Value<bool>* values[] = {&hand.stickClick, &hand.primary, &hand.secondary,
+                    &hand.triggerTouch, &hand.stickTouch, &hand.primaryTouch, &hand.secondaryTouch, &hand.thumbrestTouch};
+                const char* names[] = {"stick click", "X/A", "Y/B", "trigger touch", "stick touch", "X/A touch", "Y/B touch", "thumbrest touch"};
+                for (unsigned b = 0; b < 8; ++b) {
+                    ImGui::Text("%s %d (%s)", names[b], values[b]->value, values[b]->active ? "active" : "inactive");
+                    if (b % 2 == 0) ImGui::SameLine();
+                }
+                ImGui::PopID();
+            }
+        }
+
         // ---- DIAGNOSTICS (folded) ------------------------------------------------
         ImGui::SetNextItemOpen(false, ImGuiCond_Once); if (g_showAdvanced && ImGui::CollapsingHeader("Diagnostics"))   // PANELTIDY2: F2 captures carry the same
         {
@@ -2817,6 +3066,7 @@ namespace
             ImGui::TextDisabled("F8 show/hide this panel   |   hold both stick clicks = use it with the controller");
             ImGui::TextDisabled("F12 recenter   |   F11 head tracking on/off   |   Pause/Break float as a screen");
             ImGui::TextDisabled("F2 save a capture (both eyes + settings, in akvr_captures)");
+            ImGui::TextDisabled("F6 save a stereo screenshot (pair_*.bmp in akn)");
             ImGui::TextDisabled("F3 keep-focus   |   F4 release the pad");   // PANELTIDY4: geo-11 and old test keys no longer listed
         }
         // SAVEFIX: save any slider change once nothing is being dragged (see g_sliderDirty).
@@ -3407,7 +3657,7 @@ namespace
                 }
             }
             // CLEANTESTS 2026-10-09: the SWEEP / SOFTSWEEP / BLURAB / COSTSWEEP test runners are gone (answers in
-            // akvr/CLAUDE_HANDOFF.md; the overlay buttons went in PANELTIDY3).
+            // project history; the overlay buttons went in PANELTIDY3).
             // MENUSTART 2026-10-01 â€” JJ: "still briefly seeing the view of Batman from the top at the bottom of the
             // screen after exiting the title screens and first entering the menu screen" - too brief for F2. When the
             // 3D main menu first comes up, the stereo picture is saved 10 times over 3 s with the headset's display
@@ -3553,7 +3803,8 @@ namespace
             ImGui_ImplWin32_NewFrame();
             // feed the real controller as menu navigation (menu mode only); ONESTEP: left/right
             // held back from ImGui while a slider was controller-active last panel frame
-            akvr_gamepad_feed_imgui(g_sliderOwnFrame != 0 && g_sliderOwnFrame + 1 >= g_frameCount);
+            const bool closePanel = akvr_gamepad_consume_menu_close();
+            akvr_gamepad_feed_imgui(g_sliderOwnFrame != 0 && g_sliderOwnFrame + 1 >= g_frameCount, closePanel);
             if (toVR)   // lay the UI out at the panel's own resolution, not the game window's
             {
                 uint32_t ow, oh; akvr_xr_overlay_size(ow, oh);
@@ -3563,11 +3814,18 @@ namespace
             io.MouseDrawCursor = toVR;   // PANELMOUSE: the panel draws its own cursor (the Windows one is on the monitor)
             ImGui::NewFrame();
             inputLock.unlock();
+            if (closePanel) ImGui::ClearActiveID();   // finish edits before hiding the panel
             draw_panel();
             ImGui::Render();
 
             ID3D11RenderTargetView* ovRtv = nullptr;
-            if (toVR && akvr_xr_overlay_begin(&ovRtv))
+            if (closePanel)
+            {
+                g_showOverlay = false;
+                akvr_gamepad_set_menu(false);
+                g_panelDrewThisFrame = false;
+            }
+            else if (toVR && akvr_xr_overlay_begin(&ovRtv))
             {
                 const float clear[4] = { 0, 0, 0, 0 };   // transparent â†’ game shows through the margins
                 g_context->ClearRenderTargetView(ovRtv, clear);
@@ -4479,6 +4737,7 @@ namespace
 
     DWORD WINAPI init_thread(LPVOID)
     {
+        akvr::log::start(); // outside loader lock, before installing Present
         // FIRST â€” before kiero starts polling for an existing swapchain. Kiero can only
         // find one that already exists, which is far too late to change its size.
         // Note: the render SIZE is no longer decided here. It can't be â€” this thread

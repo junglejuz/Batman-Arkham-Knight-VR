@@ -19,13 +19,17 @@ ZIP = PKG + '.zip'
 FILES = {  # package path -> source path (relative to akvr/)
     'Install-AKVR.bat': 'install/Install-AKVR.bat',
     'Install-AKVR.ps1': 'install/Install-AKVR.ps1',
+    'ModLoader.ps1': 'install/ModLoader.ps1',
     'Uninstall-AKVR.bat': 'install/Uninstall-AKVR.bat',
     'Uninstall-AKVR.ps1': 'install/Uninstall-AKVR.ps1',
     'AKVR-Launch-VR.bat': 'install/AKVR-Launch-VR.bat',                  # the installer puts both in the game folder + shortcuts
     'AKVR-Launch-VR-SteamVR.bat': 'install/AKVR-Launch-VR-SteamVR.bat',
     'dinput8.dll': 'build-dinput8/Release/dinput8.dll',                  # head tracking, headset output, panel
     'XINPUT9_1_0.dll': 'native/build/Release/XINPUT9_1_0.dll',          # native stereo + DLSS
+    'openvr_api.dll': '../references/openvr/bin/win64/openvr_api.dll', # imported by the legacy beacon
     'README.md': 'README.md',
+    'MOD_COMPATIBILITY.md': 'MOD_COMPATIBILITY.md',
+    'LICENSE-openvr.txt': '../references/openvr/LICENSE',
     'LICENSE-luma-framework.md': 'LICENSE-luma-framework.md',            # Luma's licence: names must be kept
     'files/nvngx_dlss.dll': 'native/third_party/ngx/bin/nvngx_dlss.dll', # NVIDIA DLSS 310.9.1 (the tested copy)
     'files/akvr_settings.ini': 'install/files/akvr_settings.ini',       # the tested setup, first install only

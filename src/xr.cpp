@@ -24,6 +24,14 @@
 // ------------------------------------------------------------------
 #define _CRT_SECURE_NO_WARNINGS
 #include "xr.h"
+#include "input/openxr_input.h"
+#include "input/gameplay_bridge.h"
+#include "input/roomscale_bridge.h"
+#include "input/body_follow.h"
+#include "ik/arm_input.h"
+#include "gamepad.h"
+#include "core/input_trace.h"
+#include "core/atomic_snapshot.h"
 #include "frameid.h"  // FRAMEID: engine frame identity for pose pairing
 #include "hudsplit.h" // HUDLAYER: the HUD image
 #include "akn_link.h" // AKN M5: engine stereo (the game draws both eyes)
@@ -54,6 +62,15 @@ int akvr_hud_target_points(float* xy, int max, int rtW, int rtH, float* off, flo
 bool akvr_cam_aim_head_now();                        // camera.cpp AIMTRIGGER2: the head is in the game's aim now (AIMHUD)
 unsigned long long akvr_gamepad_left_trigger_ms();   // gamepad.cpp AIMTRIGGER (AIMHUD)
 namespace {
+akvr::input::Dispatch input_dispatch() {
+  akvr::input::Dispatch api{};
+#define AKVR_INPUT_LOAD(name) api.name = &xr##name;
+  AKVR_INPUT_FUNCTIONS(AKVR_INPUT_LOAD)
+#undef AKVR_INPUT_LOAD
+  return api;
+}
+akvr::input::OpenXRInput g_input(input_dispatch());
+bool g_inputEnabled = true;
 XrInstance g_inst = XR_NULL_HANDLE;
 XrSystemId g_sys = XR_NULL_SYSTEM_ID;
 bool g_ok = false;
@@ -98,6 +115,20 @@ long g_poseJumps = 0;   // POSEJUMP: re-zeroes after a one-frame pose jump
 XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
 bool g_running = false;  // session in begun state
 bool g_posValid = false; // has 6DOF position tracking ever been valid?
+struct HeadTracking {
+  uint64_t generation;
+  uint64_t sampledAt;
+};
+akvr::AtomicSnapshot<HeadTracking> g_headTracking;
+constexpr uint64_t kHeadTrackingFreshMs = 100;
+
+void publish_head_tracking(bool tracked) {
+  static HeadTracking state{};
+  const auto now = GetTickCount64();
+  if (tracked && (!state.sampledAt || now - state.sampledAt > kHeadTrackingFreshMs)) ++state.generation;
+  state.sampledAt = tracked ? now : 0;
+  g_headTracking.publish(state);
+}
 char g_sessStatus[320] = "session: not started";
 
 // Overlay panel anchor — the panel is a screen FIXED in the room (world-locked),
@@ -707,6 +738,7 @@ bool create_session() {
     return false;
   }
 
+  g_input.initialize(g_inst, g_session); // optional: failure never blocks VR
   XrReferenceSpaceCreateInfo rci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
   rci.poseInReferenceSpace.orientation.w = 1.0f; // identity
   rci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
@@ -1459,9 +1491,16 @@ void pump_events() {
   query_recommended_size();   // cached after the first successful call
   XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
   while (xrPollEvent(g_inst, &ev) == XR_SUCCESS) {
+    g_input.handle_event(ev);
+    if (!g_input.snapshot().focused) {
+      akvr_gameplay_suspend();
+      akvr_arm_ik_recenter();
+    }
     if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
       auto *s = reinterpret_cast<XrEventDataSessionStateChanged *>(&ev);
+      if (s->session != g_session) { ev = {XR_TYPE_EVENT_DATA_BUFFER}; continue; }
       g_state = s->state;
+      if (g_state != XR_SESSION_STATE_FOCUSED) publish_head_tracking(false);
       if (s->state == XR_SESSION_STATE_READY) {
         XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
         bi.primaryViewConfigurationType =
@@ -1479,7 +1518,7 @@ void pump_events() {
       // (camera.cpp's recenter reference, and a floating screen's fixed pose) stayed
       // in the old space. Re-zero both once the change has taken effect.
       auto *r = reinterpret_cast<XrEventDataReferenceSpaceChangePending *>(&ev);
-      if (r->referenceSpaceType == (g_spaceIsStage ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL)) {   // SVRSPACE
+      if (r->session == g_session && r->referenceSpaceType == (g_spaceIsStage ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL)) {   // SVRSPACE
         g_recenterAt = r->changeTime;
         g_recenterPending = true;
         mode_log("runtime recenter");
@@ -3675,6 +3714,8 @@ void akvr_xr_try_init() {
     if (now - lastRebuild > 4000) {
       lastRebuild = now;
       ++rebuilds;
+      // No input resources exist here: no HMD/system means no session has
+      // been created. Keep this startup-worker path out of Present-owned input.
       xrDestroyInstance(g_inst);
       g_inst = XR_NULL_HANDLE;
       g_sys = XR_NULL_SYSTEM_ID;
@@ -3855,12 +3896,22 @@ void akvr_xr_fps_lock_info(int &div, double &hz, long &late, long &frames) {
   hz = g_displayPeriod > 0 ? 1e9 / (double)g_displayPeriod : 0.0;
 }
 
+const akvr::input::InputSnapshot& akvr_xr_input_snapshot() { return g_input.snapshot(); }
+bool akvr_xr_input_enabled() { return g_inputEnabled; }
+void akvr_xr_input_enable(bool enabled) {
+  g_inputEnabled = enabled; g_input.invalidate();
+  if (!enabled) { akvr::trace::enable(false); akvr_gameplay_suspend(); }
+}
+
 void akvr_xr_frame_begin() {
   s_waitMs = 0.0;
   g_frameBegun = false;
   g_ovDrewThisFrame = false; // UI re-asserts this each Present it renders
-  if (!g_ok || !g_device)
+  if (!g_ok || !g_device) {
+    akvr_gameplay_suspend();
+    g_input.invalidate();
     return;
+  }
 
   if (g_session == XR_NULL_HANDLE) {
     // SESSBACKOFF 2026-09-28 — JJ: after Onimusha VR, Arkham "stumbles at half a frame a second" and never
@@ -3888,11 +3939,16 @@ void akvr_xr_frame_begin() {
   space_choose(true);   // SVRSPACE: live switch
   if (g_state == XR_SESSION_STATE_EXITING ||
       g_state == XR_SESSION_STATE_LOSS_PENDING) {
+    akvr_gameplay_suspend();
+    g_input.release_session();
     g_running = false;
     return;
   }
-  if (!g_running)
+  if (!g_running) {
+    akvr_gameplay_suspend();
+    g_input.invalidate();
     return;
+  }
   refresh_rate_tick();   // FPS72: does nothing unless the lock moved to or from 72
 
   XrFrameWaitInfo fwi{XR_TYPE_FRAME_WAIT_INFO};
@@ -3967,23 +4023,42 @@ void akvr_xr_frame_begin() {
   }
   QueryPerformanceCounter(&waitEnd);
   s_waitMs = 1000.0 * double(waitEnd.QuadPart - waitStart.QuadPart) / double(waitFreq.QuadPart);
-  if (XR_FAILED(waitResult))
+  if (XR_FAILED(waitResult)) {
+    akvr_gameplay_suspend();
+    g_input.invalidate();
     return; // paces us to the headset
+  }
   g_predicted = fs.predictedDisplayTime;
   g_displayPeriod = fs.predictedDisplayPeriod;
   g_shouldRender = fs.shouldRender;
 
   XrFrameBeginInfo fbi{XR_TYPE_FRAME_BEGIN_INFO};
-  if (XR_FAILED(xrBeginFrame(g_session, &fbi)))
+  if (XR_FAILED(xrBeginFrame(g_session, &fbi))) {
+    akvr_gameplay_suspend();
+    g_input.invalidate();
     return;
+  }
   g_frameBegun = true;
+  if (g_inputEnabled)
+    g_input.sample(g_predicted, g_localSpace, g_state == XR_SESSION_STATE_FOCUSED);
 
   // Sample the ONE predicted head pose for this frame. The pose that drew the
   // backbuffer we're about to submit is last Present's pose (g_curPose) — shift
   // it into g_layerPose, then take the fresh sample as the new g_curPose.
   XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-  if (XR_SUCCEEDED(
-          xrLocateSpace(g_viewSpace, g_localSpace, g_predicted, &loc))) {
+  const XrResult headResult = xrLocateSpace(g_viewSpace, g_localSpace, g_predicted, &loc);
+  XrSpaceLocation movementHead=loc;
+  if(XR_FAILED(headResult)) movementHead.locationFlags=0;
+  constexpr XrSpaceLocationFlags tracked = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+      XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+  publish_head_tracking(g_state == XR_SESSION_STATE_FOCUSED && (movementHead.locationFlags & tracked) == tracked);
+  if (akvr_gamepad_menu()) akvr_arm_calibration_sample(g_input.snapshot(), movementHead);
+  if (g_inputEnabled && akvr::trace::enabled()) {
+    // Capture the raw sample before camera tilt/recenter adjustments. No extra XR call.
+    if (XR_FAILED(headResult)) loc.locationFlags = 0;
+    akvr::trace::record(g_input.snapshot(), loc, g_spaceIsStage);
+  }
+  if (XR_SUCCEEDED(headResult)) {
     // seed from the last published pose so an invalid bit just holds the prev
     // value
     float y, p, r, px, py, pz, qx, qy, qz, qw;
@@ -4088,6 +4163,26 @@ void akvr_xr_frame_begin() {
       g_refixScreen = true;
       g_menu3dWas = false;   // re-take the pinned-menu reference as well
     }
+  }
+
+  if(akvr_gameplay_enabled()) {
+    float referenceYaw=0;
+    const bool onFoot=akvr_camera_locomotion_reference(referenceYaw);
+    akvr_gameplay_publish(g_input.snapshot(),movementHead,referenceYaw,onFoot);
+  }
+  {
+    float referenceYaw=0,baseYaw=0;
+    const bool identified=akvr_camera_locomotion_reference(referenceYaw) && akvr_camera_base_yaw_deg(baseYaw);
+    akvr_roomscale_publish(movementHead,identified && akvr_camera_roomscale_allowed() && g_state==XR_SESSION_STATE_FOCUSED,
+        referenceYaw,baseYaw*.0174532925199433f,akvr_head_pos_scale());
+    akvr_body_follow_publish(movementHead,identified && akvr_camera_roomscale_allowed() && g_state==XR_SESSION_STATE_FOCUSED,
+        referenceYaw,baseYaw*.0174532925199433f,akvr_gamepad_recent_turn());
+    float center[3]{};
+    const bool armView = akvr_camera_arm_reference(referenceYaw) && akvr_camera_base_yaw_deg(baseYaw);
+    const bool hasCenter = akvr_arm_ik_drive_enabled() && armView && akvr_arm_camera_center(center);
+    const akvr::ik::Vec3 cameraCenter{center[0],center[1],center[2]};
+    akvr_arm_ik_publish(g_input.snapshot(),movementHead,armView && g_state==XR_SESSION_STATE_FOCUSED,
+        referenceYaw,baseYaw*.0174532925199433f,akvr_head_pos_scale(),hasCenter ? &cameraCenter : nullptr);
   }
 
   // Measure the Quest 3's real per-eye FOV (drives both the display layer and
@@ -5167,6 +5262,12 @@ void akvr_xr_set_device(ID3D11Device *dev) {
 }
 bool akvr_xr_session_running() { return g_running; }
 bool akvr_xr_head_pos_valid() { return g_posValid; }
+uint64_t akvr_xr_head_tracking_generation() {
+  HeadTracking state{};
+  if (!g_headTracking.read(state) || !state.sampledAt) return 0;
+  const auto now = GetTickCount64();
+  return now >= state.sampledAt && now - state.sampledAt <= kHeadTrackingFreshMs ? state.generation : 0;
+}
 const char *akvr_xr_session_status() { return g_sessStatus; }
 bool akvr_xr_displaying() { return g_displaying; }
 const char *akvr_xr_display_status() { return g_dispStatus; }

@@ -14,6 +14,7 @@
 //   0 = normal, 1/2 = the world queued twice (BeginRenderingViewFamily 0x81B670 from RA 0x9F1563, run 6).
 // -akntest: F10 (game in front) starts 25 s per mode 0,1,0,1, a summary per phase. Log: <game>\akn\akn_log.txt
 #include <windows.h>
+#include "akvr_module.h"
 #include <intrin.h>
 #include <cstdio>
 #include <cstdint>
@@ -663,10 +664,10 @@ void do_command(char* line)
         if (strncmp(line, "fliprad ", 8) == 0) { g_flipR = (float)atof(line + 8); g_flipLines = 0; logf("command: FLIPREC radius %.3f (lines reset)", g_flipR);  return; }
         if (strncmp(line, "perfsweep", 9) == 0) { g_sweepWant = 1; return; }   // PERF1: the feature cost sweep (worker loop)
         if (sscanf_s(line, "cutlog %d", &v) == 1) {   // PERF1: FULLCUT's CPU readback (telemetry) on / off
-            using FcFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); FcFn f = m ? (FcFn)GetProcAddress(m, "akvr_set_cutlog") : nullptr;
+            using FcFn = void(*)(int); HMODULE m = akvr_module(); FcFn f = m ? (FcFn)GetProcAddress(m, "akvr_set_cutlog") : nullptr;
             if (f) f(v); logf("command: full-screen cut probe log %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); return; }
         if (sscanf_s(line, "fullcut %d", &v) == 1) {   // FULLCUT (AKVR): full-screen fades darken the whole view
-            using FcFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); FcFn f = m ? (FcFn)GetProcAddress(m, "akvr_set_fullcut") : nullptr;
+            using FcFn = void(*)(int); HMODULE m = akvr_module(); FcFn f = m ? (FcFn)GetProcAddress(m, "akvr_set_fullcut") : nullptr;
             if (f) f(v); logf("command: full-screen cuts over the whole view %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); return; }
         if (sscanf_s(line, "flareoff %d", &v) == 1) { logf("command: flareoff is no longer live - set flareoff=%d in akvr_settings.ini, it applies at the next start (FLAREOFF3 swaps at shader creation)", v); return; }   // FLAREOFF
         if (sscanf_s(line, "stereo %d", &v) == 1) { g_stereo = v; logf("command: stereo %d", v); }
@@ -700,25 +701,25 @@ void do_command(char* line)
         else if (sscanf_s(line, "rainvp %d", &v) == 1) { g_rainDrawDump = v; g_rdHave[0] = g_rdHave[1] = 0; logf("command: compare the rain draw's camera constants between the eyes %d times", v); }
         else if (sscanf_s(line, "markerbase %d", &v) == 1) { g_mkBase = v; logf("command: markers laid out from the head-free camera %d", v); }   // MARKERBASE
         else if (sscanf_s(line, "markercut %d", &v) == 1) {   // MARKERCUT test switch (AKVR)
-            using McFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); McFn f = m ? (McFn)GetProcAddress(m, "akvr_set_markercut") : nullptr;
+            using McFn = void(*)(int); HMODULE m = akvr_module(); McFn f = m ? (McFn)GetProcAddress(m, "akvr_set_markercut") : nullptr;
             if (f) f(v); logf("command: markers into the eyes %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); }
         else if (sscanf_s(line, "hudstat %d", &v) == 1) { g_hudStat = v; logf("command: HUD sheet trace for %d frames", v); }   // HUDTRACE
         else if (sscanf_s(line, "blackkey %d", &v) == 1) {   // BLACKKEY test switch (AKVR: pure-black backdrops removed on the pause look)
-            using BkFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); BkFn f = m ? (BkFn)GetProcAddress(m, "akvr_set_blackkey") : nullptr;
+            using BkFn = void(*)(int); HMODULE m = akvr_module(); BkFn f = m ? (BkFn)GetProcAddress(m, "akvr_set_blackkey") : nullptr;
             if (f) f(v); logf("command: black backdrops removed %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); }
         else if (sscanf_s(line, "backext %d", &v) == 1) {   // BACKEXT test switch (AKVR: the pause backdrop carried over the whole view)
-            using BeFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); BeFn f = m ? (BeFn)GetProcAddress(m, "akvr_set_backext") : nullptr;
+            using BeFn = void(*)(int); HMODULE m = akvr_module(); BeFn f = m ? (BeFn)GetProcAddress(m, "akvr_set_backext") : nullptr;
             if (f) f(v); logf("command: pause backdrop over the whole view %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); }
         else if (strncmp(line, "padbtn", 6) == 0) {   // PADINJECT (AKVR): hold pad buttons for the game
             unsigned mask = 0; int ms = 0; sscanf_s(line + 6, " %x %d", &mask, &ms);
-            using PiFn = void(*)(int, int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); PiFn f = m ? (PiFn)GetProcAddress(m, "akvr_pad_inject") : nullptr;
+            using PiFn = void(*)(int, int); HMODULE m = akvr_module(); PiFn f = m ? (PiFn)GetProcAddress(m, "akvr_pad_inject") : nullptr;
             if (f) f((int)mask, ms); logf("command: pad buttons %04x for %d ms (%s)", mask, ms, f ? "sent to AKVR" : "AKVR export missing"); }
         else if (strncmp(line, "hudskipidx", 10) == 0) { long a = -1, b = -1; sscanf_s(line + 10, " %ld %ld", &a, &b); g_hsiHi = b < a ? a : b; g_hsiLo = a; g_hsiLogged = 0; logf("command: HUD draws %ld..%ld dropped", a, g_hsiHi); }
         else if (strncmp(line, "vssnap", 6) == 0) { sscanf_s(line + 6, " %23s", g_vsSnapTag, (unsigned)sizeof(g_vsSnapTag)); g_vsSnap = 1; logf("command: view state snapshot %s", g_vsSnapTag); }
         else if (sscanf_s(line, "detvigtest %d", &v) == 1) {   // DETVIG test switch (AKVR: the shared vignette as if detective mode were on)
-            using DtFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); DtFn f = m ? (DtFn)GetProcAddress(m, "akvr_set_detvig_test") : nullptr;
+            using DtFn = void(*)(int); HMODULE m = akvr_module(); DtFn f = m ? (DtFn)GetProcAddress(m, "akvr_set_detvig_test") : nullptr;
             if (f) f(v); logf("command: shared detective vignette test %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); }
-        else if (strncmp(line, "akvrdiag", 8) == 0) { using DgFn = const char*(*)(); HMODULE m = GetModuleHandleW(L"dinput8.dll"); DgFn f = m ? (DgFn)GetProcAddress(m, "akvr_mirror_diag") : nullptr; logf("AKVR: %s", f ? f() : "diag export missing"); }
+        else if (strncmp(line, "akvrdiag", 8) == 0) { using DgFn = const char*(*)(); HMODULE m = akvr_module(); DgFn f = m ? (DgFn)GetProcAddress(m, "akvr_mirror_diag") : nullptr; logf("AKVR: %s", f ? f() : "diag export missing"); }
         else if (sscanf_s(line, "dethold %d", &v) == 1) { g_detHoldMs = v < 50 ? 50 : v; logf("command: detective mode held %ld ms after its composite was last seen (DETHOLD)", (long)g_detHoldMs); }
         else if (sscanf_s(line, "detvig %d", &v) == 1) { g_detVigSkip = v; logf("command: detective mode's per-eye vignette hidden %d", v); }   // DETVIG
         else if (strncmp(line, "vscopy clear", 12) == 0) { g_vsCopyN = 0; logf("command: view-state copy list empty"); }   // VSCOPY
@@ -732,21 +733,21 @@ void do_command(char* line)
         else if (sscanf_s(line, "mkgs %d", &v) == 1) { g_mkGS = v; logf("command: marker pieces placed per vertex in 3D (MKGS) %d", v); }
         else if (sscanf_s(line, "mkcard %d", &v) == 1) { g_mkCard = v; logf("command: markers as perspective cards (MKCARD) %d", v); }
         else if (sscanf_s(line, "mkfacecam %d", &v) == 1) { g_mkFaceCam = v; logf("command: markers face %s (MKFACE2)", v ? "the game camera's direction" : "the viewer's eyes"); }
-        else if (sscanf_s(line, "aimgroup %d", &v) == 1) { using AgFn = void(*)(int); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); AgFn f = hm ? (AgFn)GetProcAddress(hm, "akvr_aim_group_set") : nullptr; if (f) f(v); logf("command: the reticle's whole parent group follows the head %d (AIMHUD3)%s", v, f ? "" : " - AKVR export missing"); }
-        else if (sscanf_s(line, "aimhud %d", &v) == 1) { g_aimOn = v ? 1 : 0; using AsFn = void(*)(int); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); AsFn f = hm ? (AsFn)GetProcAddress(hm, "akvr_aim_set") : nullptr; if (f) f(v); logf("command: Batmobile turret reticle on its own sheet, hung on the head while aiming %d (AIMHUD)", v); }
-        else if (sscanf_s(line, "scan %d", &v) == 1) { g_scanOn = v; using SsFn = void(*)(int); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); SsFn f = hm ? (SsFn)GetProcAddress(hm, "akvr_scan_set") : nullptr; if (f) f(v); logf("command: detective scan callout on its object %d (DETCALLOUT)", v); }
+        else if (sscanf_s(line, "aimgroup %d", &v) == 1) { using AgFn = void(*)(int); HMODULE hm = akvr_module(); AgFn f = hm ? (AgFn)GetProcAddress(hm, "akvr_aim_group_set") : nullptr; if (f) f(v); logf("command: the reticle's whole parent group follows the head %d (AIMHUD3)%s", v, f ? "" : " - AKVR export missing"); }
+        else if (sscanf_s(line, "aimhud %d", &v) == 1) { g_aimOn = v ? 1 : 0; using AsFn = void(*)(int); HMODULE hm = akvr_module(); AsFn f = hm ? (AsFn)GetProcAddress(hm, "akvr_aim_set") : nullptr; if (f) f(v); logf("command: Batmobile turret reticle on its own sheet, hung on the head while aiming %d (AIMHUD)", v); }
+        else if (sscanf_s(line, "scan %d", &v) == 1) { g_scanOn = v; using SsFn = void(*)(int); HMODULE hm = akvr_module(); SsFn f = hm ? (SsFn)GetProcAddress(hm, "akvr_scan_set") : nullptr; if (f) f(v); logf("command: detective scan callout on its object %d (DETCALLOUT)", v); }
         else if (sscanf_s(line, "depthprobe %d", &v) == 1) { g_depthProbe = v; logf("command: depth probe for %d left-eye renders", v); }
-        else if (strncmp(line, "scancut", 7) == 0) { int on = 1; float r = 0.0f; sscanf_s(line + 7, "%d %f", &on, &r); using ScFn = void(*)(int, float); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); ScFn f = hm ? (ScFn)GetProcAddress(hm, "akvr_scan_cut") : nullptr; if (f) f(on, r); logf("command: scan box drawn from a small square only %d (r %.3f) (SCANCUT)", on, r); }
+        else if (strncmp(line, "scancut", 7) == 0) { int on = 1; float r = 0.0f; sscanf_s(line + 7, "%d %f", &on, &r); using ScFn = void(*)(int, float); HMODULE hm = akvr_module(); ScFn f = hm ? (ScFn)GetProcAddress(hm, "akvr_scan_cut") : nullptr; if (f) f(on, r); logf("command: scan box drawn from a small square only %d (r %.3f) (SCANCUT)", on, r); }
         else if (strncmp(line, "blackhunt", 9) == 0) { if (g_bhStep < 0) { g_bhStep = 0; g_bhBase = -1.0f; g_bhWait = 1; logf("command: BLACKHUNT (find the menus' black backdrop draw)"); } }
-        else if (strncmp(line, "transfull", 9) == 0) { int on = 1; float dd = 0.0f, zz = 0.0f; sscanf_s(line + 9, "%d %f %f", &on, &dd, &zz); using TfFn = void(*)(int, float, float); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); TfFn f = hm ? (TfFn)GetProcAddress(hm, "akvr_transfull") : nullptr; if (f) f(on, dd, zz); logf("command: full-view transitions %d (distance %.2f, enlargement %.2f; 0 = unchanged) (TRANSFULL)", on, dd, zz); }
+        else if (strncmp(line, "transfull", 9) == 0) { int on = 1; float dd = 0.0f, zz = 0.0f; sscanf_s(line + 9, "%d %f %f", &on, &dd, &zz); using TfFn = void(*)(int, float, float); HMODULE hm = akvr_module(); TfFn f = hm ? (TfFn)GetProcAddress(hm, "akvr_transfull") : nullptr; if (f) f(on, dd, zz); logf("command: full-view transitions %d (distance %.2f, enlargement %.2f; 0 = unchanged) (TRANSFULL)", on, dd, zz); }
         else if (sscanf_s(line, "mksticky %d", &v) == 1) { g_mkStickyOn = v; logf("command: hold unmarked pieces of a recently marked shader with the marker %d (MKSTICKY)", v); }
         else if (sscanf_s(line, "tagfade %d", &v) == 1) { g_tagFade = v; logf("command: marker mark found under the piece's own fade %d (TAGFADE)", v); }
         else if (sscanf_s(line, "recorders %d", &v) == 1) { g_recOn = v; g_hudSigOn = v; g_flipLines = 0; g_mkMissLines = 0; g_scanRecLines = 0; g_scanPieceLines = 0; logf("command: test recorders %d (HUDSIG, HUDCOVER, SCANREC, SCANPIECE, FLIPREC / MKMISS lines)", v); }
         else if (sscanf_s(line, "mkcarry %d", &v) == 1) { g_mkCarry2 = v; logf("command: marker points kept through frames without any %d (MKCARRY2)", v); }
-        else if (sscanf_s(line, "partid %d", &v) == 1) { using PiFn = void(*)(int); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); PiFn f = hm ? (PiFn)GetProcAddress(hm, "akvr_partid_set") : nullptr; if (f) f(v); g_flipLines = 0; logf("command: per-part room marks %d (PARTID; table akvr_captures\partid.txt)", v); }
+        else if (sscanf_s(line, "partid %d", &v) == 1) { using PiFn = void(*)(int); HMODULE hm = akvr_module(); PiFn f = hm ? (PiFn)GetProcAddress(hm, "akvr_partid_set") : nullptr; if (f) f(v); g_flipLines = 0; logf("command: per-part room marks %d (PARTID; table akvr_captures\partid.txt)", v); }
         else if (sscanf_s(line, "hudring %d", &v) == 1) { g_hrOn = v; g_hrDumps = 0;   /* RINGRESET */ logf("command: HUD sheet ring %d (HUDRING)", v); }
         else if (sscanf_s(line, "hudsig %d", &v) == 1) { g_hudSigOn = v; g_hsigLines = 0; logf("command: HUD draw kinds log %d (HUDSIG)", v); }
-        else if (sscanf_s(line, "scanown %d", &v) == 1) { using SoFn = void(*)(int); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); SoFn f = hm ? (SoFn)GetProcAddress(hm, "akvr_scan_own_set") : nullptr; if (f) f(v); logf("command: scan box point from the game's own HUD placement %d (SCANOWN; 0 = with our HUD-layer shrink)", v); }
+        else if (sscanf_s(line, "scanown %d", &v) == 1) { using SoFn = void(*)(int); HMODULE hm = akvr_module(); SoFn f = hm ? (SoFn)GetProcAddress(hm, "akvr_scan_own_set") : nullptr; if (f) f(v); logf("command: scan box point from the game's own HUD placement %d (SCANOWN; 0 = with our HUD-layer shrink)", v); }
         else if (sscanf_s(line, "scanbase %d", &v) == 1) { g_scanBase = v; logf("command: detective projections answered head-free %d (SCANPROJ)", v); }
         else if (sscanf_s(line, "scanexact %d", &v) == 1) { g_scanExact = v; logf("command: scan box at the projected object point %d (SCANPROJ; 0 = depth march)", v); }
         else if (strncmp(line, "scanmin ", 8) == 0) { g_scanMin = (float)atof(line + 8); if (g_scanMin < 10.0f) g_scanMin = 10.0f; logf("command: scan depth ignores surfaces nearer than %.0f units", g_scanMin); }
@@ -758,8 +759,8 @@ void do_command(char* line)
         else if (sscanf_s(line, "marksheet %d", &v) == 1) { g_markSheet = v; logf("command: marker pieces into their own sheet %d", v); }   // MARKSHEET
         else if (sscanf_s(line, "mkpieces %d", &v) == 1) { g_mkPieces = v; logf("command: log %d HUD draws (marker routing)", v); }
         else if (sscanf_s(line, "mkmode %d", &v) == 1) { g_mkByTag = v; logf("command: marker pieces chosen by %s", v ? "the marker mark (MKTAG)" : "position"); }
-        else if (sscanf_s(line, "mktag %d", &v) == 1) { using F = void(*)(int); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); F f = hm ? (F)GetProcAddress(hm, "akvr_marker_tag_set") : nullptr; if (f) f(v); logf("command: marker mark in the HUD tree %d (%s)", v, f ? "sent" : "AKVR export missing"); }
-        else if (sscanf_s(line, "mkworld %d", &v) == 1) { using F = void(*)(int); HMODULE hm = GetModuleHandleW(L"dinput8.dll"); F f = hm ? (F)GetProcAddress(hm, "akvr_marker_world_set") : nullptr; if (f) f(v); logf("command: marker card in the world %d (%s)", v, f ? "sent" : "AKVR export missing"); }
+        else if (sscanf_s(line, "mktag %d", &v) == 1) { using F = void(*)(int); HMODULE hm = akvr_module(); F f = hm ? (F)GetProcAddress(hm, "akvr_marker_tag_set") : nullptr; if (f) f(v); logf("command: marker mark in the HUD tree %d (%s)", v, f ? "sent" : "AKVR export missing"); }
+        else if (sscanf_s(line, "mkworld %d", &v) == 1) { using F = void(*)(int); HMODULE hm = akvr_module(); F f = hm ? (F)GetProcAddress(hm, "akvr_marker_world_set") : nullptr; if (f) f(v); logf("command: marker card in the world %d (%s)", v, f ? "sent" : "AKVR export missing"); }
         else if (strncmp(line, "mktagreach ", 11) == 0) { g_mkTagReach = (float)atof(line + 11); logf("command: marked piece reach %.3f", g_mkTagReach); }
         else if (strncmp(line, "mkreach ", 8) == 0) { g_mkReach = (float)atof(line + 8); logf("command: marker piece reach %.3f", g_mkReach); }
         else if (sscanf_s(line, "vssplit %d", &v) == 1) { g_vsSplit = v; logf("command: right eye view state per mode %d", v); }   // VSSPLIT
@@ -778,24 +779,24 @@ void do_command(char* line)
                 if (sscanf_s(line + 7, " add %31s %u %u", hx, (unsigned)sizeof(hx), &w2, &h2) >= 1) { vsh = _strtoui64(hx, nullptr, 16); g_hudSkip[g_hudSkipN].vs = vsh; g_hudSkip[g_hudSkipN].w = w2; g_hudSkip[g_hudSkipN].h = h2; ++g_hudSkipN;
                     logf("command: HUD skip rule %ld: vs %016llx texture %ux%u", g_hudSkipN, vsh, w2, h2); } } }
         else if (strncmp(line, "menufitstat", 11) == 0) {   // MENUFIT2 counters (AKVR)
-            using McFn = long(*)(long*); HMODULE m = GetModuleHandleW(L"dinput8.dll"); McFn f = m ? (McFn)GetProcAddress(m, "akvr_menufit_counts") : nullptr;
+            using McFn = long(*)(long*); HMODULE m = akvr_module(); McFn f = m ? (McFn)GetProcAddress(m, "akvr_menufit_counts") : nullptr;
             long seen = -1; const long fixes = f ? f(&seen) : -1; logf("MENUFIT2: %ld screen-size answers changed to 16:9, %ld screen-size questions", fixes, seen); }
         else if (sscanf_s(line, "hudvp %d", &v) == 1) { g_hudVp = v; logf("command: whole-window HUD viewports stretched to the sheet %d", v); }   // HUDVP
         else if (sscanf_s(line, "menufit %d", &v) == 1) {   // MENUFIT2 test switch (AKVR: 16:9 screen-size answers to pop-up menus)
-            using MfFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); MfFn f = m ? (MfFn)GetProcAddress(m, "akvr_set_menufit") : nullptr;
+            using MfFn = void(*)(int); HMODULE m = akvr_module(); MfFn f = m ? (MfFn)GetProcAddress(m, "akvr_set_menufit") : nullptr;
             if (f) f(v); logf("command: pop-up menus told 16:9 %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); }
         else if (sscanf_s(line, "huddsv %d", &v) == 1) { g_hudDsvOn = v; logf("command: the HUD sheet's own depth/stencil %d", v); }   // HUDDSV
         else if (sscanf_s(line, "hudall %d", &v) == 1) { g_hudAll = v; logf("command: every window-buffer bind outside the eye renders to the HUD sheet %d", v); }
         else if (sscanf_s(line, "huddef %d", &v) == 1) { g_hudDef = v; logf("command: recorded window-buffer binds to the HUD sheet %d", v); }
         else if (sscanf_s(line, "hudfull %d", &v) == 1) {   // HUDTRACE: AKVR's HUDFULL (HUD laid out at the headset size) on / off
-            using HfFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); HfFn f = m ? (HfFn)GetProcAddress(m, "akvr_set_hudfull") : nullptr;
+            using HfFn = void(*)(int); HMODULE m = akvr_module(); HfFn f = m ? (HfFn)GetProcAddress(m, "akvr_set_hudfull") : nullptr;
             if (f) f(v); logf("command: HUD at the headset size %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); }
         else if (sscanf_s(line, "mapflat %d", &v) == 1) {   // MAPFLAT test switch (AKVR: map / pause screens the flat game's way)
-            using MfFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); MfFn f = m ? (MfFn)GetProcAddress(m, "akvr_set_map_flat") : nullptr;
+            using MfFn = void(*)(int); HMODULE m = akvr_module(); MfFn f = m ? (MfFn)GetProcAddress(m, "akvr_set_map_flat") : nullptr;
             if (f) f(v); logf("command: map screen the flat game's way %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); }
         else if (sscanf_s(line, "gloss %d", &v) == 1) { g_gloss = v ? 1 : 0; logf("command: suit gloss from the head-free camera %d", g_gloss); }   // SUITGLOSS3
         else if (sscanf_s(line, "hudineye %d", &v) == 1) {   // HUDINEYE test switch (AKVR draws the HUD into the eyes)
-            using HieFn = void(*)(int); HMODULE m = GetModuleHandleW(L"dinput8.dll"); HieFn f = m ? (HieFn)GetProcAddress(m, "akvr_set_hud_in_eye") : nullptr;
+            using HieFn = void(*)(int); HMODULE m = akvr_module(); HieFn f = m ? (HieFn)GetProcAddress(m, "akvr_set_hud_in_eye") : nullptr;
             if (f) f(v); logf("command: HUD in the eyes %d (%s)", v, f ? "sent to AKVR" : "AKVR export missing"); }
         else if (sscanf_s(line, "hudblend %d", &v) == 1) { g_hudBlend = v; logf("command: HUD coverage blend %d (swaps so far %ld, other modes %ld, variants %d)", v, c_bvSwaps, c_bvOther, g_bvN); }
         else if (strncmp(line, "capmk", 5) == 0) {   // MK3: JJ's panel capture - both eyes + HUD + marker data in one go
@@ -981,6 +982,7 @@ RaCount g_projRa[24] = {};
 // (b) HUD pieces: VS cb0 rows of every HUD-phase draw (Scaleform placement), next to the PROJ calls of that frame.
 M44 g_mkGameV, g_mkGameP; volatile LONG g_mkGameOk = 0;
 M44 g_mkVfull, g_mkVbase; volatile LONG g_mkBaseOk = 0;
+bool g_mkTrackedLayout = false;   // game thread, set with the current view family
 // LIGHTLAG 2026-10-14 (JJ: smoke steady with head moves now, "but when you move the camera with the gamepad, it still changes colour"):
 // the sprite light directions are made a frame or more before the draw (UE3 thread lag) - LIGHTDIR can use the head-free camera of N
 // frames back. "lightlag 0..3" (panel "light delay"), default 1.
@@ -1106,7 +1108,7 @@ float* __fastcall hk_Proj(void* view, float* out, const float* world)
     const float own[4] = { r ? r[0] : 0.f, r ? r[1] : 0.f, r ? r[2] : 0.f, r ? r[3] : 0.f };
     if (g_mkBase && r && world && ra == 0x86DC0D && g_mkBaseOk && g_mkGameOk)
     {
-        float c[4]; mk_xform(world, g_mkVbase, g_mkGameP, c);
+        float c[4]; mk_xform(world, g_mkTrackedLayout ? g_mkGameV : g_mkVbase, g_mkGameP, c);
         if (fabsf(c[3]) > 1e-4f) { const float rw = 1.0f / c[3]; r[0] = c[0] * rw; r[1] = c[1] * rw; r[2] = c[2] * rw; r[3] = c[3]; }   // UE3 FSceneView::Project
     }
     // SCANPROJ 2026-10-12 (JJ: the scan box + line "moving all around the place with your head movements and camera movements";
@@ -1117,7 +1119,7 @@ float* __fastcall hk_Proj(void* view, float* out, const float* world)
     {
         if (g_scanBase && g_mkBaseOk && g_mkGameOk)
         {
-            float c[4]; mk_xform(world, g_mkVbase, g_mkGameP, c);
+            float c[4]; mk_xform(world, g_mkTrackedLayout ? g_mkGameV : g_mkVbase, g_mkGameP, c);
             if (fabsf(c[3]) > 1e-4f) { const float rw = 1.0f / c[3]; r[0] = c[0] * rw; r[1] = c[1] * rw; r[2] = c[2] * rw; r[3] = c[3]; }
         }
         scan_proj_note(world, r);
@@ -1300,10 +1302,13 @@ float g_rendAx[9] = {}; volatile LONG g_rendAxOk = 0;   // render thread: the ey
 float g_mcPubAx[9] = {}; volatile LONG g_mcPubAxOk = 0;   // published with the pair (g_mcLock)
 void mk_build(const float* loc)
 {
-    if (!p_mkAxes) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) p_mkAxes = (MkAxesFn)GetProcAddress(m, "akvr_marker_axes"); }
+    if (!p_mkAxes) { HMODULE m = akvr_module(); if (m) p_mkAxes = (MkAxesFn)GetProcAddress(m, "akvr_marker_axes"); }
     float bf[3], br[3], bu[3], ff[3], fr[3], fu[3];
     if (!p_mkAxes || !loc || !g_calcBaseOk || !p_mkAxes(bf, br, bu, ff, fr, fu)) { g_mkBaseOk = 0; g_mkAxOk = 0; return; }
-    for (int k = 0; k < 3; ++k) { g_mkAx[k] = bf[k]; g_mkAx[3 + k] = br[k]; g_mkAx[6 + k] = bu[k]; } g_mkAxOk = 1;   // PAIRAXES
+    using TrackedPromptsFn = int (*)();
+    static TrackedPromptsFn trackedPrompts = nullptr;
+    if (!trackedPrompts) { HMODULE m = akvr_module(); if (m) trackedPrompts = (TrackedPromptsFn)GetProcAddress(m, "akvr_fp_tracked_prompts"); }
+    g_mkTrackedLayout = trackedPrompts && trackedPrompts();
     if (g_mkGameOk && g_mkChecks < 3)
     {   // which signs of right / up rebuild the game's own matrix
         float best = 1e9f; int bs = 1, bu2 = 1;
@@ -1316,6 +1321,12 @@ void mk_build(const float* loc)
     }
     mk_view(loc, ff, fr, fu, g_mkSignR, g_mkSignU, g_mkVfull);
     mk_view(g_calcBase, bf, br, bu, g_mkSignR, g_mkSignU, g_mkVbase);
+    for (int k = 0; k < 3; ++k) {
+        g_mkAx[k] = g_mkTrackedLayout ? g_mkGameV.m[k][2] : bf[k];
+        g_mkAx[3 + k] = g_mkTrackedLayout ? g_mkSignR * g_mkGameV.m[k][0] : br[k];
+        g_mkAx[6 + k] = g_mkTrackedLayout ? g_mkSignU * g_mkGameV.m[k][1] : bu[k];
+    }
+    g_mkAxOk = 1;
     { const LONG h = (g_mkHistHead + 1) & 3; g_mkVbaseHist[h] = g_mkVbase; g_mkHistHead = h; }   // LIGHTLAG
     g_mkBaseOk = 1;
 }
@@ -1348,7 +1359,7 @@ void* stereo_calc(void* p, void* fam, void* loc, void* rot, void* vp, void* draw
         if (detExit && g_vsFreshDet) g_vsFreshWant = 1;
         detWas = detNow;
         using FlatFn = int (*)(); static FlatFn flat = nullptr; static bool tried = false;
-        if (!tried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); flat = m ? (FlatFn)GetProcAddress(m, "akvr_flat_screen_now") : nullptr; tried = m != nullptr; }
+        if (!tried) { HMODULE m = akvr_module(); flat = m ? (FlatFn)GetProcAddress(m, "akvr_flat_screen_now") : nullptr; tried = m != nullptr; }
         vsSpecial = detNow || (flat && flat());   // DETHOLD (was 100 ms: flipped mid-detective at low frame rates)
         if (g_vsSplit && g_vsMode == 4 && g_vs4 && !g_vsNorm && detExit)
         {   // VSSPLIT: the normal-play view state, made once at the first detective exit
@@ -1388,7 +1399,7 @@ void* stereo_calc(void* p, void* fam, void* loc, void* rot, void* vp, void* draw
     if (g_vsMode == 4 && g_vsSplit && g_vsNorm && !vsSpecial) vsR = g_vsNorm;   // VSSPLIT
     auto after_calc = [&]() {   // NEARRAIN2 (run 34: read BEFORE the call it was 0,0,0 - CalcSceneView writes the location): this
         // frame's game camera without the head = the view location minus AKVR's head offset; AKVR's base axes
-        if (!p_posDelta) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) p_posDelta = (PosDeltaFn)GetProcAddress(m, "akvr_rain_pos_delta"); }
+        if (!p_posDelta) { HMODULE m = akvr_module(); if (m) p_posDelta = (PosDeltaFn)GetProcAddress(m, "akvr_rain_pos_delta"); }
         float d[3] = {}, full[3];
         const bool okD = p_posDelta && p_posDelta(d), okF = akvr_axes(g_calcBase + 3, full);
         if (loc && okD && okF) { const float* L = (const float*)loc; for (int k = 0; k < 3; ++k) g_calcBase[k] = L[k] - d[k]; g_calcBaseOk = 1; }
@@ -1466,7 +1477,7 @@ volatile unsigned long long g_pairStamp = 0;    // stamp of the last complete pa
 volatile LONG g_poseMatched = 0, g_poseTotal = 0, g_poseDelay = 0;   // AKVR's report: presents paired by stamp
 unsigned long long fin_now()
 {
-    if (!p_finNow) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) p_finNow = (FinNowFn)GetProcAddress(m, "akvr_finalize_now"); }
+    if (!p_finNow) { HMODULE m = akvr_module(); if (m) p_finNow = (FinNowFn)GetProcAddress(m, "akvr_finalize_now"); }
     return p_finNow ? p_finNow() : 0;
 }
 RTag g_rtag[16] = {}; volatile LONG g_rtagN = 0;
@@ -1483,7 +1494,8 @@ void* __fastcall hk_RCtor(void* self, void* fam, void* hp, void* xf, U a5)
         g_rtag[i].vpOk = g_eyeVPok[eye] != 0; g_rtag[i].v = g_eyeVP[eye][0]; g_rtag[i].p = g_eyeVP[eye][1];   // RAINDEPTH
         g_rtag[i].jit[0] = g_eyeJit[eye][0]; g_rtag[i].jit[1] = g_eyeJit[eye][1];   // DLSS D1
         g_rtag[i].axOk = g_mkAxOk != 0; for (int k = 0; k < 9; ++k) g_rtag[i].ax[k] = g_mkAx[k];   // PAIRAXES
-        g_rtag[i].bvpOk = g_mkBaseOk && g_mkGameOk; if (g_rtag[i].bvpOk) g_rtag[i].bvp = mul44(g_mkVbase, g_mkGameP);   // MKEYE
+        g_rtag[i].bvpOk = g_mkBaseOk && g_mkGameOk;
+        if (g_rtag[i].bvpOk) g_rtag[i].bvp = mul44(g_mkTrackedLayout ? g_mkGameV : g_mkVbase, g_mkGameP);
         g_rtag[i].afw = afw; g_rtag[i].dOk = afw && g_afwDstOk; if (afw) { g_rtag[i].dv = g_afwDstV; g_rtag[i].dp = g_afwDstP; }   // AFW
     }
     if (g_trace10 > 0) logf("TRACE10 renderer ctor %p fam %p -> eye %d", self, fam, eye);
@@ -1885,7 +1897,7 @@ HudRec g_hrec[400]; volatile LONG g_hrecN = 0;
 bool mk_eye_frame()
 {
     using MapFn = int (*)(float*); static MapFn p_map = nullptr; static bool s_tried = false;
-    if (!s_tried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_map = m ? (MapFn)GetProcAddress(m, "akvr_hud_layout_map") : nullptr; s_tried = m != nullptr; }
+    if (!s_tried) { HMODULE m = akvr_module(); p_map = m ? (MapFn)GetProcAddress(m, "akvr_hud_layout_map") : nullptr; s_tried = m != nullptr; }
     float xf[4] = {};
     if (!p_map || !p_map(xf)) { InterlockedIncrement(&c_mkEyeNoMap); return false; }
     g_mkHeldNow = 0;   // HELDDROP
@@ -1961,7 +1973,7 @@ bool mk_eye_frame()
     if (g_scanOn && g_hudTex)
     {
         using ScFn = int (*)(int, int, float*); static ScFn p_sc = nullptr; static bool s_scTried = false;
-        if (!s_scTried) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); p_sc = hm ? (ScFn)GetProcAddress(hm, "akvr_scan_callout") : nullptr; s_scTried = hm != nullptr; }
+        if (!s_scTried) { HMODULE hm = akvr_module(); p_sc = hm ? (ScFn)GetProcAddress(hm, "akvr_scan_callout") : nullptr; s_scTried = hm != nullptr; }
         D3D11_TEXTURE2D_DESC hd{}; g_hudTex->GetDesc(&hd);
         float c2[2];
         if (p_sc && p_sc((int)hd.Width, (int)hd.Height, c2))
@@ -2298,7 +2310,7 @@ void mk_frame_start()
     // something else is drawn into it
     for (auto& d : g_mkDrawn) d = MkDrawn{};   // MKDRAWN: this HUD frame's drawn marker pieces
     ++g_mkHudFrame;   // MKGLOW5: marks older than 30 HUD frames no longer route a paste
-    if (!p_mkCentresTried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_mkCentres = m ? (MkCentresFn)GetProcAddress(m, "akvr_marker_centres") : nullptr; p_mkCentresTried = m != nullptr; }
+    if (!p_mkCentresTried) { HMODULE m = akvr_module(); p_mkCentres = m ? (MkCentresFn)GetProcAddress(m, "akvr_marker_centres") : nullptr; p_mkCentresTried = m != nullptr; }
     g_mkLastMk = -1; g_mkScanIdx = -1;
     if (g_mkEye && g_mkEyeRTV[0] && g_mkEyeRTV[1]) { if (!mk_eye_frame()) g_mkCN = 0; return; }   // MKEYE: this frame's own points
     float xy[16] = {}; const int n = p_mkCentres ? p_mkCentres(xy, 8) : 0;
@@ -2402,7 +2414,7 @@ unsigned long long sh_hash_c(const void* o)
 }
 unsigned sh_crc(const void* o)
 {
-    if (!p_crcTried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_crc = m ? (CrcFn)GetProcAddress(m, "akvr_shader_crc") : nullptr; p_crcTried = m != nullptr; }
+    if (!p_crcTried) { HMODULE m = akvr_module(); p_crc = m ? (CrcFn)GetProcAddress(m, "akvr_shader_crc") : nullptr; p_crcTried = m != nullptr; }
     if (!p_crc || !o) return 0;
     ShC& e = tl_shCrc[((uintptr_t)o >> 4) & 511]; const LONG g = g_shCacheGen;
     if (e.o == o && e.gen == g) return (unsigned)e.h;
@@ -3169,7 +3181,7 @@ using AxesFn = int(*)(float*, float*);
 AxesFn p_axes = nullptr;
 bool akvr_axes(float base[3], float full[3])
 {
-    if (!p_axes) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) p_axes = (AxesFn)GetProcAddress(m, "akvr_rain_axes"); }
+    if (!p_axes) { HMODULE m = akvr_module(); if (m) p_axes = (AxesFn)GetProcAddress(m, "akvr_rain_axes"); }
     return p_axes && p_axes(base, full);
 }
 ID3D11Buffer* make_buf(ID3D11DeviceContext* c, UINT size, UINT bind)
@@ -3393,7 +3405,7 @@ thread_local bool tl_rainSim = false;
 int where_now(bool deferred) { if (!deferred) return tl_inEyeRender && tl_eye_render >= 0 && tl_eye_render < 2 ? tl_eye_render : 2; const LONG e = g_eyeNow; return e == 0 || e == 1 ? (int)e : 2; }
 bool rain_skip(ID3D11DeviceContext* c, bool deferred = false)
 {
-    if (!p_shHashTried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_shHash = m ? (ShHashFn)GetProcAddress(m, "akvr_shader_hash") : nullptr; p_shHashTried = m != nullptr; }
+    if (!p_shHashTried) { HMODULE m = akvr_module(); p_shHash = m ? (ShHashFn)GetProcAddress(m, "akvr_shader_hash") : nullptr; p_shHashTried = m != nullptr; }
     if (!p_shHash || (!g_rainOnce && !g_farRain && !g_rainPause && akn_dlss_mode() <= 0 && g_rainCbDump <= 0 && g_rainDump <= 0 && g_vsInv <= 0)) return false;   // test switches only
     ID3D11ComputeShader* cs = nullptr; c->CSGetShader(&cs, nullptr, nullptr);
     const unsigned long long h = cs ? sh_hash_c(cs) : 0; if (cs) cs->Release();
@@ -3558,7 +3570,7 @@ void STDMETHODCALLTYPE hk_Exec(ID3D11DeviceContext* c, ID3D11CommandList* l, BOO
 // PANELTEST: open/close AKVR's VR panel from the test script (exactly as the double stick click), log its state
 using PanelSetFn = void(*)(int); using PanelStateFn = unsigned long long(*)();
 PanelSetFn p_panelSet = nullptr; PanelStateFn p_panelState = nullptr;
-void panel_link() { if (!p_panelSet) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) { p_panelSet = (PanelSetFn)GetProcAddress(m, "akvr_panel_set"); p_panelState = (PanelStateFn)GetProcAddress(m, "akvr_panel_state"); } } }
+void panel_link() { if (!p_panelSet) { HMODULE m = akvr_module(); if (m) { p_panelSet = (PanelSetFn)GetProcAddress(m, "akvr_panel_set"); p_panelState = (PanelStateFn)GetProcAddress(m, "akvr_panel_state"); } } }
 void akvr_panel_cmd(int on) { panel_link(); if (p_panelSet) p_panelSet(on); else logf("VR panel: AKVR export missing"); }
 void smoke_light_pre(ID3D11DeviceContext* c); void smoke_light_post(ID3D11DeviceContext* c);   // SMOKELIGHT (below)
 // VOLCB 2026-10-14 (JJ: in the flat game the smoke "stays consistently dark when you look up and down"; in VR it brightens looking up):
@@ -3676,7 +3688,7 @@ void inst_draw(ID3D11DeviceContext* c, UINT inst, int indirect)
     InterlockedIncrement(&c_instCalls[indirect ? 2 + (indirect - 1) : (inst ? 0 : 1)]);
     if (tl_inEyeRender) InterlockedIncrement(&c_instInEye);
     if (inst >= 256) InterlockedIncrement(&c_instBig);
-    if (!p_shHash) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_shHash = m ? (ShHashFn)GetProcAddress(m, "akvr_shader_hash") : nullptr; }
+    if (!p_shHash) { HMODULE m = akvr_module(); p_shHash = m ? (ShHashFn)GetProcAddress(m, "akvr_shader_hash") : nullptr; }
     if (!tl_inEyeRender || tl_eye_render < 0 || tl_eye_render > 1 || !p_shHash) return;
     if (!indirect && inst < 256) return;
     ID3D11VertexShader* vs = nullptr; ID3D11PixelShader* ps = nullptr; c->VSGetShader(&vs, nullptr, nullptr); c->PSGetShader(&ps, nullptr, nullptr);
@@ -3925,7 +3937,7 @@ void sprite_frame(float T[3][3])
 void gloss_pre(ID3D11DeviceContext* c, int eye)
 {
     if ((!g_gloss && g_smokeLight < 1) || eye < 0 || eye > 1 || !g_mkBaseOk) return;
-    if (!p_camDirTried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_camDir = m ? (CamDirFn)GetProcAddress(m, "akvr_shader_camdir") : nullptr; p_lightDir = m ? (CamDirFn)GetProcAddress(m, "akvr_shader_lightdir") : nullptr; p_camDirTried = m != nullptr; }
+    if (!p_camDirTried) { HMODULE m = akvr_module(); p_camDir = m ? (CamDirFn)GetProcAddress(m, "akvr_shader_camdir") : nullptr; p_lightDir = m ? (CamDirFn)GetProcAddress(m, "akvr_shader_lightdir") : nullptr; p_camDirTried = m != nullptr; }
     if (!p_camDir) return;
     ID3D11PixelShader* ps = nullptr; c->PSGetShader(&ps, nullptr, nullptr);
     const bool dir = g_gloss && ps && p_camDir(ps); const bool ld = g_smokeLight >= 1 && ps && p_lightDir && p_lightDir(ps); if (ps) ps->Release();   // LIGHTDIR
@@ -4077,7 +4089,7 @@ void vw_note_reader(ID3D11DeviceContext* c, int eye)
 void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred)
 {
     if (!g_spriteAxes || eye < 0 || eye > 1 || !g_mkBaseOk || !g_rendVPok) return;
-    if (!p_spRowsTried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_spRows = m ? (SpRowsFn)GetProcAddress(m, "akvr_vs_sprite_rows") : nullptr; p_spRowsTried = m != nullptr; }
+    if (!p_spRowsTried) { HMODULE m = akvr_module(); p_spRows = m ? (SpRowsFn)GetProcAddress(m, "akvr_vs_sprite_rows") : nullptr; p_spRowsTried = m != nullptr; }
     if (!p_spRows) return;
     ID3D11VertexShader* vs = nullptr; c->VSGetShader(&vs, nullptr, nullptr);
     int rows[3] = { -1, -1, -1 }; const bool sp = vs && p_spRows(vs, rows); if (vs) vs->Release();
@@ -4137,7 +4149,7 @@ void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred)
                 // CHARFACE 2026-10-14 (JJ: "they should keep facing my character instead"): the point the cards face = Batman (AKVR's skeleton
                 // lookup, akvr_character_pos); the head-free camera when he is not found (Batmobile, menus)
                 using CharFn = int(*)(float*, float*); static CharFn p_char = nullptr; static bool s_ct = false;
-                if (!s_ct) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_char = m ? (CharFn)GetProcAddress(m, "akvr_character_pos") : nullptr; s_ct = m != nullptr; }
+                if (!s_ct) { HMODULE m = akvr_module(); p_char = m ? (CharFn)GetProcAddress(m, "akvr_character_pos") : nullptr; s_ct = m != nullptr; }
                 float tgt[3] = { g_rendBase[0], g_rendBase[1], g_rendBase[2] }; float org[3];
                 if (p_char && p_char(org, nullptr)) { tgt[0] = org[0]; tgt[1] = org[1]; tgt[2] = org[2]; InterlockedIncrement(&c_charFace); }
                 const float p8[4] = { tgt[0] - e[0], tgt[1] - e[1], tgt[2] - e[2], 1.0f };
@@ -4347,7 +4359,7 @@ HudSig g_hsig[512] = {}; LONG g_hsigN = 0; SRWLOCK g_hsigLock = SRWLOCK_INIT;   
 // HUDRING 2026-10-13 (JJ: bat transitions "full field of view and closer"; the main menu "black box"): the bats last about a
 // second, too short for a capture by hand. The finished HUD sheet is copied into a ring of 12 (every 3rd stereo frame, ~0.7 s),
 // and AKVR asks for a dump at each screen change (akn_hudring_dump): 0.4 s later the ring is written oldest first at half size
-// over grey (black shows) as akning<n>_<k>_<ms>.bmp. At most 12 dumps per session; "hudring 0|1" (default on in this test build).
+// over grey (black shows) as akn/ring<n>_<k>_<ms>.bmp. At most 12 dumps per session; "hudring 0|1" (default on in this test build).
 constexpr int kHrN = 24;   // RINGEVERY 2026-10-13: every HUD frame (was every third of 12 - a one-frame flicker fell between)
 ID3D11Texture2D* g_hrTex[kHrN] = {}; ID3D11Texture2D* g_hrMk[kHrN] = {}; ID3D11Texture2D* g_hrMkR[kHrN] = {}; UINT g_hrX0 = 0, g_hrY0 = 0; ULONGLONG g_hrT[kHrN] = {}; int g_hrHead = 0, g_hrFill = 0, g_hrFrame = 0;   // RINGBOTH: + right eye's layer, middle 60 % crop
 // (g_hrOn / g_hrDumps / g_hrDumpAt / g_hrWhy: with the DETCALLOUT globals)
@@ -4718,7 +4730,7 @@ void scan_rec(ID3D11DeviceContext* c, unsigned long long vh, const char* how, in
 float mk_tag_value()
 {
     static float t = 0.0f; static bool tried = false;
-    if (!tried) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) { tried = true; using TagFn = float(*)(); TagFn tf = (TagFn)GetProcAddress(hm, "akvr_marker_tag_value"); t = tf ? tf() : 0.0f; } }
+    if (!tried) { HMODULE hm = akvr_module(); if (hm) { tried = true; using TagFn = float(*)(); TagFn tf = (TagFn)GetProcAddress(hm, "akvr_marker_tag_value"); t = tf ? tf() : 0.0f; } }
     return t;
 }
 bool mk_tag_in(const float* f, int n)
@@ -4773,7 +4785,7 @@ void mk_scratch_write(ID3D11Resource* res, bool tagged, ID3D11DeviceContext* c)
 // The same chain as MKGLOW, for the aim mark: targets written by aim-marked pieces (or copied from such a target) are aim scratch;
 // a HUD-sheet draw reading one goes whole to the aim sheet.
 float g_aimV = 0.0f; bool g_aimVTried = false;
-float aim_tag_v() { if (!g_aimVTried) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); g_aimVTried = hm != nullptr; using AvFn = float(*)(); AvFn f = hm ? (AvFn)GetProcAddress(hm, "akvr_aim_tag_value") : nullptr; g_aimV = f ? f() : 0.0f; } return g_aimV; }
+float aim_tag_v() { if (!g_aimVTried) { HMODULE hm = akvr_module(); g_aimVTried = hm != nullptr; using AvFn = float(*)(); AvFn f = hm ? (AvFn)GetProcAddress(hm, "akvr_aim_tag_value") : nullptr; g_aimV = f ? f() : 0.0f; } return g_aimV; }
 bool aim_tag_in(const float* m, int n) { const float v = aim_tag_v(); if (v == 0.0f) return false; for (int i = 0; i < n; ++i) if (fabsf(m[i] - v) < 1.0e-7f) return true; return false; }
 MkScr g_aimScratch[8] = {}; int g_aimScratchN = 0; volatile LONG c_aimPaste = 0, c_aimScrMarked = 0;
 int aim_scratch_find(ID3D11Resource* r) { for (int i = 0; i < g_aimScratchN; ++i) if (g_aimScratch[i].r == r) return i; return -1; }
@@ -4883,7 +4895,7 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
     using TagFn = float(*)(); static float s_tag = 0.0f;
     if (!s_oneTried)
     {
-        HMODULE hm = GetModuleHandleW(L"dinput8.dll"); s_oneTried = hm != nullptr;
+        HMODULE hm = akvr_module(); s_oneTried = hm != nullptr;
         p_one = hm ? (OneFn)GetProcAddress(hm, "akvr_vs_one_piece") : nullptr;
         p_lay = hm ? (LayFn)GetProcAddress(hm, "akvr_vs_batch_layout") : nullptr;
         TagFn tf = hm ? (TagFn)GetProcAddress(hm, "akvr_marker_tag_value") : nullptr; s_tag = tf ? tf() : 0.0f;
@@ -4999,7 +5011,7 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
         return g_tagFade && tag != 0.0f && ma > 0.01f && ma < 1.001f && fabsf(want) > 1.0e-7f && fabsf(aa - want) <= 1.0e-7f + 1.0e-4f * fabsf(want); };
     // DETCALLOUT: pieces of detective mode's scan callout carry their own mark; they all go to the callout's one marker
     static float s_scanV = 0.0f; static bool s_scanTried = false;
-    if (!s_scanTried) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); s_scanTried = hm != nullptr; using SvFn = float(*)(); SvFn f = hm ? (SvFn)GetProcAddress(hm, "akvr_scan_tag_value") : nullptr; s_scanV = f ? f() : 0.0f; }
+    if (!s_scanTried) { HMODULE hm = akvr_module(); s_scanTried = hm != nullptr; using SvFn = float(*)(); SvFn f = hm ? (SvFn)GetProcAddress(hm, "akvr_scan_tag_value") : nullptr; s_scanV = f ? f() : 0.0f; }
     // SCANHUD: the callout's pieces go to the MARKER SHEET unmoved (AKVR draws that sheet on the HUD plane, shifted to the object)
     const int scanMk = g_scanOn && s_scanV != 0.0f && g_mkRTV ? 0 : -1;
     auto scanHits = [&](const float* f, int n) { int h = 0; if (scanMk >= 0) for (int i = 0; i < n; ++i) if (fabsf(f[i] - s_scanV) < 2.0e-4f) ++h; return h; };
@@ -5308,7 +5320,7 @@ template <class F> void mk_eye_exec(ID3D11DeviceContext* c, ID3D11DepthStencilVi
     if (g_mkGS)
     {   // MKGS: every vertex of the piece placed in 3D for each eye by a geometry shader, inside the piece's own draw
         using GsFn = ID3D11GeometryShader* (*)(void*); static GsFn p_gs = nullptr; static bool s_t = false;
-        if (!s_t) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); p_gs = hm ? (GsFn)GetProcAddress(hm, "akvr_marker_gs") : nullptr; s_t = hm != nullptr; }
+        if (!s_t) { HMODULE hm = akvr_module(); p_gs = hm ? (GsFn)GetProcAddress(hm, "akvr_marker_gs") : nullptr; s_t = hm != nullptr; }
         ID3D11VertexShader* vsc = nullptr; c->VSGetShader(&vsc, nullptr, nullptr);
         ID3D11GeometryShader* gs = (p_gs && vsc) ? p_gs(vsc) : nullptr;
         if (vsc) vsc->Release();
@@ -5528,7 +5540,7 @@ void flat_rec(ID3D11DeviceContext* c)
     char pcs[700] = ""; int po = 0;
     {   // FLATREC2: a batch's own pieces (AKVR's layout from the shader code): where each sits and its colour rows' alpha
         using LayFn = int(*)(const void*, int*); static LayFn p_lay2 = nullptr; static bool t2 = false;
-        if (!t2) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); p_lay2 = hm ? (LayFn)GetProcAddress(hm, "akvr_vs_batch_layout") : nullptr; t2 = hm != nullptr; }
+        if (!t2) { HMODULE hm = akvr_module(); p_lay2 = hm ? (LayFn)GetProcAddress(hm, "akvr_vs_batch_layout") : nullptr; t2 = hm != nullptr; }
         int lay[32] = {}; ID3D11VertexShader* v = nullptr; c->VSGetShader(&v, nullptr, nullptr);
         const bool ok = v && p_lay2 && p_lay2(v, lay); if (v) v->Release();
         if (ok)
@@ -5568,7 +5580,7 @@ int flare_kind(const void* sh)
 {
     AcquireSRWLockShared(&g_flLock); auto it = g_flKind.find(sh); const int k = it != g_flKind.end() ? it->second : -1; ReleaseSRWLockShared(&g_flLock);
     if (k >= 0) return k;
-    if (!p_shCrcTried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_shCrc = m ? (ShCrcFn)GetProcAddress(m, "akvr_shader_crc") : nullptr; p_shCrcTried = m != nullptr; }
+    if (!p_shCrcTried) { HMODULE m = akvr_module(); p_shCrc = m ? (ShCrcFn)GetProcAddress(m, "akvr_shader_crc") : nullptr; p_shCrcTried = m != nullptr; }
     const unsigned crc = p_shCrc ? p_shCrc(sh) : 0;
     const int kind = crc == 0x2CCEAEA7u ? 1 : crc == 0xB42A7F40u ? 2 : 0;
     if (kind) logf("FLAREOFF: the game's %s found (object %p) - replaced while flareoff is on", kind == 1 ? "lens flare pixel shader 0x2CCEAEA7" : "bloom / flare / lens dirt compute shader 0xB42A7F40", sh);
@@ -5636,7 +5648,7 @@ bool ps_seen(const void* sh, int cs)   // true = skip this bind (PSSKIP)
 {
     if (g_pnArmAt && GetTickCount64() >= g_pnArmAt) { g_pnArmAt = 0; g_pnArmed = 1; logf("PSNEW: armed - effects drawn from now on that were not drawn before are logged"); }
     if (!sh || (!g_pnOn && !g_psSkip)) return false;
-    if (!p_shCrcTried) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); p_shCrc = m ? (ShCrcFn)GetProcAddress(m, "akvr_shader_crc") : nullptr; p_shCrcTried = m != nullptr; }
+    if (!p_shCrcTried) { HMODULE m = akvr_module(); p_shCrc = m ? (ShCrcFn)GetProcAddress(m, "akvr_shader_crc") : nullptr; p_shCrcTried = m != nullptr; }
     const ULONGLONG now = GetTickCount64(); unsigned crc = 0; bool isNew = false;
     AcquireSRWLockExclusive(&g_pnLock);
     auto it = g_pnMap.find(sh);
@@ -6412,11 +6424,11 @@ DWORD WINAPI worker(LPVOID)
                 for (int k = 0; k < 2; ++k) for (int w = 0; w < 3; ++w) { const LONG v = c_rainCs[k][w]; d[k][w] = v - lr[k][w]; lr[k][w] = v; }
                 panel_link(); const unsigned long long ps = p_panelState ? p_panelState() : 0;
                 static int padTick = 0; using RouteFn = const char*(*)();
-                static RouteFn p_route = nullptr; if (!p_route) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) p_route = (RouteFn)GetProcAddress(m, "akvr_pad_route"); }
+                static RouteFn p_route = nullptr; if (!p_route) { HMODULE m = akvr_module(); if (m) p_route = (RouteFn)GetProcAddress(m, "akvr_pad_route"); }
                 if (p_route && (padTick++ % 10) == 0) logf("  %s", p_route());   // GAMEROUTE: which route sees JJ's pad
                 {   // PATHREC (AKVR): frames that show the old eye picture with its HUD again, and the HUD layer on top
                     using PdFn = const char* (*)(); static PdFn pf = nullptr; static bool pt = false;
-                    if (!pt) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); pf = hm ? (PdFn)GetProcAddress(hm, "akvr_path_diag") : nullptr; pt = hm != nullptr; }
+                    if (!pt) { HMODULE hm = akvr_module(); pf = hm ? (PdFn)GetProcAddress(hm, "akvr_path_diag") : nullptr; pt = hm != nullptr; }
                     if (pf) logf("  %s", pf());
                     static LONG l1 = 0, l2 = 0; const LONG d1 = c_flipSingle - l1, d2 = c_flipBatch - l2; l1 = c_flipSingle; l2 = c_flipBatch;
                     if (d1 || d2) logf("  FLIPREC: pieces next to a marker left on the HUD sheet/s - single %ld, batched %ld", d1, d2);
@@ -6433,7 +6445,7 @@ DWORD WINAPI worker(LPVOID)
                         if (ds || dw) logf("  detective: composite seen/s %ld, longest gap %ld ms (hold %ld ms), right-eye view state swaps/s %ld", ds, (long)InterlockedExchange(&g_detGapMax, 0), (long)g_detHoldMs, dw); }
                 }
                 {   // MKSINGLE: one-piece HUD shaders known, marker pieces routed / left on the HUD sheet (other shaders)
-                    using CntFn = long(*)(); static CntFn p_cnt = nullptr, p_bcnt = nullptr; if (!p_cnt) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) { p_cnt = (CntFn)GetProcAddress(hm, "akvr_vs_one_piece_count"); p_bcnt = (CntFn)GetProcAddress(hm, "akvr_vs_batch_count"); } }
+                    using CntFn = long(*)(); static CntFn p_cnt = nullptr, p_bcnt = nullptr; if (!p_cnt) { HMODULE hm = akvr_module(); if (hm) { p_cnt = (CntFn)GetProcAddress(hm, "akvr_vs_one_piece_count"); p_bcnt = (CntFn)GetProcAddress(hm, "akvr_vs_batch_count"); } }
                     static LONG lR = 0, lF = 0, lS = 0; const LONG dR = c_mkRouted - lR, dF = c_mkFlat - lF, dS = c_mkSplit - lS; lR = c_mkRouted; lF = c_mkFlat; lS = c_mkSplit;
                     static LONG lT = 0, lL = 0; const LONG dT = c_mkTagged - lT, dL = c_mkTagLost - lL; lT = c_mkTagged; lL = c_mkTagLost;
                     { static LONG lg = 0, lh = 0; const LONG dg = c_mkGlow - lg, dh = c_mkSticky - lh; lg = c_mkGlow; lh = c_mkSticky;
@@ -6445,12 +6457,12 @@ DWORD WINAPI worker(LPVOID)
                       {   static LONG a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0;   // DETCALLOUT
                           const LONG s1 = c_scanSeen - a1, s2 = c_scanPlaced - a2, s3 = c_scanPieces - a3, s4 = c_scanPasses - a4, s5 = c_scanReads - a5, s6 = c_scanSky - a6;
                           a1 = c_scanSeen; a2 = c_scanPlaced; a3 = c_scanPieces; a4 = c_scanPasses; a5 = c_scanReads; a6 = c_scanSky;
-                          static int s_sdN = 0; if ((!s1 || ++s_sdN % 5 == 0) && akn_detective_active()) { using SdFn = const char* (*)(); static SdFn f = nullptr; static bool t = false; if (!t) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); f = hm ? (SdFn)GetProcAddress(hm, "akvr_scan_diag") : nullptr; t = hm != nullptr; } if (f) logf("  DETCALLOUT: %s | %s", s1 ? "box shown" : "no box", f()); }   // SCANLINE2: every 5 s while a box shows too
+                          static int s_sdN = 0; if ((!s1 || ++s_sdN % 5 == 0) && akn_detective_active()) { using SdFn = const char* (*)(); static SdFn f = nullptr; static bool t = false; if (!t) { HMODULE hm = akvr_module(); f = hm ? (SdFn)GetProcAddress(hm, "akvr_scan_diag") : nullptr; t = hm != nullptr; } if (f) logf("  DETCALLOUT: %s | %s", s1 ? "box shown" : "no box", f()); }   // SCANLINE2: every 5 s while a box shows too
                           static LONG a7 = 0; const LONG s7 = c_scanExact - a7; a7 = c_scanExact;
                           hud_sig_sweep();   // HUDSIG
                           {   static LONG b1 = 0, b2 = 0, b3 = 0; const LONG r1 = c_aimRouted - b1, r2 = c_aimSplit - b2, r3 = c_aimLost - b3; b1 = c_aimRouted; b2 = c_aimSplit; b3 = c_aimLost;   // AIMHUD
                               static int s_aimN = 0;
-                              if (r1 || r3 || ++s_aimN % 30 == 0) { using AdFn = const char* (*)(); static AdFn f = nullptr; static bool t = false; if (!t) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); f = hm ? (AdFn)GetProcAddress(hm, "akvr_aim_diag") : nullptr; t = hm != nullptr; }
+                              if (r1 || r3 || ++s_aimN % 30 == 0) { using AdFn = const char* (*)(); static AdFn f = nullptr; static bool t = false; if (!t) { HMODULE hm = akvr_module(); f = hm ? (AdFn)GetProcAddress(hm, "akvr_aim_diag") : nullptr; t = hm != nullptr; }
                                   static LONG b4 = 0, b5 = 0; const LONG r4 = c_aimPaste - b4, r5 = c_aimScrMarked - b5; b4 = c_aimPaste; b5 = c_aimScrMarked;
                                   logf("  AIMHUD: reticle draws to the aim sheet/s %ld (split %ld, glow pastes %ld; scratch draws marked %ld), marked draws left flat (unknown layout)/s %ld | %s", r1, r2, r4, r5, r3, f ? f() : "AKVR diag missing"); } }
                           if (s1 || s3) logf("  DETCALLOUT: scan box seen/s %ld, placed as a marker/s %ld (at the projected object point/s %ld, match %.3f), callout pieces routed/s %ld | depth passes/s %ld, answers %ld (sky %ld), distance %.0f units (hit %.0f), skip nearer than %.0f | %s | %s", s1, s2, s7, g_scanMatchD, s3, s4, s5, s6, g_scanDist, g_scanRaw, g_scanMin, g_scanDiag, g_scanNearDiag); }
@@ -6464,14 +6476,14 @@ DWORD WINAPI worker(LPVOID)
                       lau = c_mkAncUsed; lal = c_mkAncLearn; lar = c_mkAncReject; lan = c_mkAncNew;
                       const LONG sn = g_mkStillN; const double sp = g_mkStillPos, ss = g_mkStillShape; g_mkStillN = 0; g_mkStillPos = 0.0; g_mkStillShape = 0.0;
                       { static LONG lgd = 0, lgn = 0; const LONG dgd = c_mkGsDraws - lgd, dgn = c_mkGsNone - lgn; lgd = c_mkGsDraws; lgn = c_mkGsNone;   // MKGS
-                        using GcFn = long (*)(long*); static GcFn p_gc = nullptr; if (!p_gc) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) p_gc = (GcFn)GetProcAddress(hm, "akvr_marker_gs_counts"); }
+                        using GcFn = long (*)(long*); static GcFn p_gc = nullptr; if (!p_gc) { HMODULE hm = akvr_module(); if (hm) p_gc = (GcFn)GetProcAddress(hm, "akvr_marker_gs_counts"); }
                         long gf = 0; const long gb = p_gc ? p_gc(&gf) : -1;
-                        using GtFn = const char* (*)(long*, long*, long*); static GtFn p_gt = nullptr; if (!p_gt) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) p_gt = (GtFn)GetProcAddress(hm, "akvr_marker_gs_stats"); }
+                        using GtFn = const char* (*)(long*, long*, long*); static GtFn p_gt = nullptr; if (!p_gt) { HMODULE hm = akvr_module(); if (hm) p_gt = (GtFn)GetProcAddress(hm, "akvr_marker_gs_stats"); }
                         long gno = -1, gun = -1, gmi = -1; const char* ger = p_gt ? p_gt(&gno, &gun, &gmi) : "";   // MKGS2
                         if (g_mkEye && g_mkGS && (dgd || dgn)) logf("  MKGS: marker draws placed per vertex in 3D per eye/s %ld, without a geometry shader (row fallback)/s %ld | geometry shaders built %ld, failed %ld | MKGS2: vertex shaders known %ld (unsupported %ld), lookups not found %ld%s%.200s", dgd, dgn, gb, gf, gno, gun, gmi, ger && ger[0] ? " | first error: " : "", ger ? ger : ""); }
                       if (g_mkEye && (dau || dal || dar || sn)) logf("  MKANCHOR: placed about the layout anchor/s %ld, learnt %ld, rejected %ld, new markers %ld | while the marker point stands still (%ld frames): the first piece moves %.5f and reshapes %.5f per frame",
                                                                    dau, dal, dar, dan, sn, sn ? sp / sn : 0.0, sn ? ss / sn : 0.0); }
-                    using SetsFn = long(*)(); static SetsFn p_sets = nullptr; if (!p_sets) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) p_sets = (SetsFn)GetProcAddress(hm, "akvr_marker_tag_sets"); }
+                    using SetsFn = long(*)(); static SetsFn p_sets = nullptr; if (!p_sets) { HMODULE hm = akvr_module(); if (hm) p_sets = (SetsFn)GetProcAddress(hm, "akvr_marker_tag_sets"); }
                     logf("  markers: HUD shaders known one-piece %ld batched %ld | draws to the marker sheet/s %ld (split %ld), not routable/s %ld | MKTAG mode %ld: marked draws/s %ld, marked but not routable/s %ld, marks set %ld | off-sheet draws skipped %ld", p_cnt ? p_cnt() : -1L, p_bcnt ? p_bcnt() : -1L, dR, dS, dF, g_mkByTag, dT, dL, p_sets ? p_sets() : -1L, c_mkOffSheet);
                 }
                 logf("  dice shared: game thread %ld, render thread %ld (mode %ld) | once-time: left renders with zero elapsed time %ld (mode %ld, offset %ld) | render wait %ld (timeouts %ld) | recorded draws %ld dispatches %ld, playbacks %ld | far rain patched %ld (no axes %ld, near %ld) | rain depth draws %ld", c_randGame, c_randRender, g_randSync, c_deltaZeroed, g_deltaZero, g_deltaOff, c_rtWaits, c_rtWaitTimeouts, c_defDraw, c_defDisp, c_execCL, c_farPatched, c_farNoAxes, c_nearPatched, c_rainDepth);
@@ -6497,13 +6509,13 @@ DWORD WINAPI worker(LPVOID)
             }
             {   // FLAREOFF: binds replaced per second
                 static LONG lp = 0, lc = 0; const LONG dp = c_flarePs - lp, dc = c_flareCs - lc; lp = c_flarePs; lc = c_flareCs;
-                using FsFn = int(*)(float*); static FsFn p_fs = nullptr; if (!p_fs) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) p_fs = (FsFn)GetProcAddress(hm, "akvr_fullcut_state"); }
+                using FsFn = int(*)(float*); static FsFn p_fs = nullptr; if (!p_fs) { HMODULE hm = akvr_module(); if (hm) p_fs = (FsFn)GetProcAddress(hm, "akvr_fullcut_state"); }
                 float cutA = 0.0f; const int cutN = p_fs ? p_fs(&cutA) : -1;   // FULLCUT telemetry
-                using FdFn = const char*(*)(); static FdFn p_fd = nullptr; if (!p_fd) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) p_fd = (FdFn)GetProcAddress(hm, "akvr_fullcut_diag"); }
+                using FdFn = const char*(*)(); static FdFn p_fd = nullptr; if (!p_fd) { HMODULE hm = akvr_module(); if (hm) p_fd = (FdFn)GetProcAddress(hm, "akvr_fullcut_diag"); }
                 if (p_fd) logf("  full-screen cut probe: %s", p_fd());   // FULLCUT3: the black box's shape on the HUD sheet
-                using PdFn = const char*(*)(); static PdFn p_pd = nullptr; if (!p_pd) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) p_pd = (PdFn)GetProcAddress(hm, "akvr_perf_diag"); }
+                using PdFn = const char*(*)(); static PdFn p_pd = nullptr; if (!p_pd) { HMODULE hm = akvr_module(); if (hm) p_pd = (PdFn)GetProcAddress(hm, "akvr_perf_diag"); }
                 if (p_pd) logf("  %s", p_pd());   // PERFTIME: AKVR's processor time per VR frame / HUD step
-                using FlFn = const char*(*)(); static FlFn p_fl = nullptr; if (!p_fl) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); if (hm) p_fl = (FlFn)GetProcAddress(hm, "akvr_flare_diag"); }
+                using FlFn = const char*(*)(); static FlFn p_fl = nullptr; if (!p_fl) { HMODULE hm = akvr_module(); if (hm) p_fl = (FlFn)GetProcAddress(hm, "akvr_flare_diag"); }
                 logf("  %s | full-screen cut now %.2f (frames so far %d)", p_fl ? p_fl() : "lens flare: AKVR export missing", cutA, cutN);   // FLAREOFF3 (AKVR)
             }
             {   // AFW: frames per eye, pairs warped / shown flat, the warp's cost and holes
@@ -6513,11 +6525,11 @@ DWORD WINAPI worker(LPVOID)
             }
             if (akn_dlss_mode() > 0) logf("  %s | mip bias %ld: sampler swaps/s %ld, twins %ld", akn_dlss_diag(), g_mipBias, InterlockedExchange(&g_mipSwaps, 0), g_mipMade);   // DLSS D1, MIPBIAS
             {   // MENUCHECK: AKVR's main-menu state (the test harness waits for 0 before gameplay tests)
-                using MmFn = int(*)(); static MmFn mm = nullptr; if (!mm) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) mm = (MmFn)GetProcAddress(m, "akvr_in_main_menu"); }
+                using MmFn = int(*)(); static MmFn mm = nullptr; if (!mm) { HMODULE m = akvr_module(); if (m) mm = (MmFn)GetProcAddress(m, "akvr_in_main_menu"); }
                 logf("  main menu %d", mm ? mm() : -1);
-                using HdFn = const char*(*)(); static HdFn hd = nullptr; if (!hd) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) hd = (HdFn)GetProcAddress(m, "akvr_hie_diag_c"); }
+                using HdFn = const char*(*)(); static HdFn hd = nullptr; if (!hd) { HMODULE m = akvr_module(); if (m) hd = (HdFn)GetProcAddress(m, "akvr_hie_diag_c"); }
                 if (hd) logf("  %s", hd());   // MARKERCUT probe
-                using FpFn = const char*(*)(); static FpFn fpd = nullptr; if (!fpd) { HMODULE m = GetModuleHandleW(L"dinput8.dll"); if (m) fpd = (FpFn)GetProcAddress(m, "akvr_fp_diag_c"); }
+                using FpFn = const char*(*)(); static FpFn fpd = nullptr; if (!fpd) { HMODULE m = akvr_module(); if (m) fpd = (FpFn)GetProcAddress(m, "akvr_fp_diag_c"); }
                 if (fpd) logf("  %s", fpd());   // FIRSTPERSON
             }
             {   // MARKERPROBE: who projected world points this second

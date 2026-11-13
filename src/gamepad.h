@@ -12,6 +12,7 @@
 // until it succeeds (the game may load its input DLL after us).
 void akvr_gamepad_install();
 unsigned long long akvr_gamepad_right_stick_ms();   // SWINGEASE: ms since the right stick was last off centre
+bool akvr_gamepad_recent_turn();
 unsigned long long akvr_gamepad_left_trigger_ms();  // AIMTRIGGER: ms since the left trigger was last held
 const char*        akvr_gamepad_trigger_diag();     // AIMTRIGGER2: status line
 
@@ -20,9 +21,12 @@ const char*        akvr_gamepad_trigger_diag();     // AIMTRIGGER2: status line
 void akvr_gamepad_set_menu(bool on);
 bool akvr_gamepad_menu();
 
-// Edge-detected "Menu + View held together" (Start + Back) from the REAL controller
-// — used to open/close menu mode. Works even while the game is being given an empty
-// pad, because it reads the original (un-intercepted) controller state.
+// Sample OpenXR or XInput once on the Present thread before processing panel input.
+void akvr_gamepad_poll_menu();
+bool akvr_gamepad_consume_menu_close();
+int akvr_gamepad_menu_tweak_direction();
+
+// Edge-detected hold of both stick clicks, including while menu mode masks gameplay input.
 bool akvr_gamepad_menu_chord_pressed();
 bool akvr_gamepad_chord_double_tap();   // FIRSTPERSON: two quick clicks of both sticks (once per double tap)
 
@@ -39,7 +43,5 @@ struct GamepadDiag
 };
 GamepadDiag akvr_gamepad_diag();
 
-// Feed the real controller into ImGui as navigation input. Call once per frame,
-// after ImGui_ImplWin32_NewFrame() and before ImGui::NewFrame(), only useful in
-// menu mode (no-op otherwise).
-void akvr_gamepad_feed_imgui(bool muteLeftRight = false);   // ONESTEP: left/right held back while a slider owns them
+// Feed panel navigation before ImGui::NewFrame(), or release its keys when closing.
+void akvr_gamepad_feed_imgui(bool muteLeftRight, bool closing);

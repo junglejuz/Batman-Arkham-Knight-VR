@@ -46,6 +46,7 @@ $Game = @{
     ModFiles     = [ordered]@{
         'dinput8.dll'     = @('dinput8.dll', '..\build-dinput8\Release\dinput8.dll')
         'XINPUT9_1_0.dll' = @('XINPUT9_1_0.dll', '..\native\build\Release\XINPUT9_1_0.dll')
+        'openvr_api.dll' = @('openvr_api.dll', '..\..\references\openvr\bin\win64\openvr_api.dll')
     }
     Launchers    = [ordered]@{
         'AKVR-Launch-VR.bat'         = 'Batman Arkham Knight (VR)'
@@ -58,6 +59,7 @@ $Game = @{
 # ---------------------------------------------------------------------------------------------
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ModLoader.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 
 function Say([string]$text, [string]$color = 'Gray') { Write-Host $text -ForegroundColor $color }
@@ -291,17 +293,32 @@ foreach ($l in $Game.Launchers.Keys) {
 }
 Say '   everything is there' 'Green'
 
+# Choose the destination before any backup, graphics edits, or cleanup. BmSDK's
+# ASI loader remains the front door; it chains the VR proxy before loading ASIs.
+try { $proxyName = Get-AkvrProxyName $GameDir }
+catch { Fail $_.Exception.Message }
+if ($proxyName -eq 'dinput8Hooked.dll') {
+    Say '   Ultimate ASI Loader retained; AKVR will use dinput8Hooked.dll' 'Green'
+}
+
 # ---- 3. back up what is there now (before anything is removed: the old 3D fix's uninstall.bat also deletes XInput9_1_0.dll) ----------------------------------------------------------
 
 Step '3. Backing up your current files'
 $backup = Join-Path $GameDir ('vrmod_backup_' + (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
 $saved = 0
 foreach ($n in $Game.ModFiles.Keys) {
-    $p = Join-Path $GameDir $n
+    $destination = if ($n -eq 'dinput8.dll') { $proxyName } else { $n }
+    $p = Join-Path $GameDir $destination
+    $ownRuntime = $false
+    $runtimeManifest = Join-Path $GameDir 'akvr_runtime_manifest.json'
+    if ($n -eq 'openvr_api.dll' -and (Test-Path -LiteralPath $p) -and (Test-Path -LiteralPath $runtimeManifest)) {
+        $previous = Get-Content -LiteralPath $runtimeManifest -Raw | ConvertFrom-Json
+        $ownRuntime = (Get-ModHash $p) -eq $previous.'openvr_api.dll'
+    }
     # a file of the same name from another mod is kept; our own older copy needs no backup
-    if ((Test-Path $p -PathType Leaf) -and -not (Test-Ours $p)) {
+    if ((Test-Path $p -PathType Leaf) -and -not $ownRuntime -and -not (Test-Ours $p)) {
         New-Item -ItemType Directory -Force -Path $backup | Out-Null
-        Copy-Item $p (Join-Path $backup $n); $saved++
+        Copy-Item $p (Join-Path $backup $destination); $saved++
     }
 }
 if ($saved -eq 0) { Say '   nothing to back up' }
@@ -356,15 +373,19 @@ if ($oldGeo) {
 
 Step '5. Installing the mod'
 foreach ($n in $Game.ModFiles.Keys) {
-    try { Copy-Item $src[$n] (Join-Path $GameDir $n) -Force }
+    $destination = if ($n -eq 'dinput8.dll') { $proxyName } else { $n }
+    try { Copy-Item $src[$n] (Join-Path $GameDir $destination) -Force }
     catch { Fail "could not copy $n into the game folder ($($_.Exception.Message)). Try right-clicking Install-AKVR.bat and 'Run as administrator'." }
 }
+# This is a shared runtime name. Only remove this exact copy at uninstall.
+@{ 'openvr_api.dll' = (Get-ModHash (Join-Path $GameDir 'openvr_api.dll')) } |
+    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $GameDir 'akvr_runtime_manifest.json')
 New-Item -ItemType Directory -Force -Path (Join-Path $GameDir 'akn') | Out-Null
 Copy-Item (Join-Path $files 'nvngx_dlss.dll') (Join-Path $GameDir 'akn\nvngx_dlss.dll') -Force
-Say '   dinput8.dll, XINPUT9_1_0.dll and NVIDIA DLSS (akn\nvngx_dlss.dll) copied' 'Green'
+Say "   $proxyName, XINPUT9_1_0.dll, OpenVR runtime and NVIDIA DLSS copied" 'Green'
 
 # The uninstaller lives in the game folder, so players don't need to keep the download.
-foreach ($u in 'Uninstall-AKVR.bat', 'Uninstall-AKVR.ps1') {
+foreach ($u in 'Uninstall-AKVR.bat', 'Uninstall-AKVR.ps1', 'ModLoader.ps1') {
     $s = Join-Path $PSScriptRoot $u
     if (Test-Path $s) { Copy-Item $s (Join-Path $GameDir $u) -Force }
 }

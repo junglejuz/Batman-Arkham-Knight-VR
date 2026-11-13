@@ -27,6 +27,7 @@ bool         akvr_camera_live_axes(float fwd[3], float right[3], float up[3]);  
 void         akvr_camera_record_rotators();   // NEARRAIN2: once per Present
 bool         akvr_camera_pos_delta_ago(int k, float d[3]);   // NEARRAIN3: the head's position offset k Presents ago
 bool         akvr_camera_pose_ago(int k, float f[3], float r[3], float u[3], float pos[3]);   // FRAMEPAIR: drawn camera k Presents ago
+bool         akvr_arm_camera_center(float position[3]); // fresh, centered first-person camera
 bool         akvr_camera_axes_ago(int k, float bf[3], float br[3], float bu[3], float ff[3], float fr[3], float fu[3]);
 long         akvr_camera_pause_writes();     // PAUSELOOK: head writes into the paused camera so far
 void         akvr_camera_shutdown(); // restore all hand-assembled patches (DLL detach / exit)
@@ -86,6 +87,12 @@ void           akvr_head_set_eye(int e);          // AER: 0=left,1=right (xr set
 // Head rotation must NOT be included here or the stale eye would be corrected twice.
 // Returns false when there is nothing meaningful to report (stub idle / VR off).
 bool           akvr_camera_base_yaw_deg(float& deg);
+// Present-thread query: recent positive first-person/on-foot identification,
+// with the camera's existing yaw-only OpenXR recenter reference in radians.
+bool           akvr_camera_locomotion_reference(float& referenceYaw);
+bool           akvr_camera_arm_reference(float& referenceYaw);
+bool           akvr_camera_roomscale_allowed();
+bool           akvr_cam_aim_head_now(); // existing native head-aim state
 void           akvr_head_stereo_add(float d);     // dial stereo separation / depth strength
 float          akvr_head_stereo();                // current half eye-separation (world units)
 void           akvr_head_stereo_set(float v);     // set depth strength directly (slider)
@@ -158,12 +165,17 @@ void           akvr_projvr_diag2(float& origH, float& origV, float& postH, float
 void        akvr_fp_set(bool on);
 bool        akvr_fp();
 bool        akvr_fp_active();          // applied at the last camera update (Batman on foot, not a menu)
+bool        akvr_fp_level_view();      // fresh, ordinary first-person gameplay
 void        akvr_fp_fwd_set(float cm); // camera in front of his face
+inline constexpr float kAkvrFpForwardMinCm = -40.0f, kAkvrFpForwardMaxCm = 80.0f;
+inline constexpr float kAkvrFpUpMinCm = -60.0f, kAkvrFpUpMaxCm = 40.0f;
 float       akvr_fp_fwd();
 void        akvr_fp_up_set(float cm);
 float       akvr_fp_up();
 void        akvr_fp_head_set(bool on); // camera follows his head (off = steady point above the body)
 bool        akvr_fp_head();
+void        akvr_fp_remove_locomotion_bob_set(bool on);
+bool        akvr_fp_remove_locomotion_bob();
 void        akvr_fp_smooth_set(float s);
 float       akvr_fp_smooth();
 const char* akvr_fp_status();

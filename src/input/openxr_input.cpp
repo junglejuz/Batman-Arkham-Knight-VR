@@ -1,0 +1,239 @@
+#include "openxr_input.h"
+#include "../core/input_log.h"
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+
+namespace akvr::input {
+namespace {
+constexpr const char* Names[ActionCount] = { "grip_pose", "aim_pose", "trigger", "squeeze", "stick",
+    "stick_click", "primary", "secondary", "trigger_touch", "stick_touch", "primary_touch",
+    "secondary_touch", "thumbrest_touch" };
+constexpr XrActionType Types[ActionCount] = { XR_ACTION_TYPE_POSE_INPUT, XR_ACTION_TYPE_POSE_INPUT,
+    XR_ACTION_TYPE_FLOAT_INPUT, XR_ACTION_TYPE_FLOAT_INPUT, XR_ACTION_TYPE_VECTOR2F_INPUT,
+    XR_ACTION_TYPE_BOOLEAN_INPUT, XR_ACTION_TYPE_BOOLEAN_INPUT, XR_ACTION_TYPE_BOOLEAN_INPUT,
+    XR_ACTION_TYPE_BOOLEAN_INPUT, XR_ACTION_TYPE_BOOLEAN_INPUT, XR_ACTION_TYPE_BOOLEAN_INPUT,
+    XR_ACTION_TYPE_BOOLEAN_INPUT, XR_ACTION_TYPE_BOOLEAN_INPUT };
+constexpr const char* Components[ActionCount] = { "grip/pose", "aim/pose", "trigger/value", "squeeze/value",
+    "thumbstick", "thumbstick/click", nullptr, nullptr, "trigger/touch", "thumbstick/touch",
+    nullptr, nullptr, "thumbrest/touch" };
+}
+bool OpenXRInput::check(XrResult result, const char* operation, unsigned slot) {
+    if (!slot) {
+        for (; slot < 17; ++slot)
+            if (!errors_[slot].operation || !strcmp(errors_[slot].operation, operation)) break;
+    }
+    auto& error = errors_[slot];
+    error.operation = operation;
+    if (XR_FAILED(result) && error.result != result) log::event(operation, result);
+    error.result = result;
+    if (XR_FAILED(result)) snapshot_.result = result;
+    return XR_SUCCEEDED(result);
+}
+void OpenXRInput::invalidate() {
+    const auto sequence = snapshot_.sequence;
+    snapshot_ = {};
+    snapshot_.sequence = sequence;
+    snapshot_.ready = ready_;
+    snapshot_.result = initializationResult_;
+    profilesDirty_ = true;
+}
+void OpenXRInput::handle_event(const XrEventDataBuffer& event) {
+    if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) { release_instance(); return; }
+    if (!session_) return;
+    if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+        const auto& changed = reinterpret_cast<const XrEventDataSessionStateChanged&>(event);
+        if (changed.session != session_) return;
+        if (changed.state == XR_SESSION_STATE_EXITING || changed.state == XR_SESSION_STATE_LOSS_PENDING)
+            release_session();
+        else if (changed.state != XR_SESSION_STATE_FOCUSED) invalidate();
+    } else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+        const auto& changed = reinterpret_cast<const XrEventDataInteractionProfileChanged&>(event);
+        if (changed.session == session_) profiles_changed();
+    } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+        const auto& changed = reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(event);
+        if (changed.session == session_) invalidate();
+    }
+}
+void OpenXRInput::release_session() {
+    for (auto& hand : spaces_) for (auto& space : hand) {
+        if (space) api_.DestroySpace(space);
+        space = XR_NULL_HANDLE;
+    }
+    session_ = XR_NULL_HANDLE;
+    ready_ = false;
+    profilesDirty_ = true;
+    invalidate();
+}
+void OpenXRInput::release_instance() {
+    release_session();
+    if (set_) api_.DestroyActionSet(set_); // destroys its actions too
+    set_ = XR_NULL_HANDLE;
+    instance_ = XR_NULL_HANDLE;
+    for (auto& action : actions_) action = XR_NULL_HANDLE;
+    for (auto& hand : hands_) hand = XR_NULL_PATH;
+}
+bool OpenXRInput::prepare_instance(XrInstance instance) {
+    if (instance_ == instance && set_) return true;
+    if (instance_ != instance) release_instance();
+    instance_ = instance;
+    initializationResult_ = XR_SUCCESS;
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    ticksToUs_ = 1e6 / double(frequency.QuadPart);
+    // On failure, retain no partial resources. The caller attempts once per
+    // session, never reattaching an already attached action set.
+    auto fail = [&]() {
+        const XrResult error = snapshot_.result;
+        release_instance(); initializationResult_ = error; snapshot_.result = error; return false;
+    };
+    if (!set_) {
+        if (!check(api_.StringToPath(instance, "/user/hand/left", &hands_[0]), "left hand path") ||
+            !check(api_.StringToPath(instance, "/user/hand/right", &hands_[1]), "right hand path")) return fail();
+        XrActionSetCreateInfo setInfo{XR_TYPE_ACTION_SET_CREATE_INFO};
+        strcpy_s(setInfo.actionSetName, "akvr_observation");
+        strcpy_s(setInfo.localizedActionSetName, "AKVR controller diagnostics");
+        if (!check(api_.CreateActionSet(instance, &setInfo, &set_), "create action set")) return fail();
+        for (unsigned a = 0; a < ActionCount; ++a) {
+            XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+            strcpy_s(info.actionName, Names[a]); strcpy_s(info.localizedActionName, Names[a]);
+            info.actionType = Types[a]; info.countSubactionPaths = 2; info.subactionPaths = hands_;
+            if (!check(api_.CreateAction(set_, &info, &actions_[a]), "create action")) return fail();
+        }
+        XrActionSuggestedBinding bindings[2 * ActionCount]{};
+        unsigned count = 0;
+        for (unsigned h = 0; h < 2; ++h) for (unsigned a = 0; a < ActionCount; ++a) {
+            const char* component = Components[a];
+            if (a == Primary) component = h ? "a/click" : "x/click";
+            if (a == Secondary) component = h ? "b/click" : "y/click";
+            if (a == PrimaryTouch) component = h ? "a/touch" : "x/touch";
+            if (a == SecondaryTouch) component = h ? "b/touch" : "y/touch";
+            char path[128];
+            snprintf(path, sizeof(path), "/user/hand/%s/input/%s", h ? "right" : "left", component);
+            XrPath binding{};
+            if (!check(api_.StringToPath(instance, path, &binding), "binding path")) return fail();
+            bindings[count++] = { actions_[a], binding };
+        }
+        XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        if (!check(api_.StringToPath(instance, "/interaction_profiles/oculus/touch_controller",
+            &suggestion.interactionProfile), "touch profile path")) return fail();
+        suggestion.countSuggestedBindings = count; suggestion.suggestedBindings = bindings;
+        if (!check(api_.SuggestInteractionProfileBindings(instance, &suggestion), "suggest touch bindings")) return fail();
+    }
+    return true;
+}
+bool OpenXRInput::initialize(XrInstance instance, XrSession session) {
+    if (ready_ && instance_ == instance && session_ == session) return true;
+    if (!prepare_instance(instance)) return false;
+    release_session();
+    session_ = session;
+    auto fail = [&]() {
+        const XrResult error = snapshot_.result;
+        release_instance(); initializationResult_ = error; snapshot_.result = error; return false;
+    };
+    // Create all spaces before attachment, so initialization failures cannot
+    // leave a session attached to resources we need to replace.
+    for (unsigned h = 0; h < 2; ++h) for (unsigned p = 0; p < 2; ++p) {
+        XrActionSpaceCreateInfo info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        info.action = actions_[p]; info.subactionPath = hands_[h]; info.poseInActionSpace.orientation.w = 1;
+        if (!check(api_.CreateActionSpace(session, &info, &spaces_[h][p]), "create action space")) return fail();
+    }
+    XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    attach.countActionSets = 1; attach.actionSets = &set_;
+    if (!check(api_.AttachSessionActionSets(session, &attach), "attach action set")) return fail();
+    ready_ = true; profilesDirty_ = true; invalidate();
+    log::event("input ready", XR_SUCCESS);
+    return true;
+}
+void OpenXRInput::refresh_profiles() {
+    profilesDirty_ = false;
+    for (unsigned h = 0; h < 2; ++h) {
+        auto& hand = snapshot_.hands[h];
+        const XrPath previous = hand.profile;
+        const bool hadName = hand.profileName[0] != 0;
+        XrInteractionProfileState state{XR_TYPE_INTERACTION_PROFILE_STATE};
+        hand.profile = XR_NULL_PATH; hand.profileName[0] = 0;
+        if (!check(api_.GetCurrentInteractionProfile(session_, hands_[h], &state), "get profile", 18 + h * 2)) {
+            profilesDirty_ = true; continue;
+        }
+        hand.profile = state.interactionProfile;
+        if (hand.profile) {
+            uint32_t count = 0;
+            if (!check(api_.PathToString(instance_, hand.profile, sizeof(hand.profileName), &count,
+                hand.profileName), "profile name", 19 + h * 2)) {
+                hand.profileName[0] = 0; profilesDirty_ = true;
+            }
+        }
+        if (previous != hand.profile || (!hadName && hand.profileName[0]))
+            log::event(h ? "right interaction profile changed" : "left interaction profile changed", XR_SUCCESS);
+    }
+}
+void OpenXRInput::sample(XrTime time, XrSpace base, bool focused) {
+    LARGE_INTEGER start{}, end{};
+    QueryPerformanceCounter(&start);
+    // Reset values each frame, retaining only profile identity. Invalid input
+    // can never leak a previous press or pose validity into a new frame.
+    Hand profiles[2]{};
+    for (unsigned h = 0; h < 2; ++h) {
+        profiles[h].profile = snapshot_.hands[h].profile;
+        memcpy(profiles[h].profileName, snapshot_.hands[h].profileName, sizeof(profiles[h].profileName));
+    }
+    const auto sequence = snapshot_.sequence;
+    snapshot_ = {}; snapshot_.sequence = sequence + 1; snapshot_.ready = ready_;
+    snapshot_.result = initializationResult_;
+    snapshot_.time = time; snapshot_.baseSpace = base; snapshot_.focused = focused;
+    for (unsigned h = 0; h < 2; ++h) snapshot_.hands[h] = profiles[h];
+    auto finish = [&]() {
+        QueryPerformanceCounter(&end);
+        snapshot_.sampleUs = double(end.QuadPart - start.QuadPart) * ticksToUs_;
+    };
+    if (!ready_ || !focused) { finish(); return; }
+    XrActiveActionSet active{set_, XR_NULL_PATH};
+    XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+    sync.countActiveActionSets = 1; sync.activeActionSets = &active;
+    const XrResult result = api_.SyncActions(session_, &sync);
+    check(result, "sync actions", 22);
+    // XR_SESSION_NOT_FOCUSED is a success code, but provides no usable input.
+    if (result != XR_SUCCESS) {
+        snapshot_.result = result;
+        snapshot_.focused = false; finish(); return;
+    }
+    if (profilesDirty_) refresh_profiles();
+    for (unsigned h = 0; h < 2; ++h) {
+        auto& hand = snapshot_.hands[h];
+        Value<bool>* buttons[] = { &hand.stickClick, &hand.primary, &hand.secondary, &hand.triggerTouch,
+            &hand.stickTouch, &hand.primaryTouch, &hand.secondaryTouch, &hand.thumbrestTouch };
+        for (unsigned a = 0; a < ActionCount; ++a) {
+            XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+            get.action = actions_[a]; get.subactionPath = hands_[h];
+            const unsigned errorSlot = 24 + 2 * (h * ActionCount + a);
+            if (a <= Aim) {
+                Pose& pose = a == Grip ? hand.grip : hand.aim;
+                XrActionStatePose state{XR_TYPE_ACTION_STATE_POSE};
+                if (check(api_.GetActionStatePose(session_, &get, &state), "pose state", errorSlot) && state.isActive) {
+                    XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+                    if (check(api_.LocateSpace(spaces_[h][a], base, time, &location), "locate hand", errorSlot + 1)) {
+                        pose.active = true; pose.flags = location.locationFlags;
+                        if (pose.flags & XR_SPACE_LOCATION_POSITION_VALID_BIT) pose.value.position = location.pose.position;
+                        if (pose.flags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) pose.value.orientation = location.pose.orientation;
+                    }
+                }
+            } else if (a == Trigger || a == Squeeze) {
+                auto& value = a == Trigger ? hand.trigger : hand.squeeze;
+                XrActionStateFloat state{XR_TYPE_ACTION_STATE_FLOAT};
+                if (check(api_.GetActionStateFloat(session_, &get, &state), "float state", errorSlot) && state.isActive)
+                    value = {state.currentState, true};
+            } else if (a == Stick) {
+                XrActionStateVector2f state{XR_TYPE_ACTION_STATE_VECTOR2F};
+                if (check(api_.GetActionStateVector2f(session_, &get, &state), "stick state", errorSlot) && state.isActive)
+                    hand.stick = {state.currentState, true};
+            } else {
+                XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+                if (check(api_.GetActionStateBoolean(session_, &get, &state), "button state", errorSlot) && state.isActive)
+                    *buttons[a - StickClick] = {state.currentState != XR_FALSE, true};
+            }
+        }
+    }
+    finish();
+}
+}

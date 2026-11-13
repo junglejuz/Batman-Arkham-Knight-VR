@@ -1,0 +1,72 @@
+#pragma once
+#include "two_bone.h"
+#include "arm_calibration.h"
+#include "../input/openxr_input.h"
+#include "../input/roomscale_solver.h"
+namespace akvr::ik {
+struct Target {
+    uint64_t sequence=0; int64_t sampleTime=0; uint64_t tick=0;
+    Vec3 headRelative{}; Quat orientation{}; uint32_t flags=0;
+    float basisYaw=0;
+};
+inline bool make_target(const XrSpaceLocation& head,const input::Pose& grip,
+    float refYaw,float baseYaw,float units,Target& output) {
+    constexpr auto bits=XR_SPACE_LOCATION_POSITION_VALID_BIT|XR_SPACE_LOCATION_POSITION_TRACKED_BIT|
+        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT|XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+    if(!grip.active || (head.locationFlags&bits)!=bits || (grip.flags&bits)!=bits ||
+        !std::isfinite(refYaw)||!std::isfinite(baseYaw)||!std::isfinite(units)||units<1) return false;
+    const auto b=roomscale::Basis::from(refYaw,baseYaw,units);
+    const Vec3 delta{grip.value.position.x-head.pose.position.x,grip.value.position.y-head.pose.position.y,
+        grip.value.position.z-head.pose.position.z};
+    Quat q{}; if(!finite(delta)||!unit({grip.value.orientation.x,grip.value.orientation.y,grip.value.orientation.z,grip.value.orientation.w},q)) return false;
+    Target result=output;
+    result.headRelative={(b.a*delta.x+b.b*delta.z)*units,(b.c*delta.x+b.d*delta.z)*units,delta.y*units};
+    // OpenXR RH -> UE LH: axial quaternion vector transforms as det(B)*B*v.
+    result.orientation={-(b.a*q.x+b.b*q.z),-(b.c*q.x+b.d*q.z),-q.y,q.w};
+    if(!finite(result.headRelative)||!finite(result.orientation)) return false;
+    result.basisYaw=std::atan2(-b.a,b.c);
+    result.flags=1; output=result; return true;
+}
+struct RigSample { Vec3 shoulder,elbow,hand,head,pole; };
+struct Evaluation { Chain chain; Quat orientation; uint32_t clamped=0; };
+struct GripPosition { Vec3 position; uint32_t generation; };
+struct GripPose { Vec3 position; Quat orientation; uint32_t generation; };
+struct AlignedGripPose { GripPose grip; uint32_t cameraAnchored; };
+struct CalibratedGripPose { AlignedGripPose aligned; ArmMeasurements measurements; float unitsPerMeter; };
+struct CalibratedGripPoseV2 { CalibratedGripPose pose; Quat neutralGrip; uint32_t hasNeutralGrip; };
+struct CalibratedGripPoseV3 { CalibratedGripPoseV2 pose; Vec3 forwardGrip, cameraCenter; };
+static_assert(sizeof(RigSample)==60 && sizeof(Evaluation)==56,"IK helper ABI layout changed");
+static_assert(sizeof(GripPosition) == 16);
+static_assert(sizeof(GripPose) == 32);
+static_assert(sizeof(AlignedGripPose) == 36);
+static_assert(sizeof(CalibratedGripPose) == 52);
+static_assert(sizeof(CalibratedGripPoseV2) == 72);
+static_assert(sizeof(CalibratedGripPoseV3) == 96);
+}
+bool akvr_arm_ik_enabled();
+void akvr_arm_ik_enable(bool value);
+bool akvr_arm_ik_drive_enabled();
+float akvr_arm_forearm_twist(unsigned side);
+void akvr_arm_forearm_twist_set(unsigned side, float degrees);
+float akvr_arm_upper_roll(unsigned side);
+void akvr_arm_upper_roll_set(unsigned side, float degrees);
+void akvr_arm_ik_drive_enable(bool value);
+void akvr_arm_ik_recenter();
+void akvr_arm_calibration_start();
+void akvr_arm_calibration_cancel();
+akvr::ik::ArmCalibrationCapture::Stage akvr_arm_calibration_stage();
+bool akvr_arm_calibration_active();
+bool akvr_arm_calibration_saved();
+bool akvr_arm_calibration_tracking_ready();
+bool akvr_arm_calibration_armed();
+float akvr_arm_calibration_progress();
+bool akvr_arm_calibration_get(akvr::ik::ArmCalibration&);
+void akvr_arm_calibration_set(const akvr::ik::ArmCalibration&);
+void akvr_arm_calibration_sample(const akvr::input::InputSnapshot&, const XrSpaceLocation&);
+void akvr_arm_ik_publish(const akvr::input::InputSnapshot&,const XrSpaceLocation&,bool allowed,float refYaw,float baseYaw,float units,
+    const akvr::ik::Vec3* cameraCenter = nullptr);
+const char* akvr_arm_ik_status();
+unsigned akvr_arm_ik_solves();
+unsigned akvr_arm_ik_clamps();
+unsigned akvr_arm_ik_rig_mask();
+bool akvr_arm_ik_target(unsigned side,akvr::ik::Target&);

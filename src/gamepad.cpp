@@ -1,4 +1,10 @@
 #include "gamepad.h"
+#include "input/gameplay_bridge.h"
+#include "xr.h"
+#include "camera.h"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <windows.h>
 #include <xinput.h>
 #include <MinHook.h>
@@ -15,8 +21,12 @@ namespace
     using XIGS_t = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
     XIGS_t oXIGS = nullptr;          // original (un-intercepted) XInputGetState, via MinHook trampoline
     bool   g_hooked = false;
-    bool   g_menu   = false;
+    std::atomic<bool> g_menu{false};
+    std::atomic<bool> g_swallowMenuB{false};
+    XINPUT_GAMEPAD g_menuPad{};   // one unrotated sample shared by the panel and its shortcuts
+    bool g_menuClosePressed = false;
     volatile ULONGLONG g_rsAt = 0;   // SWINGEASE: the last game read with the right stick off centre
+    std::atomic<ULONGLONG> g_turnStickAt{0};
     volatile ULONGLONG g_r3At = 0;   // ZOOMPRESS: the last right-stick click (press edge) the game read
     volatile bool g_r3Was = false;
     volatile ULONGLONG g_ltAt = 0;   // AIMTRIGGER: the last game read with the left trigger (aim / battle mode) held
@@ -37,7 +47,8 @@ namespace
     void game_read(DWORD idx, XINPUT_STATE* st, DWORD r);
     DWORD WINAPI hkXIGS(DWORD idx, XINPUT_STATE* st)
     {
-        DWORD r = oXIGS ? oXIGS(idx, st) : ERROR_DEVICE_NOT_CONNECTED;
+        DWORD r = !tl_ourRead && akvr_gameplay_enabled() ? akvr_gameplay_read(idx,st) :
+            (oXIGS ? oXIGS(idx, st) : ERROR_DEVICE_NOT_CONNECTED);
         if (!tl_ourRead) game_read(idx, st, r);
         return r;
     }
@@ -73,8 +84,9 @@ namespace
     DWORD WINAPI hkIat(DWORD idx, XINPUT_STATE* st)
     {
         const XIGS2_t n = g_iatNext;
-        DWORD r = n ? n(idx, st) : ERROR_DEVICE_NOT_CONNECTED;
-        if (!tl_ourRead && idx == 0 && st && g_injUntil && GetTickCount64() < g_injUntil)
+        DWORD r = !tl_ourRead && akvr_gameplay_enabled() ? akvr_gameplay_read(idx,st) :
+            (n ? n(idx, st) : ERROR_DEVICE_NOT_CONNECTED);
+        if (!tl_ourRead && !akvr_gameplay_enabled() && idx == 0 && st && g_injUntil && GetTickCount64() < g_injUntil)
         {
             if (r != ERROR_SUCCESS) { ZeroMemory(st, sizeof(*st)); r = ERROR_SUCCESS; }
             st->dwPacketNumber = ++g_injPkt;
@@ -138,6 +150,8 @@ namespace
         if (r == ERROR_SUCCESS && st && idx != 0 && idx < 4 && st->Gamepad.bLeftTrigger > 64) { g_ltAt = GetTickCount64(); g_ltIdx = (int)idx; }
         if (r == ERROR_SUCCESS && st && idx == 0)
         {
+            if (!g_menu && abs(st->Gamepad.sThumbRX) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE)
+                g_turnStickAt.store(GetTickCount64(), std::memory_order_relaxed);
             if (abs(st->Gamepad.sThumbRX) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE ||
                 abs(st->Gamepad.sThumbRY) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE) g_rsAt = GetTickCount64();   // SWINGEASE
             if (st->Gamepad.bLeftTrigger > 64) { g_ltAt = GetTickCount64(); g_ltIdx = 0; }   // AIMTRIGGER
@@ -148,18 +162,34 @@ namespace
             }
             if (st->Gamepad.bLeftTrigger > g_ltMax) g_ltMax = st->Gamepad.bLeftTrigger;
             if (g_menu)
+            {
                 ZeroMemory(&st->Gamepad, sizeof(st->Gamepad));
-            // Hide the chord from the game while it's being held.
-            else if ((st->Gamepad.wButtons & MENU_CHORD) == MENU_CHORD)
-                st->Gamepad.wButtons &= ~MENU_CHORD;
+                if(akvr_gameplay_enabled()) st->dwPacketNumber^=0x40000000u;
+            }
+            else
+            {
+                if (akvr_fp_level_view() && st->Gamepad.sThumbRY) {
+                    st->Gamepad.sThumbRY = 0;
+                    st->dwPacketNumber ^= 0x10000000u;
+                }
+                // Closing the panel consumes B through release.
+                if (g_swallowMenuB && (st->Gamepad.wButtons & XINPUT_GAMEPAD_B))
+                {
+                    st->Gamepad.wButtons &= ~XINPUT_GAMEPAD_B;
+                    st->dwPacketNumber ^= 0x20000000u;
+                }
+                if ((st->Gamepad.wButtons & MENU_CHORD) == MENU_CHORD)
+                    st->Gamepad.wButtons &= ~MENU_CHORD;
+            }
         }
     }
 
     // Read the REAL controller (bypasses our own interception via the trampoline, so
     // it works even in menu mode). Falls back to a direct call before the hook exists.
-    bool read_real(XINPUT_STATE& st)
+    bool read_real(XINPUT_STATE& st, bool useGameplayMapping = true)
     {
         st = XINPUT_STATE{};
+        if(useGameplayMapping && akvr_gameplay_enabled()) return akvr_gameplay_read(0,&st)==ERROR_SUCCESS;
         if (g_iatSlot)
         {   // GAMEROUTE: the top of the game's own chain (whoever sits there: us, Virtual Desktop, ...), unfiltered
             const XIGS2_t top = (XIGS2_t)*g_iatSlot;
@@ -221,6 +251,53 @@ extern "C" __declspec(dllexport) const char* akvr_pad_route()
 void akvr_gamepad_set_menu(bool on) { g_menu = on; }
 bool akvr_gamepad_menu()            { return g_menu; }
 
+void akvr_gamepad_poll_menu()
+{
+    XINPUT_STATE state{};
+    read_real(state, false);   // physical or runtime-emulated XInput fallback
+    XINPUT_GAMEPAD pad = state.Gamepad;
+
+    const auto& input = akvr_xr_input_snapshot();
+    const auto& left = input.hands[0];
+    const auto& right = input.hands[1];
+    if (input.ready && input.focused && (left.stick.active || right.primary.active ||
+        right.secondary.active || left.stickClick.active || right.stickClick.active))
+    {
+        const auto axis = [](float value) -> SHORT {
+            if (!std::isfinite(value)) return 0;
+            return static_cast<SHORT>(std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
+        };
+        pad.sThumbLX = left.stick.active ? axis(left.stick.value.x) : 0;
+        pad.sThumbLY = left.stick.active ? axis(left.stick.value.y) : 0;
+        pad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | MENU_CHORD);
+        if (right.primary.active && right.primary.value) pad.wButtons |= XINPUT_GAMEPAD_A;
+        if (right.secondary.active && right.secondary.value) pad.wButtons |= XINPUT_GAMEPAD_B;
+        if (left.stickClick.active && left.stickClick.value) pad.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+        if (right.stickClick.active && right.stickClick.value) pad.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
+    }
+
+    const bool bDown = (pad.wButtons & XINPUT_GAMEPAD_B) != 0;
+    g_menuClosePressed = g_menu && bDown && !(g_menuPad.wButtons & XINPUT_GAMEPAD_B);
+    if (!bDown) g_swallowMenuB = false;
+    g_menuPad = pad;
+}
+
+bool akvr_gamepad_consume_menu_close()
+{
+    if (!g_menu || !g_menuClosePressed) return false;
+    g_menuClosePressed = false;
+    g_swallowMenuB = true;
+    return true;
+}
+
+int akvr_gamepad_menu_tweak_direction()
+{
+    if (!g_menu) return 0;
+    const bool right = (g_menuPad.wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) || g_menuPad.sThumbLX > 16000;
+    const bool left = (g_menuPad.wButtons & XINPUT_GAMEPAD_DPAD_LEFT) || g_menuPad.sThumbLX < -16000;
+    return right - left;
+}
+
 static bool g_chordDoubleTap = false;   // FIRSTPERSON (below)
 bool akvr_gamepad_menu_chord_pressed()
 {
@@ -231,9 +308,7 @@ bool akvr_gamepad_menu_chord_pressed()
     const ULONGLONG HOLD_MS = 600;
     static ULONGLONG downSince = 0;
     static bool      fired     = false;
-    XINPUT_STATE st;
-    bool both = read_real(st)
-        && (st.Gamepad.wButtons & MENU_CHORD) == MENU_CHORD;
+    const bool both = (g_menuPad.wButtons & MENU_CHORD) == MENU_CHORD;
     ULONGLONG now = GetTickCount64();
     if (both)
     {
@@ -272,12 +347,9 @@ GamepadDiag akvr_gamepad_diag()
     return d;
 }
 
-void akvr_gamepad_feed_imgui(bool muteLeftRight)
+void akvr_gamepad_feed_imgui(bool muteLeftRight, bool closing)
 {
-    if (!g_menu) return;
-    XINPUT_STATE st;
-    if (!read_real(st)) return;
-    XINPUT_GAMEPAD gp = st.Gamepad;
+    XINPUT_GAMEPAD gp = g_menu && !closing ? g_menuPad : XINPUT_GAMEPAD{};
     if (muteLeftRight)
     {   // ONESTEP: a slider owns left/right (hooks.cpp SliderStep); ImGui must not tweak too
         gp.wButtons &= ~(XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT);
@@ -287,29 +359,29 @@ void akvr_gamepad_feed_imgui(bool muteLeftRight)
 
     auto btn = [&](ImGuiKey k, WORD mask) { io.AddKeyEvent(k, (gp.wButtons & mask) != 0); };
     btn(ImGuiKey_GamepadFaceDown,  XINPUT_GAMEPAD_A);            // activate / edit
-    btn(ImGuiKey_GamepadFaceRight, XINPUT_GAMEPAD_B);            // cancel / back
     btn(ImGuiKey_GamepadFaceLeft,  XINPUT_GAMEPAD_X);
     btn(ImGuiKey_GamepadFaceUp,    XINPUT_GAMEPAD_Y);
+    // ImGui uses D-pad events for focus movement. Analog stick events scroll the window.
+    const int x = gp.sThumbLX, y = gp.sThumbLY;
+    const bool horizontal = abs(x) > abs(y);
+    constexpr int deadzone = 16000;
+    if (horizontal && x > deadzone) gp.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT;
+    if (horizontal && x < -deadzone) gp.wButtons |= XINPUT_GAMEPAD_DPAD_LEFT;
+    if (!horizontal && y > deadzone) gp.wButtons |= XINPUT_GAMEPAD_DPAD_UP;
+    if (!horizontal && y < -deadzone) gp.wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
     btn(ImGuiKey_GamepadDpadUp,    XINPUT_GAMEPAD_DPAD_UP);
     btn(ImGuiKey_GamepadDpadDown,  XINPUT_GAMEPAD_DPAD_DOWN);
     btn(ImGuiKey_GamepadDpadLeft,  XINPUT_GAMEPAD_DPAD_LEFT);
     btn(ImGuiKey_GamepadDpadRight, XINPUT_GAMEPAD_DPAD_RIGHT);
     btn(ImGuiKey_GamepadL1,        XINPUT_GAMEPAD_LEFT_SHOULDER);
     btn(ImGuiKey_GamepadR1,        XINPUT_GAMEPAD_RIGHT_SHOULDER);
-
-    // Left stick → analog nav (deadzone then normalized magnitude, like the stock backend).
-    auto axis = [&](ImGuiKey k, int v, int lo, int hi) {
-        float f = (float)(v - lo) / (float)(hi - lo);
-        f = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
-        io.AddKeyAnalogEvent(k, f > 0.10f, f);
-    };
-    axis(ImGuiKey_GamepadLStickRight,  gp.sThumbLX, 7000, 30000);
-    axis(ImGuiKey_GamepadLStickLeft,  -gp.sThumbLX, 7000, 30000);
-    axis(ImGuiKey_GamepadLStickUp,     gp.sThumbLY, 7000, 30000);
-    axis(ImGuiKey_GamepadLStickDown,  -gp.sThumbLY, 7000, 30000);
 }
 // SWINGEASE: ms since the game last read the right stick off centre (huge = never)
 unsigned long long akvr_gamepad_right_stick_ms() { return g_rsAt ? GetTickCount64() - g_rsAt : ~0ull; }
+bool akvr_gamepad_recent_turn() {
+    const auto tick = g_turnStickAt.load(std::memory_order_relaxed);
+    return tick && GetTickCount64() - tick < 100;
+}
 unsigned long long akvr_gamepad_zoom_press_ms() { return g_r3At ? GetTickCount64() - g_r3At : ~0ull; }   // ZOOMPRESS
 // AIMTRIGGER: ms since the game last read the left trigger held (huge = never)
 unsigned long long akvr_gamepad_left_trigger_ms()

@@ -16,6 +16,7 @@ void        akvr_xr_set_device(ID3D11Device* dev);  // hooks.cpp hands us the ga
 // Session/pose (Milestone 4a-1): live head orientation, degrees.
 bool        akvr_xr_session_running();
 bool        akvr_xr_head_pos_valid();    // true once 6DOF position tracking has been valid
+uint64_t    akvr_xr_head_tracking_generation(); // 0 without fresh tracking, changes after a loss
 const char* akvr_xr_session_status();
 void        akvr_xr_head_deg(float& yaw, float& pitch, float& roll);  // absolute head euler
 // Full head pose: euler (deg) + position (meters, OpenXR LOCAL space, +X right/+Y up/-Z fwd).
@@ -277,3 +278,9 @@ void        akvr_xr_kat_feed_set(bool on);    // A/B switch for the whole geo-11
 
 // Measured CPU duration of this frame's xrWaitFrame; zero if not called.
 double akvr_xr_wait_ms();
+
+namespace akvr::input { struct InputSnapshot; }
+// Present-thread only. No game input routing or external ABI.
+const akvr::input::InputSnapshot& akvr_xr_input_snapshot();
+bool akvr_xr_input_enabled();
+void akvr_xr_input_enable(bool enabled);

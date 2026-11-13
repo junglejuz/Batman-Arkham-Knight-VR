@@ -8,6 +8,7 @@
 param([string]$GameDir, [switch]$Yes, [switch]$RemoveBackups)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ModLoader.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 
 $Exe         = 'BatmanAK.exe'
@@ -122,11 +123,22 @@ foreach ($place in @([Environment]::GetFolderPath('Desktop'), [Environment]::Get
     foreach ($s in 'Batman Arkham Knight (VR).lnk', 'Batman Arkham Knight (VR, SteamVR).lnk', 'Uninstall Batman Arkham Knight VR.lnk') { $n += Remove-IfThere (Join-Path $place $s) }
 }
 # dinput8.dll only if it is ours (the name is common to other mods).
-$proxy = Join-Path $GameDir 'dinput8.dll'
-if ((Test-Path $proxy) -and ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($proxy))).Contains('AKVR')) {
-    Remove-Item -LiteralPath $proxy -Force; $n++
+foreach ($name in 'dinput8.dll', 'dinput8Hooked.dll') {
+    $proxy = Join-Path $GameDir $name
+    if ((Test-ModExport $proxy 'akvr_finalize_now') -and -not (Test-ModExport $proxy 'IsUltimateASILoader')) {
+        Remove-Item -LiteralPath $proxy -Force; $n++
+    }
 }
 # XINPUT9_1_0.dll (native stereo + DLSS) likewise only if it is ours; its folder akn holds DLSS and its logs.
+# Keep an OpenVR runtime replaced by another mod since installation.
+$manifest = Join-Path $GameDir 'akvr_runtime_manifest.json'
+$runtime = Join-Path $GameDir 'openvr_api.dll'
+if ((Test-Path -LiteralPath $manifest) -and (Test-Path -LiteralPath $runtime)) {
+    $installed = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    if ((Get-ModHash $runtime) -eq $installed.'openvr_api.dll') {
+        Remove-Item -LiteralPath $runtime -Force; $n++
+    }
+}
 $xin = Join-Path $GameDir 'XINPUT9_1_0.dll'
 if ((Test-Path $xin) -and ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($xin))).Contains('akn_api_version')) {
     Remove-Item -LiteralPath $xin -Force; $n++
@@ -256,7 +268,10 @@ if ($all.Count -gt 0) {
 }
 
 # Run from the game folder: remove this uninstaller too (the .bat deletes itself when this file is gone).
-if ((Resolve-Path $PSScriptRoot).Path -eq $GameDir) { Remove-Item -LiteralPath $PSCommandPath -Force }
+if ((Resolve-Path $PSScriptRoot).Path -eq $GameDir) {
+    Remove-Item -LiteralPath (Join-Path $GameDir 'ModLoader.ps1') -Force
+    Remove-Item -LiteralPath $PSCommandPath -Force
+}
 
 Write-Host ''
 Write-Host '  Done. Batman: Arkham Knight is back to normal.' -ForegroundColor Green

@@ -5,89 +5,117 @@
 
 # Batman: Arkham Knight VR
 
-Batman: Arkham Knight in PC VR, with per-eye DLSS, an AFW speed mode, and OpenXR for Virtual Desktop and SteamVR. The
-game draws both eyes itself, every frame, from the same moment (native stereo), so depth is correct and nothing lags
-behind when the camera swings.
+This Windows mod adds PC VR to Batman: Arkham Knight. It uses OpenXR and runs
+through a compatible PC VR runtime such as Virtual Desktop or SteamVR.
 
 ![The Bat-Signal over Gotham in the rain, seen from a rooftop](images/batsignal_hero.jpg)
 
-## What you get
+## Features
 
-- **DLSS for each eye** (NVIDIA RTX graphics cards): each eye is drawn smaller and upscaled by NVIDIA's DLSS, which
-  also gives clean anti-aliasing. Choose the quality in the VR menu.
-- **AFW (alternate frame warping)**, a choice in the VR menu beside full native stereo: the game draws one eye per
-  frame and the other eye is built from that same frame, so both eyes still show the same moment. More frames per
-  second on slower PCs.
-- **OpenXR, with Virtual Desktop and SteamVR**: runs on your PC VR software's own OpenXR runtime (no extra layers or
-  injectors). A separate SteamVR shortcut starts the game through SteamVR without changing your PC's VR settings.
-- **Native stereo 3D** with full head tracking (look around and lean in), on the game's own third-person camera.
+- **VR view:** look around and lean with your headset while the game renders
+  stereoscopic 3D.
+- **VR menu and comfort settings:** adjust world scale, camera position, HUD,
+  render size and other options in the headset. Settings are saved.
+- **DLSS and alternate frame warping:** optional performance modes; DLSS requires
+  a supported NVIDIA RTX graphics card.
+- **VR menus and HUD:** menus, map and loading screens appear on a large screen;
+  the HUD is placed on a panel in the VR scene.
+- **Gamepad controls:** the existing gamepad route remains available. Virtual
+  Desktop can present Quest Touch controllers as a gamepad.
+- **Motion-controller options (experimental):** controller diagnostics and an
+  optional Touch-to-gamepad mapping are available. Check
+  [the input status and acceptance notes](docs/INPUT_BASELINE.md) before treating
+  these options as fully verified.
+- **Optional first-person Batmobile integration:**
+  [FPVBatmobile](integrations/FPVBatmobile/README.md) describes a bridge for the
+  separate FPVBatmobile mod. That mod is not included, and in-game/headset
+  validation of the bridge is still pending.
 
-  ![The same moment from the left and right eye, as the mod draws them for the headset](images/rooftop_stereo.jpg)
+The optional [head-oriented movement](docs/DIRECTIONAL_MOVEMENT.md) mode also
+needs headset validation. See [the architecture guide](docs/ARCHITECTURE.md) for
+the implementation and current limits.
 
-- **HUD on a panel in front of you**; the distance marker and the grapple reticle sit on their targets, at the
-  target's depth, and turn only with the game camera.
-- **Batmobile battle mode**: hold the left trigger and the cannon aims where you look; its reticle stays in front of your
-  eyes while the rest of the HUD stays in the room.
-- **Third-person camera to taste** (VR menu, VIEW): keep the view level while the game camera tilts, and move the camera
-  left / right, back / forward and up / down.
-- **Menus, the map and loading screens** on a large screen in the room; the main menu in live 3D.
-- **An in-headset VR menu**: hold both thumbsticks down (or press F8). World scale, DLSS, HUD size and distance, render
-  size, comfort options, and more. Settings are saved.
+## Requirements
 
-## What you need
+- Batman: Arkham Knight on Steam, running on Windows 10 or 11.
+- A PC VR headset and its PC VR software, such as Virtual Desktop, SteamVR or
+  Meta Quest Link.
+- A gamepad for the standard control path.
 
-- **Batman: Arkham Knight** on Steam, on Windows 10 or 11.
-- **A PC VR headset and the software you use for PC VR games** (for example Virtual Desktop, SteamVR or the Meta Quest
-  Link app).
-- **A gamepad.** Quest Touch controllers work through Virtual Desktop, which presents them as a gamepad.
+The project has been used with Quest 3 through Virtual Desktop. Hardware and
+runtime results vary; see the engineering notes for the scope of each test.
 
-Tested with: Quest 3 through Virtual Desktop, RTX 4070 Ti. A SteamVR launcher is included and was tested with SteamVR.
+## Install and play
 
-## Installing
+1. Start Batman: Arkham Knight from Steam once, reach the main menu, then quit.
+   This lets the game create its settings files.
+2. Download the `AKVR-ArkhamKnight.zip` package from the project's
+   [Releases](https://github.com/andyalpa/Batman-Arkham-Knight-VR/releases)
+   page, if a release is available, and unpack it.
+3. Run `Install-AKVR.bat` from the unpacked package. The installer locates the
+   game, backs up its settings and installs the mod files and shortcuts.
+4. Start your PC VR software and make sure its OpenXR runtime is active.
+5. Start the game with **Batman Arkham Knight (VR)**. To use SteamVR, choose
+   **Batman Arkham Knight (VR, SteamVR)**. Starting from Steam launches the
+   regular non-VR game.
 
-1. Start the game once from Steam as normal, wait for the main menu, and quit (this makes the game's settings files).
-2. Download `AKVR-ArkhamKnight.zip` from [Releases](../../releases) and unpack it anywhere (7-Zip works). Most of its
-   size is NVIDIA's DLSS library; the mod itself is a few MB.
-3. Double-click `Install-AKVR.bat`. If Windows SmartScreen appears: More info, then Run anyway. The installer puts
-   everything into the game folder; you don't copy anything there yourself. An older version of this mod is updated in
-   place.
-4. Start your PC VR software and make sure it is the active OpenXR runtime (Virtual Desktop and SteamVR each have a
-   setting for this).
-5. Start the game with the **Batman Arkham Knight (VR)** shortcut on your desktop. To play through SteamVR instead, use
-   **Batman Arkham Knight (VR, SteamVR)**. Starting the game from Steam plays it normally, on your monitor.
+This repository is the source project. A source checkout is not itself an
+install package. If there is no release package yet, see
+[CONTRIBUTING.md](CONTRIBUTING.md) to build the project; source builds do not
+install themselves into the game.
 
-The installer saves your own graphics settings first; VR uses its own copy of them, so the normal game keeps yours.
+## Controls
 
-## In the game
-
-| | |
+| Action | Control |
 |---|---|
-| VR menu | hold both thumbsticks down for half a second, or F8 |
-| Recenter | hold the headset's menu / Meta button, or F12 |
-| Save a picture of both eyes | F2 |
+| Open or close VR menu | Hold both thumbsticks for half a second, or press F8 |
+| Move through menu | Left stick |
+| Select or finish adjusting | A |
+| Close menu | B |
+| Recenter view | Hold the headset's menu/Meta button, or press F12 |
+| Save a two-eye capture | F2 |
 
-## If something is wrong
+## BmSDK and ASI mod compatibility
 
-| What you see | What to do |
+An experimental compatibility build supports BmSDK's Ultimate ASI Loader. Install
+the official [BmSDK release](https://github.com/Team-BmSDK/BmSDK-AK/releases)
+first, then use the AKVR installer. See [MOD_COMPATIBILITY.md](MOD_COMPATIBILITY.md)
+for the loader layout and known limits. The BmSDK project and its scripts are
+separate and are not included here.
+
+## Troubleshooting
+
+| Problem | Try this |
 |---|---|
-| Nothing in the headset, the game plays on the monitor | Start your PC VR software before the game, make it the active OpenXR runtime, and start the game from the Batman Arkham Knight (VR) shortcut. |
-| Low frame rate | VR menu: pick a faster DLSS setting, lower the picture size, or turn on AFW. |
-| No DLSS (graphics card without NVIDIA RTX) | VR menu: DLSS Off, and lower the picture size. |
-| The world feels too big or too small | VR menu: world scale. |
+| Game appears on the monitor but not in the headset | Start the PC VR software first, set its OpenXR runtime active, then use the VR shortcut. |
+| Low frame rate | Lower render size, choose a faster DLSS setting, or enable alternate frame warping in the VR menu. |
+| DLSS is unavailable | Turn DLSS off and lower render size. DLSS needs a supported NVIDIA RTX card. |
+| World scale feels wrong | Adjust **World Scale** in the VR menu. |
 
-## Removing it
+## Uninstall
 
-Run **Uninstall Batman Arkham Knight VR** from the Start menu (or `Uninstall-AKVR.bat` in the game folder). It removes
-the mod and the shortcuts, puts your game settings back as they were, and deletes the mod's own VR settings and logs.
+Run **Uninstall Batman Arkham Knight VR** from the Start menu or run
+`Uninstall-AKVR.bat` in the game folder. The uninstaller removes the mod and its
+shortcuts and restores the game settings backed up during installation.
 
-## Credits
+## Build, test and contribute
 
-Built with MinHook, Dear ImGui, the OpenXR SDK and SMAA. The per-eye DLSS method follows the
-[Luma Framework](https://github.com/Filoppi/Luma-Framework)'s Arkham Knight mod (licence:
-[LICENSE-luma-framework.md](LICENSE-luma-framework.md)). DLSS is NVIDIA's. Full list:
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-The picture at the top is the game's own Steam store artwork, shown from Steam (Batman: Arkham Knight © Warner Bros.
-Entertainment, Batman and all characters © DC); it is not part of this repository.
+Start with [CONTRIBUTING.md](CONTRIBUTING.md) for dependency setup, build and
+offline test commands. [Architecture](docs/ARCHITECTURE.md),
+[input status](docs/INPUT_BASELINE.md), and the
+[reverse-engineering evidence register](docs/REVERSE_ENGINEERING.md) explain
+where the code lives and what has or has not been verified. Offline test passes
+do not imply in-game or headset acceptance.
 
-Batman: Arkham Knight © Warner Bros. Entertainment Inc. Batman and related characters are trademarks of DC Comics. This
-is an unofficial fan mod and needs your own copy of the game.
+## Credits and license notes
+
+This project uses MinHook, Dear ImGui, the OpenXR SDK, OpenVR and SMAA. Its
+per-eye DLSS method follows the [Luma Framework](https://github.com/Filoppi/Luma-Framework)
+Arkham Knight mod; see [LICENSE-luma-framework.md](LICENSE-luma-framework.md)
+and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party terms.
+The DLSS library is NVIDIA's. The image above is Steam store artwork and is not
+part of this repository.
+
+Batman: Arkham Knight © Warner Bros. Entertainment Inc. Batman and related
+characters are trademarks of DC Comics. This is an unofficial fan mod and
+requires your own copy of the game.

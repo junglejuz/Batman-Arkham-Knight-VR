@@ -46,7 +46,7 @@ bool akvr_hud_marks_ready();                                                    
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "../../akvr_native/src/flare_shaders.h"   // FLAREOFF3: Luma's two AK lens flare shaders (generated, credit inside)
+#include "../native/src/flare_shaders.h"   // FLAREOFF3: Luma's two AK lens flare shaders (generated, credit inside)
 #include <d3dcompiler.h>
 
 namespace {
