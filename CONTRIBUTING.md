@@ -7,7 +7,7 @@ specific feature contract and acceptance criteria before changing that area.
 
 ## What to check out
 
-Use `Batman-Arkham-Knight-VR` as the collaboration repository. It contains the
+Use `Batman-Arkham-Knight-VR` as the canonical source checkout. It contains the
 mod source, tests, installer, documentation and optional FPVBatmobile integration.
 The build also expects a sibling `references` directory containing MinHook,
 OpenXR-SDK-Source, Dear ImGui and OpenVR. These are separate upstream projects;
@@ -15,11 +15,9 @@ see the pinned revisions and links in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.m
 Keep those checkouts beside this repository so the relative `../references`
 paths resolve. Do not commit their generated build output into this repository.
 
-The top-level `F:\Coding\Batman` workspace is a local development layout, not
-the collaboration repository. In particular, do not add `BmSDK-AK`,
-`installation-backups`, game files, local build directories, or the broad
-`references` tree as contents of the mod repository. The optional integration
-uses the separately installed BmSDK API and is not required to build AKVR.
+Keep the sibling `builds`, `BmSDK-AK`, `installation-backups`, and `references`
+directories outside the collaboration repository. The optional integration uses
+the separately installed BmSDK API. The runtime builds without that API.
 
 ## Build
 
@@ -29,9 +27,9 @@ Python 3, and the four sibling dependency checkouts listed above. From the
 copying it to a game installation:
 
 ```powershell
-cmake -S . -B build-controller-baseline -G "Visual Studio 18 2026" -A x64 `
+cmake -S . -B ../builds/current/runtime -G "Visual Studio 18 2026" -A x64 `
   -DAKVR_PROXY=dinput8 -DAKVR_GAME_DIR=
-cmake --build build-controller-baseline --config Release --target akvr --parallel
+cmake --build ../builds/current/runtime --config Release --target akvr --parallel
 ```
 
 Use the Visual Studio generator installed on your machine if it differs from
@@ -43,12 +41,12 @@ to a game directory automatically.
 Configure the isolated test project, build it, and run its CTest suite:
 
 ```powershell
-cmake -S tests -B build-controller-tests -G "Visual Studio 18 2026" -A x64
-cmake --build build-controller-tests --config Release --parallel
-ctest --test-dir build-controller-tests -C Release --output-on-failure
+cmake -S tests -B ../builds/current/tests -G "Visual Studio 18 2026" -A x64
+cmake --build ../builds/current/tests --config Release --parallel
+ctest --test-dir ../builds/current/tests -C Release --output-on-failure
 ```
 
-The CMake project also offers `tools/validate_input.ps1` for the broader input
+See [the combined build guide](docs/COMBINED_BUILD.md) for the broader input
 validation workflow. Tests use fixtures and simulated OpenXR paths; passing them
 does not establish in-game or headset acceptance. Follow the feature's acceptance
 steps in `docs/` and record hardware/runtime details for live results. Do not use

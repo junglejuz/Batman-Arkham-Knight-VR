@@ -1,4 +1,5 @@
 #include "../src/input/gameplay_pad.h"
+#include "../src/input/movement_intent.h"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -43,9 +44,10 @@ int main() {
     snapshot.hands[1].stick={{.2f,.3f},true}; XINPUT_STATE state{};
     pad.publish(snapshot,10,true,true,pi/2); pad.read(0,&state,10);
     CHECK(state.Gamepad.sThumbLX==32767 && std::abs(state.Gamepad.sThumbLY)<=1);
-    CHECK(state.Gamepad.wButtons&XINPUT_GAMEPAD_A); CHECK(state.Gamepad.sThumbRX>0);
+    CHECK((state.Gamepad.wButtons&(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER))==(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER)); // right A = A + grapple
+    CHECK(state.Gamepad.sThumbRX>0);
     pad.publish(snapshot,11,true,false); pad.read(0,&state,11);
-    CHECK(!state.Gamepad.sThumbLX && !state.Gamepad.sThumbLY && (state.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+    CHECK(!state.Gamepad.sThumbLX && !state.Gamepad.sThumbLY && (state.Gamepad.wButtons&(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER))==(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER));
     pad.publish(snapshot,12,false); pad.read(0,&state,12); // menu/vehicle gate preserves native axes
     CHECK(!state.Gamepad.sThumbLX && state.Gamepad.sThumbLY==32767);
     // Independent model of configured native axis processing: small head turns
@@ -68,5 +70,24 @@ int main() {
     snapshot.hands[0].stick.value={.1f,.8f};
     pad.publish(snapshot,14,false,false,0,.3f); pad.read(0,&state,14);
     CHECK(state.Gamepad.sThumbLX==3277 && state.Gamepad.sThumbLY==26214);
+    MovementIntent intent;
+    snapshot.hands[0].stick.value={0,1};
+    intent.publish(snapshot,1000,7,true,true,true,pi/2,.3f);
+    snapshot.hands[0].stick.value={}; // emulate engine clearing axes after input
+    XrVector2f retained{};
+    CHECK(intent.read(1001,7,retained) && approx(retained.x,1) && approx(retained.y,0));
+    CHECK(!intent.read(1101,7,retained));
+    CHECK(!intent.read(999,7,retained));
+    CHECK(!intent.read(1001,8,retained)); // focus/recenter invalidates immediately
+    snapshot.hands[0].stick.value={0,1};
+    intent.publish(snapshot,1002,7,true,false,false,0,.3f);
+    CHECK(intent.read(1003,7,retained) && approx(retained.x,0) && approx(retained.y,1));
+    intent.publish(snapshot,1004,7,true,true,false,0,.3f);
+    CHECK(!intent.read(1005,7,retained));
+    intent.publish(snapshot,1006,7,false,false,false,0,.3f);
+    CHECK(!intent.read(1007,7,retained)); // menu/vehicle
+    snapshot.hands[0].stick.value={.1f,.1f};
+    intent.publish(snapshot,1008,7,true,false,false,0,.3f);
+    CHECK(!intent.read(1009,7,retained));
     puts("Horizontal yaw, recenter, pitch/pole safety, speed preservation and virtual-pad integration passed.");
 }

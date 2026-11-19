@@ -9,18 +9,18 @@ acceptance. It is built separately and has not been deployed to the game.
 From the repository root:
 
 ```powershell
-rtk proxy powershell -NoProfile -ExecutionPolicy Bypass -File tools/validate_input.ps1
+rtk proxy pwsh -NoProfile -File tools/validate_input.ps1
 ```
 
 The command configures Release x64 with game deployment explicitly disabled,
 builds the runtime payload, simulator and viewer, runs standalone regressions and
 the real-loader simulation, records/replays the simulator trace, tests viewer
 keyboard/scrub/playback and quaternion directions in a hidden window, and renders
-`build-controller-baseline/input-lab-preview.bmp` for visual checking. It does
+`../builds/current/runtime/input-lab-preview.bmp` for visual checking. It does
 not launch the game or a visible viewer. Existing proxy-ordinal linker warnings
 and optional SDK dependency warnings are unrelated to the input diagnostics.
 
-`build-controller-baseline/input-validation.json` records successful commands,
+`../builds/current/runtime/input-validation.json` records successful commands,
 source/dependency revisions, local file changes, source-file SHA-256 fingerprints,
 build configuration and artifact paths. Headset verification remains false.
 This validates AKVR, not a new build of the separate `native/` stereo module.
@@ -28,7 +28,7 @@ The optional existing UAL fixture can be selected explicitly with
 `-UalFixture 'C:/path/to/official/x64/dinput8.dll'`; otherwise the tests retain
 their existing CMake-cache fixture setting. No fixture is downloaded or installed.
 
-Open `build-controller-baseline/Open-Input-Lab-Release.cmd` to view the generated
+Open `../builds/current/runtime/Open-Input-Lab-Release.cmd` to view the generated
 simulator recording. The executable also accepts a stopped `.aktrace` file as
 its first argument, or **Open trace** opens a file picker. Controls:
 

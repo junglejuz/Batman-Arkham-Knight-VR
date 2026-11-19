@@ -68,12 +68,23 @@ install themselves into the game.
 
 | Action | Control |
 |---|---|
+| Grapple | **A on the right motion controller** also handles the game's regular A actions |
+| Run | Click the left thumbstick. Sprint releases when you stop moving |
+| Move / camera / attack / gadgets | Left stick / right stick / X / Y |
+| Toggle crouch | Click the right thumbstick on foot |
+| Toggle Detective Mode | Briefly squeeze either grip beside your temple |
+| Batmobile | Left grip |
+| Cape glide | Hold both grips near your waist, then spread your arms. Launch requires an eligible edge, perch or fall |
 | Open or close VR menu | Hold both thumbsticks for half a second, or press F8 |
 | Move through menu | Left stick |
 | Select or finish adjusting | A |
 | Close menu | B |
 | Recenter view | Hold the headset's menu/Meta button, or press F12 |
 | Save a two-eye capture | F2 |
+
+The crouch, Detective Mode, and cape glide controls use the BmSDK roomscale
+scripts. See the [combined build guide](docs/COMBINED_BUILD.md) for the development
+build and its validation status.
 
 ## BmSDK and ASI mod compatibility
 

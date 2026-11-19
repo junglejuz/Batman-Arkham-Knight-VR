@@ -13,6 +13,23 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "akn_link.h"
 extern "C" int akvr_shader_save(unsigned long long h, const wchar_t* path);   // DIAGKIT (hudsplit.cpp)
+
+static volatile LONG g_batmobileCockpitMarkers = 0;
+static volatile LONG g_battleMonitorPreview = 0;
+extern "C" __declspec(dllexport) int akvr_battle_monitor_preview()
+{
+    return InterlockedCompareExchange(&g_battleMonitorPreview, 0, 0) != 0;
+}
+static volatile LONG g_handleWizardRequest = 0, g_handleWizardStatus = 0;
+extern "C" __declspec(dllexport) int akvr_batmobile_handle_wizard(int status)
+{
+    InterlockedExchange(&g_handleWizardStatus, status);
+    return InterlockedExchange(&g_handleWizardRequest, 0);
+}
+extern "C" __declspec(dllexport) int akvr_batmobile_cockpit_markers()
+{
+    return InterlockedCompareExchange(&g_batmobileCockpitMarkers, 0, 0) != 0;
+}
 #include <windows.h>
 #include <intrin.h>  // _ReturnAddress (desktop guard)
 #include <d3d11.h>
@@ -37,14 +54,17 @@ extern "C" int akvr_shader_save(unsigned long long h, const wchar_t* path);   //
 #include "geo11conv.h"
 #include "hudprobe.h"
 #include "hudsplit.h"   // HUDSPLIT: the one HUD draw, watched
+#include "hud_attachments.h"
 #include "openvr_beacon.h"
 #include "gamepad.h"
 #include "input/gameplay_bridge.h"
 #include "input/roomscale_bridge.h"
 #include "input/body_follow.h"
 #include "ik/arm_input.h"
+#include "ik/hand_pose_tuner.h"
 #include "ik/limb_orientation.h"
 #include "mouse_block.h"   // PANELMOUSE: the game's DirectInput mouse is still under the panel
+#include "desktop_mirror.h"
 #include <mutex>
 #include <string>
 #include <vector>   // PARTOPEN
@@ -92,6 +112,7 @@ int         akvr_xr_engine_shape();                    // SAMEDIR: the drawn len
 void        akvr_dlss_mode_set(int m);
 void        akvr_flareoff_set(int v);                  // FLAREOFF3 (hudsplit.cpp)
 int         g_afwSet = 0, g_afwModeSet = 3;            // AFW (akvr_native/NOTES.md "AFW PLAN"): saved here, AKN reads afw= / afwmode= at start
+static bool g_fpHideHead = false;
 int         akvr_engine_shape();                       // wide:tall x1000
 void        akvr_engine_shape_set(int s);
 bool        akvr_engine_res_on();
@@ -421,6 +442,8 @@ namespace
     //   (b) make the foreground/active-window API calls report the game window.
     // Toggle with F3 if it ever misbehaves.
     bool     g_keepFocus    = true;
+    bool     g_desktopMirror = true;
+    int      g_desktopMirrorRate = 30;
     // Declared this high because BOTH the window-proc size-ceiling override and
     // the per-frame client resync below need it.
     bool g_showAdvanced = false;    // TIDY3: advancedpanel=1 in the settings file shows Advanced
@@ -463,6 +486,14 @@ namespace
     // monitor) onto the whole panel. Mapping the queue, not io.MousePos (City's offset / drifting / double cursor).
     void map_mouse_to_panel(ImVec2 panel)
     {
+        if (akvr::desktop::handed_off())
+        {
+            auto& io = ImGui::GetIO();
+            float x{}, y{};
+            if (akvr::desktop::map_panel(panel.x, panel.y, x, y)) io.AddMousePosEvent(x, y);
+            else io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+            return;
+        }
         HWND wnd = g_focusHwnd ? g_focusHwnd : g_hwnd;
         RECT cr{};
         if (!wnd || !GetClientRect(wnd, &cr)) return;
@@ -486,6 +517,7 @@ namespace
 
     LRESULT CALLBACK focus_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
     {
+        if (akvr::desktop::native_message(h, msg, w, l)) return 0;
         // RAISE THE SIZE CEILING. Measured 2026-08-04: after rewriting AdjustWindowRect
         // the client reached 3200 WIDE but stuck at 3200x**2160** â€” exactly the height
         // of the display the window sits on. That clamp is Windows', not the game's:
@@ -537,6 +569,14 @@ namespace
             {
                 std::lock_guard<std::recursive_mutex> lk(g_imguiInputLock);
                 ImGuiIO& io = ImGui::GetIO();
+                if (akvr::desktop::mirror_focused())
+                {
+                    uint32_t width{}, height{};
+                    akvr_xr_overlay_size(width, height);
+                    float x{}, y{};
+                    if (akvr::desktop::map_panel(float(width), float(height), x, y)) io.AddMousePosEvent(x, y);
+                    else io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+                }
                 if (button >= 0 && (down ? panel_takes_mouse() : (g_panelMouseButtons & (1u << button)) != 0))
                 {
                     io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
@@ -601,6 +641,8 @@ namespace
     void note(const char* fmt, ...);
     BOOL WINAPI hkShowWindow(HWND h, int cmd)
     {
+        if (h && h == g_focusHwnd && cmd != SW_HIDE && akvr::desktop::handed_off())
+            return FALSE;
         if (g_keepFocus && h && h == g_focusHwnd &&
             (cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == SW_SHOWMINNOACTIVE || cmd == SW_FORCEMINIMIZE))
         {
@@ -636,6 +678,7 @@ namespace
                 MH_EnableHook(sw);
             if (IsIconic(hw)) ShowWindow(hw, SW_RESTORE);
         }
+        akvr::desktop::bind(hw, oGetForegroundWindow);
     }
 
     // (removed 2026-07-27) The old screen-metric MinHook block + DPI-awareness call lived
@@ -953,6 +996,8 @@ namespace
         fprintf(f, "roomscale_lean=%.3f\n",akvr_roomscale_radius());
         fprintf(f, "bodyfollow=%d\n",akvr_body_follow_enabled()?1:0);
         fprintf(f, "armik_preview=%d\n",akvr_arm_ik_enabled()?1:0);
+        fprintf(f, "armik_drive=%d\n",akvr_arm_ik_drive_enabled()?1:0);
+        fprintf(f, "hand_gestures=%d\n",akvr_hand_gestures_enabled()?1:0);
         fprintf(f, "arm_forearm_twist_deg=%.1f,%.1f\n", akvr_arm_forearm_twist(0), akvr_arm_forearm_twist(1));
         fprintf(f, "arm_upper_roll_deg=%.1f,%.1f\n", akvr_arm_upper_roll(0), akvr_arm_upper_roll(1));
         akvr::ik::ArmCalibration armCalibration{};
@@ -984,6 +1029,7 @@ namespace
         fprintf(f, "hudlayer=%d\n", akvr_hudsplit_layer() ? 1 : 0);   // HUDLAYER
         // PANELTIDY: hudlayerspace / hudlayercolour / hudlayereyes / hudlayersquash are fixed now, not saved.
         fprintf(f, "hudattach=%d\n", akvr_xr_hud_space() == 1 ? 1 : 0);   // HUDWORLD: 0 = fixed in the room
+        fprintf(f, "headset_gaze=%u\n", akvr_gaze_options());
         fprintf(f, "hudroomall=%d\n", akvr_hud_room_all() ? 1 : 0);   // ROOMALL
         fprintf(f, "menufit=%d\n", akvr_menu_fit() ? 1 : 0);   // MENUFIT
         fprintf(f, "vigstrength=%.2f\n", akvr_xr_vig_strength());   // ZOOMVIG
@@ -1056,6 +1102,7 @@ namespace
         fprintf(f, "vpsquare=%d\n", g_vpSquareWanted ? 1 : 0);
         fprintf(f, "vpfill=%d\n",   g_vpFill ? 1 : 0);
         fprintf(f, "windowed=%d\n", g_forceWindowed ? 1 : 0);
+        fprintf(f, "desktop_mirror=%d\ndesktop_mirror_rate=%d\n", g_desktopMirror ? 1 : 0, g_desktopMirrorRate);
         fprintf(f, "squareview=%d\n", akvr_xr_square_present() ? 1 : 0);
         // bigres â€” read by earlyres.cpp at DLL load, long before this file's loader
         // runs, so it has its own tiny parser. Written here so the panel's slider
@@ -1070,6 +1117,7 @@ namespace
         fprintf(f, "fp_up_cm=%.1f\n", akvr_fp_up());
         fprintf(f, "fp_head=%d\n", akvr_fp_head() ? 1 : 0);
         fprintf(f, "fp_remove_locomotion_bob=%d\n", akvr_fp_remove_locomotion_bob() ? 1 : 0);
+        fprintf(f, "fp_hide_head=%d\n", g_fpHideHead ? 1 : 0);
         fprintf(f, "fp_head_smooth=%.3f\n", akvr_fp_smooth());
         fprintf(f, "afwmode=%d\n",      g_afwModeSet);
         fprintf(f, "engineshape=%d\n",  akvr_engine_shape());
@@ -1108,6 +1156,7 @@ namespace
         fprintf(f, "xrhkcu=%d\n",       g_useHkcuRuntime ? 1 : 0);
         fprintf(f, "xrspace=%d\n",      akvr_xr_space_mode());   // SVRSPACE
         fprintf(f, "svrstraight=%d\n",  akvr_xr_svr_straight());   // SVRSTRAIGHT
+        hud_attachments::save(f);
         fclose(f);
     }
 
@@ -1122,7 +1171,18 @@ namespace
         {
             float v; int iv;
             // 2026-10-06: newer keys as separate checks (the else-if chain below hit MSVC's nesting limit, C1061)
+            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0) hud_attachments::load_line(line);
+            if (sscanf_s(line, "headset_gaze=%d", &iv) == 1 && iv >= 0 &&
+                (iv & ~(AKVR_GAZE_HEAD | AKVR_GAZE_GRAPPLE | AKVR_GAZE_TRACE | AKVR_GAZE_DIRECT_HEAD)) == 0) {
+                akvr_gaze_set(AKVR_GAZE_HEAD, (iv & AKVR_GAZE_HEAD) != 0);
+                akvr_gaze_set(AKVR_GAZE_GRAPPLE, (iv & AKVR_GAZE_GRAPPLE) != 0);
+                akvr_gaze_set(AKVR_GAZE_TRACE, (iv & AKVR_GAZE_TRACE) != 0);
+                akvr_gaze_set(AKVR_GAZE_DIRECT_HEAD, (iv & AKVR_GAZE_DIRECT_HEAD) != 0);
+            }
             if (sscanf(line, "menufit=%d", &iv) == 1) akvr_menu_fit_set(iv != 0);   // MENUFIT
+            if (sscanf(line, "desktop_mirror=%d", &iv) == 1) g_desktopMirror = (iv != 0);
+            if (sscanf(line, "desktop_mirror_rate=%d", &iv) == 1)
+                g_desktopMirrorRate = (iv == 0 || iv == 60) ? iv : 30;
             if (sscanf(line, "afwmode=%d", &iv) == 1) g_afwModeSet = iv >= 1 && iv <= 3 ? iv : 3;   // AFW
             if (sscanf(line, "afw=%d", &iv) == 1) g_afwSet = iv ? 1 : 0;
             if (sscanf(line, "first_person=%d", &iv) == 1) akvr_fp_set(iv != 0);   // FIRSTPERSON
@@ -1130,6 +1190,7 @@ namespace
             if (sscanf(line, "fp_up_cm=%f", &v) == 1) akvr_fp_up_set(v);
             if (sscanf(line, "fp_head=%d", &iv) == 1) akvr_fp_head_set(iv != 0);
             if (sscanf(line, "fp_remove_locomotion_bob=%d", &iv) == 1) akvr_fp_remove_locomotion_bob_set(iv != 0);
+            if (sscanf(line, "fp_hide_head=%d", &iv) == 1) g_fpHideHead = iv != 0;
             if (sscanf(line, "fp_head_smooth=%f", &v) == 1) akvr_fp_smooth_set(v);
             if (sscanf(line, "flareoff=%d", &iv) == 1) akvr_flareoff_set(iv);   // FLAREOFF3
             if (sscanf(line, "tonetest=%d", &iv) == 1) g_toneTest = iv != 0;   // TONETEST
@@ -1139,6 +1200,8 @@ namespace
             if (sscanf(line, "roomscale_lean=%f", &v) == 1) akvr_roomscale_radius_set(v);
             if (sscanf(line, "bodyfollow=%d", &iv) == 1) akvr_body_follow_enable(iv!=0);
             if (sscanf(line, "armik_preview=%d", &iv) == 1) akvr_arm_ik_enable(iv!=0);
+            if (sscanf(line, "armik_drive=%d", &iv) == 1) akvr_arm_ik_drive_enable(iv!=0);
+            if (sscanf(line, "hand_gestures=%d", &iv) == 1) akvr_hand_gestures_enable(iv!=0);
             float leftTwist, rightTwist;
             if (sscanf(line, "arm_forearm_twist_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
                 akvr_arm_forearm_twist_set(0, leftTwist);
@@ -1706,12 +1769,16 @@ namespace
     {
         akvr_gamepad_install();
         akvr_gamepad_poll_menu();
+        const bool desktopFocused = akvr::desktop::desktop_focused();
+        const auto key_down = [desktopFocused](int key) {
+            return desktopFocused && (GetAsyncKeyState(key) & 0x8000) != 0;
+        };
 
         // F8 edge-detect toggle (no input hook needed). Hiding the overlay ALSO forces
         // menu mode off, so the game can never be left with a blanked pad behind a
         // hidden panel â€” the invariant is "pad is blanked only while the panel shows."
         static bool f8Held = false;
-        bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        bool f8Down = key_down(VK_F8);
         if (f8Down && !f8Held) { g_showOverlay = !g_showOverlay; akvr_gamepad_set_menu(g_showOverlay); }
         f8Held = f8Down;
 
@@ -1734,23 +1801,25 @@ namespace
         // dead pad â€” indistinguishable from the mod having broken the controller. This
         // is the one-key way to rule that out (and to recover) without a restart.
         static bool f4Held = false;
-        bool f4Down = (GetAsyncKeyState(VK_F4) & 0x8000) != 0;
+        bool f4Down = key_down(VK_F4);
         if (f4Down && !f4Held) akvr_gamepad_set_menu(false);
         f4Held = f4Down;
         if (akvr_arm_calibration_active() && (!g_showOverlay || !akvr_gamepad_menu())) akvr_arm_calibration_cancel();
+        if (!g_showOverlay && !akvr_gamepad_menu() && hud_attachments::close()) settings_save();
         if (akvr_arm_calibration_saved()) settings_save();
+        if (!g_showOverlay) akvr::hand_tuner::close_preview();
 
         // F2 = the logs AND the pictures (was F1 for the logs). geo-11 0.7.11 binds
         // Ctrl+F1, and this key never checked Ctrl, so both fired (JJ, 2026-09-26).
         // One key for everything: the camera trace holds the last ~48 s, so the spin is
         // performed FIRST and captured afterwards.
         static bool f2Held = false;
-        bool f2Down = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
+        bool f2Down = key_down(VK_F2);
         if (f2Down && !f2Held) capture_all();   // (Shift+F2 sweep removed, CLEANTESTS)
         f2Held = f2Down;
 
         static bool f6Held = false;
-        const bool f6Down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        const bool f6Down = key_down(VK_F6);
         if (f6Down && !f6Held && akvr_engine_stereo()) {
             SYSTEMTIME stamp{};
             GetLocalTime(&stamp);
@@ -1763,28 +1832,28 @@ namespace
 
         // F3 = toggle keep-focus (the "don't pause when backgrounded by VR" override)
         static bool f3Held = false;
-        bool f3Down = (GetAsyncKeyState(VK_F3) & 0x8000) != 0;
+        bool f3Down = key_down(VK_F3);
         if (f3Down && !f3Held) g_keepFocus = !g_keepFocus;
         f3Held = f3Down;
 
         // F9 = (re)try installing the camera hook
         static bool f9Held = false;
-        bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        bool f9Down = key_down(VK_F9);
         if (f9Down && !f9Held) akvr_camera_install();
         f9Held = f9Down;
 
         // F7 = toggle freecam (take control of the camera). Ctrl+F7 is geo-11's "save
         // settings" (0.7.11), so it no longer steps the pose delay: use the panel.
         static bool f7Held = false;
-        bool f7Down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
-        if (f7Down && !f7Held && !(GetAsyncKeyState(VK_CONTROL) & 0x8000))
+        bool f7Down = key_down(VK_F7);
+        if (f7Down && !f7Held && !key_down(VK_CONTROL))
             akvr_freecam_toggle();
         f7Held = f7Down;
 
         // Pause/Break = float as a screen (was F6: Ctrl+F6 is geo-11's convergence key and
         // plain F6 the fix pack's depth-of-field toggle, so F6 fired three things; JJ).
         static bool pauseHeld = false;
-        bool pauseDown = (GetAsyncKeyState(VK_PAUSE) & 0x8000) != 0;
+        bool pauseDown = key_down(VK_PAUSE);
         if (pauseDown && !pauseHeld) akvr_xr_screen_mode_toggle();
         pauseHeld = pauseDown;
 
@@ -1794,56 +1863,56 @@ namespace
 
         // F10 = retry OpenXR connect now
         static bool f10Held = false;
-        bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        bool f10Down = key_down(VK_F10);
         if (f10Down && !f10Held) akvr_xr_try_init();
         f10Held = f10Down;
 
         // F11 = toggle additive VR head-tracking; F12 = recenter
         static bool f11Held = false;
-        bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+        bool f11Down = key_down(VK_F11);
         if (f11Down && !f11Held) akvr_head_toggle();
         f11Held = f11Down;
 
         static bool f12Held = false;
-        bool f12Down = (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+        bool f12Down = key_down(VK_F12);
         if (f12Down && !f12Held) akvr_head_recenter();
         f12Held = f12Down;
 
         // PageUp / PageDown = live-tune the positional-lean gain (world-scale).
         static bool puHeld = false;
-        bool puDown = (GetAsyncKeyState(VK_PRIOR) & 0x8000) != 0;
+        bool puDown = key_down(VK_PRIOR);
         if (puDown && !puHeld) akvr_head_pos_scale_mul(1.15f);
         puHeld = puDown;
 
         static bool pdHeld = false;
-        bool pdDown = (GetAsyncKeyState(VK_NEXT) & 0x8000) != 0;
+        bool pdDown = key_down(VK_NEXT);
         if (pdDown && !pdHeld) akvr_head_pos_scale_mul(1.0f / 1.15f);
         pdHeld = pdDown;
 
         // Home / End = live-tune the VR FOV offset (Home narrower, End wider).
         static bool homeHeld = false;
-        bool homeDown = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
+        bool homeDown = key_down(VK_HOME);
         if (homeDown && !homeHeld) akvr_head_fov_add(-2.0f);
         homeHeld = homeDown;
 
         static bool endHeld = false;
-        bool endDown = (GetAsyncKeyState(VK_END) & 0x8000) != 0;
+        bool endDown = key_down(VK_END);
         if (endDown && !endHeld) akvr_head_fov_add(+2.0f);
         endHeld = endDown;
 
         // [ / ] = stereo depth (eye separation): [ weaker, ] stronger; 0 = flat/mono
         static bool lbrkHeld = false;
-        bool lbrkDown = (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
+        bool lbrkDown = key_down(VK_OEM_4);
         if (lbrkDown && !lbrkHeld) akvr_head_stereo_add(-0.5f);
         lbrkHeld = lbrkDown;
         static bool rbrkHeld = false;
-        bool rbrkDown = (GetAsyncKeyState(VK_OEM_6) & 0x8000) != 0;
+        bool rbrkDown = key_down(VK_OEM_6);
         if (rbrkDown && !rbrkHeld) akvr_head_stereo_add(+0.5f);
         rbrkHeld = rbrkDown;
 
         // \ = switch stereo mode: NATIVE (geo-11 SBS dual-render) <-> AER fallback
         static bool bslHeld = false;
-        bool bslDown = (GetAsyncKeyState(VK_OEM_5) & 0x8000) != 0;
+        bool bslDown = key_down(VK_OEM_5);
         if (bslDown && !bslHeld) akvr_xr_native_toggle();
         bslHeld = bslDown;
 
@@ -1989,10 +2058,21 @@ namespace
             if (ImGui::Checkbox("hide while zoomed", &zh)) { akvr_hud_layer_zoomhide_set(i, zh); settings_save(); s_partHintDirty = true; }
             ImGui::SameLine();
             if (part_hint(i)) ImGui::SetNextItemOpen(true, ImGuiCond_Once);   // PARTOPEN
+            char key[96], widget_name[64];
+            const bool attachable = akvr_hud_attachment_part(i, key);
+            if (attachable && hud_attachments::widget_name(key, widget_name)) lab = widget_name;
             const bool open = ImGui::TreeNode("part", "%s%s%s%s", lab, akvr_hud_layer_autoroom(i) ? "  [in the room]" : "", l3 ? "  (3D panel)" : "",
                                               kids ? "" : "  (single)");
             if (open)
             {
+                if (attachable)
+                {
+                    if (ImGui::Button("Attach...")) hud_attachments::begin(key, lab);
+                    if (hud_attachments::editing(key)) {
+                        if (lh) ImGui::TextDisabled("This part is hidden. Clear its hide checkbox to see it.");
+                        if (hud_attachments::panel()) settings_save();
+                    }
+                }
                 {
                     float s100 = ls * 100.0f, x100 = lx * 100.0f, y100 = ly * 100.0f;
                     bool ch = false;
@@ -2071,6 +2151,25 @@ namespace
             ImGui::TextColored(kAmber, "Your position looks off-centre - press Recenter (F12).");
         if (!g_keepFocus)
             ImGui::TextColored(kAmber, "keep-focus is OFF (F3) - the game may ignore the controller");
+        if (ImGui::CollapsingHeader("Desktop mirror"))
+        {
+            if (g_desktopMirror && akvr::desktop::fell_back())
+                ImGui::TextDisabled("Using the native window for this session.");
+            bool nativeWindow = !g_desktopMirror;
+            if (ImGui::Checkbox("Native Window", &nativeWindow))
+            {
+                g_desktopMirror = !nativeWindow;
+                settings_save();
+            }
+            const char* rates[]{"30 FPS", "60 FPS", "Every Frame"};
+            constexpr int values[]{30, 60, 0};
+            int rate = g_desktopMirrorRate == 0 ? 2 : g_desktopMirrorRate == 60 ? 1 : 0;
+            if (ImGui::Combo("Mirror update rate", &rate, rates, IM_ARRAYSIZE(rates)))
+            {
+                g_desktopMirrorRate = values[rate];
+                settings_save();
+            }
+        }
         if (ImGui::Button("Recenter  (F12)")) akvr_head_recenter();
         ImGui::SameLine();
         if (ImGui::Button("Save capture  (F2)")) capture_all();
@@ -2181,6 +2280,18 @@ namespace
             // VIEWTIDY 2026-10-19 (JJ: "we need to clean up these options in the view menu. It's starting to get a bit messy"): grouped,
             // shorter labels, same settings.
             ImGui::SeparatorText("First person");   // VIEWTIDY
+            if (ImGui::TreeNode("Headset gaze test")) {
+                const auto options = akvr_gaze_options();
+                bool head = (options & AKVR_GAZE_HEAD) != 0;
+                bool grapple = (options & AKVR_GAZE_GRAPPLE) != 0;
+                bool trace = (options & AKVR_GAZE_TRACE) != 0;
+                bool direct = (options & AKVR_GAZE_DIRECT_HEAD) != 0;
+                if (ImGui::Checkbox("Batman head follows gaze", &head)) { akvr_gaze_set(AKVR_GAZE_HEAD, head); settings_save(); }
+                if (ImGui::Checkbox("Direct head tracking", &direct)) { akvr_gaze_set(AKVR_GAZE_DIRECT_HEAD, direct); settings_save(); }
+                if (ImGui::Checkbox("Grapple search follows gaze", &grapple)) { akvr_gaze_set(AKVR_GAZE_GRAPPLE, grapple); settings_save(); }
+                if (ImGui::Checkbox("Log gaze and grapple selection", &trace)) { akvr_gaze_set(AKVR_GAZE_TRACE, trace); settings_save(); }
+                ImGui::TreePop();
+            }
             {   // FIRSTPERSON 2026-10-11, in the VIEW drawer since PANELTIDY5 (JJ): Batman City's panel rows
                 static bool s_fpDirty = false;
                 bool fp = akvr_fp();
@@ -2188,9 +2299,22 @@ namespace
                 if (ImGui::Checkbox("first person  (or click both sticks twice quickly)", &fp)) { akvr_fp_set(fp); settings_save(); }
                 if (fp)
                 {
+                    if (akn_query("akn_cowl_test_state") >= 0) {
+                        if (ImGui::Checkbox("Hide head (experimental, gold-symbol suit)", &g_fpHideHead)) {
+                            akn_command(g_fpHideHead ? "cowltest 1" : "cowltest 0");
+                            settings_save();
+                        }
+                        if (g_fpHideHead && ImGui::Button("Capture head draws")) akn_command("cowltrace");
+                    }
                     float f = akvr_fp_fwd(), u = akvr_fp_up();
                     if (SliderStep("Camera forward / back (cm)", &f, kAkvrFpForwardMinCm, kAkvrFpForwardMaxCm, "%.0f")) { akvr_fp_fwd_set(f); s_fpDirty = true; }
                     if (SliderStep("Camera height offset (cm)", &u, kAkvrFpUpMinCm, kAkvrFpUpMaxCm, "%.0f")) { akvr_fp_up_set(u); s_fpDirty = true; }
+                    if (ImGui::Button("Chest framing preset")) {
+                        akvr_fp_fwd_set(24.0f);
+                        akvr_fp_up_set(-8.0f);
+                        settings_save();
+                        s_fpDirty = false;
+                    }
                     bool hf = akvr_fp_head();
                     if (ImGui::Checkbox("   camera follows his head (gliding, animations)", &hf)) { akvr_fp_head_set(hf); settings_save(); }
                     bool removeBob = akvr_fp_remove_locomotion_bob();
@@ -2491,11 +2615,11 @@ namespace
             { akvr_hud_menu_fill_set(menuFill); settings_save(); }
             // HUDLAYERS (earlyres.cpp): move / resize / hide single parts inside the HUD.
             ImGui::SetNextItemOpen(false, ImGuiCond_Once);   // PARTSHUT: closed until opened
-            if (ImGui::TreeNode("move / resize single HUD parts  (radar, compass ...)"))
+            if (ImGui::TreeNode("HUD parts (move, resize, attach)###move / resize single HUD parts  (radar, compass ...)"))
             {
                 if (ImGui::Button("find the HUD parts  (with the HUD on screen)")) akvr_hud_layers_discover();
                 ImGui::TextDisabled("%s", akvr_hud_layers_diag());
-                ImGui::TextDisabled("tick 'hide' on a part to see which one it is, then open it to move or resize it.");
+                ImGui::TextDisabled("Open a part and choose Attach to highlight it and pick an anchor.");
                 if (g_showAdvanced)
                 {   // ROOMALL (settled, PANELTIDY2)
                     bool all = akvr_hud_room_all();
@@ -2817,6 +2941,96 @@ namespace
             if (ImGui::Checkbox("Track both arms", &drive)) {
                 if (drive) akvr_xr_input_enable(true);
                 akvr_arm_ik_drive_enable(drive);
+                settings_save();
+            }
+            bool gestures = akvr_hand_gestures_enabled();
+            if (ImGui::Checkbox("Hand Gestures", &gestures)) {
+                akvr_hand_gestures_enable(gestures);
+                settings_save();
+            }
+            if (gestures && !drive) ImGui::TextDisabled("Hand Gestures requires Track both arms.");
+            if (ImGui::TreeNode("Hand Pose Tuner")) {
+                using namespace akvr::hand_tuner;
+                {
+                    const std::lock_guard lock(mutex);
+                    static constexpr const char* names[] = {"Relaxed", "Index curled", "Thumb resting",
+                        "Index and thumb curled", "Point (thumb out)", "Thumbs up", "Point (thumb in)", "Fist"};
+                    static constexpr const char* hands[] = {"Left", "Right"};
+                    static constexpr const char* fingers[] = {"Thumb", "Index", "Middle", "Ring", "Little"};
+                    static constexpr const char* joints[] = {"Base", "Middle", "Tip"};
+                    static int finger = 1, joint = 0;
+                    int gesture = int(state.gesture), hand = int(state.hand);
+                    ImGui::BeginDisabled(!ready.load() || state.clipboardAction != 0);
+                    ImGui::Combo("Gesture", &gesture, names, IM_ARRAYSIZE(names));
+                    ImGui::Combo("Capture / edit hand", &hand, hands, IM_ARRAYSIZE(hands));
+                    state.gesture = unsigned(gesture);
+                    state.hand = unsigned(hand);
+                    bool native = (state.mode & NativeAnimation) != 0;
+                    if (ImGui::Checkbox("Show native finger animation", &native)) {
+                        state.mode = native ? NativeAnimation : Preview;
+                    }
+                    bool previewPose = (state.mode & Preview) != 0;
+                    ImGui::BeginDisabled(native || !drive || !gestures);
+                    if (ImGui::Checkbox("Preview selected pose on both hands", &previewPose))
+                        state.mode = previewPose ? Preview : 0u;
+                    ImGui::EndDisabled();
+                    ImGui::BeginDisabled(state.status == Waiting);
+                    if (ImGui::Button("Capture native pose now")) {
+                        if (++state.capture == 0) ++state.capture;
+                        state.captureGesture = state.gesture;
+                        state.captureHand = state.hand;
+                        state.status = Waiting;
+                    }
+                    ImGui::EndDisabled();
+                    if (state.status == Captured) ImGui::TextUnformatted("Native pose captured and saved.");
+                    if (state.status == NoPose) ImGui::TextUnformatted("No fresh pose. Enable arm tracking near Batman first.");
+                    if (state.status == SaveFailed) ImGui::TextUnformatted("Could not save hand poses.");
+                    ImGui::TextUnformatted((state.captured & (1u << gesture)) ? "Base pose: customized" : "Base pose: default");
+                    if (state.captured & (1u << gesture)) {
+                        ImGui::SameLine();
+                        if (ImGui::Button("Use default base")) {
+                            ++state.clearRevisions[gesture];
+                            state.captured &= ~(1u << gesture);
+                            state.status = Idle;
+                        }
+                    }
+                    ImGui::TextUnformatted("Adjustments mirror to the other hand.");
+                    ImGui::Combo("Finger", &finger, fingers, IM_ARRAYSIZE(fingers));
+                    const auto clipboard = [&](unsigned action) {
+                        ++state.clipboardRequest;
+                        state.clipboardAction = action;
+                        state.clipboardGesture = state.gesture;
+                        if (action == 2) state.clipboardFinger = unsigned(finger);
+                    };
+                    if (ImGui::Button("Copy pose")) clipboard(1);
+                    ImGui::SameLine();
+                    if (ImGui::Button("Copy finger")) clipboard(2);
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(state.clipboardStatus == 0 || state.clipboardAction != 0);
+                    if (ImGui::Button(state.clipboardStatus == 2 ? "Paste finger" : "Paste pose")) clipboard(3);
+                    ImGui::EndDisabled();
+                    if (state.clipboardStatus == 2)
+                        ImGui::Text("Clipboard: %s", fingers[state.clipboardFinger < 5 ? state.clipboardFinger : 0]);
+                    ImGui::Combo("Joint", &joint, joints, IM_ARRAYSIZE(joints));
+                    auto& values = state.degrees[gesture];
+                    const int offset = (finger * 3 + joint) * 3;
+                    bool changed = SliderStep("Curl (deg)", &values[offset], -120, 120, "%.0f");
+                    changed |= SliderStep("Spread (deg)", &values[offset + 1], -90, 90, "%.0f");
+                    changed |= SliderStep("Twist (deg)", &values[offset + 2], -90, 90, "%.0f");
+                    if (ImGui::Button("Reset joint adjustments")) {
+                        values[offset] = values[offset + 1] = values[offset + 2] = 0;
+                        changed = true;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Reset gesture adjustments")) {
+                        values.fill(0);
+                        changed = true;
+                    }
+                    if (changed) ++state.revisions[gesture];
+                    ImGui::EndDisabled();
+                    if (!ready.load()) ImGui::TextDisabled("Waiting for the game script.");
+                }
+                ImGui::TreePop();
             }
             float leftTwist = akvr_arm_forearm_twist(0), rightTwist = akvr_arm_forearm_twist(1);
             constexpr float trimLimit = akvr::ik::maxArmTrimDeg;
@@ -2965,6 +3179,36 @@ namespace
         }
 
         // ---- DIAGNOSTICS (folded) ------------------------------------------------
+        if (ImGui::CollapsingHeader("Developer"))
+        {
+            bool markers = akvr_batmobile_cockpit_markers() != 0;
+            if (ImGui::Checkbox("Batmobile cockpit markers", &markers))
+                InterlockedExchange(&g_batmobileCockpitMarkers, markers ? 1 : 0);
+            bool battleMonitor = akvr_battle_monitor_preview() != 0;
+            if (ImGui::Checkbox("Battle Mode monitor preview", &battleMonitor))
+                InterlockedExchange(&g_battleMonitorPreview, battleMonitor ? 1 : 0);
+            const LONG status = InterlockedCompareExchange(&g_handleWizardStatus, 0, 0);
+            if (status >= 2 && status <= 7) {
+                if (ImGui::Button("Cancel Batmobile calibration"))
+                    InterlockedExchange(&g_handleWizardRequest, 2);
+            } else {
+                ImGui::BeginDisabled(status != 1);
+                if (ImGui::Button("Calibrate Batmobile handles")) {
+                    InterlockedExchange(&g_handleWizardRequest, 1);
+                    InterlockedExchange(&g_panelCmd, 2);
+                }
+                if (ImGui::Button("Calibrate Batmobile steering wheel")) {
+                    InterlockedExchange(&g_handleWizardRequest, 3);
+                    InterlockedExchange(&g_panelCmd, 2);
+                }
+                if (ImGui::Button("Calibrate Battle Mode switch")) {
+                    InterlockedExchange(&g_handleWizardRequest, 4);
+                    InterlockedExchange(&g_panelCmd, 2);
+                }
+                ImGui::EndDisabled();
+                if (status != 1) ImGui::TextDisabled("Sit in the first-person cockpit with arm tracking enabled.");
+            }
+        }
         ImGui::SetNextItemOpen(false, ImGuiCond_Once); if (g_showAdvanced && ImGui::CollapsingHeader("Diagnostics"))   // PANELTIDY2: F2 captures carry the same
         {
             float hz = akvr_xr_headset_hz();
@@ -3104,8 +3348,11 @@ namespace
         // snapshots had all been taken, so the file said "no HMD yet" about a session
         // that went on to work. A timer cannot know when someone picks up a headset.
         static bool sawDisplay = false;
+        static bool sawMirror = false;
         bool nowDisplaying = akvr_xr_displaying();
-        bool force = requested || (nowDisplaying && !sawDisplay);
+        const bool mirrorActive = akvr::desktop::handed_off();
+        bool force = requested || (nowDisplaying && !sawDisplay) || mirrorActive != sawMirror;
+        sawMirror = mirrorActive;
         if (nowDisplaying) sawDisplay = true;
 
         if (!force)
@@ -3131,6 +3378,9 @@ namespace
         fprintf(f, "frame(backbuffer) : %ux%u\n", g_bbW, g_bbH);
         fprintf(f, "window client     : %dx%d   (resync attempts %d)\n",
                 g_clientW, g_clientH, g_syncTries);
+        fprintf(f, "desktop mirror    : %s | native HWND visible=%d\n",
+                mirrorActive ? "active" : (akvr::desktop::fell_back() ? "native fallback" : "inactive"),
+                g_hwnd && IsWindowVisible(g_hwnd) ? 1 : 0);
         // LUIDCHECK 2026-09-28: where the window opened (JJ saw it in a new place when VR stopped starting).
         if (g_hwnd)
         {
@@ -3498,54 +3748,10 @@ namespace
         g_forceTries = 8;   // stop here; nothing further to try at runtime
     }
 
-    // JJ 2026-09-26: "when the game launches I have to keep clicking its taskbar icon."
-    // For the first 20 s of frames, once a second: if our window is not in front, pull
-    // it forward. Windows only lets the process that owns the foreground hand focus
-    // over, so borrow its input queue for the call (AttachThreadInput). Three checks in
-    // a row already in front ends it, and so does the 20 s window, so a deliberate
-    // alt-tab later is never fought.
-    void claim_focus_at_launch()
-    {
-        static double s_start = 0.0, s_lastTry = 0.0;
-        static int    s_inFront = 0;
-        static bool   s_done = false;
-        if (!g_hwnd) return;
-        const double now = akvr_probe_clock_ms();
-        // WINDOWED: a minimized game window loses the controller, so un-minimize it
-        // whenever it happens, for the whole session (once a second at most).
-        {
-            static double s_lastRestore = 0.0;
-            if (g_keepFocus && now - s_lastRestore > 1000.0 && IsIconic(g_hwnd))
-            {
-                s_lastRestore = now;
-                ShowWindow(g_hwnd, SW_RESTORE);
-            }
-        }
-        if (s_done) return;
-        if (s_start == 0.0) s_start = now;
-        if (now - s_start > 20000.0) { s_done = true; return; }
-        if (now - s_lastTry < 1000.0) return;
-        s_lastTry = now;
-
-        HWND fg = GetForegroundWindow();
-        if (fg == g_hwnd) { if (++s_inFront >= 3) s_done = true; return; }
-        s_inFront = 0;
-        // JJ, DISPMODE: "starting minimized" â€” bringing a minimized window forward
-        // leaves it minimized, so restore it first.
-        if (IsIconic(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
-        const DWORD me = GetCurrentThreadId();
-        const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-        const bool attached = fgThread && fgThread != me && AttachThreadInput(me, fgThread, TRUE);
-        BringWindowToTop(g_hwnd);
-        SetForegroundWindow(g_hwnd);
-        SetActiveWindow(g_hwnd);
-        if (attached) AttachThreadInput(me, fgThread, FALSE);
-    }
-
     HRESULT __stdcall hkPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
     {
+        if (akvr::desktop::writing_mirror()) return oPresent(swapChain, syncInterval, flags);
         akvr_present_probe_begin(g_context);
-        claim_focus_at_launch();
         bool deferNativeSubmit = false, submitGameplay = false;
         float submitFov = 0.0f;
         double submitMs = 0.0;
@@ -3553,6 +3759,9 @@ namespace
             g_imguiReady = init_imgui(swapChain);
         else if (!g_rtv)
             create_rtv(swapChain);              // rebuilt after ResizeBuffers
+        akvr::desktop::begin(g_device, g_desktopMirror && g_forceWindowed && g_keepFocus,
+                             akvr_xr_displaying() || (akvr::desktop::handed_off() && akvr_xr_session_running()),
+                             g_desktopMirrorRate, akvr_probe_clock_ms());
 
         if (g_imguiReady) enforce_square(swapChain);
         resync_client_size();    // guide 14 s4: retry until the window IS the size
@@ -3734,6 +3943,17 @@ namespace
                 if (!akvr_early_geo11())
                     write_resolution(akvr_early_width(), akvr_early_height());
             }
+            // Restore the saved render option once AKN is available, even if the panel stays closed.
+            static bool s_headVisibilityApplied = false;
+            if (s_loaded && !s_headVisibilityApplied && akvr_engine_stereo() && akn_link()) {
+                if (akn_query("akn_cowl_test_state") >= 0) {
+                    akn_command(g_fpHideHead ? "cowltest 1" : "cowltest 0");
+                    note("head settings restored: direct=%d hide=%d",
+                         (akvr_gaze_options() & AKVR_GAZE_DIRECT_HEAD) != 0,
+                         akn_query("akn_cowl_test_state"));
+                }
+                s_headVisibilityApplied = true;
+            }
         }
 
         // Auto-save whenever a tunable changes (slider or hotkey), debounced to
@@ -3821,6 +4041,8 @@ namespace
             ID3D11RenderTargetView* ovRtv = nullptr;
             if (closePanel)
             {
+                hud_attachments::close();
+                settings_save();
                 g_showOverlay = false;
                 akvr_gamepad_set_menu(false);
                 g_panelDrewThisFrame = false;
@@ -4004,7 +4226,9 @@ namespace
         // it 1:1 makes it huge next to the game (reported 2026-07-26). We shrink it to
         // ~half the monitor height in the top-left corner. Destructive scaling is fine â€”
         // next frame's NewFrame rebuilds the draw data from scratch.
-        if (g_panelDrewThisFrame && g_panelToVR && g_rtv)
+        akvr::desktop::capture_flat(swapChain, deferNativeSubmit && submitGameplay &&
+                                   !akvr_xr_pause_live() && !akvr_xr_main_menu_detected() && !akvr_xr_screen_mode());
+        if (g_panelDrewThisFrame && g_panelToVR && g_rtv && !akvr::desktop::handed_off())
         {
             ImDrawData* dd = ImGui::GetDrawData();
             if (dd && dd->CmdListsCount > 0 && dd->DisplaySize.y > 1.0f)
@@ -4097,6 +4321,8 @@ namespace
             akvr_xr_frame_submit(swapChain, submitFov, submitGameplay);
             submitMs = akvr_probe_clock_ms() - start;
         }
+        akvr::desktop::render_flat(akvr_xr_desktop_panel());
+        akvr::desktop::finish(result, akvr_xr_displaying());
         akvr_present_probe_after(g_context, probeSource, presentMs, submitMs);
         return result;
     }
@@ -4104,6 +4330,8 @@ namespace
     HRESULT __stdcall hkResizeBuffers(IDXGISwapChain* swapChain, UINT bufferCount,
                                       UINT width, UINT height, DXGI_FORMAT format, UINT flags)
     {
+        if (akvr::desktop::writing_mirror())
+            return oResizeBuffers(swapChain, bufferCount, width, height, format, flags);
         // The game is resizing the backbuffer â€” drop our view first,
         // recreate lazily on the next Present.
         if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
@@ -4231,6 +4459,7 @@ namespace
     HRESULT __stdcall hkCreateSwapChainForHwnd(IDXGIFactory2* f, IUnknown* dev, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
                                                const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* ro, IDXGISwapChain1** out)
     {
+        if (akvr::desktop::writing_mirror()) return oCreateSwapChainForHwnd(f, dev, hwnd, desc, fs, ro, out);
         DXGI_SWAP_CHAIN_DESC1 local{};
         const DXGI_SWAP_CHAIN_DESC1* use = desc;
         if (desc) { local = *desc; apply_forced_size(local.Width, local.Height, hwnd); use = &local; }

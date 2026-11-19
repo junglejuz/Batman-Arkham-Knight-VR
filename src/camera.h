@@ -1,5 +1,14 @@
 // AKVR — camera capture (Milestone 2)
 #pragma once
+
+enum AkvrGazeOption : unsigned {
+    AKVR_GAZE_HEAD = 1,
+    AKVR_GAZE_GRAPPLE = 2,
+    AKVR_GAZE_TRACE = 4,
+    AKVR_GAZE_DIRECT_HEAD = 8,
+};
+unsigned akvr_gaze_options();
+void akvr_gaze_set(AkvrGazeOption option, bool enabled);
 #include <cstdint>
 
 struct CameraView
@@ -91,6 +100,7 @@ bool           akvr_camera_base_yaw_deg(float& deg);
 // with the camera's existing yaw-only OpenXR recenter reference in radians.
 bool           akvr_camera_locomotion_reference(float& referenceYaw);
 bool           akvr_camera_arm_reference(float& referenceYaw);
+bool           akvr_camera_cockpit_arm_reference(float& referenceYaw);
 bool           akvr_camera_roomscale_allowed();
 bool           akvr_cam_aim_head_now(); // existing native head-aim state
 void           akvr_head_stereo_add(float d);     // dial stereo separation / depth strength

@@ -44,8 +44,8 @@ $Game = @{
     }
     # The mod's files: next to this script in the package, or the build folders when run from the project.
     ModFiles     = [ordered]@{
-        'dinput8.dll'     = @('dinput8.dll', '..\build-dinput8\Release\dinput8.dll')
-        'XINPUT9_1_0.dll' = @('XINPUT9_1_0.dll', '..\native\build\Release\XINPUT9_1_0.dll')
+        'dinput8.dll'     = @('dinput8.dll', '..\..\builds\current\runtime\Release\dinput8.dll', '..\build-dinput8\Release\dinput8.dll')
+        'XINPUT9_1_0.dll' = @('XINPUT9_1_0.dll', '..\..\builds\current\native\Release\XINPUT9_1_0.dll', '..\native\build\Release\XINPUT9_1_0.dll')
         'openvr_api.dll' = @('openvr_api.dll', '..\..\references\openvr\bin\win64\openvr_api.dll')
     }
     Launchers    = [ordered]@{

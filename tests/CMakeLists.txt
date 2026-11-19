@@ -6,7 +6,7 @@ add_executable(two_bone two_bone.cpp)
 add_test(NAME two_bone_arm_ik_math COMMAND two_bone)
 
 # Configure the runtime once first: its pinned SDK generates these headers.
-set(AKVR_OPENXR_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../build-controller-baseline/_deps/openxr/include"
+set(AKVR_OPENXR_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../builds/current/runtime/_deps/openxr/include"
     CACHE PATH "Generated OpenXR include directory from the isolated runtime build")
 if(NOT EXISTS "${AKVR_OPENXR_INCLUDE}/openxr/openxr.h")
     message(FATAL_ERROR "Build the AKVR runtime first, or set AKVR_OPENXR_INCLUDE to its generated SDK includes")
@@ -55,9 +55,19 @@ add_executable(late_camera_pose late_camera_pose.cpp)
 add_test(NAME cockpit_head_pose_and_decoupled_pitch COMMAND late_camera_pose)
 add_executable(hud_projection hud_projection.cpp)
 add_test(NAME hud_projection_geometry COMMAND hud_projection)
+set(AKVR_TEST_IMGUI "${CMAKE_CURRENT_SOURCE_DIR}/../../references/imgui")
+add_executable(hud_attachments hud_attachments.cpp ../src/hud_attachments.cpp
+    "${AKVR_TEST_IMGUI}/imgui.cpp" "${AKVR_TEST_IMGUI}/imgui_draw.cpp"
+    "${AKVR_TEST_IMGUI}/imgui_tables.cpp" "${AKVR_TEST_IMGUI}/imgui_widgets.cpp")
+target_include_directories(hud_attachments PRIVATE "${AKVR_TEST_IMGUI}")
+add_test(NAME hud_attachment_settings_and_fallback COMMAND hud_attachments)
 add_executable(present_probe present_probe.cpp ../src/present_probe.cpp)
 target_link_libraries(present_probe PRIVATE d3d11 dxgi)
 add_test(NAME present_probe_gpu_boundary COMMAND present_probe)
+add_executable(desktop_mirror desktop_mirror.cpp ../src/desktop_mirror.cpp)
+target_link_libraries(desktop_mirror PRIVATE d3d11 d3dcompiler dwmapi dxgi)
+add_test(NAME desktop_mirror_window_input_and_cadence COMMAND desktop_mirror)
+set_tests_properties(desktop_mirror_window_input_and_cadence PROPERTIES TIMEOUT 15)
 # Exercise only the forwarding boundary: never run AKVR's game-specific DllMain
 # inside a test host.
 add_library(input_proxy SHARED ../src/dinput8_proxy.cpp ../src/dinput8.def)

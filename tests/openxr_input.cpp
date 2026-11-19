@@ -18,13 +18,14 @@ template<class T> T handle(uintptr_t value) { return reinterpret_cast<T>(value);
 struct Fake {
     unsigned calls = 0, failAt = 0, sets = 0, spaces = 0, syncs = 0, locates = 0,
         profiles = 0, paths = 0, actionCount = 0, attachCount = 0;
-    bool suggested = false, active = true;
+    bool suggested = false, active = true, optionalProfiles = false;
+    unsigned optionalSuggestions = 0;
     XrResult syncResult = XR_SUCCESS, queryResult = XR_SUCCESS;
     unsigned inactive[2]{}, failed[2]{}, failedLocateMask = 0, failedProfileMask = 0;
     XrSpace expectedBase = handle<XrSpace>(900);
     XrTime expectedTime = 123456;
     XrSpaceLocationFlags flags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-    char pathNames[64][128]{};
+    char pathNames[128][128]{};
     XrPath currentProfile = 1;
     bool succeeds() { return ++calls != failAt; }
 } fake;
@@ -39,9 +40,11 @@ XrResult query(const XrActionStateGetInfo* info) {
     return fake.failed[side(info)] & (1u << action(info)) ? XR_ERROR_RUNTIME_FAILURE : fake.queryResult;
 }
 XrResult XRAPI_CALL stringToPath(XrInstance, const char* name, XrPath* out) {
+    if (!fake.optionalProfiles && strstr(name, "/interaction_profiles/") && !strstr(name, "/oculus/"))
+        return XR_ERROR_PATH_UNSUPPORTED;
     if (!fake.succeeds()) return XR_ERROR_RUNTIME_FAILURE;
     for (unsigned i = 0; i < fake.paths; ++i) if (!strcmp(name, fake.pathNames[i])) { *out = i + 1; return XR_SUCCESS; }
-    REQUIRE(fake.paths < 64); strcpy_s(fake.pathNames[fake.paths], name); *out = ++fake.paths; return XR_SUCCESS;
+    REQUIRE(fake.paths < 128); strcpy_s(fake.pathNames[fake.paths], name); *out = ++fake.paths; return XR_SUCCESS;
 }
 XrResult XRAPI_CALL pathToString(XrInstance, XrPath path, uint32_t cap, uint32_t* count, char* out) {
     const char* text = path == 1 ? "profile-one" : "profile-two";
@@ -58,6 +61,22 @@ XrResult XRAPI_CALL createAction(XrActionSet, const XrActionCreateInfo* info, Xr
 }
 XrResult XRAPI_CALL suggest(XrInstance, const XrInteractionProfileSuggestedBinding* info) {
     if (!fake.succeeds()) return XR_ERROR_RUNTIME_FAILURE;
+    const auto profile = fake.pathNames[info->interactionProfile - 1];
+    if (strcmp(profile, "/interaction_profiles/oculus/touch_controller")) {
+        ++fake.optionalSuggestions;
+        REQUIRE(info->countSuggestedBindings >= 6 && info->countSuggestedBindings <= 2 * ActionCount);
+        if (strstr(profile, "valve/index")) {
+            bool grip = false, leftA = false;
+            for (unsigned i = 0; i < info->countSuggestedBindings; ++i) {
+                const auto path = fake.pathNames[info->suggestedBindings[i].binding - 1];
+                grip |= strstr(path, "/squeeze/value") != nullptr;
+                leftA |= strstr(path, "left/input/a/click") != nullptr;
+            }
+            REQUIRE(grip && leftA);
+            return XR_ERROR_PATH_UNSUPPORTED; // A runtime may reject an otherwise valid profile.
+        }
+        return XR_SUCCESS;
+    }
     REQUIRE(fake.attachCount == 0); REQUIRE(info->countSuggestedBindings == 2 * ActionCount);
     REQUIRE(!strcmp(fake.pathNames[info->interactionProfile - 1], "/interaction_profiles/oculus/touch_controller"));
     for (unsigned i = 0; i < info->countSuggestedBindings; ++i) {
@@ -229,6 +248,17 @@ int main() {
         failing.release_instance();
     }
     printf("Controller lifecycle/state tests passed; %u failure points; zero sample allocations.\n", setupCalls);
+    fake = {};
+    fake.optionalProfiles = true;
+    {
+        OpenXRInput crossProfile(dispatch());
+        crossProfile.set_controller_extensions(0x7f);
+        REQUIRE(crossProfile.initialize(handle<XrInstance>(1), handle<XrSession>(2)));
+        REQUIRE(fake.optionalSuggestions == 13);
+        sample(crossProfile);
+        REQUIRE(crossProfile.snapshot().result == XR_SUCCESS);
+        crossProfile.release_instance();
+    }
     // Deterministic transition soak: independently unavailable/failed controls,
     // focus changes, profiles, reference spaces and session destruction.
     uint32_t random = 0x41564b52;

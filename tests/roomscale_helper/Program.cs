@@ -120,6 +120,9 @@ internal static class Program {
 namespace BmSDK { public record struct Rotator { public float Pitch,Yaw,Roll; } }
 namespace BmSDK.Framework {
     [AttributeUsage(AttributeTargets.Class)] public sealed class ScriptAttribute:Attribute { }
+    [AttributeUsage(AttributeTargets.Method)] public sealed class RedirectAttribute : Attribute {
+        public RedirectAttribute(Type owner, string method) { }
+    }
     public abstract class Script { public virtual void OnEnterMenu(){} public virtual void OnEnterGame(){} public virtual void OnUnload(){} public virtual void OnTick(){} public virtual void OnLoad(){} }
     public static class Game {
         public static RPlayerController Controller=new();
@@ -130,13 +133,14 @@ namespace BmSDK.Framework {
 }
 namespace BmSDK.Engine {
     public class Actor {
-        public enum EPhysics { PHYS_None,PHYS_Walking,PHYS_Falling }
+        public enum EPhysics { PHYS_None,PHYS_Walking,PHYS_Falling,PHYS_Driving,PHYS_Flying,PHYS_Ladder,PHYS_Shimmying }
         public bool IsValid=true,bCollideActors=true,bBlockActors=true,bCollideWorld=true;
         public IntPtr Ptr=new(123);
         public EPhysics Physics=EPhysics.PHYS_Walking;
         public Actor? Base;
         public object? CollisionComponent=new();
         public Vector3 Location;
+        public Vector3 Velocity;
         public BmSDK.Rotator Rotation,DesiredRotation;
         public bool IgnoreYaw;
         public void SetYawRadians(float value) { if(!IgnoreYaw) Rotation=new BmSDK.Rotator { Pitch=Rotation.Pitch,Yaw=value*(180/MathF.PI),Roll=Rotation.Roll }; }
@@ -147,11 +151,34 @@ namespace BmSDK.Engine {
         public void ResetDesiredRotation() { bDesiredRotationSet=false; }
         public float MoveFraction=1;
         public bool Move(Vector3 delta) { Location+=delta*MoveFraction; return MoveFraction==1; }
+        public bool FastTrace(Vector3 end, Vector3 start) => false;
     }
 }
 namespace BmSDK.BmGame {
-    public class RPlayerController { public bool IsValid=true,bCinematicMode; public BmSDK.Engine.Actor? Pawn; public BmSDK.Rotator Rotation; }
+    public class RPlayerController {
+        public enum JumpSpaceResult { JSR_OK, Blocked }
+        public bool IsValid=true,bCinematicMode,bForceCrouch,bInGlideKickPose,bCapeGlideDisabled;
+        public IntPtr Ptr = new(456);
+        public BmSDK.Engine.Actor? Pawn,CurrentHidePoint;
+        public RPlayerInput? PlayerInput;
+        public BmSDK.Rotator Rotation;
+        public bool IsRailingMode() => false;
+        public bool IsActuallyRunning() => false;
+        public Vector3 GetRailingJumpDirection() => default;
+        public JumpSpaceResult CheckSpaceToJump(Vector3 direction, out Vector3 jump, out Vector3 landing) {
+            jump = landing = default;
+            return JumpSpaceResult.Blocked;
+        }
+        public bool CheckForDiveOffEdge(Vector3 direction) => false;
+        public void JumpOffRailing(Vector3 direction, bool forced) { }
+        public void AllowPlayerToFallOffEdges() { }
+        public void UpdateControllerRotation(float dt, Vector3 movement) { }
+        public void WalkingPlayerMovement(float dt) { }
+    }
     public class RPlayerControllerCombat:RPlayerController { }
+    public class RPlayerInput { public bool IsValid=true; public float aRawRHJoyRight; }
+    public class RHidePoint_GargoyleBase : BmSDK.Engine.Actor { }
+    public class RHidePointLedgePerch : BmSDK.Engine.Actor { }
     public static class RAnimUtil {
         public enum EFuzziness { FUZZ_Exact }
         public record struct FAnimTarget { public bool Active,EnableActor; public BmSDK.Engine.Actor? Actor; public int ActorBoneName,Description,PositionSpace; public Vector3 Position; }
@@ -162,14 +189,25 @@ namespace BmSDK.BmGame {
         public bool IsValid=true,ForceAnimatedAutomaticTransitionsOff,Transition;
         public PoseState PosePlayer;
         public bool IsInAnyAutomaticTransition(RAnimUtil.EFuzziness fuzz,out int id) { id=1; return Transition; }
+        public bool IsInAnyTransition(RAnimUtil.EFuzziness fuzz) => Transition;
     }
     public class RPawnPlayer:BmSDK.Engine.Actor {
         public int Health=100,FaceCalls,StopCalls; public object? CurrentSpecialMove;
+        public bool GoingToHangFromVantagePoint,ClimbingBackToVantagePoint,bIsCrouched,
+            IsGrappling,IsLineLaunching,bGliding,bDoingAutonmousMovement;
         public RAnimNode_Pose Anim=new();
         public void FaceInDirection(Vector3 direction) { ++FaceCalls; Anim.PosePlayer.FaceAtRequest.Target=new RAnimUtil.FAnimTarget { Active=true,Position=direction }; }
         public void StopFaceAt() { ++StopCalls; Anim.PosePlayer.FaceAtRequest.Target=default; }
         public FakeAnimation? GetTransitionDominantAnim(int id)=>null;
         public float GetTransitionNormalizedTime(int id)=>0;
+        public bool IsHangingFromGarg() => false;
+        public Vector3 AdjustMovementDirection(Vector3 direction) => direction;
     }
     public class FakeAnimation { public string GetPathName()=>"fake"; }
+}
+namespace BmSDK.BmScript {
+    public class RPawnPlayerBm : BmSDK.BmGame.RPawnPlayer {
+        public object? DrivenVehicle;
+        public bool bCanCapeGlide;
+    }
 }

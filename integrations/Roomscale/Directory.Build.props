@@ -1,7 +1,5 @@
 <Project>
   <PropertyGroup>
-    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)../../build-roomscale-helper/obj/</BaseIntermediateOutputPath>
-    <MSBuildProjectExtensionsPath>$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
-    <OutputPath>$(MSBuildThisFileDirectory)../../build-roomscale-helper/bin/</OutputPath>
+    <ArtifactsPath Condition="'$(ArtifactsPath)' == ''">$(MSBuildThisFileDirectory)../../../builds/current/managed</ArtifactsPath>
   </PropertyGroup>
 </Project>

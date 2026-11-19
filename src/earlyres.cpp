@@ -45,11 +45,15 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <wchar.h>
 #include <MinHook.h>   // only for the HUD viewport hook, installed at first Present
 #include <intrin.h>    // _ReturnAddress (TEXDRAW)
 #include "camera.h"
+#include "desktop_mirror.h"
 #include "xr.h"
 #include "hud_projection.h"
+#include "hud_attachments.h"
 #include "gamepad.h"   // AIMHUD: akvr_gamepad_left_trigger_ms
 void akvr_hud_layers_hook_vtable(void** vt);   // HUDLAYERS, defined below
 void akvr_hud_layers_discover();
@@ -153,6 +157,115 @@ namespace {
         InterlockedExchange(&g_logLock, 0);
     }
 
+    struct UeStr { const wchar_t* data; int num; int max; };   // UE3 FString layout
+
+    // --- PROMPTTRACE 2026-11-17 ---------------------------------------------
+    // Temporary diagnostic for the visual button remap. Scaleform prompt icons may be
+    // set as strings or numeric icon enums, not from XINPUT bits. Record all unique
+    // SetVariableString/Number/Int writes to akvr_prompt_trace.log beside the exe.
+    // Fixed buffers, bounded hash, no allocation on the hot path.
+    const int kPromptHashSlots = 16384;
+    uint32_t g_promptHashes[kPromptHashSlots] = {};
+    volatile LONG g_promptLogLock = 0;
+    HANDLE g_promptLogFile = INVALID_HANDLE_VALUE;
+
+    uint32_t prompt_hash(const char* a, const char* b)
+    {
+        uint32_t h = 2166136261u;
+        for (int i = 0; a[i]; ++i) { h ^= (uint8_t)a[i]; h *= 16777619u; }
+        h ^= '|'; h *= 16777619u;
+        for (int i = 0; b[i]; ++i) { h ^= (uint8_t)b[i]; h *= 16777619u; }
+        return h;
+    }
+
+    void prompt_copy_wide(const UeStr* s, char* out, size_t cap)
+    {
+        out[0] = 0;
+        if (!s || !s->data || s->num <= 1 || cap == 0) return;
+        __try
+        {
+            int len = s->num - 1;
+            if (len < 0) len = 0;
+            if ((size_t)len >= cap) len = (int)cap - 1;
+            for (int i = 0; i < len; ++i)
+            {
+                const wchar_t wc = s->data[i];
+                out[i] = (wc >= 0x20 && wc < 0x7f) ? (char)wc : '?';
+            }
+            out[len] = 0;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
+    }
+
+    void prompt_ensure_file()
+    {
+        if (g_promptLogFile != INVALID_HANDLE_VALUE) return;
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        wchar_t* slash = wcsrchr(path, L'\\');
+        if (slash) wcscpy_s(slash + 1, MAX_PATH - (size_t)(slash + 1 - path), L"akvr_prompt_trace.log");
+        else       wcscpy_s(path, MAX_PATH, L"akvr_prompt_trace.log");
+        g_promptLogFile = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    void prompt_log_line(const char* label, const char* p, const char* v)
+    {
+        if (!p[0] && !v[0]) return;
+        uint32_t h = prompt_hash(p, v);
+        h ^= (uint32_t)(size_t)label;
+        uint32_t& slot = g_promptHashes[h & (kPromptHashSlots - 1)];
+        if (slot == h) return;
+        slot = h;
+        while (InterlockedCompareExchange(&g_promptLogLock, 1, 0) != 0) { }
+        prompt_ensure_file();
+        if (g_promptLogFile != INVALID_HANDLE_VALUE)
+        {
+            char line[576];
+            int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "%s path=%s | value=%s\n", label, p, v);
+            if (n > 0)
+            {
+                DWORD written = 0;
+                WriteFile(g_promptLogFile, line, (DWORD)n, &written, nullptr);
+            }
+        }
+        InterlockedExchange(&g_promptLogLock, 0);
+    }
+
+    void prompt_log_ex(const UeStr* path, const UeStr* value)
+    {
+        char p[200] = {}, v[200] = {};
+        prompt_copy_wide(path, p, sizeof(p));
+        prompt_copy_wide(value, v, sizeof(v));
+        prompt_log_line("PROMPT", p, v);
+    }
+
+    void prompt_log_number(const UeStr* path, const char* tag, double v)
+    {
+        char p[200] = {}, val[64] = {};
+        prompt_copy_wide(path, p, sizeof(p));
+        _snprintf_s(val, sizeof(val), _TRUNCATE, "%s=%.3f", tag, v);
+        prompt_log_line("PROMPTNUM", p, val);
+    }
+
+    void prompt_write_status(const char* fmt, ...)
+    {
+        char line[576];
+        va_list ap; va_start(ap, fmt);
+        int n = _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+        va_end(ap);
+        if (n <= 0) return;
+        while (InterlockedCompareExchange(&g_promptLogLock, 1, 0) != 0) { }
+        prompt_ensure_file();
+        if (g_promptLogFile != INVALID_HANDLE_VALUE)
+        {
+            DWORD written = 0;
+            WriteFile(g_promptLogFile, line, (DWORD)n, &written, nullptr);
+            WriteFile(g_promptLogFile, "\n", 1, &written, nullptr);
+        }
+        InterlockedExchange(&g_promptLogLock, 0);
+    }
+
     // --- originals -----------------------------------------------------------
     using GetSysMetricsFn  = int  (WINAPI*)(int);
     using SPIAFn           = BOOL (WINAPI*)(UINT, UINT, PVOID, UINT);
@@ -212,7 +325,10 @@ namespace {
     {
         HWND hw = oCreateWindowExW ? oCreateWindowExW(ex, cls, name, style, x, y, w, h,
                                                       parent, menu, inst, param) : nullptr;
-        if (hw && !parent && !(style & WS_CHILD)) centre_on_primary(hw);
+        if (hw && !parent && !(style & WS_CHILD)) {
+            centre_on_primary(hw);
+            akvr::desktop::register_launch_window(hw);
+        }
         return hw;
     }
 
@@ -222,7 +338,10 @@ namespace {
     {
         HWND hw = oCreateWindowExA ? oCreateWindowExA(ex, cls, name, style, x, y, w, h,
                                                       parent, menu, inst, param) : nullptr;
-        if (hw && !parent && !(style & WS_CHILD)) centre_on_primary(hw);
+        if (hw && !parent && !(style & WS_CHILD)) {
+            centre_on_primary(hw);
+            akvr::desktop::register_launch_window(hw);
+        }
         return hw;
     }
     GetWindowRectFn  oGetWindowRect         = nullptr;
@@ -2288,10 +2407,27 @@ namespace {
         return (uint8_t*)p >= base && (uint8_t*)p < base + nt->OptionalHeader.SizeOfImage;
     }
 
+    bool is_code_ptr(void* p)
+    {
+        if (!p) return false;
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        const DWORD exec = PAGE_EXECUTE | PAGE_EXECUTE_READ |
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        return (mbi.Protect & exec) != 0;
+    }
+
+    void hook_set_virtuals(void* self);   // defined with the PROMPTTRACE hooks below
+
     // Re-push a scaled viewport for one movie, and make sure its class is hooked.
     void fix_one_movie(void* movie)
     {
         if (!movie || (uintptr_t)movie < 0x10000) return;
+        // PROMPTTRACE: `movie` is the live UGFxMoviePlayer. Install the SetVariable*
+        // hooks straight from its vtable instead of waiting for an UnrealScript exec
+        // native (which this game evidently does not call for HUD prompts).
+        hook_set_virtuals(movie);
         void* view = nullptr;
         memcpy(&view, (uint8_t*)movie + 0x3c, sizeof(view));     // deliberately unaligned
         if (!view || (uintptr_t)view < 0x10000) return;
@@ -2561,13 +2697,17 @@ namespace {
     // found from the native table "UGFxMoviePlayerexecSetVariable..."). When a movie player is given ResolutionX then
     // ResolutionY narrower than 16:9, ResolutionY becomes ResolutionX * 9 / 16 (only with "keep pop-up menus in their
     // own shape" on). Every movie that asks gets a 16:9 screen, so their narrow-screen layouts stay off.
-    struct UeStr { const wchar_t* data; int num; int max; };
     typedef void (*ExecFn)(void* self, void* stack, void* result);
     typedef void (*SetNumFn)(void* self, UeStr* path, float v);
     typedef void (*SetIntFn)(void* self, UeStr* path, int v);
-    ExecFn   g_oExecNum = nullptr, g_oExecInt = nullptr;
+    typedef uint64_t (*SetStrFn)(void* self, UeStr* path, UeStr* value);
+    ExecFn   g_oExecNum = nullptr, g_oExecInt = nullptr, g_oExecStr = nullptr;
     SetNumFn g_oSetNum = nullptr;
     SetIntFn g_oSetInt = nullptr;
+    SetStrFn g_oSetStr = nullptr;
+    size_t   g_strSlot = 0;   // preferred slot discovered from execSetVariableString
+    size_t   g_strCandidates[8] = {};
+    int      g_strCandidateCount = 0;
     void*    g_resSelf = nullptr; float g_resX = 0.0f; ULONGLONG g_resAt = 0;
     volatile long g_resFixes = 0, g_resSeen = 0;
     bool str_ends(const UeStr* p, const wchar_t* tail)
@@ -2594,35 +2734,128 @@ namespace {
         }
         return v;
     }
-    void hkSetNum(void* self, UeStr* p, float v) { g_oSetNum(self, p, res_fix(self, p, v)); }
-    void hkSetInt(void* self, UeStr* p, int v) { g_oSetInt(self, p, (int)res_fix(self, p, (float)v)); }
+    void hkSetNum(void* self, UeStr* p, float v)
+    {
+        prompt_log_number(p, "NUM", v);
+        g_oSetNum(self, p, res_fix(self, p, v));
+    }
+    void hkSetInt(void* self, UeStr* p, int v)
+    {
+        const int fixed = (int)res_fix(self, p, (float)v);
+        prompt_log_number(p, "INT", fixed);
+        g_oSetInt(self, p, fixed);
+    }
+    uint64_t hkSetStr(void* self, UeStr* path, UeStr* value)
+    {
+        prompt_log_ex(path, value);
+        return g_oSetStr ? g_oSetStr(self, path, value) : 0;
+    }
     void hook_set_virtuals(void* self)
     {
-        static volatile long s_done = 0;
-        if (!self || InterlockedExchange(&s_done, 1)) return;
+        if (!self) return;
+        static volatile long s_done = 0, s_strDone = 0;
         __try
         {
             void** vt = *(void***)self;
-            void* fNum = vt[0x318 / 8];
-            void* fInt = vt[0x320 / 8];
-            const bool a = in_exe_image(fNum) && MH_CreateHook(fNum, (void*)&hkSetNum, (void**)&g_oSetNum) == MH_OK && MH_EnableHook(fNum) == MH_OK;
-            const bool b = in_exe_image(fInt) && MH_CreateHook(fInt, (void*)&hkSetInt, (void**)&g_oSetInt) == MH_OK && MH_EnableHook(fInt) == MH_OK;
-            log_add("menufit2: SetVariableNumber %s, SetVariableInt %s", a ? "hooked" : "NOT hooked", b ? "hooked" : "NOT hooked");
+            prompt_write_status("STATUS hook_set_virtuals self=%p vt0=%p", self, (void*)vt);
+            if (!InterlockedExchange(&s_done, 1))
+            {
+                void* fNum = vt[0x318 / 8];
+                void* fInt = vt[0x320 / 8];
+                const bool a = in_exe_image(fNum) && MH_CreateHook(fNum, (void*)&hkSetNum, (void**)&g_oSetNum) == MH_OK && MH_EnableHook(fNum) == MH_OK;
+                const bool b = in_exe_image(fInt) && MH_CreateHook(fInt, (void*)&hkSetInt, (void**)&g_oSetInt) == MH_OK && MH_EnableHook(fInt) == MH_OK;
+                log_add("menufit2: SetVariableNumber %s, SetVariableInt %s", a ? "hooked" : "NOT hooked", b ? "hooked" : "NOT hooked");
+                prompt_write_status("STATUS SetVariableNumber fn=%p %s; SetVariableInt fn=%p %s",
+                    fNum, a ? "hooked" : "NOT hooked", fInt, b ? "hooked" : "NOT hooked");
+            }
+            // PROMPTTRACE: one-shot. execSetVariableString calls two adjacent vtable
+            // slots (0x328 and 0x330); try them newest-first and accept the first
+            // executable target MinHook can take, so a wrong slot cannot block us.
+            if (!InterlockedExchange(&s_strDone, 1))
+            {
+                size_t chosen = 0;
+                void* fStr = nullptr;
+                bool c = false;
+                for (int k = g_strCandidateCount - 1; k >= 0 && !chosen; --k)
+                {
+                    const size_t slot = g_strCandidates[k];
+                    void* f = vt[slot / 8];
+                    const bool code = is_code_ptr(f);
+                    prompt_write_status("STATUS string candidate slot 0x%llx fn=%p code=%d",
+                        (unsigned long long)slot, f, code ? 1 : 0);
+                    if (!code) continue;
+                    if (MH_CreateHook(f, (void*)&hkSetStr, (void**)&g_oSetStr) == MH_OK &&
+                        MH_EnableHook(f) == MH_OK)
+                    { chosen = slot; fStr = f; c = true; }
+                }
+                if (!chosen && g_strSlot)
+                {
+                    void* f = vt[g_strSlot / 8];
+                    if (is_code_ptr(f) &&
+                        MH_CreateHook(f, (void*)&hkSetStr, (void**)&g_oSetStr) == MH_OK &&
+                        MH_EnableHook(f) == MH_OK)
+                    { chosen = g_strSlot; fStr = f; c = true; }
+                }
+                if (chosen) g_strSlot = chosen;
+                log_add("prompttrace: SetVariableString slot 0x%llx fn=%p %s",
+                    (unsigned long long)g_strSlot, fStr, c ? "hooked" : "NOT hooked");
+                prompt_write_status("STATUS SetVariableString slot 0x%llx fn=%p %s (candidates=%d)",
+                    (unsigned long long)g_strSlot, fStr, c ? "hooked" : "NOT hooked", g_strCandidateCount);
+            }
         }
-        __except (EXCEPTION_EXECUTE_HANDLER) { log_add("menufit2: could not read the movie player's table"); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { log_add("menufit2/prompttrace: could not read the movie player's table"); }
     }
-    void hkExecNum(void* self, void* stack, void* result) { hook_set_virtuals(self); g_oExecNum(self, stack, result); }
-    void hkExecInt(void* self, void* stack, void* result) { hook_set_virtuals(self); g_oExecInt(self, stack, result); }
+    // The exec natives pass an FString-ish context, NOT the UGFxMoviePlayer we need.
+    // Calling hook_set_virtuals from here burned the one-shot on a garbage vtable.
+    // fix_one_movie() supplies the verified live movie object instead.
+    void hkExecNum(void* self, void* stack, void* result) { g_oExecNum(self, stack, result); }
+    void hkExecInt(void* self, void* stack, void* result) { g_oExecInt(self, stack, result); }
+    void hkExecStr(void* self, void* stack, void* result) { g_oExecStr(self, stack, result); }
+
+    size_t prompt_find_str_slot(uint8_t* fn)
+    {
+        if (!fn || !in_exe_image(fn)) return 0;
+        uint8_t* p = fn;
+        size_t found = 0;
+        for (int i = 0; i < 1024 && in_exe_image(p + i); ++i)
+        {
+            // FF 90 disp32 = call qword ptr [rax+disp32]. execSetVariableString
+            // has two in-range calls (0x328, 0x330); keep them all and prefer the
+            // last, which is the movie player's SetVariableString.
+            if (p[i] == 0xFF && p[i + 1] == 0x90 && in_exe_image(p + i + 6))
+            {
+                uint32_t d = 0; memcpy(&d, p + i + 2, 4);
+                if (d >= 0x2f0 && d <= 0x350)
+                {
+                    if (g_strCandidateCount < (int)(sizeof(g_strCandidates) / sizeof(g_strCandidates[0])))
+                        g_strCandidates[g_strCandidateCount++] = d;
+                    found = d;
+                }
+            }
+            // FF 50 disp8 = call qword ptr [rax+disp8]
+            if (p[i] == 0xFF && p[i + 1] == 0x50 && in_exe_image(p + i + 3))
+            {
+                const int8_t d = (int8_t)p[i + 2];
+                if (d > 0 && d <= 0x80)
+                {
+                    if (g_strCandidateCount < (int)(sizeof(g_strCandidates) / sizeof(g_strCandidates[0])))
+                        g_strCandidates[g_strCandidateCount++] = (size_t)d;
+                    found = (size_t)d;
+                }
+            }
+        }
+        return found;
+    }
     void install_res_fix()
     {
         static bool s_tried = false;
         if (s_tried) return;
         s_tried = true;
-        // MENUFIT2b: JJ's run logged "not where expected" for the fixed addresses. Take them from the game's own
-        // native table instead: {name, function} pairs at RVA 0x3039a50 (SetVariableInt) / 0x3039a60 (Number), each name
-        // checked; the first bytes found are logged either way.
+        // MENUFIT2b: take the set-variable natives from the game's own table instead of
+        // trusting fixed RVAs. PROMPTTRACE also scans for execSetVariableString and reads
+        // its vtable call offset so the string hook can be installed on the right slot.
         uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
-        uint8_t* eNum = nullptr; uint8_t* eInt = nullptr;
+        uint8_t* eNum = nullptr; uint8_t* eInt = nullptr; uint8_t* eStr = nullptr;
         __try
         {
             struct NatPair { const char* name; void* fn; };
@@ -2630,22 +2863,41 @@ namespace {
             const NatPair* pn = (const NatPair*)(base + 0x3039a60);
             if (in_exe_image((void*)pi->name) && strcmp(pi->name, "UGFxMoviePlayerexecSetVariableInt") == 0) eInt = (uint8_t*)pi->fn;
             if (in_exe_image((void*)pn->name) && strcmp(pn->name, "UGFxMoviePlayerexecSetVariableNumber") == 0) eNum = (uint8_t*)pn->fn;
+            for (int off = 0x3039a00; off <= 0x3039b00; off += 16)
+            {
+                const NatPair* p = (const NatPair*)(base + off);
+                if (in_exe_image((void*)p->name) && in_exe_image(p->fn) &&
+                    strcmp(p->name, "UGFxMoviePlayerexecSetVariableString") == 0)
+                {
+                    eStr = (uint8_t*)p->fn;
+                    break;
+                }
+            }
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
         {
             uint8_t* fNum = base + 0x61aa90; uint8_t* fInt = base + 0x61ac90;
-            log_add("menufit2: table gives Number %p, Int %p (fixed %p / %p); bytes at fixed Number %02X %02X %02X %02X %02X %02X",
-                    eNum, eInt, fNum, fInt, fNum[0], fNum[1], fNum[2], fNum[3], fNum[4], fNum[5]);
+            log_add("menufit2: table gives Number %p, Int %p, String %p (fixed %p / %p); bytes at fixed Number %02X %02X %02X %02X %02X %02X",
+                    eNum, eInt, eStr, fNum, fInt, fNum[0], fNum[1], fNum[2], fNum[3], fNum[4], fNum[5]);
         }
-        if (!eNum || !eInt || !in_exe_image(eNum) || !in_exe_image(eInt))
-        {
-            log_add("menufit2: the set-variable natives were not found in the game's table - not hooked");
-            return;
-        }
+        g_strSlot = eStr ? prompt_find_str_slot(eStr) : 0;
+        if (!g_strSlot) g_strSlot = 0x310;   // UE3 lays String immediately before Number
+        log_add("prompttrace: execString %p -> vtable slot 0x%llx", eStr, (unsigned long long)g_strSlot);
+        prompt_write_status("STATUS execSetVariableString %p -> vtable slot 0x%llx%s",
+            eStr, (unsigned long long)g_strSlot, eStr ? "" : " (name not found; assuming 0x310)");
+
         MH_Initialize();
-        const bool a = MH_CreateHook(eNum, (void*)&hkExecNum, (void**)&g_oExecNum) == MH_OK && MH_EnableHook(eNum) == MH_OK;
-        const bool b = MH_CreateHook(eInt, (void*)&hkExecInt, (void**)&g_oExecInt) == MH_OK && MH_EnableHook(eInt) == MH_OK;
-        log_add("menufit2: set-variable natives %s / %s", a ? "hooked" : "NOT hooked", b ? "hooked" : "NOT hooked");
+        bool a = false, b = false, c = false;
+        if (eNum && in_exe_image(eNum))
+            a = MH_CreateHook(eNum, (void*)&hkExecNum, (void**)&g_oExecNum) == MH_OK && MH_EnableHook(eNum) == MH_OK;
+        if (eInt && in_exe_image(eInt))
+            b = MH_CreateHook(eInt, (void*)&hkExecInt, (void**)&g_oExecInt) == MH_OK && MH_EnableHook(eInt) == MH_OK;
+        if (eStr && in_exe_image(eStr))
+            c = MH_CreateHook(eStr, (void*)&hkExecStr, (void**)&g_oExecStr) == MH_OK && MH_EnableHook(eStr) == MH_OK;
+        log_add("menufit2: set-variable natives Number %s / Int %s / String %s",
+                a ? "hooked" : "NOT hooked", b ? "hooked" : "NOT hooked", c ? "hooked" : "NOT hooked");
+        prompt_write_status("STATUS exec natives Number=%s Int=%s String=%s",
+            a ? "hooked" : "NOT hooked", b ? "hooked" : "NOT hooked", c ? "hooked" : "NOT hooked");
     }
 
     void install_movie_hook()
@@ -2947,6 +3199,7 @@ void akvr_early_init(HINSTANCE self)
     if (!exe) return;
 
     const char* U = "USER32.dll";
+    akvr::desktop::install_cursor_hooks(exe, patch_import);
     oGetSystemMetrics      = (GetSysMetricsFn) patch_import(exe, U, "GetSystemMetrics",      (void*)&hkGetSystemMetrics);
     oSystemParametersInfoA = (SPIAFn)          patch_import(exe, U, "SystemParametersInfoA", (void*)&hkSystemParametersInfoA);
     oSystemParametersInfoW = (SPIWFn)          patch_import(exe, U, "SystemParametersInfoW", (void*)&hkSystemParametersInfoW);
@@ -3964,7 +4217,7 @@ namespace
     void mark_rgb(uint8_t* data, float v)
     {
         float* add = (float*)(data + 0x60);
-        if (v == 0.0f) { for (int c = 0; c < 4; ++c) if (add[c] == kPartTag || add[c] == kMkTag || add[c] == kScanTag || add[c] == kAimTag) add[c] = 0.0f; return; }
+        if (v == 0.0f) { for (int c = 0; c < 4; ++c) if (add[c] == kPartTag || add[c] == kMkTag || add[c] == kScanTag || add[c] == kAimTag || hud_attachments::is_tag(add[c])) add[c] = 0.0f; return; }
         // KEEPGLOW3 — JJ: with KEEPGLOW/KEEPGLOW2 the launch objective stayed on the head; it hung in the room when the
         // mark overwrote all four adds (WORLDKIDS). Back to that; the glow is kept instead by never marking a part
         // under an already marked one (apply_layers), which is where the two compass pieces lost it.
@@ -4076,6 +4329,19 @@ namespace
             }
         }
     }
+    bool hud_attachment_protected(int index)
+    {
+        const auto protected_layer = [](const Layer& layer) {
+            return layer.world || layer.aim || layer.scan || scan_key(layer.key, nullptr);
+        };
+        if (g_layers[index].depth == 0 || (g_layers[index].flags & 0x200)) return true;
+        for (int parent = index; parent >= 0; parent = g_layers[parent].parent)
+            if (protected_layer(g_layers[parent])) return true;
+        for (int child = index + 1; child < g_nLayers && g_layers[child].view == g_layers[index].view; ++child)
+            if (protected_layer(g_layers[child]) && hud_attachments::overlaps(g_layers[index].key, g_layers[child].key)) return true;
+        return false;
+    }
+
     void apply_layers(void* view)
     {
         if ((!g_layerAdjusted && !g_layerRestores && !g_roomAll && g_tagNodeN == 0) || !g_treeSetMatrix || !layer_fns_ready()) return;
@@ -4130,24 +4396,51 @@ namespace
             g_autoDirty = false;
         }
         static bool s_markAbove[2048];              // KEEPGLOW3: this part or one above it is marked
+        const bool attachments_active = hud_attachments::frame_available() && hud_attachments::any_routes();
+        static int attachment_slots[2048];
+        static bool attachment_below[2048], deferred_room_mark[2048];
+        if (attachments_active)
+        {
+            hud_attachments::RouteKey keys[hud_attachments::slot_count];
+            const int routes = hud_attachments::route_keys(keys);
+            for (int i = 0; i < g_nLayers; ++i)
+            {
+                const Layer& L = g_layers[i];
+                int slot = -1;
+                if (L.view == view)
+                    for (int k = 0; k < routes && slot < 0; ++k)
+                        if (strcmp(L.key, keys[k].key) == 0) slot = keys[k].slot;
+                attachment_slots[i] = slot >= 0 && !s_aimGrp[i] && !hud_attachment_protected(i) ? slot : -1;
+                attachment_below[i] = false;
+            }
+            for (int i = g_nLayers - 1; i > 0; --i)
+                if ((attachment_below[i] || attachment_slots[i] >= 0) && g_layers[i].parent >= 0)
+                    attachment_below[g_layers[i].parent] = true;
+        }
         for (int i = 0; i < g_nLayers; ++i)
         {
             Layer& L = g_layers[i];
             // KEEPGLOW3: a part under a marked part already carries the mark; marking it too only wipes its own colour
             // add (JJ's compass glow pieces). Parents come before their children in the list.
             const bool aimPart = g_aimOn && (g_aimGroup ? s_aimGrp[i] : L.aim);   // AIMHUD; AIMHUD3: or its parent
-            const bool roomWanted = !L.world && !aimPart && (L.room || (g_roomAll && L.autoRoom));   // ROOMALL
             const bool above = L.parent >= 0 && L.parent < i && s_markAbove[L.parent];
-            s_markAbove[i] = roomWanted || above;
+            const int attachment = attachments_active ? attachment_slots[i] : -1;
+            const bool attachmentNow = attachment >= 0;
+            const bool moved_room_mark = attachments_active && L.parent >= 0 && deferred_room_mark[L.parent];
+            const bool roomWanted = !L.world && !aimPart && (L.room || (g_roomAll && L.autoRoom) || moved_room_mark);
+            deferred_room_mark[i] = attachments_active && roomWanted && attachment_below[i];
+            s_markAbove[i] = (roomWanted && !deferred_room_mark[i]) || above || attachmentNow;
             if (L.view != view || L.depth == 0) continue;
             const bool moved = layer_moved(L);
             // ZOOMHIDE 2026-09-30 — JJ: the game's own 2D zoom vignette is the same part as the gameplay tips, so a
             // plain hide took the tips too. "hide while zoomed" hides it only while our zoom vignette is on.
             const bool hideNow = L.hide || (L.zoomHide && akvr_xr_vig_active());
-            const bool roomNow0 = roomWanted && !above;
+            const bool roomNow0 = roomWanted && !above && !deferred_room_mark[i];
             const bool mkNow = (g_mkTagOn && L.world && !roomNow0) || aimPart;   // MKTAG: the marker part itself (its pieces inherit it); AIMHUD
-            const bool roomNow = roomNow0 || mkNow;                 // (name kept: "carries a mark now")
-            const float tagV = mkNow ? (aimPart ? kAimTag : L.scan ? kScanTag : kMkTag) : (g_partIdOn ? kPartTag - (float)(i + 1) * kPartIdStep : kPartTag);   // DETCALLOUT: the callout's own mark; PARTID; AIMHUD
+            const bool roomNow = roomNow0 || mkNow || attachmentNow;
+            const float tagV = attachmentNow ? hud_attachments::tag(attachment)
+                : mkNow ? (aimPart ? kAimTag : L.scan ? kScanTag : kMkTag)
+                : (g_partIdOn ? kPartTag - (float)(i + 1) * kPartIdStep : kPartTag);
             if (!moved && !hideNow && !L.haveLast && !L.hidByUs && !roomNow && !L.taggedByUs) continue;
             __try
             {
@@ -4177,8 +4470,8 @@ namespace
                     uintptr_t d = 0;
                     if (node_data(L.node, d))
                     {
-                        const bool b = (mkNow || g_partIdOn) ? has_value(d, tagV) : has_mark(d);   // KEEPGLOW: any channel (the mark avoids the game's own adds); PARTID: the part's own value
-                        if (g_partIdOn && roomNow) { const LONG n = g_tagNodeN; for (LONG k = 0; k < n; ++k) if (g_tagNodes[k] == L.node) { g_tagVals[k] = tagV; break; } }   // PARTID: the cxform guard writes this part's value
+                        const bool b = (mkNow || g_partIdOn || attachmentNow) ? has_value(d, tagV) : has_mark(d);
+                        if (roomNow && L.taggedByUs) { const LONG n = g_tagNodeN; for (LONG k = 0; k < n; ++k) if (g_tagNodes[k] == L.node) { g_tagVals[k] = tagV; break; } }
                         if (roomNow && b) ++g_tagReadOk; else if (roomNow) ++g_tagReadBad;   // PARTTAG2 diag
                         if (roomNow && !tag_node(L.node) && g_tagNodeN < 1024)
                         { g_tagVals[g_tagNodeN] = tagV; g_tagNodes[g_tagNodeN] = L.node; InterlockedIncrement(&g_tagNodeN); }
@@ -4318,6 +4611,14 @@ const char* akvr_hud_layers_diag()
     return live;
 }
 int   akvr_hud_layer_count() { return g_nLayers; }
+bool akvr_hud_attachment_part(int index, char (&key)[96])
+{
+    AcquireSRWLockShared(&g_layerLock);
+    const bool eligible = index >= 0 && index < g_nLayers && !hud_attachment_protected(index);
+    if (eligible) strcpy_s(key, g_layers[index].key);
+    ReleaseSRWLockShared(&g_layerLock);
+    return eligible;
+}
 // Read one layer for the panel. Returns false past the end.
 bool  akvr_hud_layer_get(int i, int& depth, int& parent, int& kids, const char*& label, float& s, float& x, float& y, bool& hide, bool& is3d)
 {

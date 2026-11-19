@@ -1,9 +1,9 @@
-param([string]$GameBin = 'J:\Gaming\New folder\steamapps\common\Batman Arkham Knight\Binaries\Win64')
+param([Parameter(Mandatory)][string]$GameBin)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'install\ModLoader.ps1')
 if (Get-Process -Name BatmanAK -ErrorAction SilentlyContinue) { throw 'Close Batman Arkham Knight before deployment.' }
-$source = Join-Path $repo 'build-controller-baseline\Release\dinput8.dll'
+$source = Join-Path $repo '..\builds\current\runtime\Release\dinput8.dll'
 if (-not (Test-ModExport $source 'akvr_finalize_now') -or -not (Test-ModExport $source 'akvr_script_camera_finalize')) {
     throw 'Build the input baseline first: source payload is absent or lacks required VR/camera exports.'
 }

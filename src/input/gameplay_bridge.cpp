@@ -1,18 +1,205 @@
 #include "gameplay_bridge.h"
 #include "gameplay_pad.h"
+#include "movement_intent.h"
+#include "../core/atomic_snapshot.h"
 namespace { akvr::input::GameplayPad pad(true); std::atomic<int> direction{0}; std::atomic<float> deadzone{.3f}; }
+namespace {
+akvr::input::MovementIntent movementIntent;
+struct HandleButtons { uint64_t tick; unsigned mask; float leftHeight, rightHeight; };
+akvr::AtomicSnapshot<HandleButtons> handleButtons;
+struct WheelInput { uint64_t tick; float steering; unsigned hands; };
+akvr::AtomicSnapshot<WheelInput> wheelInput;
+struct BattleInput { uint64_t tick; unsigned grips; };
+akvr::AtomicSnapshot<BattleInput> battleInput;
+struct CapePawn { uint64_t tick; uintptr_t pawn; akvr::input::CapePawnMode mode; bool grounded; };
+akvr::AtomicSnapshot<CapePawn> capePawn;
+struct CapeGrabOffer { uint64_t tick; uintptr_t pawn; unsigned eligible, nearby; };
+struct CapeGrabResult { uint64_t tick; uintptr_t pawn; uint64_t interruption; unsigned hands; };
+akvr::AtomicSnapshot<CapeGrabOffer> capeGrabOffer;
+akvr::AtomicSnapshot<CapeGrabResult> capeGrabResult;
+struct CapeGesture { uint64_t tick; uintptr_t pawn; uint64_t interruption; int phase; };
+akvr::AtomicSnapshot<CapeGesture> capeGesture;
+struct CapeDiagnostic { uint64_t tick; unsigned flags; float hands[6]; };
+akvr::AtomicSnapshot<CapeDiagnostic> capeDiagnostic;
+std::atomic<uint64_t> gripOwner{0}, ejectRequest{0};
+std::atomic<bool> calibration{false};
+}
+extern "C" __declspec(dllexport) void akvr_cape_pawn_state_v2(void* pawn, int mode, int grounded)
+{
+    using akvr::input::CapePawnMode;
+    const auto state = pawn && mode >= 1 && mode <= static_cast<int>(CapePawnMode::EdgeLaunch)
+        ? static_cast<CapePawnMode>(mode) : CapePawnMode::Unavailable;
+    capePawn.publish({GetTickCount64(), reinterpret_cast<uintptr_t>(pawn), state, grounded != 0});
+}
+extern "C" __declspec(dllexport) void akvr_cape_pawn_state(void* pawn, int mode)
+{
+    akvr_cape_pawn_state_v2(pawn, mode, mode == static_cast<int>(akvr::input::CapePawnMode::CanPrepare));
+}
+static CapeGesture current_cape_gesture()
+{
+    CapeGesture gesture{};
+    const auto now = GetTickCount64();
+    if (pad.enabled() && capeGesture.read(gesture) && gesture.tick && now >= gesture.tick &&
+        now - gesture.tick < 100 && gesture.interruption == pad.interruption())
+        return gesture;
+    return {};
+}
+extern "C" __declspec(dllexport) int akvr_cape_gesture_phase() { return current_cape_gesture().phase; }
+extern "C" __declspec(dllexport) int akvr_cape_input_diagnostic(float* hands)
+{
+    CapeDiagnostic sample{};
+    const auto now = GetTickCount64();
+    if (!hands || !capeDiagnostic.read(sample) || !sample.tick || now < sample.tick || now - sample.tick > 150)
+        return -1;
+    memcpy(hands, sample.hands, sizeof(sample.hands));
+    return static_cast<int>(sample.flags);
+}
+extern "C" __declspec(dllexport) int akvr_cape_launch_ready(void* pawn)
+{
+    const auto gesture = current_cape_gesture();
+    return pawn && gesture.pawn == reinterpret_cast<uintptr_t>(pawn) &&
+        gesture.phase == static_cast<int>(akvr::input::CapeGlide::Phase::Ready);
+}
+extern "C" __declspec(dllexport) void akvr_cape_grab_offer(void* pawn, unsigned eligible, unsigned nearby)
+{
+    capeGrabOffer.publish({GetTickCount64(), reinterpret_cast<uintptr_t>(pawn), eligible & 3, nearby & 3});
+}
+extern "C" __declspec(dllexport) unsigned akvr_cape_grab_hands(void* pawn)
+{
+    CapeGrabResult result{};
+    const auto now = GetTickCount64();
+    return pad.enabled() && capeGrabResult.read(result) && result.tick && now >= result.tick &&
+        now - result.tick < 100 && result.interruption == pad.interruption() &&
+        result.pawn == reinterpret_cast<uintptr_t>(pawn) ? result.hands : 0;
+}
+extern "C" __declspec(dllexport) void akvr_batmobile_battle_input(int eligible, unsigned grips)
+{
+    battleInput.publish({eligible ? GetTickCount64() : 0, grips & 3});
+}
+extern "C" __declspec(dllexport) void akvr_batmobile_wheel_input(float steering, unsigned hands)
+{
+    const bool active = (hands & 3) && std::isfinite(steering);
+    wheelInput.publish({active ? GetTickCount64() : 0, active ? steering : 0.f, hands & 3});
+}
+extern "C" __declspec(dllexport) int akvr_batmobile_handle_buttons(float* leftHeight, float* rightHeight)
+{
+    HandleButtons buttons{};
+    const auto now = GetTickCount64();
+    if (!leftHeight || !rightHeight || !handleButtons.read(buttons) ||
+        !buttons.tick || now - buttons.tick > 100) return -1;
+    *leftHeight = buttons.leftHeight;
+    *rightHeight = buttons.rightHeight;
+    return static_cast<int>(buttons.mask);
+}
+extern "C" __declspec(dllexport) void akvr_batmobile_handle_input(int command)
+{
+    const auto now = GetTickCount64();
+    calibration.store(command == 3);
+    gripOwner.store(command ? now : 0);
+    if (command == 2) ejectRequest.store(now);
+    if (!command || command == 3 || command == 4) ejectRequest.store(0);
+}
 bool akvr_gameplay_enabled() { return pad.enabled(); }
+extern "C" __declspec(dllexport) int akvr_gameplay_movement_intent(float* right, float* forward) {
+    if(!right || !forward) return 0;
+    *right=0; *forward=0;
+    XrVector2f axes{};
+    if(!pad.enabled() || !movementIntent.read(GetTickCount64(),pad.interruption(),axes)) return 0;
+    *right=axes.x; *forward=axes.y;
+    return 1;
+}
 void akvr_gameplay_enable(bool value) { pad.enable(value); }
-void akvr_gameplay_suspend() { pad.suspend(); }
+void akvr_gameplay_suspend() { pad.suspend(); ejectRequest.store(0); }
+void akvr_gameplay_recenter() { pad.suspend(); }
 void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
-    const XrSpaceLocation& head,float referenceYaw,bool onFoot) {
+    const XrSpaceLocation& head,float referenceYaw,bool onFoot,bool gameplayView) {
     const bool orient=direction.load()==1 && onFoot;
     float heading=0;
     const bool valid=orient && (head.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
         akvr::input::horizontal_heading(head.pose.orientation,referenceYaw,heading);
-    pad.publish(snapshot,GetTickCount64(),orient,valid,heading,deadzone.load());
+    const auto now = GetTickCount64();
+    movementIntent.publish(snapshot,now,pad.interruption(),onFoot && gameplayView,orient,valid,heading,deadzone.load());
+    const auto owner = gripOwner.load(), eject = ejectRequest.load();
+    const bool capture = owner && now - owner < 125 && !onFoot;
+    static bool squeeze[2]{};
+    unsigned mask = 0;
+    float height[2]{};
+    if (snapshot.ready && snapshot.focused) {
+        for (unsigned hand = 0; hand < 2; ++hand) {
+            const auto& input = snapshot.hands[hand];
+            constexpr auto tracked = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+            if (input.squeeze.active && std::isfinite(input.squeeze.value) && input.grip.active &&
+                (input.grip.flags & tracked) == tracked && std::isfinite(input.grip.value.position.y)) {
+                height[hand] = input.grip.value.position.y;
+                squeeze[hand] = input.squeeze.value >= (squeeze[hand] ? .45f : .65f);
+                mask |= 1u << (hand + 4);
+                if (squeeze[hand]) mask |= 1u << hand;
+            } else squeeze[hand] = false;
+        }
+        if (snapshot.hands[1].primary.active && snapshot.hands[1].primary.value) mask |= 4;
+        if (snapshot.hands[1].secondary.active && snapshot.hands[1].secondary.value) mask |= 8;
+        if (snapshot.hands[1].stickClick.active) {
+            mask |= 128;
+            if (snapshot.hands[1].stickClick.value) mask |= 64;
+        }
+    }
+    handleButtons.publish({now, mask, height[0], height[1]});
+    int ejectButton = 0;
+    if (capture && eject && snapshot.focused && now - eject < 220) {
+        const auto ms = now - eject;
+        ejectButton = (ms >= 30 && ms < 75) || (ms >= 120 && ms < 165) ? 1 : 2;
+    }
+    WheelInput wheel{};
+    const bool calibrating = capture && calibration.load();
+    const bool steering = capture && !calibrating && !ejectButton && (mask & 48) == 48 &&
+        wheelInput.read(wheel) && (wheel.hands & mask) && wheel.tick && now >= wheel.tick && now - wheel.tick < 100;
+    BattleInput battle{};
+    const bool reserve = !onFoot && battleInput.read(battle) && battle.tick && now >= battle.tick && now - battle.tick < 125;
+    CapePawn pawn{};
+    akvr::input::CapeFrame cape{};
+    if (gameplayView && capePawn.read(pawn) && pawn.tick && now >= pawn.tick && now - pawn.tick < 125)
+        cape = {head, pawn.pawn, pawn.mode, pawn.grounded};
+    CapeGrabOffer offer{};
+    const bool usableGrab = pad.enabled() && onFoot && gameplayView && !capture && !reserve &&
+        capeGrabOffer.read(offer) && offer.pawn && offer.tick && now >= offer.tick && now - offer.tick < 100;
+    static uintptr_t grabPawn = 0;
+    const uintptr_t nextPawn = usableGrab ? offer.pawn : 0;
+    const bool samePawn = nextPawn == grabPawn;
+    grabPawn = nextPawn;
+    const auto interruption = pad.interruption();
+    pad.publish(snapshot,now,orient,valid,heading,deadzone.load(),capture,ejectButton,
+        calibrating, steering, wheel.steering, reserve ? battle.grips : 0, reserve, cape,
+        usableGrab && samePawn ? offer.eligible : 0, usableGrab && samePawn ? offer.nearby : 0,
+        (mask >> 4) & 3, !gameplayView);
+    capeGrabResult.publish({now, nextPawn, interruption, pad.cape_grab_hands()});
+    capeGesture.publish({now, snapshot.ready && snapshot.focused && gameplayView ? cape.pawn : 0,
+        interruption, static_cast<int>(pad.cape_phase())});
+    CapeDiagnostic diagnostic{now};
+    diagnostic.flags = (snapshot.ready ? 1u : 0u) | (snapshot.focused ? 2u : 0u) |
+        (gameplayView ? 4u : 0u) | (cape.pawn ? 8u : 0u) |
+        (((mask >> 4) & 3) << 6) | (pad.cape_grab_hands() << 8);
+    for (unsigned hand = 0; hand < 2; ++hand) {
+        const auto squeeze = snapshot.hands[hand].squeeze;
+        if (squeeze.active && std::isfinite(squeeze.value) && squeeze.value >= .45f)
+            diagnostic.flags |= 1u << (hand + 4);
+    }
+    float yaw = 0;
+    if (akvr::input::horizontal_heading(head.pose.orientation, 0, yaw)) {
+        for (unsigned hand = 0; hand < 2; ++hand) {
+            const auto position = snapshot.hands[hand].grip.value.position;
+            const float x = position.x - head.pose.position.x, z = position.z - head.pose.position.z;
+            diagnostic.hands[hand * 3] = x * std::cos(yaw) + z * std::sin(yaw);
+            diagnostic.hands[hand * 3 + 1] = position.y - head.pose.position.y;
+            diagnostic.hands[hand * 3 + 2] = x * std::sin(yaw) - z * std::cos(yaw);
+        }
+    }
+    capeDiagnostic.publish(diagnostic);
 }
 DWORD akvr_gameplay_read(DWORD slot,XINPUT_STATE* state) { return pad.read(slot,state,GetTickCount64()); }
+extern "C" __declspec(dllexport) int akvr_gameplay_prompt_button(int action)
+{
+    return pad.prompt_button(static_cast<akvr::input::PromptAction>(action), GetTickCount64());
+}
 int akvr_gameplay_direction() { return direction.load(); }
 void akvr_gameplay_direction_set(int mode) { direction.store(mode==1?1:0); pad.suspend(); }
 float akvr_gameplay_movement_deadzone() { return deadzone.load(); }

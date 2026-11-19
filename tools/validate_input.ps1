@@ -1,8 +1,11 @@
-param([string]$UalFixture = '')
+param([string]$UalFixture = '', [string]$BuildRoot)
 $ErrorActionPreference = 'Stop'
 $source = Split-Path -Parent $PSScriptRoot
-$runtimeBuild = Join-Path $source 'build-controller-baseline'
-$testBuild = Join-Path $source 'build-controller-tests'
+if (!$BuildRoot) { $BuildRoot = Join-Path $source '..\builds\current' }
+$BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
+$runtimeBuild = Join-Path $BuildRoot 'runtime'
+$testBuild = Join-Path $BuildRoot 'tests'
+$managedBuild = Join-Path $BuildRoot 'managed'
 $steps = [System.Collections.Generic.List[object]]::new()
 function Invoke-Check {
     param([string[]]$Arguments)
@@ -12,12 +15,14 @@ function Invoke-Check {
 }
 Invoke-Check -Arguments @('cmake','-S',$source,'-B',$runtimeBuild,'-G','Visual Studio 18 2026','-A','x64','-DAKVR_GAME_DIR=','-DAKVR_PROXY=dinput8')
 Invoke-Check -Arguments @('cmake','--build',$runtimeBuild,'--config','Release','--target','akvr','simulated_openxr_host','input_pose_viewer','-j','8')
-$testArguments = @('cmake','-S',(Join-Path $source 'tests'),'-B',$testBuild,'-G','Visual Studio 18 2026','-A','x64')
+$openXrIncludes = Join-Path $runtimeBuild '_deps/openxr/include'
+$testArguments = @('cmake','-S',(Join-Path $source 'tests'),'-B',$testBuild,'-G','Visual Studio 18 2026','-A','x64',"-DAKVR_OPENXR_INCLUDE=$openXrIncludes")
 if ($UalFixture) { $testArguments += "-DAKVR_TEST_UAL=$UalFixture" }
 Invoke-Check -Arguments $testArguments
 Invoke-Check -Arguments @('cmake','--build',$testBuild,'--config','Release','-j','8')
 Invoke-Check -Arguments @('ctest','--test-dir',$testBuild,'-C','Release','--output-on-failure')
-Invoke-Check -Arguments @('dotnet','run','--project',(Join-Path $source 'tests/roomscale_helper/roomscale_helper.csproj'),'-c','Release')
+Invoke-Check -Arguments @('dotnet','run','--project',(Join-Path $source 'tests/roomscale_helper/roomscale_helper.csproj'),'-c','Release','--artifacts-path',$managedBuild)
+Invoke-Check -Arguments @('dotnet','run','--project',(Join-Path $source 'tests/direct_head/direct_head.csproj'),'-c','Release','--artifacts-path',$managedBuild)
 Invoke-Check -Arguments @('ctest','--test-dir',$runtimeBuild,'-C','Release','-R','simulated_openxr_loader_lifecycle','--output-on-failure')
 $python = (& rtk proxy python -c 'import sys; print(sys.executable)').Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Python is required for isolated simulation' }

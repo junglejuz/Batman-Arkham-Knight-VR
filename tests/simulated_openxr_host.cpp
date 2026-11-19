@@ -153,7 +153,7 @@ int wmain(int argc, wchar_t** argv) {
                 } else {
                     REQUIRE(mappedState.Gamepad.bLeftTrigger==(snapshot.hands[0].trigger.active?64:0));
                     REQUIRE(mappedState.Gamepad.bRightTrigger==(snapshot.hands[1].trigger.active?191:0));
-                    REQUIRE(((mappedState.Gamepad.wButtons&XINPUT_GAMEPAD_A)!=0)==snapshot.hands[1].primary.value);
+                    REQUIRE(((mappedState.Gamepad.wButtons&XINPUT_GAMEPAD_RIGHT_SHOULDER)!=0)==snapshot.hands[1].primary.value); // right A = grapple
                     REQUIRE(((mappedState.Gamepad.wButtons&XINPUT_GAMEPAD_X)!=0)==snapshot.hands[0].primary.value);
                 }
                 if(traceFile) {

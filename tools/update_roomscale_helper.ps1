@@ -1,4 +1,4 @@
-param([string]$GameRoot = 'J:\Gaming\New folder\steamapps\common\Batman Arkham Knight')
+param([Parameter(Mandatory)][string]$GameRoot)
 # Script-only update: BmSDK compiles off-thread and activates on the engine
 # synchronization context. Never replace a loaded native DLL from this tool.
 $ErrorActionPreference = 'Stop'
@@ -6,7 +6,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'install\ModLoader.ps1')
 $bin = Join-Path $GameRoot 'Binaries\Win64'
 $native = Join-Path $bin 'dinput8Hooked.dll'
-$builtNative = Join-Path $repo 'build-controller-baseline\Release\dinput8.dll'
+$builtNative = Join-Path $repo '..\builds\current\runtime\Release\dinput8.dll'
 if ((Get-ModHash $native) -ne (Get-ModHash $builtNative)) { throw 'Native build differs from installation. Use full deployment with the game closed.' }
 if (-not (Test-ModExport $native 'akvr_roomscale_helper_report')) { throw 'Installed roomscale diagnostics ABI is missing.' }
 $source = Join-Path $repo 'integrations\Roomscale\RoomscaleScript.cs'

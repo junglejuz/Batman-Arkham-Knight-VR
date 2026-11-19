@@ -35,6 +35,19 @@ struct AlignedGripPose { GripPose grip; uint32_t cameraAnchored; };
 struct CalibratedGripPose { AlignedGripPose aligned; ArmMeasurements measurements; float unitsPerMeter; };
 struct CalibratedGripPoseV2 { CalibratedGripPose pose; Quat neutralGrip; uint32_t hasNeutralGrip; };
 struct CalibratedGripPoseV3 { CalibratedGripPoseV2 pose; Vec3 forwardGrip, cameraCenter; };
+struct ArmView { Vec3 eye, pawnLocation; uintptr_t pawn; float heading; };
+struct CockpitArmView {
+    Vec3 eye, vehicleLocation;
+    Quat viewBasis, vehicleBasis;
+    uintptr_t driver, vehicle;
+    uint64_t finalize;
+};
+inline Quat cockpit_rotation(float yaw, float pitch, float roll) {
+    const float y=yaw*.5f, p=-pitch*.5f, r=-roll*.5f;
+    const float cy=std::cos(y), sy=std::sin(y), cp=std::cos(p), sp=std::sin(p), cr=std::cos(r), sr=std::sin(r);
+    return {cy*cp*sr-sy*sp*cr, cy*sp*cr+sy*cp*sr, sy*cp*cr-cy*sp*sr, cy*cp*cr+sy*sp*sr};
+}
+struct CalibratedGripPoseV4 { CalibratedGripPoseV3 pose; Vec3 pawnLocation; };
 static_assert(sizeof(RigSample)==60 && sizeof(Evaluation)==56,"IK helper ABI layout changed");
 static_assert(sizeof(GripPosition) == 16);
 static_assert(sizeof(GripPose) == 32);
@@ -42,16 +55,26 @@ static_assert(sizeof(AlignedGripPose) == 36);
 static_assert(sizeof(CalibratedGripPose) == 52);
 static_assert(sizeof(CalibratedGripPoseV2) == 72);
 static_assert(sizeof(CalibratedGripPoseV3) == 96);
+static_assert(sizeof(CalibratedGripPoseV4) == 108);
 }
 bool akvr_arm_ik_enabled();
 void akvr_arm_ik_enable(bool value);
 bool akvr_arm_ik_drive_enabled();
+bool akvr_hand_gestures_enabled();
+void akvr_hand_gestures_enable(bool);
+void akvr_hand_gestures_invalidate();
 float akvr_arm_forearm_twist(unsigned side);
 void akvr_arm_forearm_twist_set(unsigned side, float degrees);
 float akvr_arm_upper_roll(unsigned side);
 void akvr_arm_upper_roll_set(unsigned side, float degrees);
 void akvr_arm_ik_drive_enable(bool value);
 void akvr_arm_ik_recenter();
+void akvr_arm_ik_publish_cockpit(const akvr::ik::CockpitArmView&);
+bool akvr_arm_ik_cockpit_current(uint64_t finalize);
+int akvr_arm_ik_read_cockpit_grip(unsigned side, uintptr_t driver, uintptr_t vehicle, uint64_t finalize,
+    akvr::ik::Vec3 vehicleLocation, akvr::ik::Quat vehicleBasis, akvr::ik::CalibratedGripPoseV3*);
+void akvr_arm_ik_publish_view(const akvr::ik::ArmView&);
+int akvr_arm_ik_read_view_grip(unsigned side, uintptr_t pawn, akvr::ik::CalibratedGripPoseV4*);
 void akvr_arm_calibration_start();
 void akvr_arm_calibration_cancel();
 akvr::ik::ArmCalibrationCapture::Stage akvr_arm_calibration_stage();
@@ -64,7 +87,7 @@ bool akvr_arm_calibration_get(akvr::ik::ArmCalibration&);
 void akvr_arm_calibration_set(const akvr::ik::ArmCalibration&);
 void akvr_arm_calibration_sample(const akvr::input::InputSnapshot&, const XrSpaceLocation&);
 void akvr_arm_ik_publish(const akvr::input::InputSnapshot&,const XrSpaceLocation&,bool allowed,float refYaw,float baseYaw,float units,
-    const akvr::ik::Vec3* cameraCenter = nullptr);
+    const akvr::ik::Vec3* cameraCenter = nullptr, bool allowGestures = true);
 const char* akvr_arm_ik_status();
 unsigned akvr_arm_ik_solves();
 unsigned akvr_arm_ik_clamps();

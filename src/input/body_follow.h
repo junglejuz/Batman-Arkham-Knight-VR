@@ -16,7 +16,8 @@ inline float free_look_target(float actual, float view) {
 }
 bool akvr_body_follow_enabled();
 void akvr_body_follow_enable(bool value);
-void akvr_body_follow_publish(const XrSpaceLocation&,bool allowed,float referenceYaw,float baseYaw,bool stickTurning);
+void akvr_body_follow_publish(const XrSpaceLocation&,bool allowed,float referenceYaw,float baseYaw,bool stickTurning,
+                             bool firstPerson = false);
 const char* akvr_body_follow_status();
 unsigned akvr_body_follow_requests();
 unsigned akvr_body_follow_errors();

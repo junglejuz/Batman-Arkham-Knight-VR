@@ -65,6 +65,26 @@ struct BoneOutput { BoneAtom* atoms; int count, capacity; };
 static_assert(sizeof(BoneAtom) == 32 && sizeof(BoneOutput) == 16);
 using EvaluateLimb = void (*)(void*, int, void*, BoneOutput*);
 EvaluateLimb originalLimb = nullptr;
+EvaluateLimb originalSingleBone = nullptr;
+void* singleBoneEntry = nullptr;
+std::atomic<uintptr_t> fingerMesh{0};
+std::array<uintptr_t, 30> fingerControls{};
+SRWLOCK fingerLock = SRWLOCK_INIT;
+struct FingerRotation { int32_t pitch, yaw, roll; };
+struct FingerOwners { uintptr_t pawn, controller, vehicle, world, move, tree, combatMove; };
+struct FingerSlot { uintptr_t node; uint32_t flagsOffset; };
+struct FingerFrame {
+    std::array<FingerRotation, 30> rotations;
+    std::array<FingerSlot, 256> slots;
+    FingerOwners owners;
+    uint64_t tick;
+    unsigned mask, slotCount;
+};
+static_assert(sizeof(FingerRotation) == 12 && sizeof(FingerSlot) == 16 && sizeof(FingerOwners) == 56);
+FingerFrame fingerFrame{};
+using ReadFingerInput = int (*)(unsigned, float*);
+ReadFingerInput readFingerInput = nullptr; // guarded by fingerLock
+std::atomic<uint32_t> fingerCalls{0}, fingerApplied{0}, fingerOtherThread{0};
 std::atomic<bool> orientationReady{false};
 SRWLOCK orientationLock = SRWLOCK_INIT;
 struct OrientationTarget {
@@ -178,6 +198,84 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
                           upper.rotation);
 }
 
+// BmSDK field offsets for the executable fingerprint checked by install().
+bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
+    const auto& owners = frame.owners;
+    const auto* pawn = reinterpret_cast<const void*>(owners.pawn);
+    const auto* controller = reinterpret_cast<const void*>(owners.controller);
+    if (read<uintptr_t>(mesh, treeOffset) != owners.tree ||
+        read<uintptr_t>(controller, 668) != (owners.vehicle ? owners.vehicle : owners.pawn) ||
+        read<uintptr_t>(pawn, 156) != owners.world || read<uintptr_t>(pawn, 2768) != owners.move ||
+        read<uintptr_t>(pawn, 2680) != owners.combatMove || read<int32_t>(pawn, 1144) <= 0 ||
+        read<uintptr_t>(reinterpret_cast<const void*>(owners.world), 1396) ||
+        (read<uint32_t>(controller, 1328) & 65536) || (read<uint32_t>(controller, 3448) & (8 | 128 | 512)) ||
+        (read<uint32_t>(controller, 3452) & 16777216)) return false;
+    if (owners.vehicle) {
+        const auto* car = reinterpret_cast<const void*>(owners.vehicle);
+        if (read<uintptr_t>(car, 1480) != owners.pawn || (read<uint32_t>(car, 4568) & (2 | 16777216)) ||
+            (read<uint32_t>(car, 4576) & 8) || (read<uint32_t>(controller, 3472) & (2048 | 4096)) ||
+            (owners.move && (read<uint32_t>(reinterpret_cast<const void*>(owners.move), 992) & 17) != 17)) return false;
+    } else {
+        const auto physics = read<uint8_t>(pawn, 283);
+        const bool stationaryCrouch = physics == 0 && !owners.move && !read<uintptr_t>(controller, 2340) &&
+            ((read<uint32_t>(pawn, 936) & (1u << 4)) || (read<uint32_t>(controller, 3448) & (1u << 11)));
+        if ((physics != 1 && !stationaryCrouch) || read<uintptr_t>(pawn, 812) ||
+            (read<uint32_t>(pawn, 7428) & (1048576 | 2097152)) ||
+            (read<uint32_t>(pawn, 7432) & (64 | 128)) || (read<uint32_t>(pawn, 7436) & 0x80000000u)) return false;
+    }
+    for (unsigned i = 0; i < frame.slotCount; ++i) {
+        const auto& slot = frame.slots[i];
+        const auto* node = reinterpret_cast<const void*>(slot.node);
+        if ((read<uint32_t>(node, slot.flagsOffset) & 1) &&
+            ((read<uint32_t>(node, 128) & 1) || read<float>(node, 152) > .001f)) return false;
+    }
+    return true;
+}
+
+bool applyFingerPose(void* control, int bone, void* mesh, BoneOutput* output) {
+    constexpr std::size_t flagsOffset = 248;
+    constexpr std::size_t rotationOffset = 276;
+    constexpr uint32_t applyRotation = 2;
+    const auto meshAddress = reinterpret_cast<uintptr_t>(mesh);
+    AcquireSRWLockExclusive(&fingerLock);
+    for (unsigned i = 0; i < fingerControls.size(); ++i) {
+        if (meshAddress != fingerMesh.load(std::memory_order_relaxed) ||
+            fingerControls[i] != reinterpret_cast<uintptr_t>(control)) continue;
+        fingerCalls.fetch_add(1, std::memory_order_relaxed);
+        if (callbackThread.load(std::memory_order_relaxed) != GetCurrentThreadId())
+            fingerOtherThread.fetch_add(1, std::memory_order_relaxed);
+        const auto now = GetTickCount64();
+        const unsigned side = i / 15;
+        float currentInput[3]{};
+        if (!(fingerFrame.mask & (1u << side)) || now < fingerFrame.tick || now - fingerFrame.tick > 100 ||
+            !readFingerInput || readFingerInput(side, currentInput) != 1 || !fingerOwnersStillFree(mesh, fingerFrame)) break;
+        auto* flags = static_cast<std::byte*>(control) + flagsOffset;
+        auto* rotation = static_cast<std::byte*>(control) + rotationOffset;
+        const auto previous = read<uint32_t>(control, flagsOffset);
+        const auto previousRotation = read<FingerRotation>(control, rotationOffset);
+        // Only the worker evaluating this registered control can see the temporary pose.
+        const auto enabledFlags = previous | applyRotation;
+        std::memcpy(flags, &enabledFlags, sizeof(enabledFlags));
+        std::memcpy(rotation, &fingerFrame.rotations[i], sizeof(FingerRotation));
+        originalSingleBone(control, bone, mesh, output);
+        std::memcpy(rotation, &previousRotation, sizeof(previousRotation));
+        std::memcpy(flags, &previous, sizeof(previous));
+        if (output && output->count == 1) fingerApplied.fetch_add(1, std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&fingerLock);
+        return true;
+    }
+    ReleaseSRWLockExclusive(&fingerLock);
+    return false;
+}
+
+void evaluateSingleBone(void* control, int bone, void* mesh, BoneOutput* output) {
+    const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress()) - image;
+    const auto meshAddress = reinterpret_cast<uintptr_t>(mesh);
+    if (caller == limbReturnRva && meshAddress && meshAddress == fingerMesh.load(std::memory_order_acquire) &&
+        applyFingerPose(control, bone, mesh, output)) return;
+    originalSingleBone(control, bone, mesh, output);
+}
+
 DWORD WINAPI install(void* module) {
     HMODULE pinned = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -222,6 +320,102 @@ DWORD WINAPI install(void* module) {
     }
     return 0;
 }
+}
+
+extern "C" __declspec(dllexport) int akvr_finger_evaluation_bind_v2(uintptr_t mesh,
+    const uintptr_t* controls, unsigned count) {
+    if (callbackThread.load(std::memory_order_acquire) != GetCurrentThreadId()) return 0;
+    if (!mesh && !controls && !count) {
+        AcquireSRWLockExclusive(&fingerLock);
+        fingerMesh = 0;
+        fingerControls.fill(0);
+        fingerFrame.mask = 0;
+        ReleaseSRWLockExclusive(&fingerLock);
+        return 1;
+    }
+    if (!mesh || !controls || count != fingerControls.size() || !orientationReady.load()) return 0;
+    ReadFingerInput readInput = nullptr;
+    for (const auto* name : {L"dinput8Hooked.dll", L"dinput8.dll", L"version.dll"}) {
+        const HMODULE module = GetModuleHandleW(name);
+        if (!module) continue;
+        readInput = reinterpret_cast<ReadFingerInput>(GetProcAddress(module, "akvr_read_hand_gesture"));
+        if (readInput) break;
+    }
+    if (!readInput) return 0;
+    constexpr std::size_t calculateTransformsSlot = 0x2c0;
+    std::array<uintptr_t, 30> verified{};
+    void* entry = nullptr;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!controls[i]) return 0;
+        const auto vtable = read<uintptr_t>(reinterpret_cast<void*>(controls[i]), 0);
+        if (vtable < image || vtable - image > imageSize - calculateTransformsSlot - sizeof(void*)) return 0;
+        const auto function = read<void*>(reinterpret_cast<void*>(vtable), calculateTransformsSlot);
+        if (entry && entry != function) return 0;
+        entry = function;
+        verified[i] = controls[i];
+    }
+    const auto address = reinterpret_cast<uintptr_t>(entry);
+    if (address < image || address - image >= imageSize || address == image + limbRva) return 0;
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(entry, &region, sizeof(region)) || region.AllocationBase != reinterpret_cast<void*>(image) ||
+        region.Protect != PAGE_EXECUTE_READ) return 0;
+    if (!singleBoneEntry) {
+        if (MH_CreateHook(entry, reinterpret_cast<void*>(&evaluateSingleBone),
+                          reinterpret_cast<void**>(&originalSingleBone)) != MH_OK) return 0;
+        if (MH_EnableHook(entry) != MH_OK) {
+            MH_RemoveHook(entry);
+            return 0;
+        }
+        singleBoneEntry = entry;
+    }
+    if (singleBoneEntry != entry) return 0;
+    AcquireSRWLockExclusive(&fingerLock);
+    fingerControls = verified;
+    readFingerInput = readInput;
+    fingerFrame.mask = 0;
+    fingerCalls.store(0, std::memory_order_relaxed);
+    fingerApplied.store(0, std::memory_order_relaxed);
+    fingerOtherThread.store(0, std::memory_order_relaxed);
+    fingerMesh.store(mesh, std::memory_order_release);
+    ReleaseSRWLockExclusive(&fingerLock);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int akvr_finger_pose_publish(uintptr_t mesh, unsigned mask,
+    const FingerRotation* rotations, const FingerOwners* owners, const FingerSlot* slots, unsigned count) {
+    if (!mesh || mask > 3 || callbackThread.load(std::memory_order_acquire) != GetCurrentThreadId() ||
+        (mask && (!rotations || !owners || !owners->pawn || !owners->controller || !owners->world || !owners->tree ||
+            count > fingerFrame.slots.size() || (count && !slots)))) return 0;
+    AcquireSRWLockExclusive(&fingerLock);
+    const bool bound = mesh == fingerMesh.load(std::memory_order_relaxed);
+    if (bound) {
+        fingerFrame.mask = mask;
+        if (mask) {
+            std::memcpy(fingerFrame.rotations.data(), rotations, sizeof(fingerFrame.rotations));
+            if (count) std::memcpy(fingerFrame.slots.data(), slots, count * sizeof(FingerSlot));
+            fingerFrame.owners = *owners;
+            fingerFrame.slotCount = count;
+            fingerFrame.tick = GetTickCount64();
+        }
+    }
+    ReleaseSRWLockExclusive(&fingerLock);
+    return bound ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void akvr_finger_pose_release(uintptr_t mesh, unsigned mask) {
+    if (callbackThread.load(std::memory_order_acquire) != GetCurrentThreadId()) return;
+    AcquireSRWLockExclusive(&fingerLock);
+    if (mesh == fingerMesh.load(std::memory_order_relaxed)) fingerFrame.mask &= ~mask;
+    ReleaseSRWLockExclusive(&fingerLock);
+}
+
+extern "C" __declspec(dllexport) int akvr_finger_evaluation_counts(uintptr_t mesh,
+    uint32_t* calls, uint32_t* applied, uint32_t* otherThread) {
+    if (!mesh || mesh != fingerMesh.load(std::memory_order_acquire) || !calls || !applied || !otherThread) return 0;
+    *calls = fingerCalls.load(std::memory_order_relaxed);
+    *applied = fingerApplied.load(std::memory_order_relaxed);
+    *otherThread = fingerOtherThread.load(std::memory_order_relaxed);
+    return 1;
 }
 
 extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish(

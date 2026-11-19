@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 struct ID3D11Device;
+struct ID3D11Texture2D;
 struct IDXGISwapChain;
 
 // Idempotent: safe to call repeatedly until it connects (runtime may not be up
@@ -46,6 +47,7 @@ void        akvr_xr_frame_begin();
 // floats in place instead of being stuck to your face.
 void        akvr_xr_frame_submit(IDXGISwapChain* swapChain, float gameFovDeg, bool gameplay);
 bool        akvr_xr_displaying();       // true once we're submitting frames to the HMD
+ID3D11Texture2D* akvr_xr_desktop_panel();
 const char* akvr_xr_display_status();   // headset-display line for the overlay
 void        akvr_xr_screen_mode_toggle(); // F6: force the image to float world-fixed (menus)
 bool        akvr_xr_screen_mode();

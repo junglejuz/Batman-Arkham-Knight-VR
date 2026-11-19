@@ -1,5 +1,7 @@
 #include "../src/ik/arm_input.h"
 #include "../src/ik/limb_orientation.h"
+#include "../src/ik/hand_gestures.h"
+#include "../src/input/gameplay_pad.h"
 #include <windows.h>
 #include <cstdlib>
 #include <cstdio>
@@ -17,14 +19,99 @@ extern "C" int akvr_arm_ik_read_grip_pose(unsigned,akvr::ik::GripPose*);
 extern "C" int akvr_arm_ik_read_aligned_grip(unsigned,akvr::ik::AlignedGripPose*);
 extern "C" int akvr_arm_ik_read_calibrated_grip(unsigned,akvr::ik::CalibratedGripPose*);
 extern "C" int akvr_arm_ik_read_calibrated_grip_v2(unsigned,akvr::ik::CalibratedGripPoseV2*);
+extern "C" int akvr_read_hand_gesture(unsigned,akvr::ik::FingerPose*);
 static void check(bool v) { if(!v) std::abort(); }
 static bool nearValue(float a,float b) { return std::fabs(a-b)<.001f; }
+
+static void checkGestures(const XrSpaceLocation& head, akvr::input::InputSnapshot input) {
+    using namespace akvr::ik;
+    for (auto& hand : input.hands) {
+        hand.profile = 9;
+        hand.grip.flags = 15;
+        hand.squeeze = {0, true};
+        hand.trigger = {0, true};
+        hand.triggerTouch = {false, true};
+        hand.thumbrestTouch = {false, true};
+    }
+    akvr_arm_ik_drive_enable(true);
+    FingerPose left{}, right{};
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    check(!akvr_read_hand_gesture(0, &left));
+    akvr_hand_gestures_enable(true);
+    check(!akvr_read_hand_gesture(0, &left));
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        for (auto& hand : input.hands) {
+            hand.squeeze.value = (mask & 1) ? 1.f : 0.f;
+            hand.triggerTouch.value = (mask & 2) != 0;
+            hand.thumbrestTouch.value = (mask & 4) != 0;
+        }
+        akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+        check(akvr_read_hand_gesture(0, &left) && akvr_read_hand_gesture(1, &right));
+        check(left.grip == right.grip && left.index == right.index && left.thumb == right.thumb);
+        check(left.grip == ((mask & 1) ? 1.f : 0.f));
+        check(left.index == ((mask & 2) ? .78f : 0.f));
+        check(left.thumb == ((mask & 4) ? 1.f : 0.f));
+    }
+    input.hands[0].squeeze.value = input.hands[1].squeeze.value = .55f;
+    input.hands[0].profile = 10;
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    check(akvr_read_hand_gesture(0, &left) && akvr_read_hand_gesture(1, &right));
+    check(left.grip < .35f && right.grip > .82f);
+
+    auto& digital = input.hands[0];
+    digital.squeeze = {1, true};
+    digital.trigger = {1, true};
+    digital.triggerTouch = digital.thumbrestTouch = {};
+    input.hands[1].grip.flags = 0;
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    check(akvr_read_hand_gesture(0, &left) && left.grip == 1 && left.index == 1 && left.thumb == 1);
+    check(!akvr_read_hand_gesture(1, &right));
+    digital.primary = {false, true};
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    check(akvr_read_hand_gesture(0, &left) && left.thumb == 0);
+    digital.squeeze = {};
+    digital.trigger.value = .12f;
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    check(akvr_read_hand_gesture(0, &left) && left.grip == 0 && left.index > .78f);
+    digital.trigger.value = .09f;
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    check(akvr_read_hand_gesture(0, &left) && left.index == 0);
+
+    akvr::input::GameplayPad enabled(true), disabled(true);
+    const auto now = GetTickCount64();
+    XINPUT_STATE withGestures{}, withoutGestures{};
+    enabled.publish(input, now);
+    check(enabled.read(0, &withGestures, now) == ERROR_SUCCESS);
+    akvr_hand_gestures_enable(false);
+    disabled.publish(input, now);
+    check(disabled.read(0, &withoutGestures, now) == ERROR_SUCCESS);
+    check(std::memcmp(&withGestures.Gamepad, &withoutGestures.Gamepad, sizeof(XINPUT_GAMEPAD)) == 0);
+    check(!akvr_read_hand_gesture(0, &left));
+    akvr_hand_gestures_enable(true);
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    check(akvr_read_hand_gesture(0, &left));
+    akvr_hand_gestures_invalidate();
+    check(!akvr_read_hand_gesture(0, &left));
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100, nullptr, false);
+    check(!akvr_read_hand_gesture(0, &left));
+    input.focused = false;
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    check(!akvr_read_hand_gesture(0, &left));
+    input.focused = true;
+    akvr_arm_ik_publish(input, head, true, 0, 0, 100);
+    Sleep(110);
+    check(!akvr_read_hand_gesture(0, &left));
+    akvr_hand_gestures_enable(false);
+    akvr_arm_ik_drive_enable(false);
+}
+
 int main() {
     using namespace akvr::ik;
     XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
     head.locationFlags=15; head.pose.orientation.w=1;
     akvr::input::InputSnapshot input{}; input.ready=input.focused=true; input.sequence=7; input.time=99;
     for(auto& hand:input.hands) { hand.grip.active=true; hand.grip.flags=15; hand.grip.value.position={.2f,-.1f,-.3f}; }
+    checkGestures(head, input);
     Target t{};
     check(make_target(head,input.hands[0].grip,0,0,100,t));
     check(nearValue(t.headRelative.x,30)&&nearValue(t.headRelative.y,20)&&nearValue(t.headRelative.z,-10));
@@ -75,8 +162,20 @@ int main() {
     check(akvr_arm_ik_read_aligned_grip(0,&aligned)==0 && aligned.cameraAnchored==0);
     check(akvr_arm_ik_read_aligned_grip(1,&aligned)==1 && aligned.cameraAnchored==1);
     check(nearValue(aligned.grip.position.x,130)&&nearValue(aligned.grip.position.y,220)&&nearValue(aligned.grip.position.z,290));
+    CalibratedGripPoseV4 viewGrip{};
+    constexpr uintptr_t pawn = 123;
+    akvr_arm_ik_publish_view({camera, {90, 195, 130}, pawn, 1.57079632679f});
+    check(akvr_arm_ik_read_view_grip(1, pawn + 1, &viewGrip) == 0);
+    check(akvr_arm_ik_read_view_grip(0, pawn, &viewGrip) == 0);
+    check(akvr_arm_ik_read_view_grip(1, pawn, &viewGrip) == 1);
+    const auto& tracked = viewGrip.pose.pose.pose.aligned.grip;
+    check(nearValue(tracked.position.x, 80) && nearValue(tracked.position.y, 230) &&
+          nearValue(tracked.position.z, 290) && nearValue(viewGrip.pawnLocation.z, 130));
+    check(nearValue(rotate(tracked.orientation, {1,0,0}).y, 1));
     akvr_arm_ik_recenter();
     check(akvr_arm_ik_read_aligned_grip(1,&aligned)==0 && aligned.cameraAnchored==0);
+    akvr_arm_ik_publish(input,head,true,0,0,100,&camera);
+    check(akvr_arm_ik_read_view_grip(1, pawn, &viewGrip) == 0);
 
     Quat forearm{}, wrist{};
     constexpr Quat wristRoll{.70710678f,0,0,.70710678f};

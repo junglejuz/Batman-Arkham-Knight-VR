@@ -53,8 +53,8 @@ unsigned akvr_roomscale_errors() { return errors.load(); }
 const char* akvr_roomscale_helper_gate() {
     static constexpr const char* names[]={"ready","waiting for world entry","helper fault","no controller","no possessed player pawn",
         "cinematic","not walking","not alive","special move active","no collision component","actor collision off",
-        "actor blocking off","world collision off","moving platform"};
-    const int gate=helperGate.load(); return gate>=0&&gate<14?names[gate]:"no report (check helper version)";
+        "actor blocking off","world collision off","moving platform","first-person traversal"};
+    const int gate=helperGate.load(); return gate>=0&&gate<15?names[gate]:"no report (check helper version)";
 }
 int akvr_roomscale_physics() { return helperPhysics.load(); }
 const char* akvr_roomscale_sample_gate() {

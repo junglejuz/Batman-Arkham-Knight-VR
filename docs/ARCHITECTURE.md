@@ -102,11 +102,11 @@ polling thread, render target, memory hook or exported DLL ABI.
 Run from this repository with VS 2026 x64 build tools and Python available:
 
 ```powershell
-rtk proxy cmake -S . -B build-controller-baseline -G "Visual Studio 18 2026" -A x64 -DAKVR_PROXY=dinput8 -DAKVR_GAME_DIR=
-rtk proxy cmake --build build-controller-baseline --config Release --target akvr -j 8
-rtk proxy cmake -S tests -B build-controller-tests -G "Visual Studio 18 2026" -A x64
-rtk proxy cmake --build build-controller-tests --config Release -j 8
-rtk proxy ctest --test-dir build-controller-tests -C Release --output-on-failure
+rtk proxy cmake -S . -B ../builds/current/runtime -G "Visual Studio 18 2026" -A x64 -DAKVR_PROXY=dinput8 -DAKVR_GAME_DIR=
+rtk proxy cmake --build ../builds/current/runtime --config Release --target akvr -j 8
+rtk proxy cmake -S tests -B ../builds/current/tests -G "Visual Studio 18 2026" -A x64
+rtk proxy cmake --build ../builds/current/tests --config Release -j 8
+rtk proxy ctest --test-dir ../builds/current/tests -C Release --output-on-failure
 ```
 
 Runtime configuration generates OpenXR headers. For another runtime build directory,

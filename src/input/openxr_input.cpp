@@ -17,6 +17,37 @@ constexpr XrActionType Types[ActionCount] = { XR_ACTION_TYPE_POSE_INPUT, XR_ACTI
 constexpr const char* Components[ActionCount] = { "grip/pose", "aim/pose", "trigger/value", "squeeze/value",
     "thumbstick", "thumbstick/click", nullptr, nullptr, "trigger/touch", "thumbstick/touch",
     nullptr, nullptr, "thumbrest/touch" };
+constexpr unsigned pose = (1u << Grip) | (1u << Aim);
+constexpr unsigned analog = pose | (1u << Trigger) | (1u << Squeeze);
+constexpr unsigned stick = (1u << Stick) | (1u << StickClick);
+constexpr unsigned face = (1u << Primary) | (1u << Secondary);
+constexpr unsigned touch = (1u << TriggerTouch) | (1u << StickTouch) | (1u << PrimaryTouch) | (1u << SecondaryTouch);
+constexpr unsigned touchWithRest = touch | (1u << ThumbrestTouch);
+struct ControllerProfile {
+    const char* name;
+    unsigned actions;
+    const char* trigger = "trigger/value";
+    const char* squeeze = "squeeze/value";
+    bool indexFaceButtons = false;
+    const char* stickTouch = "thumbstick/touch";
+    unsigned extension = 0;
+};
+constexpr ControllerProfile Profiles[] = {
+    {"oculus/touch_controller", analog | stick | face | touchWithRest},
+    {"valve/index_controller", analog | stick | face | touch, "trigger/value", "squeeze/value", true},
+    {"htc/vive_controller", analog | (1u << StickTouch), "trigger/value", "squeeze/click", false, "trackpad/touch"},
+    {"microsoft/motion_controller", analog | stick | (1u << StickTouch), "trigger/value", "squeeze/click", false, "trackpad/touch"},
+    {"khr/simple_controller", pose | (1u << Trigger), "select/click"},
+    {"meta/touch_controller_plus", analog | stick | face | touchWithRest, "trigger/value", "squeeze/value", false, "thumbstick/touch", 1u << 0},
+    {"facebook/touch_controller_pro", analog | stick | face | touchWithRest, "trigger/value", "squeeze/value", false, "thumbstick/touch", 1u << 1},
+    {"bytedance/pico_neo3_controller", analog | stick | face | touch, "trigger/value", "squeeze/value", false, "thumbstick/touch", 1u << 2},
+    {"bytedance/pico4_controller", analog | stick | face | touch, "trigger/value", "squeeze/value", false, "thumbstick/touch", 1u << 2},
+    {"bytedance/pico_g3_controller", pose | (1u << Trigger) | stick, "trigger/value", nullptr, false, nullptr, 1u << 2},
+    {"htc/vive_cosmos_controller", analog | stick | face | (1u << StickTouch), "trigger/value", "squeeze/click", false, "thumbstick/touch", 1u << 3},
+    {"htc/vive_focus3_controller", analog | stick | face | (1u << TriggerTouch) | (1u << StickTouch) | (1u << ThumbrestTouch), "trigger/value", "squeeze/value", false, "thumbstick/touch", 1u << 4},
+    {"hp/mixed_reality_controller", analog | stick | face, "trigger/value", "squeeze/value", false, nullptr, 1u << 5},
+    {"samsung/odyssey_controller", analog | stick | (1u << StickTouch), "trigger/value", "squeeze/click", false, "trackpad/touch", 1u << 6},
+};
 }
 bool OpenXRInput::check(XrResult result, const char* operation, unsigned slot) {
     if (!slot) {
@@ -100,25 +131,51 @@ bool OpenXRInput::prepare_instance(XrInstance instance) {
             info.actionType = Types[a]; info.countSubactionPaths = 2; info.subactionPaths = hands_;
             if (!check(api_.CreateAction(set_, &info, &actions_[a]), "create action")) return fail();
         }
-        XrActionSuggestedBinding bindings[2 * ActionCount]{};
-        unsigned count = 0;
-        for (unsigned h = 0; h < 2; ++h) for (unsigned a = 0; a < ActionCount; ++a) {
-            const char* component = Components[a];
-            if (a == Primary) component = h ? "a/click" : "x/click";
-            if (a == Secondary) component = h ? "b/click" : "y/click";
-            if (a == PrimaryTouch) component = h ? "a/touch" : "x/touch";
-            if (a == SecondaryTouch) component = h ? "b/touch" : "y/touch";
-            char path[128];
-            snprintf(path, sizeof(path), "/user/hand/%s/input/%s", h ? "right" : "left", component);
-            XrPath binding{};
-            if (!check(api_.StringToPath(instance, path, &binding), "binding path")) return fail();
-            bindings[count++] = { actions_[a], binding };
+        auto suggest = [&](const ControllerProfile& profile) {
+            XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            char profilePath[128];
+            snprintf(profilePath, sizeof(profilePath), "/interaction_profiles/%s", profile.name);
+            const auto profileResult = api_.StringToPath(instance, profilePath, &suggestion.interactionProfile);
+            if (XR_FAILED(profileResult)) return profileResult;
+            XrActionSuggestedBinding bindings[2 * ActionCount]{};
+            unsigned count = 0;
+            for (unsigned h = 0; h < 2; ++h) for (unsigned a = 0; a < ActionCount; ++a) {
+                if (!(profile.actions & (1u << a))) continue;
+                const bool ab = h || profile.indexFaceButtons;
+                const char* component = Components[a];
+                switch (a) {
+                    case Trigger: component = profile.trigger; break;
+                    case Squeeze: component = profile.squeeze; break;
+                    case StickTouch: component = profile.stickTouch; break;
+                    case Primary: component = ab ? "a/click" : "x/click"; break;
+                    case Secondary: component = ab ? "b/click" : "y/click"; break;
+                    case PrimaryTouch: component = ab ? "a/touch" : "x/touch"; break;
+                    case SecondaryTouch: component = ab ? "b/touch" : "y/touch"; break;
+                }
+                char path[128];
+                snprintf(path, sizeof(path), "/user/hand/%s/input/%s", h ? "right" : "left", component);
+                XrPath binding{};
+                const auto result = api_.StringToPath(instance, path, &binding);
+                if (XR_FAILED(result)) return result;
+                bindings[count++] = {actions_[a], binding};
+            }
+            suggestion.countSuggestedBindings = count;
+            suggestion.suggestedBindings = bindings;
+            return api_.SuggestInteractionProfileBindings(instance, &suggestion);
+        };
+        unsigned supported = 0;
+        XrResult touchResult = XR_SUCCESS;
+        for (const auto& profile : Profiles) {
+            if (profile.extension && !(controllerExtensions_ & profile.extension)) continue;
+            const auto result = suggest(profile);
+            if (&profile == Profiles) touchResult = result;
+            if (XR_SUCCEEDED(result)) ++supported;
+            else log::event(profile.name, result);
         }
-        XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-        if (!check(api_.StringToPath(instance, "/interaction_profiles/oculus/touch_controller",
-            &suggestion.interactionProfile), "touch profile path")) return fail();
-        suggestion.countSuggestedBindings = count; suggestion.suggestedBindings = bindings;
-        if (!check(api_.SuggestInteractionProfileBindings(instance, &suggestion), "suggest touch bindings")) return fail();
+        if (!supported) {
+            check(touchResult, "suggest controller bindings");
+            return fail();
+        }
     }
     return true;
 }

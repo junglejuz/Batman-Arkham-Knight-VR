@@ -42,6 +42,11 @@ struct Dispatch {
     AKVR_INPUT_FUNCTIONS(AKVR_INPUT_MEMBER)
 #undef AKVR_INPUT_MEMBER
 };
+inline constexpr const char* ControllerProfileExtensions[] = {
+    "XR_META_touch_controller_plus", "XR_FB_touch_controller_pro", "XR_BD_controller_interaction",
+    "XR_HTC_vive_cosmos_controller_interaction", "XR_HTC_vive_focus3_controller_interaction",
+    "XR_EXT_hp_mixed_reality_controller", "XR_EXT_samsung_odyssey_controller"
+};
 class OpenXRInput {
 public:
     explicit OpenXRInput(Dispatch dispatch) : api_(dispatch) {}
@@ -51,6 +56,7 @@ public:
     void handle_event(const XrEventDataBuffer& event);
     // Instance-only action/binding validation; does not need a connected HMD.
     bool prepare_instance(XrInstance instance);
+    void set_controller_extensions(unsigned mask) { controllerExtensions_ = mask; }
     bool initialize(XrInstance instance, XrSession session);
     void release_session();
     void release_instance();
@@ -67,6 +73,7 @@ private:
     XrActionSet set_ = XR_NULL_HANDLE;
     XrAction actions_[ActionCount]{};
     XrPath hands_[2]{};
+    unsigned controllerExtensions_ = 0;
     XrSpace spaces_[2][2]{};
     InputSnapshot snapshot_{};
     bool ready_ = false, profilesDirty_ = true;

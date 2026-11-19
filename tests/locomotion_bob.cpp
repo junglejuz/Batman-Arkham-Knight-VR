@@ -2,7 +2,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 
 void expect(bool result, int line) {
     if (result) return;
@@ -18,62 +17,69 @@ int main() {
     akvr::body::LocomotionBob bob;
     float root[3] = {100, 200, 0};
     float center[3] = {108, 204, 170};
-    CHECK(!bob.stabilize(center, root, 0, 81, 0.016f));
-    CHECK(near(center[2], 170));
+    CHECK(!bob.stabilize(center, root, 0, false, .1f));
+    CHECK(!bob.stabilize(center, root, 0, true, .1f));
+    bob.interrupt();
+    CHECK(!bob.stabilize(center, root, 0, true, .1f));
+    CHECK(bob.stabilize(center, root, 0, true, .1f));
+    CHECK(near(center[0], 108) && near(center[1], 204) && near(center[2], 170));
 
-    center[2] = 180;
-    CHECK(bob.stabilize(center, root, 0, 100, 0.075f));
-    CHECK(near(center[2], 175));
-    center[2] = 160;
-    CHECK(bob.stabilize(center, root, 0, 36, 0.075f));
-    CHECK(near(center[2], 170));
+    // A moving pawn carries the view one-for-one, regardless of the sprint pose.
+    root[0] += 12;
+    center[0] = 146; center[1] = 196; center[2] = 180;
+    CHECK(bob.stabilize(center, root, 0, false, .016f));
+    CHECK(near(center[0], 120) && near(center[1], 204) && near(center[2], 170));
 
-    // The pawn climbed and turned. Animation adds sway on every axis.
+    // When the pawn stops, the head can recover over several frames without
+    // introducing any movement at the camera.
+    for (int forward = 146; forward >= 120; --forward) {
+        center[0] = static_cast<float>(forward);
+        center[1] = 208; center[2] = 166;
+        CHECK(bob.stabilize(center, root, 0, false, .016f));
+        CHECK(near(center[0], 120) && near(center[1], 204) && near(center[2], 170));
+    }
+
+    // Pawn yaw and elevation still move the view.
     root[0] = 125; root[1] = 210; root[2] = 16;
-    center[0] = 126; center[1] = 221; center[2] = 193;
-    constexpr float quarterTurn = 1.57079632679f;
-    CHECK(bob.stabilize(center, root, quarterTurn, 400, 0.016f));
+    CHECK(bob.stabilize(center, root, 1.57079632679f, false, .016f));
     CHECK(near(center[0], 121) && near(center[1], 218) && near(center[2], 186));
+    // A downhill step and interruption cannot teach the anchor a low pose.
+    bob.interrupt();
+    root[2] = -20;
+    center[2] = 105;
+    CHECK(bob.stabilize(center, root, 1.57079632679f, false, .016f));
+    CHECK(near(center[2], 150));
 
-    center[2] = 194;
-    CHECK(bob.stabilize(center, root, quarterTurn, 25, 0.075f));
-    CHECK(near(center[2], 190));
-    center[2] = 195;
-    CHECK(!bob.stabilize(center, root, quarterTurn, 36, 0.075f));
-    CHECK(near(center[2], 195));
+    // Rebase the same sample after a 180-degree turn and downhill step.
+    float torso[3];
+    root[0] += 18; root[2] -= 12;
+    akvr::body::place_body_offset(torso, root, bob.local_offset(), 3.14159265359f);
+    CHECK(bob.stabilize(center, root, 3.14159265359f, false, .016f));
+    CHECK(near(torso[0], 135) && near(torso[1], 206) && near(torso[2], 138));
+    CHECK(near(torso[0], center[0]) && near(torso[1], center[1]) && near(torso[2], center[2]));
 
-    // A camera/actor change or loss of eligibility discards the last anchor.
+    // Blend toward the animated head while withholding the standing torso
+    // anchor. The low pose follows the current head and cannot replace the seed.
+    for (int i = 0; i < 3; ++i) {
+        center[0] = 165; center[1] = 224; center[2] = 78;
+        CHECK(!bob.stabilize(center, root, 3.14159265359f, true, .075f, true));
+        CHECK(near(center[0], i == 0 ? 150 : 165) && near(center[2], i == 0 ? 108 : 78));
+    }
+    center[2] = 88;
+    CHECK(!bob.stabilize(center, root, 3.14159265359f, false, .075f));
+    CHECK(near(center[2], 113));
+    CHECK(bob.stabilize(center, root, 3.14159265359f, false, .075f));
+    CHECK(near(center[0], 135) && near(center[1], 206) && near(center[2], 138));
+
+    // A new rig must wait for a settled pose before capturing its offset.
     bob.reset();
-    center[2] = 184;
-    CHECK(bob.stabilize(center, root, 0, 400, 0.15f));
-    CHECK(near(center[2], 184));
-    center[2] = 179;
-    CHECK(!bob.stabilize(center, root, 0, std::numeric_limits<float>::quiet_NaN(), 0.016f));
-    CHECK(near(center[2], 179));
-    center[2] = 181;
-    CHECK(bob.stabilize(center, root, 0, 400, 0.15f));
-    CHECK(near(center[2], 181));
-    center[2] = 178;
-    CHECK(!bob.stabilize(center, root, 0, 400, 0.6f));
-    CHECK(near(center[2], 178));
-    center[2] = 180;
-    CHECK(bob.stabilize(center, root, 0, 400, 0.15f));
-    CHECK(near(center[2], 178));
-    const float head[3] = {center[0], center[1] + 30, center[2] + 8};
-    float eye[3] = {center[0], center[1] + 25, center[2]};
-    bob.clear_cowl(eye, center, head, quarterTurn, 1, 25, 0.016f);
-    CHECK(near(eye[0], center[0]) && near(eye[1], head[1] + 18) && near(eye[2], center[2]));
-    eye[1] = center[1] + 25;
-    eye[2] = head[2] - 45;
-    bob.clear_cowl(eye, center, head, quarterTurn, 1, 25, 0.016f);
-    CHECK(near(eye[1], center[1] + 25) && near(eye[2], head[2] - 45));
-    eye[2] = center[2];
-    eye[1] = center[1] + 25;
-    bob.clear_cowl(eye, center, center, quarterTurn, 1, 25, 0.1f);
-    CHECK(near(eye[1], head[1] + 18));
-    bob.reset();
-    eye[1] = center[1] + 25;
-    bob.clear_cowl(eye, center, head, quarterTurn, 1, 25, 0.016f);
-    CHECK(near(eye[1], center[1] + 25));
-    std::puts("PASS locomotion head bob: stable stride, pawn translation and yaw, hysteresis, blends and reset");
+    center[2] = 78;
+    for (int i = 0; i < 3; ++i) CHECK(!bob.stabilize(center, root, 0, true, .1f, true));
+    CHECK(near(center[2], 78));
+    center[0] = 130; center[1] = 214; center[2] = 181;
+    CHECK(!bob.stabilize(center, root, 0, false, .1f));
+    CHECK(!bob.stabilize(center, root, 0, true, .1f));
+    CHECK(bob.stabilize(center, root, 0, true, .1f));
+    CHECK(near(center[0], 130) && near(center[1], 214) && near(center[2], 181));
+    std::puts("PASS locomotion head bob: stable sprint stop, pawn translation and yaw, and reset");
 }

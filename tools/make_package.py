@@ -1,4 +1,4 @@
-"""Build the AKVR download package (native stereo, 0.3.0 on): akvr/dist/AKVR-ArkhamKnight/ and akvr/dist/AKVR-ArkhamKnight.zip.
+"""Build the AKVR download package in the sibling builds/current/packages directory.
 
 The zip has no top folder (Windows' "Extract All" already makes one named after the zip) and uses
 standard forward-slash entry names. 2026-09-29: a zip made with PowerShell 5.1 (Compress-Archive /
@@ -12,7 +12,7 @@ import shutil
 import zipfile
 
 AKVR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DIST = os.path.join(AKVR, 'dist')
+DIST = os.path.join(os.path.dirname(AKVR), 'builds', 'current', 'packages')
 PKG = os.path.join(DIST, 'AKVR-ArkhamKnight')
 ZIP = PKG + '.zip'
 
@@ -24,8 +24,8 @@ FILES = {  # package path -> source path (relative to akvr/)
     'Uninstall-AKVR.ps1': 'install/Uninstall-AKVR.ps1',
     'AKVR-Launch-VR.bat': 'install/AKVR-Launch-VR.bat',                  # the installer puts both in the game folder + shortcuts
     'AKVR-Launch-VR-SteamVR.bat': 'install/AKVR-Launch-VR-SteamVR.bat',
-    'dinput8.dll': 'build-dinput8/Release/dinput8.dll',                  # head tracking, headset output, panel
-    'XINPUT9_1_0.dll': 'native/build/Release/XINPUT9_1_0.dll',          # native stereo + DLSS
+    'dinput8.dll': '../builds/current/runtime/Release/dinput8.dll',     # head tracking, headset output, panel
+    'XINPUT9_1_0.dll': '../builds/current/native/Release/XINPUT9_1_0.dll', # native stereo + DLSS
     'openvr_api.dll': '../references/openvr/bin/win64/openvr_api.dll', # imported by the legacy beacon
     'README.md': 'README.md',
     'MOD_COMPATIBILITY.md': 'MOD_COMPATIBILITY.md',

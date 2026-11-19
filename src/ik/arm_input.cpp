@@ -1,12 +1,20 @@
 #include "arm_input.h"
+#include "hand_gestures.h"
+#include "hand_pose_tuner.h"
+#include <algorithm>
 #include "limb_orientation.h"
 #include "../core/atomic_snapshot.h"
 #include <windows.h>
 #include <atomic>
 namespace {
 struct CameraAnchor { akvr::ik::Vec3 position; uint32_t valid; };
-struct Frame { akvr::ik::Target hands[2]; uint32_t generation; CameraAnchor camera; float units; };
+struct Frame { akvr::ik::Target hands[2]; uint32_t generation; CameraAnchor camera; float units, baseYaw;
+    akvr::ik::FingerPose fingers[2]; unsigned fingerMask; uint32_t fingerEpoch; };
+struct ViewSample { akvr::ik::ArmView view; uint64_t tick; uint32_t generation; };
+struct CockpitSample { akvr::ik::CockpitArmView view; uint64_t tick; uint32_t generation; };
+akvr::AtomicSnapshot<CockpitSample> cockpitView;
 akvr::AtomicSnapshot<Frame> frame;
+akvr::AtomicSnapshot<ViewSample> armView;
 akvr::AtomicSnapshot<akvr::ik::ArmCalibration> calibration;
 akvr::ik::ArmCalibrationCapture capture;
 uint64_t lastCaptureSequence = 0;
@@ -14,6 +22,8 @@ bool calibrationSaved = false;
 bool captureTrackingReady = false;
 std::atomic<bool> enabled{false};
 std::atomic<bool> drive{false};
+std::atomic<bool> handGestures{false};
+std::atomic<uint32_t> fingerEpoch{0};
 std::atomic<float> forearmTwist[2]{};
 std::atomic<float> upperRoll[2]{};
 std::atomic<uint32_t> generation{0};
@@ -26,6 +36,51 @@ void akvr_arm_ik_enable(bool value) {
     if (enabled.exchange(value) != value) akvr_arm_ik_recenter();
 }
 bool akvr_arm_ik_drive_enabled() { return drive.load(); }
+bool akvr_hand_gestures_enabled() { return handGestures.load(); }
+
+extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v3(akvr::hand_tuner::Editor* editor) {
+    if (editor) *editor = akvr::hand_tuner::read();
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_clipboard(
+    unsigned request, unsigned status, unsigned gesture, const float* degrees, unsigned customBases) {
+    using namespace akvr::hand_tuner;
+    const std::lock_guard lock(mutex);
+    if (request != state.clipboardRequest || !state.clipboardAction) return;
+    if (degrees && gesture < gestures)
+        std::copy_n(degrees, adjustments, state.degrees[gesture].begin());
+    state.captured = customBases;
+    state.clipboardAction = 0;
+    state.clipboardStatus = status;
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_load(
+    unsigned preset, const float* degrees, unsigned captured) {
+    using namespace akvr::hand_tuner;
+    if (preset >= gestures || !degrees) return;
+    const std::lock_guard lock(mutex);
+    if (!state.revisions[preset])
+        std::copy_n(degrees, adjustments, state.degrees[preset].begin());
+    if (captured) state.captured |= 1u << preset;
+    ready.store(true);
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_result(unsigned request, unsigned result, unsigned preset) {
+    using namespace akvr::hand_tuner;
+    const std::lock_guard lock(mutex);
+    if (request != state.capture || state.status != Waiting || preset >= gestures) return;
+    state.status = result;
+    if (result == Captured) state.captured |= 1u << preset;
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_captured(unsigned mask) {
+    using namespace akvr::hand_tuner;
+    const std::lock_guard lock(mutex);
+    state.captured = mask;
+}
+void akvr_hand_gestures_invalidate() { fingerEpoch.fetch_add(1); }
+void akvr_hand_gestures_enable(bool value) {
+    if (value != handGestures.load()) {
+        akvr_hand_gestures_invalidate();
+        handGestures.store(value);
+    }
+}
 float akvr_arm_forearm_twist(unsigned side) { return side < 2 ? forearmTwist[side].load() : 0.f; }
 void akvr_arm_forearm_twist_set(unsigned side, float degrees) {
     if (side < 2 && std::isfinite(degrees))
@@ -108,20 +163,43 @@ void akvr_arm_calibration_sample(const akvr::input::InputSnapshot& input, const 
     }
 }
 void akvr_arm_ik_publish(const akvr::input::InputSnapshot& in,const XrSpaceLocation& head,bool allowed,float ref,float base,float units,
-    const akvr::ik::Vec3* cameraCenter) {
+    const akvr::ik::Vec3* cameraCenter, bool allowGestures) {
+    static akvr::ik::HandGesture gestures[2];
+    static uint32_t gestureGeneration = 0;
+    static uint32_t lastFingerEpoch = 0;
     if(!enabled.load()) return;
     Frame f{};
     f.generation = generation.load();
+    f.fingerEpoch = fingerEpoch.load();
+    const bool gesturesAllowed = allowed && allowGestures && in.ready && in.focused && drive.load() && handGestures.load();
+    if (!gesturesAllowed || gestureGeneration != f.generation || f.fingerEpoch != lastFingerEpoch) {
+        for (auto& gesture : gestures) gesture = {};
+        gestureGeneration = f.generation;
+        lastFingerEpoch = f.fingerEpoch;
+    }
     f.units = units;
+    f.baseYaw = base;
     if (cameraCenter && akvr::ik::finite(*cameraCenter)) f.camera = {*cameraCenter, 1};
     if(allowed&&in.ready&&in.focused) for(unsigned side=0;side<2;++side) {
         auto& target=f.hands[side]; target.sequence=in.sequence; target.sampleTime=in.time; target.tick=GetTickCount64();
         akvr::ik::make_target(head,in.hands[side].grip,ref,base,units,target);
+        if (gesturesAllowed && gestures[side].sample(in.hands[side], f.fingers[side]) && target.flags)
+            f.fingerMask |= 1u << side;
     }
     frame.publish(f);
 }
+extern "C" __declspec(dllexport) int akvr_read_hand_gesture(unsigned side, akvr::ik::FingerPose* pose) {
+    Frame f{};
+    if (!pose || side > 1 || !handGestures.load() || !drive.load() || !frame.read(f) ||
+        f.generation != generation.load() || f.fingerEpoch != fingerEpoch.load() ||
+        !(f.fingerMask & (1u << side))) return 0;
+    const auto now = GetTickCount64(), tick = f.hands[side].tick;
+    if (now < tick || now - tick > 100) return 0;
+    *pose = f.fingers[side];
+    return 1;
+}
 static bool read_target(unsigned side, akvr::ik::Target& out, uint32_t& frameGeneration,
-    CameraAnchor* camera = nullptr, float* units = nullptr) {
+    CameraAnchor* camera = nullptr, float* units = nullptr, float* baseYaw = nullptr) {
     out={}; Frame f{}; const auto now=GetTickCount64();
     if(!enabled.load()||side>1||!frame.read(f)||f.generation!=generation.load()) return false;
     const auto& t=f.hands[side];
@@ -129,6 +207,7 @@ static bool read_target(unsigned side, akvr::ik::Target& out, uint32_t& frameGen
     out=t; frameGeneration=f.generation;
     if (camera) *camera = f.camera;
     if (units) *units = f.units;
+    if (baseYaw) *baseYaw = f.baseYaw;
     return true;
 }
 bool akvr_arm_ik_target(unsigned side,akvr::ik::Target& out) {
@@ -155,10 +234,11 @@ extern "C" __declspec(dllexport) int akvr_arm_ik_read_grip(unsigned side, akvr::
     position->position = target.headRelative;
     return 1;
 }
-static int read_pose(unsigned side, akvr::ik::GripPose& pose, CameraAnchor* camera = nullptr, float* units = nullptr) {
+static int read_pose(unsigned side, akvr::ik::GripPose& pose, CameraAnchor* camera = nullptr, float* units = nullptr,
+    float* baseYaw = nullptr) {
     pose = {};
     akvr::ik::Target target{};
-    if (!akvr_arm_ik_drive_enabled() || !read_target(side, target, pose.generation, camera, units)) return 0;
+    if (!akvr_arm_ik_drive_enabled() || !read_target(side, target, pose.generation, camera, units, baseYaw)) return 0;
     pose.position = target.headRelative;
     // The diagnostic quaternion changes both axes by the camera basis. Restore
     // the fixed local grip axes so turning the game also turns the grip pose.
@@ -221,6 +301,93 @@ extern "C" __declspec(dllexport) int akvr_arm_ik_read_calibrated_grip_v3(unsigne
     }
     return 1;
 }
+void akvr_arm_ik_publish_cockpit(const akvr::ik::CockpitArmView& view) {
+    cockpitView.publish({view, GetTickCount64(), generation.load()});
+}
+
+static bool read_cockpit(uint64_t finalize, CockpitSample& sample) {
+    const auto now = GetTickCount64();
+    return cockpitView.read(sample) && sample.view.driver && sample.view.vehicle &&
+        sample.view.finalize == finalize && sample.generation == generation.load() &&
+        now >= sample.tick && now - sample.tick <= 80;
+}
+
+bool akvr_arm_ik_cockpit_current(uint64_t finalize) {
+    CockpitSample sample{};
+    return akvr_arm_ik_drive_enabled() && read_cockpit(finalize, sample);
+}
+
+int akvr_arm_ik_read_cockpit_grip(unsigned side, uintptr_t driver, uintptr_t vehicle, uint64_t finalize,
+    akvr::ik::Vec3 vehicleLocation, akvr::ik::Quat vehicleBasis, akvr::ik::CalibratedGripPoseV3* output) {
+    using namespace akvr::ik;
+    if (!output) return 0;
+    *output = {};
+    CockpitSample sample{};
+    if (!read_cockpit(finalize, sample) || sample.view.driver != driver ||
+        sample.view.vehicle != vehicle || !finite(vehicleLocation) || !finite(vehicleBasis)) return 0;
+    auto& pose = output->pose.pose;
+    float baseYaw = 0;
+    if (!read_pose(side, pose.aligned.grip, nullptr, &pose.unitsPerMeter, &baseYaw) ||
+        sample.generation != pose.aligned.grip.generation) return 0;
+
+    const auto& view = sample.view;
+    const auto& previous = view.vehicleBasis;
+    const Quat carry = multiply(vehicleBasis, {-previous.x, -previous.y, -previous.z, previous.w});
+    const float half = -.5f * baseYaw;
+    const Quat basis = multiply(carry, multiply(view.viewBasis, {0, 0, std::sin(half), std::cos(half)}));
+    output->cameraCenter = vehicleLocation + rotate(carry, view.eye - view.vehicleLocation);
+    auto& grip = pose.aligned.grip;
+    grip.position = output->cameraCenter + rotate(basis, grip.position);
+    grip.orientation = multiply(basis, grip.orientation);
+    pose.aligned.cameraAnchored = 1;
+    ArmCalibration profile{};
+    if (akvr_arm_calibration_get(profile)) {
+        pose.measurements = profile.arms[side];
+        output->pose.neutralGrip = profile.neutralGrip[side];
+        output->pose.hasNeutralGrip = profile.hasNeutralGrip;
+        output->forwardGrip = profile.forwardGrip[side];
+    }
+    return 1;
+}
+
+void akvr_arm_ik_publish_view(const akvr::ik::ArmView& view) {
+    armView.publish({view, GetTickCount64(), generation.load()});
+}
+
+int akvr_arm_ik_read_view_grip(
+    unsigned side, uintptr_t pawn, akvr::ik::CalibratedGripPoseV4* output) {
+    using namespace akvr::ik;
+    if (!output) return 0;
+    *output = {};
+    auto& result = output->pose;
+    auto& pose = result.pose.pose;
+    float baseYaw = 0;
+    if (!pawn || !read_pose(side, pose.aligned.grip, nullptr, &pose.unitsPerMeter, &baseYaw)) return 0;
+    ViewSample sample{};
+    const auto now = GetTickCount64();
+    if (!armView.read(sample) || sample.view.pawn != pawn || sample.generation != pose.aligned.grip.generation ||
+        now < sample.tick || now - sample.tick > 80 ||
+        !finite(sample.view.eye) || !finite(sample.view.pawnLocation) || !std::isfinite(sample.view.heading))
+        return 0;
+
+    const float half = .5f * (sample.view.heading - baseYaw);
+    const Quat turn{0, 0, std::sin(half), std::cos(half)};
+    auto& grip = pose.aligned.grip;
+    grip.position = sample.view.eye + rotate(turn, grip.position);
+    grip.orientation = multiply(turn, grip.orientation);
+    pose.aligned.cameraAnchored = 1;
+    result.cameraCenter = sample.view.eye;
+    output->pawnLocation = sample.view.pawnLocation;
+    ArmCalibration profile{};
+    if (akvr_arm_calibration_get(profile)) {
+        pose.measurements = profile.arms[side];
+        result.pose.neutralGrip = profile.neutralGrip[side];
+        result.pose.hasNeutralGrip = profile.hasNeutralGrip;
+        result.forwardGrip = profile.forwardGrip[side];
+    }
+    return 1;
+}
+
 extern "C" __declspec(dllexport) void akvr_arm_ik_rig_report(unsigned mask) { helperTick.store(GetTickCount64()); rigMask.store(mask&3); }
 extern "C" __declspec(dllexport) int akvr_arm_ik_evaluate(unsigned side,const akvr::ik::RigSample* rig,akvr::ik::Evaluation* result) {
     if(!rig||!result) return 0; *result={};
