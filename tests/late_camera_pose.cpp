@@ -9,6 +9,17 @@ void near(float actual,float wanted,const char* why,float tolerance=0.025f) {
     if(std::fabs(actual-wanted)>tolerance) { std::printf("FAIL %s: %f != %f\n",why,actual,wanted); std::exit(1); }
 }
 int main() {
+    ViewYaw heading;
+    near(degrees(heading.update(units(90),units(88),true,false)),90,"seed from rendered heading");
+    for (int nativeYaw : {95,120,175,235,270}) {
+        const auto base=heading.update(units(float(nativeYaw)),units(float(nativeYaw)),false,false);
+        near(degrees(on_foot_rotation(base,{30*pi/180,0,0,{}}).yaw),120,
+             "native backward turn never rotates the headset");
+    }
+    near(degrees(heading.update(units(275),units(275),false,true)),95,"stick turn after a native half turn");
+    heading.update(units(357),units(359),true,false);
+    near(degrees(heading.update(units(1),units(3),false,true)),1,"stick crosses yaw wrap");
+    near(degrees(heading.update(units(170),units(170),true,false)),170,"new camera reseeds");
     const float rad=pi/180;
     Head head{30*rad,-15*rad,0,{10,0,0}};
     const auto walking = on_foot_rotation(units(90), head);

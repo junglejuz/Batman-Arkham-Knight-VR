@@ -11,6 +11,16 @@ struct Vec { float x, y, z; };
 struct Rot { int32_t pitch, yaw, roll; };
 struct Pose { Vec position; Rot rotation; };
 struct Head { float yaw, pitch, roll; Vec lean; }; // lean: forward/right/up in world units
+struct ViewYaw {
+    uint16_t heading = 0, previous = 0;
+    int32_t update(int32_t nativeYaw, int32_t controllerYaw, bool reset, bool stick) {
+        const auto input = static_cast<uint16_t>(controllerYaw);
+        if (reset) heading = static_cast<uint16_t>(nativeYaw);
+        else if (stick) heading = static_cast<uint16_t>(heading + input - previous);
+        previous = input;
+        return heading;
+    }
+};
 inline Rot on_foot_rotation(int32_t yaw, const Head& head) {
     constexpr float limit = 89.0f * pi / 180.0f;
     const float pitch = head.pitch < -limit ? limit : (head.pitch > limit ? -limit : -head.pitch);

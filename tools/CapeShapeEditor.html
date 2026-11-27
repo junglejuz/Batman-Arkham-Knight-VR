@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arkham Knight VR · Cape Shape Editor</title>
+<style>
+:root {color-scheme:dark; --bg:#10161b; --panel:#182228; --line:#2c414b; --ink:#eaf4f5; --muted:#a1b8bf; --accent:#83efd6}
+* {box-sizing:border-box}
+body {margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+main {max-width:1320px;margin:auto;padding:28px clamp(16px,4vw,44px)}
+h1 {margin:0 0 5px;font-size:clamp(24px,4vw,37px);letter-spacing:-.04em}
+header p {margin:0;color:var(--muted)}
+header {display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:22px}
+button,input {font:inherit}
+button {border:1px solid var(--line);background:#202e35;color:var(--ink);border-radius:8px;padding:9px 13px;cursor:pointer}
+button:hover,button:focus-visible {border-color:var(--accent)}
+button.primary {background:var(--accent);color:#092720;border-color:transparent;font-weight:700}
+button[aria-pressed=true] {border-color:var(--accent);color:var(--accent)}
+.toolbar {display:flex;gap:7px;flex-wrap:wrap}
+.layout {display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:14px}
+.card {background:var(--panel);border:1px solid var(--line);border-radius:13px;overflow:hidden}
+.viewport {position:relative}
+.viewport .toolbar {padding:12px;border-bottom:1px solid var(--line)}
+canvas {width:100%;height:clamp(290px,53vh,560px);display:block;touch-action:none;background:#111b22}
+.timeline {display:flex;align-items:center;gap:10px;padding:12px}
+.timeline input {flex:1;min-width:40px}
+output {font-variant-numeric:tabular-nums}
+#phaseValue {width:43px;text-align:right}
+aside {padding:16px}
+h2 {font-size:17px;margin:0 0 8px}
+aside p,.hint,#status {font-size:13px;color:var(--muted);line-height:1.45}
+.points {display:flex;gap:4px;margin:12px 0 18px}
+.points button {flex:1;padding:6px 0}
+.check {display:flex;align-items:center;gap:8px}
+.check input {width:auto}
+label {display:grid;grid-template-columns:1fr auto;gap:7px;margin:16px 0;color:var(--ink)}
+label input {grid-column:1/-1;width:100%;margin:0}
+input[type=range] {accent-color:var(--accent)}
+hr {border:0;border-top:1px solid var(--line);margin:18px 0}
+#status {min-height:21px;margin:12px 0 0;overflow-wrap:anywhere}
+details {margin-top:12px;font-size:13px;color:var(--muted)}
+code {overflow-wrap:anywhere;user-select:all;color:var(--ink)}
+@media(max-width:760px) {.layout {grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<header><div><h1>Cape Shape Editor</h1><p>Arkham Knight VR · Offline pose preview</p></div>
+<div class="toolbar"><button id="open">Open preset</button><button id="save" class="primary">Save preset</button></div></header>
+<section class="layout">
+<div class="card viewport">
+<div class="toolbar" role="group" aria-label="Preview view">
+<button data-view="front" aria-pressed="true">Front</button><button data-view="top" aria-pressed="false">Top</button><button data-view="side" aria-pressed="false">Side</button><button data-view="eyes" aria-pressed="false">First person</button>
+<button id="hand" aria-pressed="false">Hand: Right</button>
+</div>
+<canvas id="preview" aria-label="Cape preview. Drag an edge point vertically in Front or Top view, or use the sliders."></canvas>
+<div class="timeline"><button id="play">Play sweep</button><button id="apex">Open pose</button><input id="phase" type="range" min="0" max="1000" value="550" aria-label="Sweep timeline"><output id="phaseValue">55%</output></div>
+</div>
+<aside class="card">
+<h2>Cape shape</h2>
+<button id="batWing">Apply Bat Wing preset</button>
+<p>Select a point along the cape, then add or remove its ridge. Drag the edge or middle to shape it.</p>
+<div id="points" class="points" role="group" aria-label="Cape chains"></div>
+<div class="toolbar" role="group" aria-label="Point to edit">
+<button id="edgeMode" aria-pressed="true">Edge</button><button id="ribMode" aria-pressed="false">Rib middle</button>
+</div>
+<label>Height <output id="heightValue"></output><input id="height" type="range" min="-32" max="32" step="1"></label>
+<label>Forward reach <output id="reachValue"></output><input id="reach" type="range" min="-32" max="32" step="1"></label>
+<label>Side offset <output id="sideValue"></output><input id="side" type="range" min="-14" max="14" step="1"></label>
+<label>Tip flare <output id="flareValue"></output><input id="flare" type="range" min="0" max="100" step="1"></label>
+<div class="toolbar"><button id="ridge" aria-pressed="true">Remove ridge</button><button id="resetPoint">Reset point</button></div>
+<p><button id="sharpenTip">Extend &amp; lift tip</button></p>
+<label class="check"><input id="continuous" type="checkbox"> Keep ribs from folding back</label>
+<hr>
+<label>Cape width <output id="widthValue"></output><input id="width" type="range" min="80" max="115" value="100"></label>
+<button id="reset">Reset shape</button>
+</aside>
+</section>
+<p class="hint">The preview shows the pose guides. Suit skinning, cloth and lighting are applied in the game.</p>
+<details><summary>Where to save the preset</summary>
+<p>Save or copy <strong>cape_shape.json</strong> into the game's <strong>akn</strong> folder. The mod reads it at the start of the next cape sweep. Save the reset shape here to restore the built-in shape.</p>
+<code>J:\Gaming\New folder\steamapps\common\Batman Arkham Knight\Binaries\Win64\akn</code>
+</details>
+<p id="status" role="status"></p>
+<input id="file" type="file" accept=".json,application/json" hidden>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('preview'), ctx = canvas.getContext('2d');
+const filename = 'cape_shape.json';
+const zeroPoints = () => Array.from({length:7}, () => [0,0,0]);
+const defaultRidges = () => Array.from({length:7}, (_,i)=>i%2===0);
+const defaultShape = () => ({version:1, width:1, edge:zeroPoints(), ribs:zeroPoints(),
+    ridges:defaultRidges(), tipFlares:Array(7).fill(0), continuousRibs:false});
+const batWingShape = () => ({
+    ...defaultShape(),
+    width:1.04,
+    edge:[[9,8,0],[-12,-8,0],[22,22,0],[-17,-12,0],[29,28,0],[-11,-8,0],[9,9,0]],
+    tipFlares:[.2,0,.76,0,.92,0,.2],
+    continuousRibs:true
+});
+const clamp = (x,min,max) => Math.max(min,Math.min(max,x));
+const phaseAt = (p,a,b) => clamp((p-a)/(b-a),0,1);
+const ease = t => t*t*(3-2*t);
+const easeOut = t => 1-(1-t)**3;
+const mix = (a,b,t) => a+(b-a)*t;
+let shape = defaultShape(), mode = 'edge', view = 'front', selected = 4, hand = -1, phase = .55;
+let playing = false, start = 0, drag = null, handles = [], fileHandle;
+let size, zoom;
+
+function parseShape(value) {
+    const validPoints = points => Array.isArray(points) && points.length === 7 &&
+        points.every(point => Array.isArray(point) && [2,3].includes(point.length) &&
+            point.every((n,i) => Number.isFinite(n) && Math.abs(n) <= (i===2?14:32)));
+    if (value?.version !== 1 || !Number.isFinite(value.width) || value.width < .8 || value.width > 1.15 ||
+        !validPoints(value.edge) || ('ribs' in value && !validPoints(value.ribs)) ||
+        ('tipFlares' in value && (!Array.isArray(value.tipFlares) || value.tipFlares.length!==7 ||
+            !value.tipFlares.every(n=>Number.isFinite(n) && n>=0 && n<=1))) ||
+        ('continuousRibs' in value && typeof value.continuousRibs !== 'boolean') ||
+        ('ridges' in value && (!Array.isArray(value.ridges) || value.ridges.length!==7 ||
+            !value.ridges.every(ridge=>typeof ridge==='boolean'))))
+        throw new Error('Choose a valid Cape Shape Editor preset.');
+    const points = source => source.map(([reach,height,side=0])=>[reach,height,side]);
+    return {version:1, width:value.width, edge:points(value.edge),
+        ribs:value.ribs ? points(value.ribs) : zeroPoints(),
+        ridges:value.ridges ? [...value.ridges] : defaultRidges(),
+        tipFlares:value.tipFlares ? [...value.tipFlares] : Array(7).fill(0),
+        continuousRibs:value.continuousRibs ?? false};
+}
+
+function guidePose(preset,p,d) {
+    // Coordinates are lateral, forward and height, in Knight's game units.
+    // Match the managed pose guides at full swipe velocity and neutral gaze.
+    const deploy = easeOut(phaseAt(p,0,.27)), cross = ease(phaseAt(p,.12,.60));
+    const tuck = ease(phaseAt(p,.62,.97));
+    const arc = (t,lateral,depth,drop) => [-d*lateral*t, 13*Math.sin(Math.PI*t)-depth*t*t, -drop*t*t];
+    const add = (a,b) => a.map((n,i) => n+b[i]);
+    const pivot = [d*(-36+44*cross),5+47*deploy,-20+27*deploy];
+    const wrist = add(add(pivot,arc(tuck,66,65,46)),[0,4,-28-7*tuck]);
+    return Array.from({length:7}, (_,i) => {
+        const index = d > 0 ? i : 6-i;
+        const lag = index/6, rib = (i-3)/3, interior = 1-Math.abs(rib);
+        const spread = easeOut(phaseAt(p-.075*lag,0,.28))*(1-ease(phaseAt(p,.86,1)));
+        const returnCloth = ease(phaseAt(p,.635+.026*lag,.98));
+        const returnHem = ease(phaseAt(p,.663+.026*lag,.995));
+        const dip = preset.ridges[index] ? 0 : 1, ridge = 1-dip, sweepSide = rib*d;
+        const midFold = (ridge*(6+24*interior+9*sweepSide)-12*dip)*spread;
+        const hemFold = (ridge*(18+38*interior+15*sweepSide)-9*dip)*spread;
+        const depth = 1-.27*Math.abs(rib)*spread;
+        const stretch = (17+34*(1-rib*rib))*spread;
+        const mid = [d*(2*cross-1)*(35-9*spread)+rib*(23+101*spread*preset.width),
+            (36+56*spread)*depth+stretch+8*dip*spread,-32+36*spread];
+        const wristSide = add(pivot,arc(tuck,66,65,46));
+        const influence = Math.max(0,1-Math.abs(mid[0]-wristSide[0])/72)*.40;
+        const [reach,height,side] = preset.edge[index].map(n => n*spread);
+        const [ribReach,ribHeight,ribSide] = preset.ribs[index].map(n=>n*spread);
+        const flare = ridge*preset.tipFlares[index]*spread;
+        mid[0] += d*ribSide;
+        mid[1] += .45*reach+ribReach;
+        mid[2] = Math.min(25,mid[2]+(wristSide[2]-mid[2])*influence*(1-returnCloth)+midFold+.5*height+ribHeight);
+        const tail = 2*ease(phaseAt(p-.055,.12,.59))-1;
+        const hem = [d*tail*(34-5*spread)+rib*(38+110*spread*preset.width),
+            (57+57*spread)*depth+1.68*stretch+12*spread,-90+50*spread];
+        hem[1] += -(hem[1]-pivot[1])*.34*dip*spread+reach;
+        hem[1] += 36*flare;
+        hem[0] += d*side;
+        const tipClearance = 12*flare*ease(phaseAt(hem[1],60,130));
+        hem[2] = Math.min(25+tipClearance,hem[2]+hemFold+height+22*flare);
+        const root = [mix(rib*25,wrist[0],.76),mix(-12,wrist[1],.76),mix(0,wrist[2],.76)];
+        let middle=add(mid,arc(returnCloth,103,125,92));
+        const tip=add(hem,arc(returnHem,119,155,108));
+        if (preset.continuousRibs) {
+            const span=tip.map((n,j)=>n-wrist[j]);
+            const squared=span.reduce((sum,n)=>sum+n*n,0);
+            if (squared>1) {
+                const along=span.reduce((sum,n,j)=>sum+n*(middle[j]-wrist[j]),0)/squared;
+                middle=middle.map((n,j)=>n+span[j]*(clamp(along,.18,.82)-along)*spread);
+                middle[2]=Math.min(middle[2],25);
+            }
+        }
+        if (flare>0) middle[2]=Math.min(middle[2],tip[2]-16*flare);
+        return {index,spread,points:[root,middle,tip]};
+    });
+}
+
+function project([x,z,y]) {
+    if (view === 'front') return [size.w/2+x*zoom, size.h*.39-y*zoom];
+    if (view === 'top') return [size.w/2+x*zoom, size.h*.83-z*zoom];
+    if (view === 'side') return [size.w*.22+z*zoom, size.h*.39-y*zoom];
+    const scale = size.h*.63/Math.max(28,z);
+    return [size.w/2+x*scale, size.h*.42-(y-30)*scale];
+}
+
+function path(points) {
+    ctx.beginPath();
+    ctx.moveTo(...points[0]);
+    for (const point of points.slice(1)) ctx.lineTo(...point);
+}
+
+function clothTriangle(a,b,c) {
+    const area=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+    // Keep overlapping projected faces wound the same way so a fold
+    // cannot cut a hole in the cloth when the surface is filled.
+    if (area<0) [b,c]=[c,b];
+    ctx.moveTo(...a);
+    ctx.lineTo(...b);
+    ctx.lineTo(...c);
+    ctx.closePath();
+}
+
+function curve(points,index,sharp) {
+    const start=points[index], end=points[index+1];
+    const before=points[index-1], after=points[index+2];
+    // Smooth points share a tangent. A raised ridge keeps each side's
+    // tangent separate so the outline can meet at a distinct tip.
+    return Array.from({length:9},(_,i)=>{
+        const t=i/8, t2=t*t, t3=t2*t;
+        return start.map((a,j)=>{
+            const b=end[j], delta=b-a;
+            const inSlope=before && !sharp[index] ? (b-before[j])*.5 : delta;
+            const outSlope=after && !sharp[index+1] ? (after[j]-a)*.5 : delta;
+            return (2*t3-3*t2+1)*a+(t3-2*t2+t)*inSlope+(-2*t3+3*t2)*b+(t3-t2)*outSlope;
+        });
+    });
+}
+
+function paint() {
+    size = {w:canvas.clientWidth,h:canvas.clientHeight};
+    const pixels = window.devicePixelRatio || 1;
+    const w = Math.round(size.w*pixels), h = Math.round(size.h*pixels);
+    if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+    }
+    ctx.setTransform(pixels,0,0,pixels,0,0);
+    zoom = Math.min(size.w/408,size.h/286);
+    ctx.clearRect(0,0,size.w,size.h);
+    ctx.strokeStyle = '#23343d';
+    for (let x=(size.w/2)%26;x<size.w;x+=26) { path([[x,0],[x,size.h]]); ctx.stroke(); }
+    for (let y=(size.h*.39)%26;y<size.h;y+=26) { path([[0,y],[size.w,y]]); ctx.stroke(); }
+    const chains = guidePose(shape,phase,hand);
+    const projected = chains.map(chain => chain.points.map(project));
+    const sharp = chains.map(chain=>shape.ridges[chain.index]);
+    const span = row => {
+        const points=chains.map(chain=>chain.points[row]);
+        return points.slice(1).flatMap((_,i)=>curve(points,i,sharp).map(project));
+    };
+    const ribLine = chain => [0,1].flatMap(segment=>curve(chain.points,segment,[])).map(project);
+    const rows=[span(0),span(1),span(2)];
+    const hemEdge=rows[2];
+    const root = projected[3][0], hem = projected[3][2];
+    const opacity = Math.max(...chains.map(chain => chain.spread));
+    handles = [];
+    ctx.globalAlpha = opacity;
+    // Paint the cape as one surface. The middle guides bend the ribs but
+    // never split the cloth into independently shaded inner and outer strips.
+    const gradient=ctx.createLinearGradient(...root,...hem);
+    gradient.addColorStop(0,'#172e3a');
+    gradient.addColorStop(.67,'#346473');
+    gradient.addColorStop(1,'#203f4b');
+    ctx.fillStyle=gradient;
+    ctx.beginPath();
+    for (let row=0;row<rows.length-1;row++) {
+        const inner=rows[row], outer=rows[row+1];
+        for (let i=0;i<inner.length-1;i++) {
+            clothTriangle(inner[i],inner[i+1],outer[i]);
+            clothTriangle(inner[i+1],outer[i+1],outer[i]);
+        }
+    }
+    ctx.fill();
+    ctx.strokeStyle=view==='eyes'?'#508b92':'#79b6bc';
+    ctx.lineWidth=view==='eyes'?1:1.5;
+    chains.forEach((chain,i)=>{
+        if (!sharp[i]) return;
+        path(ribLine(chain));
+        ctx.stroke();
+    });
+    ctx.globalAlpha=1;
+    if (view === 'eyes' || opacity < .1) return;
+    ctx.globalAlpha=opacity;
+    ctx.strokeStyle='#b7e7e7'; ctx.lineWidth=2;
+    path(hemEdge); ctx.stroke();
+    ctx.globalAlpha=1;
+    for (let i=0;i<7;i++) {
+        const [x,y]=projected[i][mode==='edge'?2:1], index=chains[i].index;
+        handles.push({x,y,index,spread:chains[i].spread});
+        ctx.fillStyle=index===selected ? '#83efd6' : '#213e47';
+        ctx.strokeStyle='#adf5ef';
+        ctx.beginPath(); ctx.arc(x,y,index===selected ? 8:6,0,2*Math.PI);
+        ctx.fill(); ctx.stroke();
+    }
+}
+
+function update() {
+    const [reach,height,side] = shape[mode==='edge'?'edge':'ribs'][selected];
+    $('height').value=height; $('reach').value=reach; $('side').value=side;
+    $('width').value=Math.round(shape.width*100);
+    $('heightValue').value=(height>0?'+':'')+height;
+    $('reachValue').value=(reach>0?'+':'')+reach;
+    $('sideValue').value=(side>0?'+':'')+side;
+    $('widthValue').value=Math.round(shape.width*100)+'%';
+    $('phase').value=Math.round(phase*1000);
+    $('phaseValue').value=Math.round(phase*100)+'%';
+    const raised=shape.ridges[selected];
+    $('flare').disabled=!raised;
+    $('flare').value=Math.round(shape.tipFlares[selected]*100);
+    $('flareValue').value=raised ? $('flare').value+'%' : '—';
+    $('ridge').textContent=raised?'Remove ridge':'Add ridge';
+    $('ridge').setAttribute('aria-pressed',raised);
+    $('edgeMode').setAttribute('aria-pressed',mode==='edge');
+    $('ribMode').setAttribute('aria-pressed',mode==='ribs');
+    $('continuous').checked=shape.continuousRibs;
+    for (const button of $('points').children) {
+        const index=Number(button.dataset.index);
+        button.setAttribute('aria-pressed',index===selected);
+        button.title=(shape.ridges[index]?'Ridge ':'Valley ')+(index+1);
+    }
+    paint();
+}
+
+function pause() {
+    playing=false;
+    $('play').textContent='Play sweep';
+}
+
+function edit(index,axis,value) {
+    const limit=axis===2?14:32;
+    shape[mode][index][axis]=clamp(Math.round(value),-limit,limit);
+}
+
+for (let index=0;index<7;index++) {
+    const button=document.createElement('button');
+    button.textContent=index+1;
+    button.title=index%2 ? 'Trough '+(index+1) : 'Tip '+(index+1);
+    button.dataset.index=index;
+    button.onclick=()=>{ selected=index; update(); };
+    $('points').append(button);
+}
+for (const button of document.querySelectorAll('[data-view]')) {
+    button.onclick=()=>{
+        view=button.dataset.view;
+        for (const other of document.querySelectorAll('[data-view]'))
+            other.setAttribute('aria-pressed',other===button);
+        update();
+    };
+}
+$('hand').onclick=()=>{
+    hand=-hand;
+    $('hand').textContent='Hand: '+(hand<0?'Right':'Left');
+    $('hand').setAttribute('aria-pressed',hand>0);
+    update();
+};
+$('height').oninput=event=>{ edit(selected,1,Number(event.target.value)); update(); };
+$('reach').oninput=event=>{ edit(selected,0,Number(event.target.value)); update(); };
+$('side').oninput=event=>{ edit(selected,2,Number(event.target.value)); update(); };
+$('flare').oninput=event=>{ shape.tipFlares[selected]=Number(event.target.value)/100; update(); };
+$('width').oninput=event=>{ shape.width=Number(event.target.value)/100; update(); };
+$('edgeMode').onclick=()=>{ mode='edge'; update(); };
+$('ribMode').onclick=()=>{ mode='ribs'; update(); };
+$('ridge').onclick=()=>{ shape.ridges[selected]=!shape.ridges[selected]; update(); };
+$('continuous').onchange=()=>{ shape.continuousRibs=$('continuous').checked; update(); };
+$('resetPoint').onclick=()=>{
+    shape[mode][selected]=[0,0,0];
+    if (mode==='edge') shape.tipFlares[selected]=0;
+    update();
+};
+$('sharpenTip').onclick=()=>{
+    pause();
+    mode='edge';
+    phase=.55;
+    shape.ridges[selected]=true;
+    const [reach,height]=shape.edge[selected];
+    edit(selected,0,reach+8);
+    edit(selected,1,height+5);
+    shape.tipFlares[selected]=Math.min(1,shape.tipFlares[selected]+.18);
+    update();
+    $('status').textContent='Tip '+(selected+1)+' adjusted. Use Side to check its reach and height.';
+};
+$('reset').onclick=()=>{ shape=defaultShape(); update(); };
+$('batWing').onclick=()=>{
+    pause();
+    shape=batWingShape();
+    mode='edge';
+    selected=4;
+    phase=.55;
+    update();
+    $('status').textContent='Bat Wing loaded. Drag any tip or trough to customize it.';
+};
+$('phase').oninput=event=>{ pause(); phase=Number(event.target.value)/1000; update(); };
+$('apex').onclick=()=>{ pause(); phase=.55; update(); };
+
+$('play').onclick=()=>{
+    if (playing) { pause(); return; }
+    playing=true;
+    $('play').textContent='Pause';
+    start=performance.now();
+    requestAnimationFrame(tick);
+};
+function tick(now) {
+    if (!playing) return;
+    phase=clamp((now-start)/940,0,1);
+    update();
+    if (phase===1) pause();
+    else requestAnimationFrame(tick);
+}
+
+canvas.onpointerdown=event=>{
+    if (view==='eyes' || event.button!==0) return;
+    const box=canvas.getBoundingClientRect();
+    const x=event.clientX-box.left,y=event.clientY-box.top;
+    const closest=handles.filter(p=>p.spread>=.35)
+        .map(p=>({...p,distance:Math.hypot(p.x-x,p.y-y)}))
+        .sort((a,b)=>a.distance-b.distance)[0];
+    if (!closest || closest.distance>19) return;
+    pause();
+    selected=closest.index;
+    drag={pointer:event.pointerId,x:event.clientX,y:event.clientY,point:[...shape[mode][selected]],
+        sideAxis:view==='side'?0:2, verticalAxis:view==='top'?0:1,
+        horizontalDirection:view==='side'?1:hand, sensitivity:1/(zoom*closest.spread)};
+    canvas.setPointerCapture(event.pointerId);
+    update();
+};
+canvas.onpointermove=event=>{
+    if (drag?.pointer!==event.pointerId) return;
+    edit(selected,drag.sideAxis,drag.point[drag.sideAxis]+(event.clientX-drag.x)*drag.sensitivity*drag.horizontalDirection);
+    edit(selected,drag.verticalAxis,drag.point[drag.verticalAxis]+(drag.y-event.clientY)*drag.sensitivity);
+    update();
+};
+canvas.onpointerup=canvas.onpointercancel=canvas.onlostpointercapture=()=>{ drag=null; };
+
+$('open').onclick=()=>$('file').click();
+$('file').onchange=async event=>{
+    const file=event.target.files[0];
+    if (!file) return;
+    try {
+        if (file.size>4096) throw new Error('The preset is larger than 4 KB.');
+        shape=parseShape(JSON.parse(await file.text()));
+        update();
+        $('status').textContent='Opened '+file.name+'.';
+    } catch (error) { $('status').textContent=error.message; }
+    finally { event.target.value=''; }
+};
+$('save').onclick=async ()=>{
+    const content=JSON.stringify(shape,null,2)+'\n';
+    if (typeof window.showSaveFilePicker==='function') {
+        try {
+            fileHandle ??= await window.showSaveFilePicker({
+                id:'arkham-cape-shape',suggestedName:filename,
+                types:[{description:'Cape shape preset',accept:{'application/json':['.json']}}]
+            });
+            const writer=await fileHandle.createWritable();
+            await writer.write(content);
+            await writer.close();
+            $('status').textContent=fileHandle.name===filename
+                ? 'Preset saved. The mod reads it from the akn folder.'
+                : 'Preset saved. Name it cape_shape.json when installing it.';
+            return;
+        } catch (error) {
+            if (error.name==='AbortError') return;
+            fileHandle=undefined;
+        }
+    }
+    const url=URL.createObjectURL(new Blob([content],{type:'application/json'}));
+    const link=document.createElement('a');
+    link.href=url; link.download=filename; link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    $('status').textContent='Preset downloaded. Copy it into the akn folder to use it in the game.';
+};
+new ResizeObserver(paint).observe(canvas);
+update();
+</script>
+</body>
+</html>

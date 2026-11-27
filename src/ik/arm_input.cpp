@@ -13,6 +13,7 @@ struct Frame { akvr::ik::Target hands[2]; uint32_t generation; CameraAnchor came
 struct ViewSample { akvr::ik::ArmView view; uint64_t tick; uint32_t generation; };
 struct CockpitSample { akvr::ik::CockpitArmView view; uint64_t tick; uint32_t generation; };
 akvr::AtomicSnapshot<CockpitSample> cockpitView;
+akvr::AtomicSnapshot<CockpitSample> lastSeatedCockpit;
 akvr::AtomicSnapshot<Frame> frame;
 akvr::AtomicSnapshot<ViewSample> armView;
 akvr::AtomicSnapshot<akvr::ik::ArmCalibration> calibration;
@@ -302,7 +303,9 @@ extern "C" __declspec(dllexport) int akvr_arm_ik_read_calibrated_grip_v3(unsigne
     return 1;
 }
 void akvr_arm_ik_publish_cockpit(const akvr::ik::CockpitArmView& view) {
-    cockpitView.publish({view, GetTickCount64(), generation.load()});
+    const CockpitSample sample{view, GetTickCount64(), generation.load()};
+    cockpitView.publish(sample);
+    if (view.driver && view.vehicle) lastSeatedCockpit.publish(sample);
 }
 
 static bool read_cockpit(uint64_t finalize, CockpitSample& sample) {
@@ -318,17 +321,19 @@ bool akvr_arm_ik_cockpit_current(uint64_t finalize) {
 }
 
 int akvr_arm_ik_read_cockpit_grip(unsigned side, uintptr_t driver, uintptr_t vehicle, uint64_t finalize,
-    akvr::ik::Vec3 vehicleLocation, akvr::ik::Quat vehicleBasis, akvr::ik::CalibratedGripPoseV3* output) {
+    akvr::ik::Vec3 vehicleLocation, akvr::ik::Quat vehicleBasis, akvr::ik::CalibratedGripPoseV3* output,
+    bool useLastCockpit) {
     using namespace akvr::ik;
     if (!output) return 0;
     *output = {};
     CockpitSample sample{};
-    if (!read_cockpit(finalize, sample) || sample.view.driver != driver ||
+    const bool available = useLastCockpit ? lastSeatedCockpit.read(sample) && sample.tick : read_cockpit(finalize, sample);
+    if (!available || !driver || !vehicle || sample.view.driver != driver ||
         sample.view.vehicle != vehicle || !finite(vehicleLocation) || !finite(vehicleBasis)) return 0;
     auto& pose = output->pose.pose;
     float baseYaw = 0;
     if (!read_pose(side, pose.aligned.grip, nullptr, &pose.unitsPerMeter, &baseYaw) ||
-        sample.generation != pose.aligned.grip.generation) return 0;
+        (!useLastCockpit && sample.generation != pose.aligned.grip.generation)) return 0;
 
     const auto& view = sample.view;
     const auto& previous = view.vehicleBasis;
@@ -348,6 +353,15 @@ int akvr_arm_ik_read_cockpit_grip(unsigned side, uintptr_t driver, uintptr_t veh
         output->forwardGrip = profile.forwardGrip[side];
     }
     return 1;
+}
+
+// GADGETAIM: the latest on-foot camera view (eye, heading, pawn), fresh within 80 ms.
+bool akvr_arm_ik_latest_view(akvr::ik::ArmView& out) {
+    ViewSample sample{};
+    const auto now = GetTickCount64();
+    if (!armView.read(sample) || !sample.view.pawn || now < sample.tick || now - sample.tick > 80) return false;
+    out = sample.view;
+    return true;
 }
 
 void akvr_arm_ik_publish_view(const akvr::ik::ArmView& view) {

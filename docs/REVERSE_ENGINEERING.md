@@ -58,15 +58,14 @@ restoration tests pass; actual entry/exit and vehicle behavior remain pending.
   Existing graphics-boundary test checks its isolated fixture, not in-game visuals.
 - `src/akn_link.*`, `native/src/probe.cpp`, `native/src/akvr_module.h`: existing
   native-stereo callbacks/export discovery. Keep both runtime DLLs from compatible
-  builds. See [native handoff](../native/HANDOFF.md) and
-  [native notes](../native/NOTES.md) for legacy implementation evidence; their
+  builds. See [native notes](../native/NOTES.md) for legacy implementation evidence; their
   numerous engine/shader assumptions are not re-audited by this input milestone.
 - [MOD_COMPATIBILITY.md](../MOD_COMPATIBILITY.md): UAL/BmSDK loading evidence,
   including BmSDK's documented Steam PreInit RVA `0x5B7220`. This is an external
   mod's hook, not a new AKVR target; no calling convention or binary validation is
   newly asserted here. Loader-fixture success does not prove CLR/game lifecycle.
-- [CLAUDE_HANDOFF.md](../CLAUDE_HANDOFF.md), [GEO11_PLAN.md](../GEO11_PLAN.md),
-  [native HUD plan](../native/HUD_REBUILD_PLAN.md) and archived `diagnostics/*.md`
+- [GEO11_PLAN.md](../GEO11_PLAN.md) and
+  [native HUD plan](../native/HUD_REBUILD_PLAN.md)
   retain historical investigation context. Check current owning source before reuse.
 
 ## Required format for future discoveries

@@ -1,6 +1,7 @@
 #define DIRECTINPUT_VERSION 0x0800
 #include "../src/desktop_mirror.h"
 #include "../src/desktop_mirror_geometry.h"
+#include "../src/mouse_input_policy.h"
 
 #include <dinput.h>
 #include <dwmapi.h>
@@ -63,6 +64,19 @@ bool geometry_and_cadence()
 int main()
 {
     if (!geometry_and_cadence()) return 1;
+    if(!akvr::mouse::isolate_gameplay(true,false,false,false,false) ||
+       akvr::mouse::isolate_gameplay(false,false,false,false,false) ||
+       akvr::mouse::isolate_gameplay(true,true,false,false,false) ||
+       akvr::mouse::isolate_gameplay(true,false,true,false,false) ||
+       akvr::mouse::isolate_gameplay(true,false,false,true,false) ||
+       akvr::mouse::isolate_gameplay(true,false,false,false,true)) return 17;
+    if(!akvr::mouse::window_input(WM_MOUSEMOVE,false) ||
+       !akvr::mouse::window_input(WM_RBUTTONDOWN,false) ||
+       !akvr::mouse::window_input(WM_MOUSEWHEEL,false) ||
+       !akvr::mouse::window_input(WM_INPUT,true) ||
+       akvr::mouse::window_input(WM_INPUT,false) ||
+       akvr::mouse::window_input(WM_KEYDOWN,false) ||
+       akvr::mouse::window_input(WM_SETFOCUS,false)) return 18;
     const HINSTANCE module = GetModuleHandleW(nullptr);
     WNDCLASSW cls{};
     cls.hInstance = module;
@@ -150,6 +164,15 @@ int main()
     DIMOUSESTATE2 mouse{};
     if (FAILED(input_state(InputDevice::Mouse, sizeof(mouse), &mouse, DIERR_NOTACQUIRED, false)) ||
         mouse.rgbButtons[0] != 0x80) return 10;
+    mouse.lX=100; mouse.lY=-50; mouse.lZ=120;
+    if(FAILED(input_state(InputDevice::Mouse,sizeof(mouse),&mouse,DI_OK,true)) ||
+       mouse.lX || mouse.lY || mouse.lZ || mouse.rgbButtons[0]) return 19;
+    DWORD eventCount=8;
+    std::array<DIDEVICEOBJECTDATA,8> events{};
+    if(FAILED(input_data(InputDevice::Mouse,sizeof(DIDEVICEOBJECTDATA),events.data(),&eventCount,8,DIGDD_PEEK,DI_OK,true)) || eventCount) return 20;
+    // Closing VR gameplay / opening a native menu must not replay held input.
+    if(FAILED(input_state(InputDevice::Mouse,sizeof(mouse),&mouse,DI_OK,false)) || mouse.rgbButtons[0]) return 21;
+    if(FAILED(input_state(InputDevice::Keyboard,DWORD(keys.size()),keys.data(),DI_OK,false)) || keys[DIK_W]!=0x80) return 22;
 
     foreground = nullptr;
     SendMessageW(mirror, WM_KILLFOCUS, 0, 0);

@@ -103,6 +103,11 @@ bool           akvr_camera_arm_reference(float& referenceYaw);
 bool           akvr_camera_cockpit_arm_reference(float& referenceYaw);
 bool           akvr_camera_roomscale_allowed();
 bool           akvr_cam_aim_head_now(); // existing native head-aim state
+bool           akvr_batmobile_battle_active();
+bool           akvr_batmobile_exterior_battle_active();
+bool           akvr_batmobile_cockpit_controls_active();
+bool           akvr_batmobile_battle_reticle_depth(float& meters);
+bool           akvr_batmobile_battle_reticle_hit(float hitWorld[3], float eyeWorld[3], float& unitsPerMeter, float& meters);
 void           akvr_head_stereo_add(float d);     // dial stereo separation / depth strength
 float          akvr_head_stereo();                // current half eye-separation (world units)
 void           akvr_head_stereo_set(float v);     // set depth strength directly (slider)
@@ -176,12 +181,22 @@ void        akvr_fp_set(bool on);
 bool        akvr_fp();
 bool        akvr_fp_active();          // applied at the last camera update (Batman on foot, not a menu)
 bool        akvr_fp_level_view();      // fresh, ordinary first-person gameplay
+long        akvr_gadget_hand_frames();  // GADGETAIM: read-backs aimed at the hand ray
 void        akvr_fp_fwd_set(float cm); // camera in front of his face
 inline constexpr float kAkvrFpForwardMinCm = -40.0f, kAkvrFpForwardMaxCm = 80.0f;
 inline constexpr float kAkvrFpUpMinCm = -60.0f, kAkvrFpUpMaxCm = 40.0f;
+inline constexpr float kAkvrFpCrouchOffsetMinCm = -30.0f, kAkvrFpCrouchOffsetMaxCm = 30.0f;
 float       akvr_fp_fwd();
 void        akvr_fp_up_set(float cm);
 float       akvr_fp_up();
+void        akvr_fp_crouch_fwd_set(float cm); // optional camera delta when crouched / perched
+float       akvr_fp_crouch_fwd();
+void        akvr_fp_crouch_up_set(float cm);
+float       akvr_fp_crouch_up();
+void        akvr_fp_crouch_torso_upright_set(float fraction); // 0..1 spine straighten toward upright while crouched / perched / on rails
+float       akvr_fp_crouch_torso_upright();
+void        akvr_fp_crouch_torso_lift_set(float cm);          // -10..20 cm vertical spine lift while crouched / perched / on rails
+float       akvr_fp_crouch_torso_lift();
 void        akvr_fp_head_set(bool on); // camera follows his head (off = steady point above the body)
 bool        akvr_fp_head();
 void        akvr_fp_remove_locomotion_bob_set(bool on);

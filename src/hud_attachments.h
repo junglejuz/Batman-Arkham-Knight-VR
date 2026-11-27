@@ -10,10 +10,10 @@ struct ID3D11Texture2D;
 
 namespace hud_attachments {
 
-enum class Anchor : int { Flat, Headset, LeftUpperArm, LeftForearm, LeftHand, RightUpperArm, RightForearm, RightHand, Count };
+enum class Anchor : int { Flat, Headset, LeftUpperArm, LeftForearm, LeftHand, RightUpperArm, RightForearm, RightHand, BatmobileDashboard, EquippedGadgetHand, BatmobileRaycast, Count };
 inline constexpr const char* anchor_names[] = {
     "Flat HUD", "Headset", "Left upper arm", "Left forearm", "Left hand",
-    "Right upper arm", "Right forearm", "Right hand"
+    "Right upper arm", "Right forearm", "Right hand", "Batmobile dashboard", "Equipped gadget hand", "Batmobile raycast"
 };
 
 struct Adjustment {
@@ -32,23 +32,40 @@ struct Placement {
     void reset();
 };
 
+inline constexpr int rig_bone_count = 7;
 struct BonePose { float position[3]; float rotation[4]; };
-struct RigPose { BonePose bones[6]; uint32_t mask; };
-static_assert(sizeof(RigPose) == 172);
+struct RigPose { BonePose bones[rig_bone_count]; uint32_t mask; };
+static_assert(sizeof(RigPose) == 200);
 
 // Separate from the room and world marker tags. All values are binary fractions.
 inline constexpr int slot_count = 64;
+inline constexpr int kGadgetReticleSlot = slot_count - 1;   // reserved for HAL::Draw-isolated on-foot gadget reticle
 inline constexpr float tag(int slot) { return -(6400.0f + 4.0f * slot) / 4194304.0f; }
 inline bool is_tag(float value) {
     const float slot = (-value * 4194304.0f - 6400.0f) / 4.0f;
     return slot >= 0 && slot < slot_count && slot == static_cast<int>(slot);
 }
 
+struct LayoutBounds { unsigned left, top, right, bottom; };
+
+// PIECES: the bounds pass also builds an occupancy grid of the captured sheet, one bit per cell.
+// A tag can only separate by part, so one part that draws two widgets (the compass draw that also
+// carries the grapple icon) lands in one capture. Splitting the grid into 4-connected pieces lets
+// the wizard hand a single piece to an attachment; the rest of the capture stays on the flat HUD.
+inline constexpr int grid = 64;
+using CellRow = uint64_t;   // one bit per column
+
 struct Route {
     int slot = -1;
     Placement placement{};
     bool highlight = false;
+    bool solo = false;      // SOLO: draw only the captured copy, in place, while the wizard is open
     uint64_t identity = 0;
+    // PIECES: when this entry owns only one piece of its part, that piece's grid cells. The renderer
+    // keeps its pixels in the capture and returns every other captured pixel to the flat sheet.
+    bool masked = false;
+    CellRow mask[grid]{};
+    LayoutBounds piece{};   // PIECES: the piece's cell bounds, scaled to sheet pixels by the renderer
 };
 
 struct Image {
@@ -58,8 +75,6 @@ struct Image {
     int incomplete = 0;
 };
 
-struct LayoutBounds { unsigned left, top, right, bottom; };
-
 struct FilterProvenance {
     long sequence = -1;
     uint64_t written_by = 0;
@@ -67,12 +82,17 @@ struct FilterProvenance {
 
     void clear(long current) { *this = {current, 0, false}; }
     void record(long current, uint64_t owner) {
-        if (sequence != current) return;
+        if (sequence < 0) return;
         unknown |= owner == 0;
         written_by |= owner;
+        if (sequence != current && owner != 0 && !(written_by & (written_by - 1)))
+            sequence = current;
     }
     uint64_t owner(long current) const {
         return sequence == current && !unknown && written_by && !(written_by & (written_by - 1)) ? written_by : 0;
+    }
+    uint64_t cached_owner() const {
+        return sequence >= 0 && !unknown && written_by && !(written_by & (written_by - 1)) ? written_by : 0;
     }
 };
 
@@ -114,9 +134,12 @@ inline void expand_clip_to_sheet(float* corners, float left, float top, float ri
     }
 }
 
-inline int capture_mode(bool available, Anchor anchor, bool prepared) {
+// SOLO: a flat selection can also be taken off the sheet once its layout is measured, so the
+// wizard can show the captured pixels alone (a missing piece then visibly disappears).
+inline int capture_mode(bool available, Anchor anchor, bool prepared, bool solo = false) {
     if (!available) return 0;
-    return anchor != Anchor::Flat && prepared ? 2 : 1;
+    if (anchor != Anchor::Flat) return prepared ? 2 : 1;
+    return solo && prepared ? 2 : 1;
 }
 
 struct DrawLayout {
@@ -145,12 +168,78 @@ inline DrawLayout draw_layout(uint64_t shader) {
 
 struct RouteKey { char key[96]; int slot; };
 
+struct Piece {
+    CellRow cells[grid]{};
+    int left = grid, top = grid, right = -1, bottom = -1;   // cell bounds, right/bottom exclusive
+    int filled = 0;                                         // occupied cells
+    bool empty() const { return right <= left || bottom <= top; }
+};
+
+// Splits the grid into 4-connected pieces, largest first, and returns how many there are (which is
+// also how many are stored when capacity leaves room). Pass no output array to only count.
+inline int split_pieces(const CellRow (&cells)[grid], Piece* pieces, int capacity) {
+    if (capacity > 8) capacity = 8;
+    bool visited[grid][grid]{};
+    int stack[grid * grid][2]{};
+    Piece found[8];
+    int count = 0, stored = 0;
+    for (int y = 0; y < grid; ++y)
+        for (int x = 0; x < grid; ++x) {
+            if (visited[y][x] || !(cells[y] & (CellRow(1) << x))) continue;
+            ++count;
+            Piece piece;
+            int top = 0;
+            stack[top][0] = x; stack[top][1] = y; ++top;
+            visited[y][x] = true;
+            while (top) {
+                --top;
+                const int cx = stack[top][0], cy = stack[top][1];
+                piece.cells[cy] |= CellRow(1) << cx;
+                ++piece.filled;
+                if (cx < piece.left) piece.left = cx;
+                if (cy < piece.top) piece.top = cy;
+                if (cx + 1 > piece.right) piece.right = cx + 1;
+                if (cy + 1 > piece.bottom) piece.bottom = cy + 1;
+                const int nx[4] = {cx - 1, cx + 1, cx, cx};
+                const int ny[4] = {cy, cy, cy - 1, cy + 1};
+                for (int k = 0; k < 4; ++k) {
+                    if (nx[k] < 0 || nx[k] >= grid || ny[k] < 0 || ny[k] >= grid) continue;
+                    if (visited[ny[k]][nx[k]] || !(cells[ny[k]] & (CellRow(1) << nx[k]))) continue;
+                    visited[ny[k]][nx[k]] = true;
+                    stack[top][0] = nx[k]; stack[top][1] = ny[k]; ++top;
+                }
+            }
+            if (stored < capacity) { found[stored++] = piece; continue; }
+            if (!capacity) continue;
+            // More pieces than room for: keep the largest, so index 0 is always the biggest
+            // thing the selection captured.
+            int smallest = 0;
+            for (int i = 1; i < capacity; ++i) if (found[i].filled < found[smallest].filled) smallest = i;
+            if (piece.filled > found[smallest].filled) found[smallest] = piece;
+        }
+    for (int i = 1; i < stored; ++i) {
+        const Piece key = found[i];
+        int j = i - 1;
+        while (j >= 0 && found[j].filled < key.filled) { found[j + 1] = found[j]; --j; }
+        found[j + 1] = key;
+    }
+    if (pieces)
+        for (int i = 0; i < stored; ++i) pieces[i] = found[i];
+    return count;
+}
+
+inline int cluster_count(const CellRow (&cells)[grid]) { return split_pieces(cells, nullptr, 0); }
+
 Adjustment defaults(Anchor anchor);
 bool overlaps(std::string_view a, std::string_view b);
 bool editing(const char* key);
 bool widget_name(const char* key, char (&name)[64]);
+Anchor attached_anchor(const char* key);
+void set_hover(const char* key);
+uint32_t tracked_bones_mask();
 bool any_routes();
-void begin(const char* key, const char* label);
+// parts = how many parts the selection's subtree holds (0 when unknown); shown as coverage.
+void begin(const char* key, const char* label, int parts = 0);
 void cancel();
 bool close();
 bool panel();
@@ -159,11 +248,36 @@ void save(FILE* file);
 int route_keys(RouteKey (&output)[slot_count]);
 bool route(int slot, Route& output);
 void report(int slot, unsigned draws, bool incomplete);
+// COVERAGE + PIECES: the capture's occupancy grid and the sheet size it maps to. This is also what
+// feeds the cluster count, so "N separate pieces" always comes from the same measurement.
+void report_layout(int slot, const CellRow (&cells)[grid], unsigned width, unsigned height, bool ready);
+// The pieces inside this key's capture, largest first. Returns how many there are.
+int pieces(const char* key, Piece* output, int capacity);
+// PIECES: attach only one piece of this key's capture (index from pieces()).
+bool use_piece(const char* key, int index);
+bool use_whole(const char* key);
+int piece_index(const char* key);   // -1 = the whole part
 void allow_detach(int slot, bool allowed);
 void set_frame_available(bool available);
 bool frame_available();
 bool read_rig(uint64_t stamp, RigPose& output);
 void latch_rig(uint64_t stamp);
+using RigSampler = bool (*)(RigPose&);
+void set_rig_sampler(RigSampler sampler);
+void set_equipped_gadget_hand(int hand);
+int equipped_gadget_hand();
+struct BatmobileRaycastOffset {
+    float right_deg = 0.0f;
+    float up_deg = 0.0f;
+    float depth_m = 0.0f;
+    float scale = 1.0f;
+};
+void set_batmobile_raycast_live(bool live);
+bool batmobile_raycast_live();
+bool batmobile_raycast_claimed();
+BatmobileRaycastOffset batmobile_raycast_offset();
+void set_batmobile_raycast_offset(const BatmobileRaycastOffset& offset);
+bool batmobile_raycast_panel();
 
 } // namespace hud_attachments
 

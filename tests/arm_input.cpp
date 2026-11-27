@@ -177,6 +177,32 @@ int main() {
     akvr_arm_ik_publish(input,head,true,0,0,100,&camera);
     check(akvr_arm_ik_read_view_grip(1, pawn, &viewGrip) == 0);
 
+    constexpr uintptr_t vehicle = 456;
+    constexpr uint64_t cockpitFrame = 100;
+    const Quat chassis{0, 0, 0, 1};
+    const Vec3 vehicleLocation{80, 190, 280};
+    CockpitArmView cockpit{};
+    cockpit.driver = pawn;
+    cockpit.vehicle = vehicle;
+    cockpit.finalize = cockpitFrame;
+    cockpit.eye = camera;
+    cockpit.vehicleLocation = vehicleLocation;
+    cockpit.vehicleBasis = cockpit.viewBasis = chassis;
+    akvr_arm_ik_publish_cockpit(cockpit);
+    CalibratedGripPoseV3 cockpitGrip{};
+    check(akvr_arm_ik_read_cockpit_grip(1, pawn, vehicle, cockpitFrame, vehicleLocation, chassis, &cockpitGrip) == 1);
+    const Vec3 movedVehicle{180, 190, 280};
+    akvr_arm_ik_publish_cockpit({});
+    check(!akvr_arm_ik_read_cockpit_grip(1, pawn, vehicle, cockpitFrame + 1, movedVehicle, chassis, &cockpitGrip));
+    check(!akvr_arm_ik_read_cockpit_grip(1, pawn, vehicle + 1, cockpitFrame + 1, movedVehicle, chassis, &cockpitGrip, true));
+    check(!akvr_arm_ik_read_cockpit_grip(0, pawn, vehicle, cockpitFrame + 1, movedVehicle, chassis, &cockpitGrip, true));
+    check(akvr_arm_ik_read_cockpit_grip(1, pawn, vehicle, cockpitFrame + 1, movedVehicle, chassis, &cockpitGrip, true) == 1);
+    const auto& switchGrip = cockpitGrip.pose.pose.aligned.grip;
+    check(nearValue(switchGrip.position.x, 230) && nearValue(switchGrip.position.y, 220) &&
+          nearValue(switchGrip.position.z, 290));
+    akvr_arm_ik_publish(input,head,false,0,0,100);
+    check(!akvr_arm_ik_read_cockpit_grip(1, pawn, vehicle, cockpitFrame + 1, movedVehicle, chassis, &cockpitGrip, true));
+
     Quat forearm{}, wrist{};
     constexpr Quat wristRoll{.70710678f,0,0,.70710678f};
     check(orient_limb({1,0,0},wristRoll,forearm,wrist));

@@ -18,3 +18,29 @@ The roomscale helper reads the verified Batman rig’s `SpaceBases` and `LocalTo
 4. Check tracking loss, pause, the map, and a loading transition. Compare aiming reticles, world markers, detective callouts, and GPU frame time with the baseline.
 
 The offline suite covers settings, selection, fallback gating, rig stamps, and projection. In-game draw coverage, bone registration, and GPU frame time still require headset validation.
+
+## Choosing the right part
+
+A mark is written on one node, but Scaleform composes that colour transform into every descendant's draw, so an attachment captures the selected part's **whole subtree**. The HUD tree now shows how large that is: a row ends in `[N parts]` when it covers more than itself, and `(single)` when it is a leaf. A container row with hundreds of parts will move everything under it, which is usually not what was meant.
+
+The attachment wizard shows the same information before you apply anything:
+
+- `N parts in this part's subtree` - how much the selection covers.
+- `N draws captured` - draws that reached the capture texture this frame.
+- A cluster warning when the captured pixels form more than one connected group in a 64x64 grid over the sheet. That is a strong hint that the selection holds two widgets, such as a compass plus a neighbouring icon. It is a hint, not a verdict: one widget with widely separated pieces also produces several clusters.
+
+**Solo** takes the selection off the HUD sheet and draws only the captured pixels, in gold, where they were. A piece the capture missed disappears, which is the fastest way to confirm that the whole widget was captured and nothing else was. Solo is diagnostic only; it is never saved.
+
+**Narrow to a child part** lists the selected part's children with their own part counts. Choosing one switches the wizard to that child without leaving the panel, which is the quick way down from a broad container to the single widget inside it.
+
+### One part, two widgets
+
+Sometimes the tree cannot help: a single draw call carries two widgets, so no child part separates them. The compass strip and the grapple icon are the known case. The wizard then lists the capture's connected pieces:
+
+- `The capture holds N separate pieces` appears when the measured capture splits into more than one group.
+- Each `use piece N` button shows that piece's size and position on the sheet. Attaching one piece moves only its pixels to the anchor and returns every other captured pixel to the flat HUD, so the neighbour stays exactly where it was.
+- **Use the whole part** goes back to attaching everything the capture owns.
+
+A piece is stored as the grid cells it occupied (`hudpiece=<key>:<row>:<cells>...`). On load, and whenever the capture is measured again, those cells are matched against the live capture before they are used. If the layout has moved too far to match, the entry stays on the whole part for that measurement and tries again on the next one; the saved selection is not discarded.
+
+The F2 dump (`akvr_captures\<stamp>\hudlayers.txt`) now carries a `parts` column for the same reason.

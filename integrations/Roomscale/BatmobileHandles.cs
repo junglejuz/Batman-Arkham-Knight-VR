@@ -65,13 +65,29 @@ internal sealed class BatmobileHandles
     private SetWheelVisual? _wheelVisual;
     private SetHandleVisual? _handleVisual;
     private BattleInput? _battleInput;
+    private BattleCamera? _battleCamera;
+    private CockpitDriver? _cockpitDriver;
+    private ReadBattleRay? _readBattleRay;
+    private BattleDepth? _battleDepth;
+    private BattleHit? _battleHit;
     private ReadMarkerSetting? _cockpitCurrent;
     private ReadFirstPerson? _firstPerson;
-    private nint _battleVehicle;
+    private nint _battleVehicle, _battleDriver;
     private bool _battleMode, _clickArmed;
-    internal bool ExteriorBattle => _battleVehicle != 0 && _battleMode;
+    private enum BattleView { Exterior, Cockpit }
+    private BattleView _battleView, _requestedView;
+    internal bool ExteriorBattle => _battleMode && _battleView == BattleView.Exterior;
+    internal bool CockpitBattle => _battleMode && _battleView == BattleView.Cockpit;
+    internal bool UsesCockpitBattle(nint vehicle, nint driver) =>
+        _battleVehicle == vehicle && _battleDriver == driver && (CockpitBattle ||
+            (!_battleMode && _battleRequest != 0 && _requestedView == BattleView.Cockpit));
     private uint _switchNear;
+    private int _previousSwitchInput = -1;
+    private uint _switchGeneration;
+    private ulong _lastDepthFrame = ulong.MaxValue;
     private long _battleRequest;
+    private bool _ejectAfterBattle;
+    private bool _reportedCockpitControls;
     private string? _battleSource;
     private readonly float[] _wheelReference = new float[2];
     private int _wheelHands;
@@ -91,6 +107,13 @@ internal sealed class BatmobileHandles
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SetHandleVisual(float left, float right);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void BattleInput(int eligible, uint consumeGrips);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadFirstPerson(nint camera);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void BattleCamera(nint camera, int viewpoint);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int CockpitDriver(nint controller, nint vehicle);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadBattleRay(nint camera,
+        out Vector3 eye, out Vector3 direction, out float unitsPerMeter, out ulong frame);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void BattleDepth(nint camera, ulong frame, float meters);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void BattleHit(nint camera, ulong frame,
+        float x, float y, float z, float meters);
 
     internal void Resolve()
     {
@@ -105,6 +128,11 @@ internal sealed class BatmobileHandles
             _showMarkers = Export<ReadMarkerSetting>(module, "akvr_batmobile_cockpit_markers");
             _wheelInput = Export<SetWheel>(module, "akvr_batmobile_wheel_input");
             _battleInput = Export<BattleInput>(module, "akvr_batmobile_battle_input");
+            _battleCamera = Export<BattleCamera>(module, "akvr_batmobile_battle_camera");
+            _cockpitDriver = Export<CockpitDriver>(module, "akvr_batmobile_cockpit_driver");
+            _readBattleRay = Export<ReadBattleRay>(module, "akvr_batmobile_battle_ray");
+            _battleDepth = Export<BattleDepth>(module, "akvr_batmobile_battle_depth");
+            _battleHit = Export<BattleHit>(module, "akvr_batmobile_battle_hit");
             _cockpitCurrent = Export<ReadMarkerSetting>(module, "akvr_batmobile_cockpit_current");
             _firstPerson = Export<ReadFirstPerson>(module, "akvr_batmobile_first_person");
             var input = Export<SetInput>(module, "akvr_batmobile_handle_input");
@@ -131,6 +159,11 @@ internal sealed class BatmobileHandles
     internal void Reset()
     {
         ClearBattle();
+        ResetCockpitInputs();
+    }
+
+    internal void ResetCockpitInputs()
+    {
         _input?.Invoke(0);
         _wizard?.Invoke(0);
         _vehicle = 0;
@@ -138,16 +171,25 @@ internal sealed class BatmobileHandles
         _meshKey = null;
         _stage = Stage.None;
         _ejectUntil = 0;
+        ResetBattleSwitch();
         ResetHands();
     }
 
     private void ClearBattle()
     {
-        if (_battleVehicle != 0) _battleInput?.Invoke(0, 0);
-        _battleVehicle = 0;
+        if (_battleVehicle != 0)
+        {
+            _battleInput?.Invoke(0, 0);
+            _battleCamera?.Invoke(0, 0);
+            _cockpitDriver?.Invoke(0, 0);
+        }
+        _battleVehicle = _battleDriver = 0;
+        _lastDepthFrame = ulong.MaxValue;
         _battleMode = _clickArmed = false;
-        _switchNear = 0;
+        ResetBattleSwitch();
+        _battleView = _requestedView = BattleView.Exterior;
         _battleRequest = 0;
+        _ejectAfterBattle = false;
         _battleSource = null;
     }
 
@@ -155,20 +197,22 @@ internal sealed class BatmobileHandles
     {
         if (_battleInput == null || _cockpitCurrent == null || _firstPerson == null || _panel == null || _buttons == null) return;
         if (car is not { IsValid: true, bRemoteDrive: false } || controller.bCinematicMode ||
-            car.Driver is not { IsValid: true, Health: > 0 } ||
-            controller.PlayerCamera is not { IsValid: true } camera)
+            car.Driver is not { IsValid: true, Health: > 0 } driver ||
+            controller.PlayerCamera is not R3rdPersonCamera { IsValid: true } camera ||
+            camera.ViewTarget.Target is RCinematicCameraActor)
         {
             ClearBattle();
             return;
         }
         bool mode = car.ArmouredMode || car.bBattleModeControlled || car.IsInBattleMode();
-        bool sameVehicle = _battleVehicle == car.Ptr;
-        if ((_panel() & 3) == 0 && _firstPerson(camera.Ptr) != 1)
+        bool sameVehicle = _battleVehicle == car.Ptr && _battleDriver == driver.Ptr;
+        bool firstPerson = _firstPerson(camera.Ptr) == 1;
+        if ((_panel() & 3) == 0 && !firstPerson && !mode)
         {
             ClearBattle();
             return;
         }
-        if (_cockpitCurrent() != 1 && (!sameVehicle || (!mode && _battleRequest == 0)))
+        if (_cockpitCurrent() != 1 && !mode && (!sameVehicle || _battleRequest == 0))
         {
             ClearBattle();
             return;
@@ -177,47 +221,177 @@ internal sealed class BatmobileHandles
         {
             ClearBattle();
             _battleVehicle = car.Ptr;
+            _battleDriver = driver.Ptr;
         }
         long now = Environment.TickCount64;
+        if (!firstPerson && _battleView == BattleView.Cockpit)
+        {
+            _battleView = BattleView.Exterior;
+            _lastDepthFrame = ulong.MaxValue;
+        }
         if (mode != _battleMode)
         {
             if (_battleRequest != 0)
                 Debug.Log($"AKVR Batmobile Battle Mode confirmed: active={mode}, source={_battleSource}");
+            _battleView = mode && firstPerson && _battleRequest != 0 ? _requestedView : BattleView.Exterior;
             _battleRequest = 0;
-            _switchNear = 0;
+            ResetBattleSwitch();
             _battleMode = mode;
+            _lastDepthFrame = ulong.MaxValue;
             _ejectUntil = 0;
             _stage = Stage.None;
             ResetHands();
             _input?.Invoke(0);
             _wizard?.Invoke(0);
+            if (!mode && _ejectAfterBattle)
+            {
+                _input?.Invoke(2);
+                _ejectUntil = now + 240;
+                Debug.Log("Batmobile handles: eject requested after returning to pursuit.");
+            }
+            _ejectAfterBattle = false;
         }
         if (_battleRequest != 0 && now - _battleRequest >= 2000)
         {
             Debug.Log($"AKVR Batmobile Battle Mode did not change after {_battleSource}");
             _battleRequest = 0;
+            _ejectAfterBattle = false;
         }
         int raw = _buttons(out _, out _);
-        bool available = (_panel() & 3) == 0 && _stage == Stage.None;
+        bool menu = (_panel() & 3) != 0;
+        bool notTransition = camera.ViewTarget.Target is not RPlayerTransitionCameraActor;
+        bool gameplay = !menu && notTransition;
+        // Keep the Battle Mode camera & cannon raycast live while the VR overlay menu is open
+        // so Batmobile raycast HUD attachments stay visible and trackable during adjustment.
+        bool aim = mode && (notTransition || (firstPerson && CockpitBattle));
+        _battleCamera?.Invoke(aim ? camera.Ptr : 0, firstPerson && _battleView == BattleView.Cockpit ? 2 : 1);
+        bool cockpitControls = !menu && firstPerson && aim && CockpitBattle;
+        int controls = _cockpitDriver?.Invoke(cockpitControls ? controller.Ptr : 0, cockpitControls ? car.Ptr : 0) ?? 0;
+        if (cockpitControls && !_reportedCockpitControls)
+        {
+            Debug.Log(controls == 1 ? "AKVR Batmobile: independent cockpit Battle Mode controls active."
+                : "AKVR Batmobile: independent cockpit controls unavailable. Native controls active.");
+            _reportedCockpitControls = true;
+        }
+        if (aim) UpdateBattleDepth(controller, camera, car, driver);
+        if (!firstPerson)
+        {
+            ResetBattleSwitch();
+            _battleInput(0, 0);
+            _clickArmed = false;
+            return;
+        }
+        bool available = gameplay && _stage == Stage.None;
+        if (!available) ResetBattleSwitch();
         _battleInput(1, available ? _switchNear : 0);
         // Build raw release edges even when the corresponding XInput bit is reserved.
         if (!available || raw < 0 || (raw & 128) == 0) { _clickArmed = false; return; }
         if ((raw & 64) == 0) { _clickArmed = true; return; }
         if (!_clickArmed) return;
         _clickArmed = false;
-        RequestBattle(controller, "right-stick click");
+        RequestBattle(controller, BattleView.Exterior, "right-stick click");
     }
 
-    private void RequestBattle(RPlayerController controller, string source)
+    private void RequestBattle(RPlayerController controller, BattleView view, string source)
     {
         if (_battleRequest != 0 || ExitPending) return;
+        if (_battleMode && _battleView != view)
+        {
+            _battleView = view;
+            _lastDepthFrame = ulong.MaxValue;
+            _battleCamera?.Invoke(0, 0);
+            ResetBattleSwitch();
+            ResetHands();
+            _input?.Invoke(0);
+            Debug.Log($"AKVR Batmobile Battle Mode view: {view}, source={source}");
+            return;
+        }
         _battleRequest = Environment.TickCount64;
+        _requestedView = view;
         _battleSource = source;
         Debug.Log($"AKVR Batmobile Battle Mode requested: {source}, previously active={_battleMode}");
         using var command = new FString("ToggleBattleMode");
         using var reply = controller.ConsoleCommand(command);
         if (!string.IsNullOrWhiteSpace(reply.ToString()))
             Debug.Log("AKVR Batmobile Battle Mode command: " + reply);
+    }
+
+    private static bool IsFinite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+    private int _rayDiagCount;
+    private long _lastRayDiagMs;
+
+    private static bool TraceProjectile(RVehicleBatmobileBase car, Pawn driver,
+        Vector3 origin, Vector3 direction, float maxDistance, float units, out Vector3 hitPoint, out string hitActor)
+    {
+        Vector3 end = origin + direction * maxDistance;
+        Vector3 start = origin;
+        hitPoint = end;
+        hitActor = "none";
+        for (int attempt = 0; attempt < 16; attempt++)
+        {
+            var hit = driver.Trace(out var point, out _, end, start,
+                Component.ECollisionFilter.COF_TraceWorldActors, Vector3.Zero, out _, 0);
+            if (hit is not { IsValid: true }) return false;
+            float distance = Vector3.Dot(point - origin, direction);
+            if (!float.IsFinite(distance) || distance >= maxDistance) return false;
+            if (hit.Ptr != car.Ptr && hit.Ptr != driver.Ptr && hit is not Volume && distance > .05f * units)
+            {
+                hitPoint = point;
+                hitActor = hit.GetType().Name;
+                return true;
+            }
+            float step = hit.Ptr == car.Ptr || hit.Ptr == driver.Ptr ? .60f * units : .20f * units;
+            start += direction * MathF.Max(step, Vector3.Dot(point - start, direction) + step);
+            if (Vector3.Dot(start - origin, direction) >= maxDistance) return false;
+        }
+        return false;
+    }
+
+    private static string FormatDir(Vector3 dir)
+    {
+        float len = dir.Length();
+        if (!IsFinite(dir) || len < 1e-4f) return "invalid";
+        var n = dir / len;
+        float yaw = MathF.Atan2(n.Y, n.X) * (180f / MathF.PI);
+        float pitch = MathF.Asin(Math.Clamp(n.Z, -1f, 1f)) * (180f / MathF.PI);
+        return $"y={yaw:F1},p={pitch:F1}";
+    }
+
+    private void UpdateBattleDepth(RPlayerController controller, R3rdPersonCamera camera, RVehicleBatmobileBase car, Pawn driver)
+    {
+        if (_readBattleRay == null || (_battleHit == null && _battleDepth == null) ||
+            _readBattleRay(camera.Ptr, out var eye, out var direction, out float units, out ulong frame) != 1 ||
+            _lastDepthFrame == frame) return;
+        bool firstSample = _lastDepthFrame == ulong.MaxValue;
+        _lastDepthFrame = frame;
+        const float farMeters = 80f;
+        float maxDist = farMeters * units;
+        bool hitSurface = TraceProjectile(car, driver, eye, direction, maxDist, units, out var hitPoint, out var hitActor);
+        float eyeDist = Vector3.Distance(hitPoint, eye);
+        float meters = float.IsFinite(eyeDist) ? Math.Clamp(eyeDist / units, .5f, farMeters) : farMeters;
+        if (_battleHit != null) _battleHit(camera.Ptr, frame, hitPoint.X, hitPoint.Y, hitPoint.Z, meters);
+        else _battleDepth!(camera.Ptr, frame, meters);
+        long nowMs = Environment.TickCount64;
+        if (firstSample || (_rayDiagCount < 10 && nowMs - _lastRayDiagMs >= 2000))
+        {
+            _lastRayDiagMs = nowMs;
+            _rayDiagCount++;
+            var cur = car.CurrentWeapon;
+            var chain = car.GetChainGun();
+            var pov = camera.CameraCache.POV;
+            string chainDir = chain is { IsValid: true } && IsFinite(chain.WorldAimPosition) && chain.WorldAimPosition.LengthSquared() > 1f
+                ? $"{FormatDir(chain.WorldAimPosition - eye)}@{Vector3.Distance(chain.WorldAimPosition, eye) / units:F1}m"
+                : "zero";
+            string chainAimPos = chain is { IsValid: true } ? $"({chain.AimPosition.X:F2},{chain.AimPosition.Y:F2},{chain.AimPosition.Z:F2}) rel={chain.bRelativeAiming}" : "null";
+            string curAimPos = cur is { IsValid: true } ? $"({cur.AimPosition.X:F2},{cur.AimPosition.Y:F2},{cur.AimPosition.Z:F2}) rel={cur.bRelativeAiming}" : "null";
+            controller.GetPlayerViewPoint(out var vpLoc, out var vpRot);
+            float vpOff = Vector3.Distance(vpLoc, eye) / units;
+            Debug.Log($"AKVR Batmobile Battle Mode aim diag: view={_battleView}, hit={hitSurface}({hitActor})@{meters:F1}m, " +
+                $"ray({FormatDir(direction)}), pov(y={pov.Rotation.Yaw:F1},p={pov.Rotation.Pitch:F1}), " +
+                $"vp(y={vpRot.Yaw:F1},p={vpRot.Pitch:F1},dEye={vpOff:F2}m), car(y={car.Rotation.Yaw:F1}), ctrl(y={controller.Rotation.Yaw:F1}), " +
+                $"chainWorldAim({chainDir}).");
+        }
     }
 
     private void ResetHands()
@@ -234,6 +408,50 @@ internal sealed class BatmobileHandles
         _singleAt = 0;
     }
 
+    private void ResetBattleSwitch()
+    {
+        _switchNear = 0;
+        _previousSwitchInput = -1;
+        _switchGeneration = 0;
+    }
+
+    internal uint UpdateBattleSwitch(RPlayerController controller, RVehicleBatmobileBase car,
+        ReadOnlySpan<Vector3> positions, ReadOnlySpan<bool> valid, ReadOnlySpan<float> scales, uint generation)
+    {
+        if (_stage != Stage.None || _battleVehicle != car.Ptr || _meshKey == null ||
+            !_profiles.TryGetValue(SwitchKey, out var dash) || (_panel!() & 3) != 0 ||
+            controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor } ||
+            generation == 0)
+        {
+            ResetBattleSwitch();
+            return 0;
+        }
+        if (generation != _switchGeneration)
+        {
+            ResetBattleSwitch();
+            _switchGeneration = generation;
+        }
+        int raw = _buttons!(out _, out _);
+        if (raw < 0) { ResetBattleSwitch(); return 0; }
+        uint near = 0;
+        var inverse = Quaternion.Conjugate(Basis(car));
+        for (int hand = 0; hand < 2; hand++)
+        {
+            uint bit = 1u << hand;
+            if (!valid[hand] || (raw & (16 << hand)) == 0 || _hands[hand].Slot >= 0) continue;
+            var local = Vector3.Transform(positions[hand] - car.Location, inverse);
+            float radius = .08f * scales[hand];
+            if (Vector3.DistanceSquared(local, dash.Left.Position) <= radius * radius) near |= bit;
+        }
+        bool activate = (near & _switchNear & (uint)(raw & ~_previousSwitchInput)) != 0;
+        _previousSwitchInput = raw;
+        _switchNear = near;
+        _battleInput?.Invoke(1, near);
+        if (activate)
+            RequestBattle(controller, BattleView.Cockpit, "dash switch");
+        return near;
+    }
+
     private void StopWheel()
     {
         if (_wheelHands != 0)
@@ -247,8 +465,10 @@ internal sealed class BatmobileHandles
 
     internal void TrackGeneration(uint left, uint right)
     {
-        if (left == 0 || left != right || left == _trackingGeneration) return;
-        _trackingGeneration = left;
+        uint generation = left != 0 ? left : right;
+        if (generation == 0 || (right != 0 && generation != right) || generation == _trackingGeneration) return;
+        _trackingGeneration = generation;
+        ResetBattleSwitch();
         ResetHands();
         if (!ExitPending) return;
         _input?.Invoke(4);
@@ -291,7 +511,7 @@ internal sealed class BatmobileHandles
         }
         bool calibrated = _profiles.TryGetValue(_meshKey!, out Pair pair);
         Pair wheel = default;
-        bool wheelCalibrated = _wheelInput != null && _profiles.TryGetValue(WheelKey, out wheel);
+        bool wheelCalibrated = !CockpitBattle && _wheelInput != null && _profiles.TryGetValue(WheelKey, out wheel);
         bool switchCalibration = _stage is Stage.Switch or Stage.ConfirmSwitch;
         bool ownsGrips = calibrated || wheelCalibrated;
         bool menu = (_panel!() & 3) != 0;
@@ -330,27 +550,8 @@ internal sealed class BatmobileHandles
             CalibrateSwitch(pressed);
             return;
         }
-        if (_stage == Stage.None && _battleVehicle == car.Ptr && _profiles.TryGetValue(SwitchKey, out var dash))
-        {
-            uint near = 0;
-            for (int hand = 0; hand < 2; hand++)
-            {
-                uint bit = 1u << hand;
-                if ((tracked & bit) == 0 || _hands[hand].Slot >= 0) continue;
-                float radius = .08f * scales[hand];
-                if (Vector3.DistanceSquared(_live[hand].Position, dash.Left.Position) <= radius * radius) near |= bit;
-            }
-            bool activate = (near & _switchNear & (uint)pressed) != 0;
-            _switchNear = near;
-            _battleInput?.Invoke(1, near);
-            if (activate)
-            {
-                ResetHands();
-                RequestBattle(controller, "dash switch");
-                return;
-            }
-            pressed &= ~(int)near;
-        }
+        pressed &= ~(int)UpdateBattleSwitch(controller, car, positions, valid, scales, _trackingGeneration);
+        if (_battleRequest != 0) return;
         if (_stage == Stage.None && !ownsGrips) return;
         if (tracked != 3)
         {
@@ -484,13 +685,21 @@ internal sealed class BatmobileHandles
         if (!pulled || both) _singleAt = 0;
         if (both && _hands[0].Pulled && _hands[1].Pulled)
         {
-            _input(2);
-            _ejectUntil = now + 240;
+            if (CockpitBattle)
+            {
+                RequestBattle(controller, BattleView.Cockpit, "exit handles");
+                _ejectAfterBattle = _battleRequest != 0;
+            }
+            else
+            {
+                _input(2);
+                _ejectUntil = now + 240;
+                Debug.Log("Batmobile handles: eject requested.");
+            }
             ResetHands();
             _blocked = true;
             latched.Clear();
             nativePose.Clear();
-            Debug.Log("Batmobile handles: eject requested.");
         }
         else if (!_dual && pulled)
         {

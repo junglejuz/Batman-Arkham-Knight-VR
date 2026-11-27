@@ -920,7 +920,10 @@ HRESULT input_state(InputDevice device, DWORD bytes, void* data, HRESULT nativeR
     std::lock_guard<std::mutex> lock(inputLock);
     if (mirror && !blocked) std::memcpy(data, mouse ? static_cast<const void*>(&input.mouse) : input.keys.data(), bytes);
     else std::memset(data, 0, bytes);
-    if (mouse && mirror) input.mouse.lX = input.mouse.lY = input.mouse.lZ = 0;
+    if (mouse && mirror) {
+        input.mouse.lX = input.mouse.lY = input.mouse.lZ = 0;
+        if(blocked) { input.mouse={}; input.mouseEvents.size=0; }
+    }
     return DI_OK;
 }
 

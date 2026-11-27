@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <xinput.h>
 bool akvr_gameplay_enabled();
+bool akvr_gameplay_batmobile_turn(float& turn);
 void akvr_gameplay_enable(bool value);
 void akvr_gameplay_suspend();
 void akvr_gameplay_recenter();

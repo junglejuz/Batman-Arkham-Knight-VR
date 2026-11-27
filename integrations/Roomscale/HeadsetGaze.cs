@@ -71,6 +71,27 @@ public sealed class HeadsetGaze : Script
         pawn is { IsValid: true, Physics: Actor.EPhysics.PHYS_Walking, CurrentSpecialMove: null } &&
         _controller.Pawn == pawn && pawn.Health > 0;
 
+    internal static bool TryReadView(out Vector3 eye, out float yaw) =>
+        TryReadView(out eye, out yaw, out _);
+
+    internal static bool TryReadView(out Vector3 eye, out float yaw, out Vector3 forward)
+    {
+        eye = default;
+        yaw = default;
+        forward = default;
+        if (_read == null || _read(out Gaze gaze) == 0 || gaze.Generation == 0 ||
+            !float.IsFinite(gaze.Position.X) || !float.IsFinite(gaze.Position.Y) ||
+            !float.IsFinite(gaze.Position.Z))
+            return false;
+        var horizontal = new Vector2(gaze.Direction.X, gaze.Direction.Y);
+        float length = horizontal.LengthSquared();
+        if (!float.IsFinite(length) || length <= .0025f || !float.IsFinite(gaze.Direction.Z)) return false;
+        eye = gaze.Position;
+        yaw = MathF.Atan2(horizontal.Y, horizontal.X) * (180f / MathF.PI);
+        forward = Vector3.Normalize(gaze.Direction);
+        return true;
+    }
+
     public override void OnTick()
     {
         Resolve();

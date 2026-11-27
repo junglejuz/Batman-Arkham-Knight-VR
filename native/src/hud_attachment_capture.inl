@@ -7,6 +7,7 @@ struct Capture {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> target;
     LONG sequence = -1;
+    LONG cleared_sequence = -1;
     unsigned draws = 0;
     bool detached = false;
     bool incomplete = false;
@@ -17,15 +18,62 @@ ID3D11Texture2D* source = nullptr;
 using Enabled = int (*)();
 using Request = int (*)(int);
 using PartKey = int (*)(int, char*, unsigned);
+using VsOneFn = int (*)(const void*);
+using VsLayFn = int (*)(const void*, int*);
 Enabled enabled = nullptr;
 Request request = nullptr;
 PartKey part_key = nullptr;
+VsOneFn vs_one_piece = nullptr;
+VsLayFn vs_batch_layout = nullptr;
 
 struct FilterTarget {
     ComPtr<ID3D11Resource> resource;
     hud_attachments::FilterProvenance provenance;
 };
-std::array<FilterTarget, 16> filter_targets;
+std::array<FilterTarget, 64> filter_targets;
+
+struct FrameDraw {
+    unsigned long long vs = 0;
+    UINT bytes = 0;
+    uint64_t owners = 0;
+    uint64_t occupied = 0;
+    bool can_capture = false;
+    bool detached = false;
+    int neg_row = -1;
+    float neg_val = 0.0f;
+};
+FrameDraw frame_draws[64]{};
+unsigned frame_draw_n = 0;
+long frame_draw_seq = -1;
+
+void record_frame_draw(unsigned long long vs, UINT bytes, const float* constants, uint64_t owners, uint64_t occupied, bool can_capture, bool detached) {
+    if (frame_draw_seq != g_hudSeq) {
+        frame_draw_seq = g_hudSeq;
+        frame_draw_n = 0;
+    }
+    if (frame_draw_n >= 64) return;
+    FrameDraw& fd = frame_draws[frame_draw_n++];
+    fd = {vs, bytes, owners, occupied, can_capture, detached, -1, 0.0f};
+    if (constants && bytes >= 16) {
+        const int nf = static_cast<int>(bytes / 4);
+        for (int i = 0; i < nf; ++i) {
+            const float v = constants[i];
+            if (v < -0.0001f && v > -0.01f) { fd.neg_row = i / 4; fd.neg_val = v; break; }
+        }
+    }
+}
+
+void dump_frame_draws(const char* label) {
+    logf("=== HUD DRAW DUMP (%s, seq=%ld, recorded=%u, hdraws=%ld) ===", label, frame_draw_seq, frame_draw_n, f_hudFrameDraws);
+    for (unsigned i = 0; i < frame_draw_n; ++i) {
+        const auto& fd = frame_draws[i];
+        logf("  [%02u] VS=%016llx B=%u cap=%d occ=%04llx own=%04llx det=%d neg=r%d:%.7f",
+            i, fd.vs, fd.bytes, fd.can_capture ? 1 : 0,
+            static_cast<unsigned long long>(fd.occupied & 0xffff),
+            static_cast<unsigned long long>(fd.owners & 0xffff),
+            fd.detached ? 1 : 0, fd.neg_row, fd.neg_val);
+    }
+}
 
 bool ready() {
     if (!enabled) {
@@ -34,7 +82,9 @@ bool ready() {
         enabled = reinterpret_cast<Enabled>(GetProcAddress(module, "akvr_hud_attachment_frame_available"));
         request = reinterpret_cast<Request>(GetProcAddress(module, "akvr_hud_attachment_request"));
         part_key = reinterpret_cast<PartKey>(GetProcAddress(module, "akvr_hud_attachment_key"));
-        if (enabled && request) logf("HUD attachment: shader-specific inputs and exclusive filter texture ownership enabled");
+        vs_one_piece = reinterpret_cast<VsOneFn>(GetProcAddress(module, "akvr_vs_one_piece"));
+        vs_batch_layout = reinterpret_cast<VsLayFn>(GetProcAddress(module, "akvr_vs_batch_layout"));
+        if (enabled && request) logf("HUD attachment: shader-specific inputs, dynamic VS layouts, and exclusive filter texture ownership enabled");
     }
     return enabled && request && enabled() && !g_hudDef;
 }
@@ -88,7 +138,7 @@ uint64_t faded_color_tag(const float* add, const float* multiply) {
     if (multiply && multiply[3] > 0.01f && multiply[3] < 1.001f && add[3] < 0) {
         const float value = add[3] / multiply[3];
         const float rounded = roundf((-value * 4194304.0f - 6400.0f) / 4.0f);
-        if (rounded >= 0 && rounded < slot_count && fabsf(value - hud_attachments::tag(static_cast<int>(rounded))) < 8.0e-9f)
+        if (rounded >= 0 && rounded < slot_count && fabsf(value - hud_attachments::tag(static_cast<int>(rounded))) < 1.0e-7f)
             return uint64_t{1} << static_cast<int>(rounded);
     }
     return 0;
@@ -135,7 +185,7 @@ uint64_t filter_reads(ID3D11DeviceContext* context) {
     ComPtr<ID3D11Resource> resource;
     input->GetResource(resource.GetAddressOf());
     for (const auto& target : filter_targets)
-        if (target.resource.Get() == resource.Get()) return active_tags(target.provenance.owner(g_hudSeq));
+        if (target.resource.Get() == resource.Get()) return active_tags(target.provenance.cached_owner());
     return 0;
 }
 
@@ -160,7 +210,7 @@ void clear_filter(ID3D11RenderTargetView* view, const float* color) {
     if (FAILED(resource.As(&texture))) return;
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
-    if (desc.Width > 1024 || desc.Height > 1024 || desc.MipLevels != 1 || desc.ArraySize != 1 ||
+    if (desc.Width > 4096 || desc.Height > 4096 || desc.MipLevels != 1 || desc.ArraySize != 1 ||
         desc.SampleDesc.Count != 1) return;
     if (color[0] || color[1] || color[2] || color[3]) {
         invalidate_filters(resource.Get());
@@ -188,12 +238,13 @@ void track_filter(ID3D11DeviceContext* context, bool classify_draw) {
     ComPtr<ID3D11Resource> resource;
     view->GetResource(resource.GetAddressOf());
     const auto target = std::find_if(filter_targets.begin(), filter_targets.end(), [&](const auto& item) {
-        return item.resource.Get() == resource.Get() && item.provenance.sequence == g_hudSeq;
+        return item.resource.Get() == resource.Get() && item.provenance.sequence >= 0;
     });
     if (target == filter_targets.end()) return;
     if (!classify_draw) { target->provenance.record(g_hudSeq, 0); return; }
     uint64_t owners = 0;
-    const auto layout = hud_attachments::draw_layout(vertex_hash(context));
+    const auto hash = vertex_hash(context);
+    const auto layout = hud_attachments::draw_layout(hash);
     if (layout && g_vsCb0) {
         const auto& cb = cb_slot(g_vsCb0);
         if (cb.b == g_vsCb0) {
@@ -201,8 +252,30 @@ void track_filter(ID3D11DeviceContext* context, bool classify_draw) {
             if (pieces.occupied && !pieces.unowned && __popcnt64(pieces.owners) == 1)
                 owners = pieces.owners;
         }
+    } else if (!layout && g_vsCb0) {
+        const auto& cb = cb_slot(g_vsCb0);
+        if (cb.b == g_vsCb0 && cb.bytes <= kCbShBytes) {
+            // Vertex-color-only shader (599bd060016570bb) carries no cb0 tag; never poison a
+            // scratch target with unknown=true even if it is the first draw into the surface.
+            if (hash == 0x599bd060016570bbull) return;
+            uint64_t found = active_tags(tags(cb.m, cb.bytes / 4));
+            if (!found) {
+                const int nr = static_cast<int>(cb.bytes / 16);
+                for (int r = 0; r + 1 < nr && r < 64 && !found; ++r)
+                    if (r != 5 && r != 6 && r != 7)
+                        found = active_tags(faded_color_tag(cb.m + r * 4, cb.m + (r + 1) * 4));
+            }
+            if (__popcnt64(found) == 1) owners = found;
+        }
     }
-    if (!owners && layout.filter_paste) owners = filter_reads(context);
+    if (!owners) owners = filter_reads(context);
+    if (!owners && target->provenance.cached_owner()) {
+        // Scaleform clears a scratch filter target (clear_filter) before reusing it for a new
+        // widget. Once a single attached widget owns this cleared surface, an untagged sub-draw
+        // inside the same filter pass (e.g. fd60f2d764b91756 gradient/mask/glow) belongs to that
+        // same pass and must not poison provenance.
+        return;
+    }
     target->provenance.record(g_hudSeq, owners);
 }
 
@@ -268,22 +341,106 @@ bool draw(ID3D11DeviceContext* context, bool can_capture, Draw original,
     const float* constants = split_source ? split_constants : cb.m;
     const UINT bytes = split_source ? split_bytes : have_constants ? cb.bytes : 0;
     const auto hash = vertex_hash(context);
-    const auto layout = hud_attachments::draw_layout(hash);
-    if (!bytes) return false;
-    if (!layout) {
-        // Raw buffer tags are diagnostics only. This shader has no verified
-        // color input for determining which widget owns the draw.
-        static unsigned long long seen[16]{};
-        static unsigned count = 0;
-        if (hash && count < 16 && active_tags(tags(constants, bytes / 4)) &&
-            std::find(seen, seen + count, hash) == seen + count) {
-            seen[count++] = hash;
-            logf("HUD attachment: no verified color layout for VS %016llx; keeping draw flat", hash);
+    auto layout = hud_attachments::draw_layout(hash);
+    if (!bytes) {
+        static unsigned no_cb_logs = 0;
+        if (g_vsCb0 && no_cb_logs < 16) {
+            ++no_cb_logs;
+            logf("HUD flash-diag: no cb0 shadow! vsCb0=%p slot_b=%p slot_bytes=%u VS=%016llx seq=%ld",
+                (void*)g_vsCb0, (void*)cb.b, cb.bytes, hash, g_hudSeq);
         }
         return false;
     }
-    auto pieces = classify(layout, constants, bytes);
-    if (!pieces.owners && layout.filter_paste && pieces.occupied) {
+    bool dyn_one = false, dyn_batch = false;
+    int dyn_lay[32]{};
+    int dyn_rowW = -1;
+    if (!layout) {
+        ComPtr<ID3D11VertexShader> vsh;
+        context->VSGetShader(vsh.GetAddressOf(), nullptr, nullptr);
+        if (vsh && (hash >> 32) != 0x3b819a7eull) {
+            if (vs_one_piece && vs_one_piece(vsh.Get())) dyn_one = true;
+            else if (vs_batch_layout && vs_batch_layout(vsh.Get(), dyn_lay)) {
+                dyn_batch = true;
+                dyn_rowW = dyn_lay[5];
+            }
+        }
+        if (!dyn_one && !dyn_batch) {
+            // Even when a vertex shader has no known color-transform layout (e.g. a Scaleform
+            // filter/cacheAsBitmap paste shader), check whether it is sampling an exclusively
+            // owned filter scratch texture on SRV0 before giving up.
+            const auto filter_owner = filter_reads(context);
+            if (__popcnt64(filter_owner) == 1) {
+                dyn_one = true;
+            } else {
+                record_frame_draw(hash, bytes, constants, 0, 1, can_capture, false);
+                static unsigned long long seen[16]{};
+                static unsigned count = 0;
+                if (hash && count < 16 && active_tags(tags(constants, bytes / 4)) &&
+                    std::find(seen, seen + count, hash) == seen + count) {
+                    seen[count++] = hash;
+                    logf("HUD attachment: no verified color layout for VS %016llx; keeping draw flat", hash);
+                }
+                return false;
+            }
+        }
+    }
+    WidgetPieces pieces;
+    if (layout) {
+        pieces = classify(layout, constants, bytes);
+    } else if (dyn_one) {
+        const int nr = static_cast<int>(bytes / 16);
+        uint64_t owners = 0;
+        for (int r = 0; r < nr && r < 64 && !owners; ++r) {
+            if (r == 6 || r == 7) continue;
+            owners = active_tags(tags(constants + r * 4, 4));
+            if (!owners && r + 1 < nr && r != 5)
+                owners = active_tags(faded_color_tag(constants + r * 4, constants + (r + 1) * 4));
+        }
+        pieces.occupied = 1;
+        if (__popcnt64(owners) == 1) {
+            unsigned long slot = 0;
+            _BitScanForward64(&slot, owners);
+            pieces.by_owner[slot] = 1;
+            pieces.owners = owners;
+        } else {
+            pieces.unowned = 1;
+        }
+    } else if (dyn_batch) {
+        const int rowX = dyn_lay[0], rowY = dyn_lay[1], st = dyn_lay[2], np = dyn_lay[6];
+        const int lim = (std::min)(static_cast<int>(bytes / 16), dyn_lay[3]);
+        layout.x = rowX; layout.y = rowY; layout.stride = st;
+        for (int k = 0; k < 64; ++k) {
+            bool inside = rowX + k * st < lim && rowY + k * st < lim && (dyn_rowW < 0 || dyn_rowW + k * st < lim);
+            for (int q = 0; q < np && inside; ++q) inside = dyn_lay[7 + q] + k * dyn_lay[19 + q] < lim;
+            if (!inside) break;
+            const float* x = constants + (rowX + k * st) * 4;
+            const float* y = constants + (rowY + k * st) * 4;
+            if (!x[0] && !x[1] && !x[3] && !y[0] && !y[1] && !y[3]) continue;
+            const auto piece = uint64_t{1} << k;
+            pieces.occupied |= piece;
+            uint64_t owners = 0;
+            for (int q = 0; q < np && !owners; ++q) {
+                const int pr = dyn_lay[7 + q];
+                if (pr == rowX || pr == rowY || pr == dyn_rowW) continue;
+                const int r = pr + k * dyn_lay[19 + q];
+                if (r < 0 || r >= lim) continue;
+                owners = active_tags(tags(constants + r * 4, 4));
+                if (!owners && r + 1 < lim)
+                    owners = active_tags(faded_color_tag(constants + r * 4, constants + (r + 1) * 4));
+                if (!owners && r > 0)
+                    owners = active_tags(faded_color_tag(constants + r * 4, constants + (r - 1) * 4));
+            }
+            if (__popcnt64(owners) != 1) {
+                pieces.unowned |= piece;
+                continue;
+            }
+            unsigned long slot = 0;
+            _BitScanForward64(&slot, owners);
+            pieces.by_owner[slot] |= piece;
+            pieces.owners |= owners;
+        }
+    }
+    if (!pieces.owners && (!layout.stride || layout.filter_paste || dyn_one) && pieces.occupied) {
         const auto owner = filter_reads(context);
         if (__popcnt64(owner) == 1) {
             unsigned long slot = 0;
@@ -294,8 +451,33 @@ bool draw(ID3D11DeviceContext* context, bool can_capture, Draw original,
     }
     uint64_t raw = pieces.owners;
     const uint64_t occupied = pieces.occupied;
-    if (!raw || !occupied) return false;
-    if (!can_capture) { missed(raw, "draw already routed to a protected HUD layer"); return false; }
+    if (!raw || !occupied) {
+        record_frame_draw(hash, bytes, constants, 0, occupied, can_capture, false);
+        static unsigned miss_tag_logs = 0;
+        if (!raw && miss_tag_logs < 16 && bytes >= 16) {
+            const uint64_t any = active_tags(tags(constants, bytes / 4));
+            if (any) {
+                ++miss_tag_logs;
+                logf("HUD flash-diag: tagged cb0 MISSED classify! VS=%016llx bytes=%u any=%016llx lay=%d dyn1=%d dynB=%d seq=%ld",
+                    hash, bytes, static_cast<unsigned long long>(any), layout ? 1 : 0, dyn_one ? 1 : 0, dyn_batch ? 1 : 0, g_hudSeq);
+            }
+        }
+        return false;
+    }
+    if (!can_capture) {
+        // Protected layer draw (world marker/reticle). Only mark incomplete if this slot has
+        // no valid captured draws yet, so a single mixed marker draw never flickers the widget.
+        uint64_t uncaptured = 0;
+        uint64_t scan = raw;
+        while (scan) {
+            unsigned long s = 0;
+            _BitScanForward64(&s, scan);
+            scan &= scan - 1;
+            if (!frame_capture(s).draws) uncaptured |= uint64_t{1} << s;
+        }
+        if (uncaptured) missed(uncaptured, "draw already routed to a protected HUD layer");
+        return false;
+    }
 
     ComPtr<ID3D11RenderTargetView> bound;
     ComPtr<ID3D11DepthStencilView> depth;
@@ -306,7 +488,8 @@ bool draw(ID3D11DeviceContext* context, bool can_capture, Draw original,
     if (layout.stride) {
         D3D11_BUFFER_DESC desc{};
         game->GetDesc(&desc);
-        if ((!split_source && desc.ByteWidth > bytes) || !(split = mk_sub_buffer(context, bytes, 0))) {
+        // Use sub-buffer slot 2 so we never overwrite mk_split_draw's split_source (slot 0).
+        if ((!split_source && desc.ByteWidth > bytes) || !(split = mk_sub_buffer(context, bytes, 2))) {
             missed(raw, "split constant buffer unavailable");
             return false;
         }
@@ -323,6 +506,7 @@ bool draw(ID3D11DeviceContext* context, bool can_capture, Draw original,
                 _BitScanForward64(&i, excluded);
                 memset(copy + (layout.x + i * layout.stride) * 4, 0, 16);
                 memset(copy + (layout.y + i * layout.stride) * 4, 0, 16);
+                if (dyn_rowW >= 0) memset(copy + (dyn_rowW + i * layout.stride) * 4, 0, 16);
                 excluded &= excluded - 1;
             }
             o_UpdSub(context, split, 0, nullptr, copy, 0, 0);
@@ -351,16 +535,77 @@ bool draw(ID3D11DeviceContext* context, bool can_capture, Draw original,
         if (capture.detached) remaining &= ~pieces.by_owner[slot];
         extra_draw = true;
     }
-    if (!extra_draw) return false;
+    if (!extra_draw) { record_frame_draw(hash, bytes, constants, pieces.owners, occupied, can_capture, false); return false; }
+    record_frame_draw(hash, bytes, constants, pieces.owners, occupied, can_capture, remaining != occupied);
     issue(g_hudRTV, remaining);
     o_OMSetRT(context, 1, &g_hudRTV, depth.Get());
     o_VSCB(context, 0, 1, &game);
     return true;
 }
 
+// Returns true when this HUD draw exclusively belongs to an active attached widget (either via its
+// verified cached filter texture on SRV slot 0, or via an exact attachment tag in cb0 without any
+// marker/scan/aim tag). Used by mk_route_begin() so world-marker / aim-reticle scratch heuristics
+// never steal attached HUD widgets (which would otherwise cause alternating flat/attached flicker).
+bool owns_exclusive(ID3D11DeviceContext* context, float mk_tag, float scan_tag, float aim_tag) {
+    if (!g_hudBound || !ready()) return false;
+    sync_source();
+    if (filter_reads(context)) return true;
+    const auto& cb = cb_slot(g_vsCb0);
+    if (!g_vsCb0 || cb.b != g_vsCb0 || cb.bytes < 16 || cb.bytes > kCbShBytes) return false;
+    const auto layout = hud_attachments::draw_layout(vertex_hash(context));
+    if (layout) {
+        const auto pieces = classify(layout, cb.m, cb.bytes);
+        if (pieces.owners && !pieces.unowned) return true;
+        if (!pieces.owners) return false;
+    }
+    const int n = static_cast<int>(cb.bytes / 4);
+    uint64_t found = active_tags(tags(cb.m, n));
+    if (!found) {
+        const int nr = static_cast<int>(cb.bytes / 16);
+        for (int r = 0; r + 1 < nr && r < 64 && !found; ++r)
+            if (r != 5 && r != 6 && r != 7)
+                found = active_tags(faded_color_tag(cb.m + r * 4, cb.m + (r + 1) * 4));
+    }
+    if (!found) return false;
+    for (int i = 0; i < n; ++i) {
+        const float v = cb.m[i];
+        if ((mk_tag != 0.0f && fabsf(v - mk_tag) < 1.0e-6f) ||
+            (scan_tag != 0.0f && fabsf(v - scan_tag) < 1.0e-6f) ||
+            (aim_tag != 0.0f && fabsf(v - aim_tag) < 1.0e-6f))
+            return false;
+    }
+    return true;
+}
+
 void retire() {
+    static unsigned prev_draws[slot_count]{};
+    static bool prev_det[slot_count]{};
+    static unsigned flash_logs = 0;
+    const bool is_ready = ready();
+    static unsigned drop_dumps = 0;
+    for (int slot = 0; slot < slot_count; ++slot) {
+        const int req = request ? request(slot) : 0;
+        const auto& cap = captures[slot];
+        const bool cur_ok = (cap.sequence == g_hudSeq && cap.draws > 0);
+        const bool cur_det = cur_ok && cap.detached;
+        if (req != 0 && flash_logs < 40 && ((prev_draws[slot] > 0 && !cur_ok) || (prev_det[slot] && !cur_det))) {
+            ++flash_logs;
+            char key[96]{};
+            if (part_key) part_key(slot, key, sizeof(key));
+            logf("HUD flash-diag: slot=%d (%s) seq=%ld cap_seq=%ld draws=%u prev=%u det=%d inc=%d req=%d ready=%d hdraws=%ld",
+                slot, key[0] ? key : "?", g_hudSeq, cap.sequence, cap.draws, prev_draws[slot],
+                cap.detached ? 1 : 0, cap.incomplete ? 1 : 0, req, is_ready ? 1 : 0, f_hudFrameDraws);
+            if (!cur_ok && g_hudSeq > 700 && drop_dumps < 2 && f_hudFrameDraws >= 10) {
+                ++drop_dumps;
+                dump_frame_draws(key[0] ? key : "GP-DROP");
+            }
+        }
+        prev_draws[slot] = cur_ok ? cap.draws : 0;
+        prev_det[slot] = cur_det;
+    }
     for (auto& capture : captures) {
-        if (capture.texture && static_cast<unsigned>(g_hudSeq) - static_cast<unsigned>(capture.sequence) > 3)
+        if (capture.texture && static_cast<unsigned>(g_hudSeq) - static_cast<unsigned>(capture.sequence) > 600)
             capture = {};
     }
 }
@@ -369,7 +614,66 @@ void retire() {
 extern "C" __declspec(dllexport) int akn_hud_attachment_image(int slot, long sequence, hud_attachments::Image* result) {
     if (!result || slot < 0 || slot >= hud_attachments::slot_count || attachment_capture::source != g_hudTex) return 0;
     const auto& capture = attachment_capture::captures[slot];
-    if (capture.sequence != sequence || (!capture.draws && !capture.incomplete)) return 0;
+    const bool exact = capture.sequence == sequence && (capture.draws || capture.incomplete);
+    // Tolerate a +/-1 frame race between the render thread's g_hudSeq and the present thread's
+    // akn_get_hud(&sequence) snapshot whenever the slot holds a complete captured texture.
+    const long diff = capture.sequence - sequence;
+    const bool adj_complete = (diff == -1 || diff == 1) && capture.draws > 0 && !capture.incomplete && capture.texture;
+    if (!exact && !adj_complete) return 0;
     *result = {capture.texture.Get(), capture.draws, capture.detached, capture.incomplete};
     return 1;
+}
+
+extern "C" __declspec(dllexport) int akn_hud_attachment_is_hud_bound() {
+    return (g_gameCtx && (g_hudBound || g_hudPhase) && g_hudTex && g_hudRTV && !g_hudDef) ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int akn_hud_attachment_begin_pass(int slot, int detached) {
+    if (!g_gameCtx || (!g_hudBound && !g_hudPhase && !g_inAttachPass) || !g_hudTex || !g_hudRTV || g_hudDef) return 0;
+    if (slot < 0 || slot >= hud_attachments::slot_count) return 0;
+    // Ensure the current frame's HUD sheet/DSV clear and g_hudSeq increment have run before
+    // stamping capture.sequence = g_hudSeq or binding g_hudDSV for stencil-masked widgets.
+    if (g_hudClearPending) hud_ready(g_gameCtx);
+    attachment_capture::sync_source();
+    auto& capture = attachment_capture::frame_capture(slot);
+    if (!attachment_capture::image_ready(g_gameCtx, capture, detached ? 2 : 1)) return 0;
+    if (capture.cleared_sequence != g_hudSeq) {
+        const float transparent[4]{};
+        o_ClearRTV(g_gameCtx, capture.target.Get(), transparent);
+        capture.cleared_sequence = g_hudSeq;
+    }
+    capture.detached = detached != 0;
+    capture.incomplete = false;
+    g_inAttachPass = true;
+    g_attachPassRTV = capture.target.Get();
+    g_attachPassDraws = 0;
+    ID3D11RenderTargetView* rtv = g_attachPassRTV;
+    o_OMSetRT(g_gameCtx, 1, &rtv, g_hudDSV);
+    g_hudBound = true;
+    hudvp_apply(g_gameCtx, true);
+    if (o_Blend && g_reqValid && g_hudBlend)
+        o_Blend(g_gameCtx, blend_variant(g_gameCtx, g_reqBlend), g_reqFactor, g_reqMask);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int akn_hud_attachment_end_pass(int slot) {
+    const int draws = static_cast<int>(g_attachPassDraws);
+    g_inAttachPass = false;
+    g_attachPassRTV = nullptr;
+    if (g_gameCtx && g_hudRTV) {
+        ID3D11RenderTargetView* rtv = g_hudRTV;
+        o_OMSetRT(g_gameCtx, 1, &rtv, g_hudDSV);
+        g_hudBound = true;
+        hudvp_apply(g_gameCtx, true);
+        if (o_Blend && g_reqValid && g_hudBlend)
+            o_Blend(g_gameCtx, blend_variant(g_gameCtx, g_reqBlend), g_reqFactor, g_reqMask);
+    }
+    if (slot >= 0 && slot < hud_attachments::slot_count) {
+        auto& capture = attachment_capture::captures[slot];
+        if (capture.sequence == g_hudSeq) {
+            capture.draws += g_attachPassDraws;
+            capture.incomplete = false;
+        }
+    }
+    return draws;
 }

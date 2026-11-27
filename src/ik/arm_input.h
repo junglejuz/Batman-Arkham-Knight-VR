@@ -72,8 +72,10 @@ void akvr_arm_ik_recenter();
 void akvr_arm_ik_publish_cockpit(const akvr::ik::CockpitArmView&);
 bool akvr_arm_ik_cockpit_current(uint64_t finalize);
 int akvr_arm_ik_read_cockpit_grip(unsigned side, uintptr_t driver, uintptr_t vehicle, uint64_t finalize,
-    akvr::ik::Vec3 vehicleLocation, akvr::ik::Quat vehicleBasis, akvr::ik::CalibratedGripPoseV3*);
+    akvr::ik::Vec3 vehicleLocation, akvr::ik::Quat vehicleBasis, akvr::ik::CalibratedGripPoseV3*,
+    bool useLastCockpit = false);
 void akvr_arm_ik_publish_view(const akvr::ik::ArmView&);
+bool akvr_arm_ik_latest_view(akvr::ik::ArmView&);   // GADGETAIM
 int akvr_arm_ik_read_view_grip(unsigned side, uintptr_t pawn, akvr::ik::CalibratedGripPoseV4*);
 void akvr_arm_calibration_start();
 void akvr_arm_calibration_cancel();

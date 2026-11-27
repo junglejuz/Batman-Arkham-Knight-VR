@@ -19,6 +19,7 @@ $Game = @{
     # quality / level of detail High, texture filtering 2x anisotropic, NVIDIA GameWorks effects off.
     GameGraphics = [ordered]@{
         'MaxFPS'                         = '90.000000'
+        'DefaultMaxFPS'                  = '90.000000'
         'TextureResolution'              = '2'
         'ShadowQuality'                  = '2'
         'LevelOfDetail'                  = '2'
@@ -297,7 +298,15 @@ Say '   everything is there' 'Green'
 # ASI loader remains the front door; it chains the VR proxy before loading ASIs.
 try { $proxyName = Get-AkvrProxyName $GameDir }
 catch { Fail $_.Exception.Message }
-if ($proxyName -eq 'dinput8Hooked.dll') {
+
+# Self-contained Ultimate ASI Loader + BmSDK bundle (so players don't need separate downloads).
+$bmsdkBundle = @('files\bmsdk-runtime', '..\..\references\bmsdk-runtime') |
+    ForEach-Object { Join-Path $PSScriptRoot $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+$installBundledUal = ($proxyName -eq 'dinput8.dll') -and $bmsdkBundle -and (Test-Path -LiteralPath (Join-Path $bmsdkBundle 'dinput8.dll'))
+if ($installBundledUal) {
+    $proxyName = 'dinput8Hooked.dll'
+    Say '   Ultimate ASI Loader + BmSDK will be installed automatically (chained as dinput8Hooked.dll)' 'Green'
+} elseif ($proxyName -eq 'dinput8Hooked.dll') {
     Say '   Ultimate ASI Loader retained; AKVR will use dinput8Hooked.dll' 'Green'
 }
 
@@ -377,9 +386,42 @@ foreach ($n in $Game.ModFiles.Keys) {
     try { Copy-Item $src[$n] (Join-Path $GameDir $destination) -Force }
     catch { Fail "could not copy $n into the game folder ($($_.Exception.Message)). Try right-clicking Install-AKVR.bat and 'Run as administrator'." }
 }
+# Preserve ownership flags from any previous AKVR install so Uninstall-AKVR knows what AKVR installed.
+$manifestPath = Join-Path $GameDir 'akvr_runtime_manifest.json'
+$manifestData = [ordered]@{}
+if (Test-Path -LiteralPath $manifestPath) {
+    try {
+        $prev = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        foreach ($prop in $prev.PSObject.Properties) { $manifestData[$prop.Name] = $prop.Value }
+    } catch { }
+}
+
+# Install bundled Ultimate ASI Loader + BmSDK runtime if needed (existing user installs are kept untouched).
+if ($bmsdkBundle) {
+    $ualDst = Join-Path $GameDir 'dinput8.dll'
+    if ($installBundledUal) {
+        Copy-Item -LiteralPath (Join-Path $bmsdkBundle 'dinput8.dll') -Destination $ualDst -Force
+        $manifestData['ual_dinput8'] = Get-ModHash $ualDst
+    }
+    $hostSrc = Join-Path $bmsdkBundle 'plugins\BmSDK.Host.asi'
+    $hostDst = Join-Path $GameDir 'plugins\BmSDK.Host.asi'
+    if ((Test-Path -LiteralPath $hostSrc) -and (-not (Test-Path -LiteralPath $hostDst) -or $manifestData.Contains('bmsdk_host'))) {
+        New-Item -ItemType Directory -Force -Path (Split-Path $hostDst) | Out-Null
+        Copy-Item -LiteralPath $hostSrc -Destination $hostDst -Force
+        $manifestData['bmsdk_host'] = Get-ModHash $hostDst
+    }
+    $sdkSrc = Join-Path $bmsdkBundle 'sdk'
+    $sdkDst = Join-Path $GameDir 'sdk'
+    if ((Test-Path -LiteralPath $sdkSrc -PathType Container) -and (-not (Test-Path -LiteralPath (Join-Path $sdkDst 'BmSDK.dll')) -or $manifestData['bmsdk_sdk'] -eq $true)) {
+        New-Item -ItemType Directory -Force -Path $sdkDst | Out-Null
+        Copy-Item -Path (Join-Path $sdkSrc '*') -Destination $sdkDst -Recurse -Force
+        $manifestData['bmsdk_sdk'] = $true
+    }
+}
+
 # This is a shared runtime name. Only remove this exact copy at uninstall.
-@{ 'openvr_api.dll' = (Get-ModHash (Join-Path $GameDir 'openvr_api.dll')) } |
-    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $GameDir 'akvr_runtime_manifest.json')
+$manifestData['openvr_api.dll'] = Get-ModHash (Join-Path $GameDir 'openvr_api.dll')
+$manifestData | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
 New-Item -ItemType Directory -Force -Path (Join-Path $GameDir 'akn') | Out-Null
 Copy-Item (Join-Path $files 'nvngx_dlss.dll') (Join-Path $GameDir 'akn\nvngx_dlss.dll') -Force
 Say "   $proxyName, XINPUT9_1_0.dll, OpenVR runtime and NVIDIA DLSS copied" 'Green'
@@ -390,6 +432,72 @@ foreach ($u in 'Uninstall-AKVR.bat', 'Uninstall-AKVR.ps1', 'ModLoader.ps1') {
     if (Test-Path $s) { Copy-Item $s (Join-Path $GameDir $u) -Force }
 }
 Say '   Uninstall-AKVR.bat put in the game folder' 'Green'
+
+# Tuned presets, custom emblem/cape art, gadget holds, hand poses, and Batmobile handle offsets.
+# Copied only if absent so a player's own tweaks are preserved on re-install.
+$presetCopied = 0; $presetKept = 0
+foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akn\cape_shape.json', 'akn\cape_stun_preview.enable',
+                 'akn\hand-poses\gadget_holds.json', 'akn\hand-poses\gadget_aim_axis.json', 'akn\hand-poses\poses.json') {
+    $srcPreset = Join-Path $files $rel
+    if (-not (Test-Path -LiteralPath $srcPreset)) { continue }
+    $dstPreset = Join-Path $GameDir $rel
+    if (Test-Path -LiteralPath $dstPreset) { $presetKept++; continue }
+    New-Item -ItemType Directory -Force -Path (Split-Path $dstPreset) | Out-Null
+    Copy-Item -LiteralPath $srcPreset -Destination $dstPreset -Force
+    $presetCopied++
+}
+if ($presetCopied -or $presetKept) {
+    Say "   tuned presets & art: $presetCopied installed, $presetKept existing kept" 'Green'
+}
+
+# Roomscale / VR-hands ASI plugins and BmSDK scripts (if bundled in the package or built in the repo).
+$pluginSources = [ordered]@{
+    'AkvrArmRegistration.asi' = @('files\plugins\AkvrArmRegistration.asi', '..\..\builds\current\arm-registration\Release\AkvrArmRegistration.asi')
+    'AkvrSprintSteering.asi'  = @('files\plugins\AkvrSprintSteering.asi',  '..\..\builds\current\sprint-steering\Release\AkvrSprintSteering.asi')
+}
+$pluginCount = 0
+foreach ($asi in $pluginSources.Keys) {
+    $p = $pluginSources[$asi] | ForEach-Object { Join-Path $PSScriptRoot $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $p) { continue }
+    $pluginsDir = Join-Path $GameDir 'plugins'
+    New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
+    Copy-Item -LiteralPath $p -Destination (Join-Path $pluginsDir $asi) -Force
+    $pluginCount++
+}
+$scriptSrcDir = @('files\scripts\AKVRRoomscale', '..\integrations\Roomscale') |
+    ForEach-Object { Join-Path $PSScriptRoot $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+$scriptCount = 0
+if ($scriptSrcDir) {
+    $gameRoot = (Resolve-Path (Join-Path $GameDir '..\..')).Path
+    $hasLegacyBatmobile = Test-Path -LiteralPath (Join-Path $gameRoot 'BmGame\Mods\FPVBatmobile')
+    $scriptDstDir = Join-Path $gameRoot 'BmGame\Scripts\AKVRRoomscale'
+    New-Item -ItemType Directory -Force -Path $scriptDstDir | Out-Null
+    foreach ($cs in Get-ChildItem -LiteralPath $scriptSrcDir -Filter '*.cs' -File) {
+        if ($hasLegacyBatmobile -and $cs.Name -in 'BatmobileCamera.cs', 'BatmobileCameraState.cs') { continue }
+        Copy-Item -LiteralPath $cs.FullName -Destination (Join-Path $scriptDstDir $cs.Name) -Force
+        $scriptCount++
+    }
+    $localeHelper = @('grapnel_prompt_locale.ps1', '..\tools\grapnel_prompt_locale.ps1') |
+        ForEach-Object { Join-Path $PSScriptRoot $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $localeTarget = Join-Path $gameRoot 'BmGame\Localization\INT\GFxUI.int'
+    if ($localeHelper -and (Test-Path -LiteralPath $localeTarget)) {
+        . $localeHelper
+        if (-not (Test-Path -LiteralPath "$localeTarget.akvr-original")) {
+            Copy-Item -LiteralPath $localeTarget -Destination "$localeTarget.akvr-original" -Force
+        }
+        $tmpLocale = Join-Path $env:TEMP ('akvr-gfxui-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.int')
+        try {
+            New-GrapnelPromptLocale $localeTarget $tmpLocale
+            Copy-Item -LiteralPath $tmpLocale -Destination $localeTarget -Force
+        } finally { if (Test-Path -LiteralPath $tmpLocale) { Remove-Item -LiteralPath $tmpLocale -Force } }
+    }
+}
+if ($pluginCount -or $scriptCount) {
+    Say "   Roomscale VR-hands installed ($pluginCount ASI plugin(s), $scriptCount BmSDK script(s))" 'Green'
+    if ($proxyName -ne 'dinput8Hooked.dll') {
+        Say '   note: install Ultimate ASI Loader + BmSDK to activate the Roomscale scripts and ASI plugins' 'Yellow'
+    }
+}
 
 # The tested VR settings. Only on a first install: an existing file is the player's own. A settings file from a
 # geo-11 version (no DLSS line) holds settings this version does not use: it is set aside and replaced.
@@ -411,11 +519,20 @@ else {
     $profVr = Join-Path $GameDir 'akvr_profiles\vr'
     New-Item -ItemType Directory -Force -Path $profVr | Out-Null
     $gen = Join-Path $GameDir '..\..\BmGame\Config\BmSystemSettings.ini'
+    $tmpl = Join-Path $GameDir '..\..\BmGame\Config\DefaultSystemSettings.ini'
     if (Test-Path $gen) {
         $vrIni = Join-Path $profVr 'BmSystemSettings.ini'
         if (-not (Test-Path $vrIni)) { Copy-Item $gen $vrIni -Force }
         $n = Set-SystemSettings $vrIni $Game.GameGraphics
-        Say "   VR graphics settings prepared ($n changed): High detail, 2x anisotropic filtering, GameWorks off" 'Green'
+        Say "   VR graphics settings prepared ($n changed): 90 FPS cap, High detail, 2x anisotropic filtering, GameWorks off" 'Green'
+    } elseif (Test-Path $tmpl) {
+        # Fresh install: BmSystemSettings.ini does not exist yet; patch the template (with backup) so the game's
+        # first launch generates BmSystemSettings.ini at 90 FPS instead of the stock 30/60 FPS cap.
+        if (-not (Test-Path -LiteralPath "$tmpl.akvr-original")) {
+            Copy-Item -LiteralPath $tmpl -Destination "$tmpl.akvr-original" -Force
+        }
+        $n = Set-SystemSettings $tmpl $Game.GameGraphics
+        Say "   fresh install detected: DefaultSystemSettings.ini prepared ($n changed, 90 FPS cap)" 'Green'
     } else {
         Say '   the game has not been started yet: its VR graphics settings are made on the first VR start' 'Yellow'
     }
@@ -452,7 +569,7 @@ try {
             $made++
         }
     }
-    # and one for removing the mod, in the Start menu (as Batman City VR; PACKAGING_GUIDE section 12)
+    # and one for removing the mod, in the Start menu
     $progs = [Environment]::GetFolderPath('Programs')
     if ($progs) {
         $lnk = $shell.CreateShortcut((Join-Path $progs 'Uninstall Batman Arkham Knight VR.lnk'))

@@ -14,6 +14,9 @@ constexpr uintptr_t initRva = 0x30a0b0;
 constexpr uintptr_t callRva = 0x960eb3;
 constexpr uintptr_t limbRva = 0x972f70;
 constexpr uintptr_t limbReturnRva = 0x304503;
+constexpr uintptr_t skelControlsRva = 0x304340;
+constexpr std::size_t spaceBasesOffset = 0x3f4;
+constexpr std::size_t localAtomsOffset = 0x404;
 constexpr uint32_t imageSize = 0x4398000;
 constexpr uint32_t timestamp = 0x5f8aa2f9;
 constexpr std::size_t templateOffset = 0x290;
@@ -67,6 +70,16 @@ using EvaluateLimb = void (*)(void*, int, void*, BoneOutput*);
 EvaluateLimb originalLimb = nullptr;
 EvaluateLimb originalSingleBone = nullptr;
 void* singleBoneEntry = nullptr;
+using ApplySkelControls = void (*)(void*, int);
+ApplySkelControls originalSkelControls = nullptr;
+std::atomic<bool> bodyHoldHookReady{false};
+SRWLOCK bodyHoldLock = SRWLOCK_INIT;
+std::atomic<uintptr_t> bodyHoldMesh{0};
+std::atomic<uint64_t> bodyHoldUntil{0};
+std::array<BoneAtom, 512> savedLocalAtoms{};
+std::array<BoneAtom, 512> savedSpaceBases{};
+int savedBoneCount = 0;
+std::atomic<uint32_t> bodyHoldApplied{0};
 std::atomic<uintptr_t> fingerMesh{0};
 std::array<uintptr_t, 30> fingerControls{};
 SRWLOCK fingerLock = SRWLOCK_INIT;
@@ -85,6 +98,14 @@ FingerFrame fingerFrame{};
 using ReadFingerInput = int (*)(unsigned, float*);
 ReadFingerInput readFingerInput = nullptr; // guarded by fingerLock
 std::atomic<uint32_t> fingerCalls{0}, fingerApplied{0}, fingerOtherThread{0};
+// GADGETHOLD 2026-11-20: the gadget script holds a gadget in the right hand with its recorded native finger hold.
+// The controller's gadget-aim flags (below) are set for the whole hold, so the finger pose was never applied.
+// While this is refreshed (every tick, expires after 150 ms) those flags alone do not block the fingers.
+std::atomic<uint64_t> gadgetHoldTick{0};
+bool gadgetHoldActive() {
+    const auto tick = gadgetHoldTick.load(std::memory_order_relaxed), now = GetTickCount64();
+    return tick && now >= tick && now - tick < 150;
+}
 std::atomic<bool> orientationReady{false};
 SRWLOCK orientationLock = SRWLOCK_INIT;
 struct OrientationTarget {
@@ -92,8 +113,10 @@ struct OrientationTarget {
     akvr::ik::CalibratedLimbPose pose;
     uint64_t time;
     uint64_t binding;
+    float meshZ = NAN;
 };
 std::array<OrientationTarget, 2> orientations{};
+std::array<std::atomic<unsigned>, 2> stepRebases{};
 uint64_t nextOrientationBinding = 0;  // guarded by orientationLock
 
 template <class T>
@@ -158,19 +181,47 @@ void observe(void* mesh) {
 void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
     const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress()) - image;
     const int originalCount = output ? output->count : -1;
-    originalLimb(control, bone, mesh, output);
     if (caller != limbReturnRva || (bone != 106 && bone != 163) || originalCount != 0 ||
-        !output || output->count != 3 || output->capacity < 3 || !output->atoms ||
-        !TryAcquireSRWLockShared(&orientationLock))
+        !TryAcquireSRWLockShared(&orientationLock)) {
+        originalLimb(control, bone, mesh, output);
         return;
+    }
 
-    const auto target = orientations[bone == 106 ? 0 : 1];
+    const unsigned side = bone == 106 ? 0u : 1u;
+    const auto target = orientations[side];
     ReleaseSRWLockShared(&orientationLock);
     const auto now = GetTickCount64();
     if (target.mesh != reinterpret_cast<uintptr_t>(mesh) ||
         target.control != reinterpret_cast<uintptr_t>(control) ||
-        now < target.time || now - target.time > 100)
+        now < target.time || now - target.time > 100) {
+        originalLimb(control, bone, mesh, output);
         return;
+    }
+    // Reflected SkeletalMeshComponent.LocalToWorldBoneAtom and the limb's
+    // EffectorLocation/Space for the executable checked in install().
+    auto* effector = static_cast<std::byte*>(control) + 248;
+    bool adjusted = false;
+    akvr::ik::Vec3 originalTarget{}, correctedTarget{};
+    const bool locked = std::isfinite(target.meshZ) && now - target.time <= 45 &&
+        TryAcquireSRWLockExclusive(&orientationLock);
+    if (locked && orientations[side].time == target.time &&
+        orientations[side].binding == target.binding &&
+        read<uint8_t>(control, 260) == 2) {
+        originalTarget = read<akvr::ik::Vec3>(control, 248);
+        if (std::memcmp(&originalTarget, &target.pose.target, sizeof(originalTarget)) == 0) {
+            const auto body = read<BoneAtom>(mesh, 2320);
+            const auto correction = akvr::ik::step_effector_delta(body.position.z - target.meshZ, body.scale, body.rotation);
+            correctedTarget = originalTarget + correction;
+            adjusted = std::memcmp(&originalTarget, &correctedTarget, sizeof(originalTarget)) != 0;
+            if (adjusted) std::memcpy(effector, &correctedTarget, sizeof(correctedTarget));
+        }
+    }
+    originalLimb(control, bone, mesh, output);
+    if (adjusted && std::memcmp(effector, &correctedTarget, sizeof(correctedTarget)) == 0)
+        std::memcpy(effector, &originalTarget, sizeof(originalTarget));
+    if (locked) ReleaseSRWLockExclusive(&orientationLock);
+    if (!output || output->count != 3 || output->capacity < 3 || !output->atoms) return;
+    if (adjusted) stepRebases[side].fetch_add(1, std::memory_order_relaxed);
 
     auto& forearm = output->atoms[1];
     auto& hand = output->atoms[2];
@@ -186,7 +237,6 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
     };
     static const auto twist = resolveTrim("akvr_arm_forearm_twist_deg");
     static const auto roll = resolveTrim("akvr_arm_upper_roll_deg");
-    const unsigned side = bone == 106 ? 0u : 1u;
     struct RollHistory { uint64_t binding; akvr::ik::LimbTwist twist; };
     thread_local RollHistory histories[2]{};
     auto& history = histories[side];
@@ -203,13 +253,17 @@ bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
     const auto& owners = frame.owners;
     const auto* pawn = reinterpret_cast<const void*>(owners.pawn);
     const auto* controller = reinterpret_cast<const void*>(owners.controller);
+    const bool hold = gadgetHoldActive();
     if (read<uintptr_t>(mesh, treeOffset) != owners.tree ||
         read<uintptr_t>(controller, 668) != (owners.vehicle ? owners.vehicle : owners.pawn) ||
-        read<uintptr_t>(pawn, 156) != owners.world || read<uintptr_t>(pawn, 2768) != owners.move ||
+        read<uintptr_t>(pawn, 156) != owners.world || (!hold && read<uintptr_t>(pawn, 2768) != owners.move) ||
         read<uintptr_t>(pawn, 2680) != owners.combatMove || read<int32_t>(pawn, 1144) <= 0 ||
         read<uintptr_t>(reinterpret_cast<const void*>(owners.world), 1396) ||
-        (read<uint32_t>(controller, 1328) & 65536) || (read<uint32_t>(controller, 3448) & (8 | 128 | 512)) ||
-        (read<uint32_t>(controller, 3452) & 16777216)) return false;
+        (read<uint32_t>(controller, 1328) & 65536)) return false;
+    // Batarang / gadget aim and gadget-button flags: the game's hand belongs to the gadget, unless the gadget script
+    // is holding the gadget with its own finger pose (GADGETHOLD).
+    if (!hold &&
+        ((read<uint32_t>(controller, 3448) & (8 | 128 | 512)) || (read<uint32_t>(controller, 3452) & 16777216))) return false;
     if (owners.vehicle) {
         const auto* car = reinterpret_cast<const void*>(owners.vehicle);
         if (read<uintptr_t>(car, 1480) != owners.pawn || (read<uint32_t>(car, 4568) & (2 | 16777216)) ||
@@ -219,15 +273,17 @@ bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
         const auto physics = read<uint8_t>(pawn, 283);
         const bool stationaryCrouch = physics == 0 && !owners.move && !read<uintptr_t>(controller, 2340) &&
             ((read<uint32_t>(pawn, 936) & (1u << 4)) || (read<uint32_t>(controller, 3448) & (1u << 11)));
-        if ((physics != 1 && !stationaryCrouch) || read<uintptr_t>(pawn, 812) ||
+        if ((physics != 1 && !stationaryCrouch && !hold) || read<uintptr_t>(pawn, 812) ||
             (read<uint32_t>(pawn, 7428) & (1048576 | 2097152)) ||
             (read<uint32_t>(pawn, 7432) & (64 | 128)) || (read<uint32_t>(pawn, 7436) & 0x80000000u)) return false;
     }
-    for (unsigned i = 0; i < frame.slotCount; ++i) {
-        const auto& slot = frame.slots[i];
-        const auto* node = reinterpret_cast<const void*>(slot.node);
-        if ((read<uint32_t>(node, slot.flagsOffset) & 1) &&
-            ((read<uint32_t>(node, 128) & 1) || read<float>(node, 152) > .001f)) return false;
+    if (!hold) {
+        for (unsigned i = 0; i < frame.slotCount; ++i) {
+            const auto& slot = frame.slots[i];
+            const auto* node = reinterpret_cast<const void*>(slot.node);
+            if ((read<uint32_t>(node, slot.flagsOffset) & 1) &&
+                ((read<uint32_t>(node, 128) & 1) || read<float>(node, 152) > .001f)) return false;
+        }
     }
     return true;
 }
@@ -276,6 +332,45 @@ void evaluateSingleBone(void* control, int bone, void* mesh, BoneOutput* output)
     originalSingleBone(control, bone, mesh, output);
 }
 
+// GADGETKEEPIK: snapshot Batman's unmodified LocalAtoms + SpaceBases at entry to USkeletalMeshComponent::ApplySkelControls
+// (after RAnimNode_Pose has already ticked AnimNotifies, and BEFORE any VR SkelControls run). While a Keep-IK gadget
+// trigger is active, restore that clean idle pose before calling originalSkelControls so legs/pelvis/spine remain in the
+// normal idle pose while tracked arms, torso lean, fingers, and head tracking still run cleanly on top.
+void applySkelControlsHook(void* mesh, int arg2) {
+    const auto meshAddress = reinterpret_cast<uintptr_t>(mesh);
+    if (meshAddress && meshAddress == bodyHoldMesh.load(std::memory_order_acquire)) {
+        const auto localAtoms = read<BoneOutput>(mesh, localAtomsOffset);
+        const auto spaceBases = read<BoneOutput>(mesh, spaceBasesOffset);
+        if (localAtoms.atoms && spaceBases.atoms &&
+            localAtoms.count > 0 && localAtoms.count == spaceBases.count &&
+            localAtoms.count <= static_cast<int>(savedLocalAtoms.size()) &&
+            localAtoms.count <= localAtoms.capacity &&
+            spaceBases.count <= spaceBases.capacity) {
+            const uint64_t until = bodyHoldUntil.load(std::memory_order_acquire);
+            const uint64_t now = GetTickCount64();
+            const bool holdNow = until != 0 && now <= until;
+            AcquireSRWLockExclusive(&bodyHoldLock);
+            if (holdNow) {
+                if (savedBoneCount == localAtoms.count) {
+                    std::memcpy(localAtoms.atoms, savedLocalAtoms.data(),
+                                static_cast<std::size_t>(savedBoneCount) * sizeof(BoneAtom));
+                    std::memcpy(spaceBases.atoms, savedSpaceBases.data(),
+                                static_cast<std::size_t>(savedBoneCount) * sizeof(BoneAtom));
+                    bodyHoldApplied.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                std::memcpy(savedLocalAtoms.data(), localAtoms.atoms,
+                            static_cast<std::size_t>(localAtoms.count) * sizeof(BoneAtom));
+                std::memcpy(savedSpaceBases.data(), spaceBases.atoms,
+                            static_cast<std::size_t>(spaceBases.count) * sizeof(BoneAtom));
+                savedBoneCount = localAtoms.count;
+            }
+            ReleaseSRWLockExclusive(&bodyHoldLock);
+        }
+    }
+    originalSkelControls(mesh, arg2);
+}
+
 DWORD WINAPI install(void* module) {
     HMODULE pinned = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -317,6 +412,16 @@ DWORD WINAPI install(void* module) {
             orientationReady.store(true);
         else
             MH_RemoveHook(limb);
+    }
+    constexpr unsigned char skelPrologue[] = {0x48,0x8b,0xc4,0x89,0x50,0x10,0x48,0x89,0x48,0x08,0x55,0x53,0x56,0x57,0x41,0x54};
+    auto* skelControls = reinterpret_cast<void*>(image + skelControlsRva);
+    if (std::memcmp(skelControls, skelPrologue, sizeof(skelPrologue)) == 0 &&
+        MH_CreateHook(skelControls, reinterpret_cast<void*>(&applySkelControlsHook),
+                      reinterpret_cast<void**>(&originalSkelControls)) == MH_OK) {
+        if (MH_EnableHook(skelControls) == MH_OK)
+            bodyHoldHookReady.store(true);
+        else
+            MH_RemoveHook(skelControls);
     }
     return 0;
 }
@@ -381,6 +486,10 @@ extern "C" __declspec(dllexport) int akvr_finger_evaluation_bind_v2(uintptr_t me
     return 1;
 }
 
+extern "C" __declspec(dllexport) void akvr_finger_gadget_hold(int on) {
+    gadgetHoldTick.store(on ? GetTickCount64() : 0, std::memory_order_relaxed);
+}
+
 extern "C" __declspec(dllexport) int akvr_finger_pose_publish(uintptr_t mesh, unsigned mask,
     const FingerRotation* rotations, const FingerOwners* owners, const FingerSlot* slots, unsigned count) {
     if (!mesh || mask > 3 || callbackThread.load(std::memory_order_acquire) != GetCurrentThreadId() ||
@@ -418,8 +527,8 @@ extern "C" __declspec(dllexport) int akvr_finger_evaluation_counts(uintptr_t mes
     return 1;
 }
 
-extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish(
-    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose) {
+extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v2(
+    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose, float meshZ) {
     if (side >= orientations.size() || !orientationReady.load())
         return 0;
     if ((mesh || control) && (!mesh || !control || !pose))
@@ -434,6 +543,7 @@ extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish(
         next.mesh = mesh;
         next.control = control;
         next.time = GetTickCount64();
+        next.meshZ = meshZ;
     }
     AcquireSRWLockExclusive(&orientationLock);
     if (next.mesh) {
@@ -441,10 +551,29 @@ extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish(
         next.binding = next.mesh == previous.mesh && next.control == previous.control &&
             next.time >= previous.time && next.time - previous.time <= 100
             ? previous.binding : ++nextOrientationBinding;
+        if (std::isfinite(next.meshZ))
+            std::memcpy(reinterpret_cast<std::byte*>(control) + 248, &next.pose.target, sizeof(next.pose.target));
     }
     orientations[side] = next;
     ReleaseSRWLockExclusive(&orientationLock);
     return 1;
+}
+
+extern "C" __declspec(dllexport) int akvr_arm_effector_matches(uintptr_t control, const akvr::ik::Vec3* target) {
+    if (!control || !target) return 0;
+    AcquireSRWLockShared(&orientationLock);
+    const bool matches = std::memcmp(reinterpret_cast<const std::byte*>(control) + 248, target, sizeof(*target)) == 0;
+    ReleaseSRWLockShared(&orientationLock);
+    return matches ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) unsigned akvr_arm_step_rebases(unsigned side) {
+    return side < stepRebases.size() ? stepRebases[side].load(std::memory_order_relaxed) : 0;
+}
+
+extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish(
+    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose) {
+    return akvr_arm_calibrated_pose_publish_v2(side, mesh, control, pose, NAN);
 }
 
 extern "C" __declspec(dllexport) int akvr_arm_orientation_publish(
@@ -496,6 +625,22 @@ extern "C" __declspec(dllexport) int akvr_arm_registration_lookup(
     output->otherMeshes = otherMeshes;
     output->dropped = dropped.load(std::memory_order_relaxed);
     return found ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int akvr_body_pose_hold(uintptr_t mesh, int hold) {
+    if (!bodyHoldHookReady.load(std::memory_order_acquire)) return 0;
+    const uintptr_t prev = bodyHoldMesh.exchange(mesh, std::memory_order_acq_rel);
+    if (prev != mesh) {
+        AcquireSRWLockExclusive(&bodyHoldLock);
+        savedBoneCount = 0;
+        ReleaseSRWLockExclusive(&bodyHoldLock);
+    }
+    bodyHoldUntil.store(hold ? GetTickCount64() + 180 : 0, std::memory_order_release);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) uint32_t akvr_body_pose_hold_count() {
+    return bodyHoldApplied.load(std::memory_order_relaxed);
 }
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void*) {

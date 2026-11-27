@@ -28,6 +28,7 @@
 #include "input/gameplay_bridge.h"
 #include "input/roomscale_bridge.h"
 #include "input/body_follow.h"
+#include "input/gadget_aim.h"   // GADGETAIM
 #include "ik/arm_input.h"
 #include "ik/hand_pose_tuner.h"
 #include "gamepad.h"
@@ -40,6 +41,7 @@
 #include "akn_link.h" // AKN M5: engine stereo (the game draws both eyes)
 #include "geo11conv.h" // HUDLAYER: HUD distance
 #include "camera.h" // akvr_camera_finalize_count() — the per-rendered-frame clock for AER eye sync
+#include "vr_fov.h"
 
 // earlyres.cpp — "is geo-11 installed next to us?", answered from d3dxdm.ini in
 // DllMain. True in BOTH of geo-11's install modes, which is why the native-stereo
@@ -60,6 +62,8 @@ float akvr_head_pos_scale();   // camera.cpp: game units per metre (world scale)
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")   // timeBeginPeriod for the SSW-mode frame lock
 #include <vector>
+#include <fstream>
+#include "imgui.h"
 #include <windows.h>
 
 int akvr_hud_target_points(float* xy, int max, int rtW, int rtH, float* off, float* xf);   // earlyres.cpp: TARGETANCHOR (MARKERCUT)
@@ -1022,6 +1026,7 @@ void probe_backbuffer(ID3D11Texture2D *bb, const D3D11_TEXTURE2D_DESC &bd) {
 extern float g_eyeLocDistMm;   // HUDEYES (below): the measured eye distance
 int g_aknLensMode = 2;   // TURNEDEYE (JJ's 5th Quest test): AK's light culling needs a centred lens; 1 = the old off-centre lens
                          // (2026-10-08 "way too costly"), option only
+float g_fovScale = 1.0f; // engine stereo tangent-space FOV scale (0.65..1.00, live; preserves square pixels)
 // MAPFLAT 2026-10-08 (JJ: "on the map, the HUD appears to be completely out of alignment and the incorrect size for the
 // actual map beneath it"; captures c223528/c224357: the left eye's map drawn through the headset's turned 85x90 deg eye
 // lens, the map's icons laid out by the game for its own 75 deg lens). A floating screen (map, plain pause) shows ONE
@@ -2641,11 +2646,14 @@ bool straight_build() {
   StrCompileFn compile = m ? (StrCompileFn)GetProcAddress(m, "D3DCompile") : nullptr;
   if (!compile) return false;
   // uv = this eye's output pixel; out = its direction through the straight lens (tangents L R U D); c0..c2 = columns of
-  // the inverse turn (head frame -> turned eye camera); src = the turned camera's symmetric lens (half tangents) and
-  // which half of the side-by-side source this eye is
+  // the inverse turn (head frame -> turned eye camera); c0.w / c1.w = per-eye source width/height for 5-tap Catmull-Rom
+  // resampling; src = the turned camera's symmetric lens (half tangents) and which half of the SBS source this eye is.
   static const char ps[] =
       "Texture2D t : register(t0); SamplerState s : register(s0);"
       "cbuffer C : register(b0) { float4 lrud; float4 c0; float4 c1; float4 c2; float4 src; };"
+      "float4 tapEye(float2 u, float eyeIdx, float2 mn, float2 mx) {"
+      " float2 cu = clamp(u, mn, mx);"
+      " return t.SampleLevel(s, float2((eyeIdx + cu.x) * 0.5, cu.y), 0); }"
       "float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {"
       " float3 d = float3(lerp(lrud.x, lrud.y, uv.x), lerp(lrud.z, lrud.w, uv.y), -1.0);"
       " float3 e = c0.xyz * d.x + c1.xyz * d.y + c2.xyz * d.z;"
@@ -2653,7 +2661,30 @@ bool straight_build() {
       " float2 tn = float2(e.x, e.y) / -e.z;"
       " float2 su = float2(0.5 + 0.5 * tn.x / src.x, 0.5 - 0.5 * tn.y / src.y);"
       " if (any(su < 0.0) || any(su > 1.0)) return float4(0, 0, 0, 1);"
-      " return t.SampleLevel(s, float2((src.z + su.x) * 0.5, su.y), 0); }";
+      " float2 sz = float2(c0.w, c1.w);"
+      " if (sz.x < 16.0 || sz.y < 16.0) return t.SampleLevel(s, float2((src.z + su.x) * 0.5, su.y), 0);"
+      " float2 invSz = 1.0 / sz;"
+      " float2 mn = 0.5 * invSz, mx = 1.0 - mn;"
+      " float2 tp = su * sz;"
+      " float2 tc1 = floor(tp - 0.5) + 0.5;"
+      " float2 f = tp - tc1;"
+      " float2 f2 = f * f, f3 = f2 * f;"
+      " float2 w0 = f2 - 0.5 * (f3 + f);"
+      " float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;"
+      " float2 w3 = 0.5 * (f3 - f2);"
+      " float2 w2 = 1.0 - w0 - w1 - w3;"
+      " float2 w12 = w1 + w2;"
+      " float2 tc0 = (tc1 - 1.0) * invSz;"
+      " float2 tc3 = (tc1 + 2.0) * invSz;"
+      " float2 tc12 = (tc1 + w2 / w12) * invSz;"
+      " float4 col = 0.0;"
+      " float wt = 0.0;"
+      " float wa = w12.x * w0.y; col += tapEye(float2(tc12.x, tc0.y), src.z, mn, mx) * wa; wt += wa;"
+      " float wb = w0.x * w12.y; col += tapEye(float2(tc0.x, tc12.y), src.z, mn, mx) * wb; wt += wb;"
+      " float wc = w12.x * w12.y; col += tapEye(float2(tc12.x, tc12.y), src.z, mn, mx) * wc; wt += wc;"
+      " float wd = w3.x * w12.y; col += tapEye(float2(tc3.x, tc12.y), src.z, mn, mx) * wd; wt += wd;"
+      " float we = w12.x * w3.y; col += tapEye(float2(tc12.x, tc3.y), src.z, mn, mx) * we; wt += we;"
+      " return saturate(col / max(wt, 1e-4)); }";
   ID3DBlob *pb = nullptr, *err = nullptr;
   bool ok = SUCCEEDED(compile(ps, sizeof(ps) - 1, "stps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &pb, &err)) && pb;
   if (err) err->Release();
@@ -2694,7 +2725,7 @@ bool straighten() {
     const XrQuaternionf inv{-turn.x, -turn.y, -turn.z, turn.w};
     const XrVector3f a = quat_rotate(inv, XrVector3f{1, 0, 0}), b = quat_rotate(inv, XrVector3f{0, 1, 0}), c = quat_rotate(inv, XrVector3f{0, 0, 1});
     const float cb[20] = { tanf(rf.angleLeft), tanf(rf.angleRight), tanf(rf.angleUp), tanf(rf.angleDown),
-                           a.x, a.y, a.z, 0, b.x, b.y, b.z, 0, c.x, c.y, c.z, 0,
+                           a.x, a.y, a.z, halfW, b.x, b.y, b.z, (float)sd.Height, c.x, c.y, c.z, 0,
                            tanf(tf.angleRight), tanf(tf.angleUp), (float)e, 0 };
     c1->UpdateSubresource(g_stCB, 0, nullptr, cb, 0, 0);
     D3D11_VIEWPORT vp{ e * halfW, 0.0f, halfW, (float)sd.Height, 0.0f, 1.0f };
@@ -2725,6 +2756,277 @@ bool hud_in_eyes(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   g_ptHie += pt_ms(a, b); if (g_ptHieMark) { g_ptHieA += pt_ms(a, g_ptHieMark); g_ptHieB += pt_ms(g_ptHieMark, b); } ++g_ptHieN;
   return r;
 }
+// GADGETRETICLE3 2026-11-20 ("the HUD still follows the headset and it doesn't have any depth"): the game's gadget
+// reticle could not be found as a HUD part, so the mod draws its own: a ring with a centre dot at the aim ray's hit point
+// (headset or right hand, per gadget), at that depth in each eye and the same size on screen at any distance.
+static ID3D11ShaderResourceView *g_gadgetReticleSRV = nullptr;
+static volatile long g_gadgetReticleDraws = 0;
+extern "C" __declspec(dllexport) long akvr_gadget_reticle_draws() { return g_gadgetReticleDraws; }
+// GADGETSTOW: a soft blue disc with a bright blue rim, marking the holster to put the gadget back into.
+static ID3D11ShaderResourceView *g_gadgetStowSRV = nullptr;
+static volatile long g_gadgetStowDraws = 0;
+extern "C" __declspec(dllexport) long akvr_gadget_stow_draws() { return g_gadgetStowDraws; }
+static ID3D11ShaderResourceView *gadget_stow_srv() {
+  if (g_gadgetStowSRV || !g_device) return g_gadgetStowSRV;
+  constexpr int N = 128;
+  static uint32_t px[N * N];
+  for (int y = 0; y < N; ++y)
+    for (int x = 0; x < N; ++x) {
+      const float dx = (x + 0.5f) / N * 2.0f - 1.0f, dy = (y + 0.5f) / N * 2.0f - 1.0f;
+      const float r = sqrtf(dx * dx + dy * dy);
+      auto band = [](float v, float lo, float hi, float soft) {
+        const float a = (v - lo) / soft, b = (hi - v) / soft;
+        const float t = a < b ? a : b;
+        return t <= 0.0f ? 0.0f : (t >= 1.0f ? 1.0f : t);
+      };
+      const float rim = band(r, 0.78f, 0.94f, 0.05f);
+      const float fill = band(r, -1.0f, 0.80f, 0.10f) * 0.30f;
+      const float a = rim > fill ? rim : fill;
+      // premultiplied blue (0.25, 0.6, 1.0), a little whiter on the rim
+      const float cr = a * (0.25f + 0.35f * rim), cg = a * (0.60f + 0.25f * rim), cb = a;
+      px[y * N + x] = (uint32_t)(cr * 255.0f + 0.5f) | ((uint32_t)(cg * 255.0f + 0.5f) << 8) |
+                      ((uint32_t)(cb * 255.0f + 0.5f) << 16) | ((uint32_t)(a * 255.0f + 0.5f) << 24);
+    }
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = td.Height = N; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA init{px, N * 4, 0};
+  ID3D11Texture2D *tex = nullptr;
+  if (SUCCEEDED(g_device->CreateTexture2D(&td, &init, &tex)) && tex) {
+    if (FAILED(g_device->CreateShaderResourceView(tex, nullptr, &g_gadgetStowSRV))) g_gadgetStowSRV = nullptr;
+    tex->Release();
+  }
+  return g_gadgetStowSRV;
+}
+
+// Original swept wing motifs for the chest cue and the Batarang aim indicator.
+struct BatarangPoint { float x, y; };
+constexpr BatarangPoint batarangBadge[]{
+      {0,-.29f},{.067f,-.29f},{.13f,-.57f},{.20f,-.24f},
+      {.29f,-.19f},{.39f,-.18f},{.49f,-.21f},{.59f,-.27f},
+      {.70f,-.36f},{.82f,-.47f},{.98f,-.58f},{.94f,-.34f},
+      {.89f,-.12f},{.83f,.06f},{.77f,.19f},{.69f,.13f},
+      {.61f,.10f},{.54f,.11f},{.47f,.16f},{.41f,.25f},
+      {.36f,.38f},{.30f,.33f},{.23f,.30f},{.17f,.32f},
+      {.11f,.39f},{.055f,.50f},{0,.65f}};
+constexpr int batarangBadgeCount = sizeof(batarangBadge) / sizeof(batarangBadge[0]);
+
+struct BatarangArtwork {
+  std::vector<BatarangPoint> chest, wing, arc;
+  float ringInner = .085f, ringOuter = .136f;
+};
+
+static const BatarangArtwork &batarang_artwork() {
+  static const auto artwork = [] {
+    BatarangArtwork fallback;
+    fallback.chest.assign(batarangBadge, batarangBadge + batarangBadgeCount);
+    wchar_t executable[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    if (!length || length >= MAX_PATH) return fallback;
+    std::wstring path(executable, length);
+    const auto slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return fallback;
+    path.resize(slash + 1);
+    path += L"akvr_batarang_art.txt";
+    std::ifstream input(path.c_str());
+    std::string tag;
+    BatarangArtwork custom;
+    auto readOutline = [&](const char *label, std::vector<BatarangPoint> &out, bool open) {
+      int count = 0;
+      if (!(input >> tag >> count) || tag != label || count < 3 || count > 64) return false;
+      for (int i = 0; i < count; ++i) {
+        BatarangPoint point{};
+        if (!(input >> point.x >> point.y) || !std::isfinite(point.x) || !std::isfinite(point.y) ||
+            point.x < 0.f || point.x > 1.f || std::fabs(point.y) > 1.f) return false;
+        if (open && ((i == 0 || i == count - 1) ? point.x != 0.f : point.x <= 0.f)) return false;
+        out.push_back(point);
+      }
+      return true;
+    };
+    if (!(input >> tag) || tag != "AKVR_ART_1" ||
+        !readOutline("chest", custom.chest, true) ||
+        !readOutline("wing", custom.wing, false) ||
+        !readOutline("arc", custom.arc, false) ||
+        !(input >> tag >> custom.ringInner >> custom.ringOuter) || tag != "ring" ||
+        !(custom.ringInner >= 0.f && custom.ringInner < custom.ringOuter && custom.ringOuter <= .5f))
+      return fallback;
+    return custom;
+  }();
+  return artwork;
+}
+
+static bool batarang_inside(const std::vector<BatarangPoint> &outline, float x, float y) {
+  bool inside = false;
+  for (size_t i = 0, j = outline.size() - 1; i < outline.size(); j = i++) {
+    const auto a = outline[i], b = outline[j];
+    if ((a.y > y) != (b.y > y) && x < (b.x-a.x)*(y-a.y)/(b.y-a.y)+a.x)
+      inside = !inside;
+  }
+  return inside;
+}
+
+static ID3D11ShaderResourceView *batarang_edge_srv() {
+  static ID3D11ShaderResourceView *view = nullptr;
+  if (view || !g_device) return view;
+  // Texture v runs from the bright front rim into the dark rear edge.
+  constexpr uint32_t colors[]{0xffe2aa31, 0xffbd7420, 0xff834514, 0xff65330f};
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = 1;
+  desc.Height = 4;
+  desc.MipLevels = desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA data{colors, sizeof(uint32_t), 0};
+  ID3D11Texture2D *texture = nullptr;
+  if (SUCCEEDED(g_device->CreateTexture2D(&desc, &data, &texture))) {
+    g_device->CreateShaderResourceView(texture, nullptr, &view);
+    texture->Release();
+  }
+  return view;
+}
+
+static ID3D11ShaderResourceView *batarang_indicator_srv(bool chest) {
+  static ID3D11ShaderResourceView *views[2]{};
+  auto &srv = views[chest ? 1 : 0];
+  if (srv || !g_device) return srv;
+
+  constexpr int size = 512;
+  std::vector<uint32_t> pixels(size * size);
+  const auto &art = batarang_artwork();
+  for (int y = 0; y < size; ++y) {
+    for (int x = 0; x < size; ++x) {
+      const float u = std::fabs((x + .5f) * 2.f / size - 1.f);
+      const float v = (y + .5f) * 2.f / size - 1.f;
+      float alpha = 0.f, red = .65f, green = .92f, blue = 1.f;
+      if (chest) {
+        if (!batarang_inside(art.chest, u, v)) continue;
+        float edgeDistance = 2.f;
+        for (size_t i = 0, j = art.chest.size() - 1; i < art.chest.size(); j = i++) {
+          const auto a = art.chest[i], b = art.chest[j];
+          const float ex = b.x - a.x, ey = b.y - a.y;
+          const float lengthSq = ex * ex + ey * ey;
+          if (i == 0 || lengthSq < 1e-8f) continue;
+          const float along = std::clamp(((u-a.x)*ex + (v-a.y)*ey) / lengthSq, 0.f, 1.f);
+          edgeDistance = (std::min)(edgeDistance, std::hypot(u-a.x-ex*along, v-a.y-ey*along));
+        }
+        const float face = std::clamp(edgeDistance / .05f, 0.f, 1.f);
+        alpha = .96f * std::clamp(edgeDistance * size * .6f, 0.f, 1.f);
+        red = .07f + face * .12f;
+        green = .43f + face * .37f;
+        blue = .80f + face * .20f;
+      } else {
+        const float r = std::sqrt(u*u + v*v);
+        const float t = (u - .46f) / .38f;
+        const float top = -.29f + .38f * std::sin(t * 3.141593f) + .14f * t;
+        const float bottom = .31f - .29f * t - .10f * std::sin(t * 9.424778f);
+        const bool wing = t >= 0.f && t <= 1.f && v > top && v < bottom;
+        const float arc = .31f + .4f * v * v;
+        const bool innerArc = std::fabs(v) < .26f && std::fabs(u - arc) < .021f;
+        const bool sides = art.wing.empty() ? wing || innerArc :
+            batarang_inside(art.wing, u, v) || batarang_inside(art.arc, u, v);
+        alpha = ((r > art.ringInner && r < art.ringOuter) || sides) ? .95f : 0.f;
+      }
+      const auto channel = [alpha](float c) { return uint32_t(c * alpha * 255.f + .5f); };
+      pixels[y * size + x] = channel(red) | (channel(green) << 8) |
+                             (channel(blue) << 16) | (channel(1.f) << 24);
+    }
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = desc.Height = size;
+  desc.MipLevels = desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA data{pixels.data(), size * sizeof(uint32_t), 0};
+  ID3D11Texture2D *texture = nullptr;
+  if (SUCCEEDED(g_device->CreateTexture2D(&desc, &data, &texture))) {
+    g_device->CreateShaderResourceView(texture, nullptr, &srv);
+    texture->Release();
+  }
+  return srv;
+}
+
+void draw_batarang_emblem_preview(const BatarangEmblemTuning& tuning) {
+  const ImVec2 size{(std::min)(ImGui::GetContentRegionAvail().x, 360.f), 180.f};
+  if (size.x < 20.f) return;
+  const ImVec2 start = ImGui::GetCursorScreenPos();
+  ImGui::Dummy(size);
+  auto *draw = ImGui::GetWindowDrawList();
+  const ImVec2 end{start.x+size.x, start.y+size.y};
+  const ImVec2 center{start.x+size.x*.5f, start.y+size.y*.5f};
+  draw->PushClipRect(start, end, true);
+  draw->AddRectFilled(start, end, IM_COL32(15, 28, 39, 255), 4.f);
+  const float scale = size.x / .66f;
+  // Fixed observer above the chest, offset slightly so the sidewalls are visible.
+  auto project = [&](float x, float y, float z) -> ImVec2 {
+    return {center.x+(-.96f*y+.28f*x)*scale, center.y+(.70f*x+.15f*y-.70f*z)*scale};
+  };
+  const ImVec2 chest = project(0,0,0);
+  draw->AddCircleFilled(chest, 3.f, IM_COL32(140, 165, 182, 255));
+  float corners[4][3], rear[3];
+  akvr_batarang_emblem_geometry(tuning, corners, rear);
+  auto position = [&](float u, float v, bool back) -> ImVec2 {
+    float p[3];
+    for (int i = 0; i < 3; ++i)
+      p[i] = corners[0][i] + u*(corners[1][i]-corners[0][i]) +
+                             v*(corners[2][i]-corners[0][i]) + (back ? rear[i] : 0.f);
+    return project(p[0],p[1],p[2]);
+  };
+  if (auto *face = batarang_indicator_srv(true)) {
+    const auto &outline = batarang_artwork().chest;
+    const auto point = [&](BatarangPoint p, float side, bool back) {
+      return position((1.f+p.x*side)*.5f,(1.f+p.y)*.5f,back);
+    };
+    for (float side : {-1.f, 1.f}) {
+      for (size_t i = 1; i < outline.size(); ++i) {
+        const auto a=outline[i-1], b=outline[i];
+        draw->AddQuadFilled(point(a,side,false),point(b,side,false),
+                            point(b,side,true),point(a,side,true),IM_COL32(22, 102, 168, 255));
+      }
+    }
+    draw->AddImageQuad((ImTextureID)(intptr_t)face, position(0,0,false), position(1,0,false),
+                       position(1,1,false), position(0,1,false));
+  }
+  draw->PopClipRect();
+}
+
+static ID3D11ShaderResourceView *gadget_reticle_srv() {
+  if (g_gadgetReticleSRV || !g_device) return g_gadgetReticleSRV;
+  constexpr int N = 128;
+  static uint32_t px[N * N];
+  for (int y = 0; y < N; ++y)
+    for (int x = 0; x < N; ++x) {
+      const float dx = (x + 0.5f) / N * 2.0f - 1.0f, dy = (y + 0.5f) / N * 2.0f - 1.0f;
+      const float r = sqrtf(dx * dx + dy * dy);
+      auto band = [](float v, float lo, float hi, float soft) {
+        const float a = (v - lo) / soft, b = (hi - v) / soft;
+        const float t = a < b ? a : b;
+        return t <= 0.0f ? 0.0f : (t >= 1.0f ? 1.0f : t);
+      };
+      const float ring = band(r, 0.72f, 0.88f, 0.04f);
+      const float dot = band(r, -1.0f, 0.13f, 0.04f);
+      const float edge = band(r, 0.66f, 0.94f, 0.04f) * 0.45f;   // a dark outline keeps it readable on bright walls
+      const float a = ring > edge ? ring : edge;
+      const float alpha = a > dot ? a : dot;
+      const float white = ring > dot ? ring : dot;            // white ring and dot, dark outline
+      const uint32_t c = (uint32_t)(white * 255.0f + 0.5f), al = (uint32_t)(alpha * 255.0f + 0.5f);
+      px[y * N + x] = c | (c << 8) | (c << 16) | (al << 24);  // premultiplied: colour <= alpha
+    }
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = td.Height = N; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA init{px, N * 4, 0};
+  ID3D11Texture2D *tex = nullptr;
+  if (SUCCEEDED(g_device->CreateTexture2D(&td, &init, &tex)) && tex) {
+    if (FAILED(g_device->CreateShaderResourceView(tex, nullptr, &g_gadgetReticleSRV))) g_gadgetReticleSRV = nullptr;
+    tex->Release();
+  }
+  return g_gadgetReticleSRV;
+}
+
 bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   g_hieDimDone = false;
   if (g_cutLog) cut_probe();   // FULLCUT (PERF1: log only)
@@ -2783,7 +3085,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     g_hieNPts = akvr_hud_target_points(tp, 8, (int)hd.Width, (int)hd.Height, toff, txf);
     for (int i = 0; i < 16; ++i) g_hiePts[i] = tp[i];
     for (int i = 0; i < 4; ++i) g_hieXf[i] = txf[i];
-    if (txf[0] != 0.0f || txf[1] != 0.0f) { for (int i = 0; i < 4; ++i) g_hieXfLast[i] = txf[i]; g_hieXfOk = true; }   // MKEYE
+    if (g_hieNPts > 0 || txf[0] != 0.0f || txf[1] != 0.0f) { for (int i = 0; i < 4; ++i) g_hieXfLast[i] = txf[i]; g_hieXfOk = true; }   // MKEYE
     if (!p_aknMarkers) { HMODULE m = GetModuleHandleW(L"XINPUT9_1_0.dll"); if (m) { p_aknMarkers = (AknMarkersFn)GetProcAddress(m, "akn_markers"); p_aknPairVp = (AknPairVpFn)GetProcAddress(m, "akn_pair_vp"); } }
     {   using EyeModeFn = int (*)(); static EyeModeFn p_eyeMode = nullptr; static bool s_emTried = false;   // MKEYE
         if (!s_emTried) { HMODULE m = GetModuleHandleW(L"XINPUT9_1_0.dll"); if (m) { p_eyeMode = (EyeModeFn)GetProcAddress(m, "akn_marker_eye_mode"); s_emTried = true; } }
@@ -3154,15 +3456,43 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   // laid that sheet out for a camera that holds the head, so it hangs on the HEAD: the HUD sheet's own size and distance, square to
   // the face, its centre on the head's forward direction. Otherwise it stays on the room HUD plane, exactly where it was.
   ID3D11ShaderResourceView *aimSRV = nullptr; XrVector3f aimCorner[4];
+  bool aimWorldProjected = false; float aimWorldClip[2][16]{}; bool aimWorldEyeOk[2]{};
+  bool nativeReticleAtHit = false;   // GADGETRETICLE3: the game's gadget reticle hangs at the hit point (no ring then)
   if (!cut && !trFull && !keyNow) {
     using AimHudFn = ID3D11Texture2D *(*)(long *); static AimHudFn s_ah = nullptr; static bool s_aht = false;
-    if (!s_aht) { HMODULE am = GetModuleHandleW(L"XINPUT9_1_0.dll"); if (am) s_ah = (AimHudFn)GetProcAddress(am, "akn_get_aim_hud"); s_aht = am != nullptr; }
+    using ReadAttachImgFn = int (*)(int, long, hud_attachments::Image *); static ReadAttachImgFn s_retImg = nullptr;
+    using ReadPairVpFn = int (*)(float *); static ReadPairVpFn s_pairVp = nullptr;
+    if (!s_aht) {
+      HMODULE am = GetModuleHandleW(L"XINPUT9_1_0.dll");
+      if (am) {
+        s_ah = (AimHudFn)GetProcAddress(am, "akn_get_aim_hud");
+        s_retImg = (ReadAttachImgFn)GetProcAddress(am, "akn_hud_attachment_image");
+        s_pairVp = (ReadPairVpFn)GetProcAddress(am, "akn_pair_vp");
+      }
+      s_aht = am != nullptr;
+    }
     long routed = 0; ID3D11Texture2D *at = s_ah ? s_ah(&routed) : nullptr;
+    bool halIsolatedReticle = false;
+    float battleDepth = 0.0f;
+    const bool depthAvailable = !hud_attachments::batmobile_raycast_claimed() &&
+        akvr_batmobile_battle_reticle_depth(battleDepth);
+    const bool reticleActive = !depthAvailable && akvr_gadget_reticle_active();
+    if (s_retImg && (reticleActive || depthAvailable)) {
+      long hudSeq = 0;
+      if (akn_get_hud(&hudSeq)) {
+        hud_attachments::Image img{};
+        if (s_retImg(hud_attachments::kGadgetReticleSlot, hudSeq, &img) && img.texture && img.draws > 0) {
+          at = img.texture;
+          routed = static_cast<long>(img.draws);
+          halIsolatedReticle = true;
+        }
+      }
+    }
     using InPanel = int (*)();
     static InPanel inPanel = nullptr;
     if (!inPanel) if (HMODULE module = GetModuleHandleW(L"XINPUT9_1_0.dll"))
       inPanel = reinterpret_cast<InPanel>(GetProcAddress(module, "akn_battle_panel_reticle"));
-    if (inPanel && inPanel()) routed = 0;
+    if (!halIsolatedReticle && inPanel && inPanel()) routed = 0;
     static ID3D11Texture2D *s_aSrc = nullptr; static ID3D11ShaderResourceView *s_aSRV = nullptr;
     if (at != s_aSrc) {
       if (s_aSRV) { s_aSRV->Release(); s_aSRV = nullptr; }
@@ -3174,22 +3504,193 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         if (FAILED(g_device->CreateShaderResourceView(at, &vd, &s_aSRV))) s_aSRV = nullptr;
       }
     }
-    if (s_aSRV && routed > 0) {
-      aimSRV = s_aSRV;
+    const bool nativeAimSheet = s_aSRV && routed > 0;
+    aimSRV = nativeAimSheet ? s_aSRV : (depthAvailable ? gadget_reticle_srv() : nullptr);
+    if (aimSRV) {
       for (int k = 0; k < 4; ++k) aimCorner[k] = corner[k];
       ++g_aimHudFrames;
-      if (akvr_cam_aim_head_now() && akvr_gamepad_left_trigger_ms() < 300) {
+      float handHit[3];
+      const XrVector3f headFwd = quat_rotate(headPose.orientation, XrVector3f{0.0f, 0.0f, -1.0f});
+      const float headAt[3] = {headPose.position.x, headPose.position.y, headPose.position.z};
+      const float headDir[3] = {headFwd.x, headFwd.y, headFwd.z};
+      const bool aimHeld = halIsolatedReticle || reticleActive || akvr_gamepad_left_trigger_ms() < 300;   // GADGETAIMING
+      float battleHit[3]{}, battleEye[3]{}, battleUnits = 0.0f;
+      float battlePairVp[32]{};
+      const bool battleWorldHit = depthAvailable && s_pairVp &&
+          akvr_batmobile_battle_reticle_hit(battleHit, battleEye, battleUnits, battleDepth) &&
+          s_pairVp(battlePairVp);
+      if (battleWorldHit) {
+        // Attach the Batmobile aiming reticle directly to the 3D world-space projectile raycast hit point
+        // projected through the rendered stereo eye matrices, instead of gluing it to headset orientation.
+        const float dx = battleHit[0] - battleEye[0];
+        const float dy = battleHit[1] - battleEye[1];
+        const float dz = battleHit[2] - battleEye[2];
+        const float distWorld = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (distWorld > 1e-3f) {
+          const float fx = dx / distWorld, fy = dy / distWorld, fz = dz / distWorld;
+          const float ux0 = fabsf(fz) > 0.99f ? 1.0f : 0.0f;
+          const float uy0 = 0.0f;
+          const float uz0 = fabsf(fz) > 0.99f ? 0.0f : 1.0f;
+          // UE3 left-handed basis: cross(up, fwd) = right, cross(fwd, right) = up.
+          float rx = uy0 * fz - uz0 * fy;
+          float ry = uz0 * fx - ux0 * fz;
+          float rz = ux0 * fy - uy0 * fx;
+          const float rLen = sqrtf(rx * rx + ry * ry + rz * rz);
+          if (rLen > 1e-4f) {
+            rx /= rLen; ry /= rLen; rz /= rLen;
+            const float ux = fy * rz - fz * ry;
+            const float uy = fz * rx - fx * rz;
+            const float uz = fx * ry - fy * rx;
+            const XrVector3f H = headPose.position;
+            float hudDist = sqrtf((C.x - H.x) * (C.x - H.x) + (C.y - H.y) * (C.y - H.y) + (C.z - H.z) * (C.z - H.z));
+            hudDist = hudDist < 0.3f ? 0.3f : (hudDist > 20.0f ? 20.0f : hudDist);
+            float distMeters = distWorld / battleUnits;
+            distMeters = distMeters < 0.5f ? 0.5f : (distMeters > 80.0f ? 80.0f : distMeters);
+            const float scale = distMeters / hudDist;
+            const float halfW = (nativeAimSheet ? hw * scale : distMeters * .012f) * battleUnits;
+            const float halfH = (nativeAimSheet ? hh * scale : distMeters * .012f) * battleUnits;
+            const float corners[4][3] = {
+              {battleHit[0] - rx * halfW + ux * halfH, battleHit[1] - ry * halfW + uy * halfH, battleHit[2] - rz * halfW + uz * halfH},
+              {battleHit[0] + rx * halfW + ux * halfH, battleHit[1] + ry * halfW + uy * halfH, battleHit[2] + rz * halfW + uz * halfH},
+              {battleHit[0] - rx * halfW - ux * halfH, battleHit[1] - ry * halfW - uy * halfH, battleHit[2] - rz * halfW - uz * halfH},
+              {battleHit[0] + rx * halfW - ux * halfH, battleHit[1] + ry * halfW - uy * halfH, battleHit[2] + rz * halfW - uz * halfH},
+            };
+            for (int e = 0; e < 2; ++e) {
+              const float *m = battlePairVp + e * 16;
+              bool ok = true;
+              for (int k = 0; k < 4; ++k) {
+                float *clip = aimWorldClip[e] + k * 4;
+                if (!hud_attachments::clip_point(m, corners[k][0], corners[k][1], corners[k][2], clip) ||
+                    !(clip[3] > 0.001f) || !std::isfinite(clip[0]) || !std::isfinite(clip[1]) || !std::isfinite(clip[3])) {
+                  ok = false;
+                  break;
+                }
+                clip[2] = 0.5f * clip[3];
+              }
+              aimWorldEyeOk[e] = ok;
+            }
+            aimWorldProjected = true;
+            ++g_aimHudHead;
+          }
+        }
+      } else if (!depthAvailable && aimHeld && akvr_gadget_reticle_point(headAt, headDir, handHit)) {
+        // GADGETAIM / GADGETDEPTH: an on-foot gadget's reticle leaves the flat HUD plane. The game drew it at the centre
+        // of its aim camera, which points at the aim ray's hit point (hand or headset), so the sheet faces along
+        // head -> hit point and sits AT the hit point's depth, scaled with distance so it keeps its size on screen.
+        const XrVector3f H = headPose.position;
+        float hudDist = sqrtf((C.x - H.x) * (C.x - H.x) + (C.y - H.y) * (C.y - H.y) + (C.z - H.z) * (C.z - H.z));
+        hudDist = hudDist < 0.3f ? 0.3f : (hudDist > 20.0f ? 20.0f : hudDist);
+        XrVector3f to{handHit[0] - H.x, handHit[1] - H.y, handHit[2] - H.z};
+        const float len = sqrtf(to.x * to.x + to.y * to.y + to.z * to.z);
+        if (len > 0.05f) {
+          to = {to.x / len, to.y / len, to.z / len};
+          const float dist = len < 0.5f ? 0.5f : (len > 80.0f ? 80.0f : len);   // the hit point's depth
+          const float grow = dist / hudDist;                                        // same size on screen
+          // shortest turn from the head's forward (-Z) onto the hit direction, applied to the head's own axes
+          const XrVector3f hf = headFwd;
+          const XrVector3f axis{hf.y * to.z - hf.z * to.y, hf.z * to.x - hf.x * to.z, hf.x * to.y - hf.y * to.x};
+          const float w = 1.0f + hf.x * to.x + hf.y * to.y + hf.z * to.z;
+          XrQuaternionf turn{axis.x, axis.y, axis.z, w};
+          const float n = sqrtf(turn.x * turn.x + turn.y * turn.y + turn.z * turn.z + turn.w * turn.w);
+          if (n > 1e-4f) {
+            turn = {turn.x / n, turn.y / n, turn.z / n, turn.w / n};
+            const XrQuaternionf o = hud_qmul(turn, headPose.orientation);
+            const XrVector3f Rh = quat_rotate(o, XrVector3f{hw * grow, 0, 0}), Uh = quat_rotate(o, XrVector3f{0, hh * grow, 0});
+            const XrVector3f Ch{H.x + to.x * dist, H.y + to.y * dist, H.z + to.z * dist};
+            aimCorner[0] = {Ch.x - Rh.x + Uh.x, Ch.y - Rh.y + Uh.y, Ch.z - Rh.z + Uh.z};
+            aimCorner[1] = {Ch.x + Rh.x + Uh.x, Ch.y + Rh.y + Uh.y, Ch.z + Rh.z + Uh.z};
+            aimCorner[2] = {Ch.x - Rh.x - Uh.x, Ch.y - Rh.y - Uh.y, Ch.z - Rh.z - Uh.z};
+            aimCorner[3] = {Ch.x + Rh.x - Uh.x, Ch.y + Rh.y - Uh.y, Ch.z + Rh.z - Uh.z};
+            ++g_aimHudHead;
+            // Only suppress the continuous depth reticle while actively aiming (not during post-fire fade-out where
+            // the isolated native reticle still emits draws at near-zero alpha and would otherwise leave a gap).
+            if (akvr_gadget_aiming_now()) nativeReticleAtHit = true;
+          }
+        }
+      } else if (depthAvailable || (akvr_cam_aim_head_now() && aimHeld)) {
         const XrVector3f H = headPose.position;
         float dist = sqrtf((C.x - H.x) * (C.x - H.x) + (C.y - H.y) * (C.y - H.y) + (C.z - H.z) * (C.z - H.z));
         dist = dist < 0.3f ? 0.3f : (dist > 20.0f ? 20.0f : dist);
-        const XrVector3f f = quat_rotate(headPose.orientation, XrVector3f{0.0f, 0.0f, -dist});
-        const XrVector3f Rh = quat_rotate(headPose.orientation, XrVector3f{hw, 0, 0}), Uh = quat_rotate(headPose.orientation, XrVector3f{0, hh, 0});
+        const float depth = depthAvailable ? battleDepth : dist;
+        const float scale = depth / dist;
+        const float halfWidth = nativeAimSheet ? hw * scale : depth * .012f;
+        const float halfHeight = nativeAimSheet ? hh * scale : depth * .012f;
+        const XrVector3f f = quat_rotate(headPose.orientation, XrVector3f{0.0f, 0.0f, -depth});
+        const XrVector3f Rh = quat_rotate(headPose.orientation, XrVector3f{halfWidth, 0, 0}), Uh = quat_rotate(headPose.orientation, XrVector3f{0, halfHeight, 0});
         const XrVector3f Ch{H.x + f.x, H.y + f.y, H.z + f.z};
         aimCorner[0] = {Ch.x - Rh.x + Uh.x, Ch.y - Rh.y + Uh.y, Ch.z - Rh.z + Uh.z};
         aimCorner[1] = {Ch.x + Rh.x + Uh.x, Ch.y + Rh.y + Uh.y, Ch.z + Rh.z + Uh.z};
         aimCorner[2] = {Ch.x - Rh.x - Uh.x, Ch.y - Rh.y - Uh.y, Ch.z - Rh.z - Uh.z};
         aimCorner[3] = {Ch.x + Rh.x - Uh.x, Ch.y + Rh.y - Uh.y, Ch.z + Rh.z - Uh.z};
         ++g_aimHudHead;
+      }
+    }
+  }
+  // GADGETSTOW: the blue holster marker (world size ~7 cm across, square to the line of sight), in any HUD mode
+  ID3D11ShaderResourceView *stowSRV = nullptr; XrVector3f stowCorner[4];
+  if (!trFull && !keyNow) {
+    float mark[3];
+    if (akvr_gadget_stow_point(mark)) {
+      const XrVector3f H = headPose.position;
+      XrVector3f to{mark[0] - H.x, mark[1] - H.y, mark[2] - H.z};
+      const float len = sqrtf(to.x * to.x + to.y * to.y + to.z * to.z);
+      if (len > 0.05f) {
+        to = {to.x / len, to.y / len, to.z / len};
+        XrVector3f right{-to.z, 0.0f, to.x};
+        float rl = sqrtf(right.x * right.x + right.z * right.z);
+        if (rl < 1e-3f) { right = quat_rotate(headPose.orientation, XrVector3f{1, 0, 0}); rl = 1.0f; }
+        right = {right.x / rl, right.y / rl, right.z / rl};
+        const XrVector3f up{right.y * to.z - right.z * to.y, right.z * to.x - right.x * to.z, right.x * to.y - right.y * to.x};
+        const float r = 0.035f;
+        const XrVector3f P{mark[0], mark[1], mark[2]};
+        const XrVector3f Rr{right.x * r, right.y * r, right.z * r}, Ur{up.x * r, up.y * r, up.z * r};
+        stowCorner[0] = {P.x - Rr.x + Ur.x, P.y - Rr.y + Ur.y, P.z - Rr.z + Ur.z};
+        stowCorner[1] = {P.x + Rr.x + Ur.x, P.y + Rr.y + Ur.y, P.z + Rr.z + Ur.z};
+        stowCorner[2] = {P.x - Rr.x - Ur.x, P.y - Rr.y - Ur.y, P.z - Rr.z - Ur.z};
+        stowCorner[3] = {P.x + Rr.x - Ur.x, P.y + Rr.y - Ur.y, P.z + Rr.z - Ur.z};
+        stowSRV = gadget_stow_srv();
+      }
+    }
+  }
+  ID3D11ShaderResourceView *chestSRV = nullptr;
+  XrVector3f chestCorner[4]{};
+  float chestQuad[4][3], chestRear[3]{};
+  if (!cut && !trFull && !keyNow && akvr_batarang_chest_quad(chestQuad, chestRear)) {
+    chestSRV = batarang_indicator_srv(true);
+    for (int i = 0; i < 4; ++i)
+      chestCorner[i] = {chestQuad[i][0], chestQuad[i][1], chestQuad[i][2]};
+  }
+  // GADGETRETICLE3: our own circle reticle at the aim ray's hit point (kept for chest Batarang; gadgets with native
+  // reticles use only their native reticle in slot 63 without alternating with the circle).
+  ID3D11ShaderResourceView *retSRV = nullptr; XrVector3f retCorner[4];
+  if (!cut && !trFull && !keyNow && (!nativeReticleAtHit || akvr_batarang_reticle()) && akvr_gadget_reticle_active() &&
+      akvr_gadget_wants_circle_reticle()) {
+    const XrVector3f fwd = quat_rotate(headPose.orientation, XrVector3f{0.0f, 0.0f, -1.0f});
+    const float at[3] = {headPose.position.x, headPose.position.y, headPose.position.z}, dir[3] = {fwd.x, fwd.y, fwd.z};
+    float hit[3];
+    if (akvr_gadget_reticle_point(at, dir, hit)) {
+      const XrVector3f H = headPose.position;
+      XrVector3f to{hit[0] - H.x, hit[1] - H.y, hit[2] - H.z};
+      const float len = sqrtf(to.x * to.x + to.y * to.y + to.z * to.z);
+      if (len > 0.05f) {
+        to = {to.x / len, to.y / len, to.z / len};
+        const float dist = len < 0.5f ? 0.5f : (len > 80.0f ? 80.0f : len);
+        const XrVector3f P{H.x + to.x * dist, H.y + to.y * dist, H.z + to.z * dist};
+        // square to the line of sight, kept upright (world up projected), about 1.1 degrees in radius at any depth
+        XrVector3f right{to.y * 0.0f - to.z * 1.0f, to.z * 0.0f - to.x * 0.0f, to.x * 1.0f - to.y * 0.0f};   // to x (0,1,0)
+        float rl = sqrtf(right.x * right.x + right.y * right.y + right.z * right.z);
+        if (rl < 1e-3f) { right = quat_rotate(headPose.orientation, XrVector3f{1, 0, 0}); rl = 1.0f; }
+        right = {right.x / rl, right.y / rl, right.z / rl};
+        const XrVector3f up{right.y * to.z - right.z * to.y, right.z * to.x - right.x * to.z, right.x * to.y - right.y * to.x};
+        const float r = dist * 0.0192f;
+        const XrVector3f Rr{right.x * r, right.y * r, right.z * r}, Ur{-up.x * r, -up.y * r, -up.z * r};
+        retCorner[0] = {P.x - Rr.x + Ur.x, P.y - Rr.y + Ur.y, P.z - Rr.z + Ur.z};
+        retCorner[1] = {P.x + Rr.x + Ur.x, P.y + Rr.y + Ur.y, P.z + Rr.z + Ur.z};
+        retCorner[2] = {P.x - Rr.x - Ur.x, P.y - Rr.y - Ur.y, P.z - Rr.z - Ur.z};
+        retCorner[3] = {P.x + Rr.x - Ur.x, P.y + Rr.y - Ur.y, P.z + Rr.z - Ur.z};
+        retSRV = akvr_batarang_reticle() ? batarang_indicator_srv(false) : nullptr;
+        if (retSRV && nativeReticleAtHit) aimSRV = nullptr;
+        if (!retSRV) retSRV = gadget_reticle_srv();
       }
     }
   }
@@ -3270,21 +3771,103 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
       g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
       ++g_hieEyeDraws;
     }
-    if (aimSRV) {   // AIMHUD: the turret reticle's sheet on its plane (head or room), in this eye
-      float ca[16];
-      for (int k = 0; k < 4; ++k) {
-        const XrVector3f v = quat_rotate(inv, XrVector3f{aimCorner[k].x - ep.position.x, aimCorner[k].y - ep.position.y, aimCorner[k].z - ep.position.z});
-        const float w = -v.z;
-        ca[k * 4 + 0] = (2.0f * v.x + (tr + tl) * v.z) / (tr - tl);
-        ca[k * 4 + 1] = (2.0f * v.y + (tu + td) * v.z) / (tu - td);
-        ca[k * 4 + 2] = 0.5f * w;
-        ca[k * 4 + 3] = w;
+    if (aimSRV) {   // AIMHUD: the turret reticle's sheet on its plane (world hit, head, or room), in this eye
+      if (aimWorldProjected) {
+        if (aimWorldEyeOk[e]) {
+          g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(g_hiePS, nullptr, 0);
+          g_ctx->UpdateSubresource(g_hieCB, 0, nullptr, aimWorldClip[e], 0, 0);
+          g_ctx->PSSetShaderResources(0, 1, &aimSRV);
+          g_ctx->Draw(4, 0);
+          g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
+        }
+      } else {
+        float ca[16];
+        for (int k = 0; k < 4; ++k) {
+          const XrVector3f v = quat_rotate(inv, XrVector3f{aimCorner[k].x - ep.position.x, aimCorner[k].y - ep.position.y, aimCorner[k].z - ep.position.z});
+          const float w = -v.z;
+          ca[k * 4 + 0] = (2.0f * v.x + (tr + tl) * v.z) / (tr - tl);
+          ca[k * 4 + 1] = (2.0f * v.y + (tu + td) * v.z) / (tu - td);
+          ca[k * 4 + 2] = 0.5f * w;
+          ca[k * 4 + 3] = w;
+        }
+        g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(g_hiePS, nullptr, 0);
+        g_ctx->UpdateSubresource(g_hieCB, 0, nullptr, ca, 0, 0);
+        g_ctx->PSSetShaderResources(0, 1, &aimSRV);
+        g_ctx->Draw(4, 0);
+        g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
       }
-      g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(g_hiePS, nullptr, 0);
-      g_ctx->UpdateSubresource(g_hieCB, 0, nullptr, ca, 0, 0);
-      g_ctx->PSSetShaderResources(0, 1, &aimSRV);
-      g_ctx->Draw(4, 0);
-      g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
+    }
+    if (retSRV) {   // GADGETRETICLE3: our reticle at the hit point, in this eye
+      float cr[16]; bool front = true;
+      for (int k = 0; k < 4; ++k) {
+        const XrVector3f v = quat_rotate(inv, XrVector3f{retCorner[k].x - ep.position.x, retCorner[k].y - ep.position.y, retCorner[k].z - ep.position.z});
+        const float w = -v.z;
+        if (w < 0.05f) front = false;
+        cr[k * 4 + 0] = (2.0f * v.x + (tr + tl) * v.z) / (tr - tl);
+        cr[k * 4 + 1] = (2.0f * v.y + (tu + td) * v.z) / (tu - td);
+        cr[k * 4 + 2] = 0.5f * w;
+        cr[k * 4 + 3] = w;
+      }
+      if (front) {
+        g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(g_hiePS, nullptr, 0);
+        g_ctx->UpdateSubresource(g_hieCB, 0, nullptr, cr, 0, 0);
+        g_ctx->PSSetShaderResources(0, 1, &retSRV);
+        g_ctx->Draw(4, 0);
+        g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
+        InterlockedIncrement(&g_gadgetReticleDraws);
+      }
+    }
+    auto drawCue = [&](ID3D11ShaderResourceView *cueSRV, const XrVector3f *cueCorner) {
+      if (!cueSRV) return false;
+      float cs4[16]; bool front = true;
+      for (int k = 0; k < 4; ++k) {
+        const XrVector3f v = quat_rotate(inv, XrVector3f{cueCorner[k].x - ep.position.x, cueCorner[k].y - ep.position.y, cueCorner[k].z - ep.position.z});
+        const float w = -v.z;
+        if (w < 0.05f) front = false;
+        cs4[k * 4 + 0] = (2.0f * v.x + (tr + tl) * v.z) / (tr - tl);
+        cs4[k * 4 + 1] = (2.0f * v.y + (tu + td) * v.z) / (tu - td);
+        cs4[k * 4 + 2] = 0.5f * w;
+        cs4[k * 4 + 3] = w;
+      }
+      if (front) {
+        g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(g_hiePS, nullptr, 0);
+        g_ctx->UpdateSubresource(g_hieCB, 0, nullptr, cs4, 0, 0);
+        g_ctx->PSSetShaderResources(0, 1, &cueSRV);
+        g_ctx->Draw(4, 0);
+        g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
+        if (cut) {   // the marker-card path draws the next eye with its own shaders
+          g_ctx->VSSetShader(g_mcVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_mcVCB);
+          g_ctx->PSSetShader(g_mcPS, nullptr, 0); g_ctx->PSSetConstantBuffers(0, 1, &g_mcPCB);
+        }
+      }
+      return front;
+    };
+    if (drawCue(stowSRV, stowCorner)) InterlockedIncrement(&g_gadgetStowDraws);
+    if (chestSRV) {
+      const auto &origin = chestCorner[0];
+      const XrVector3f across{chestCorner[1].x-origin.x, chestCorner[1].y-origin.y, chestCorner[1].z-origin.z};
+      const XrVector3f down{chestCorner[2].x-origin.x, chestCorner[2].y-origin.y, chestCorner[2].z-origin.z};
+      const XrVector3f rear{chestRear[0], chestRear[1], chestRear[2]};
+      if (rear.x*rear.x + rear.y*rear.y + rear.z*rear.z > 1e-8f) {
+        auto point = [&](BatarangPoint p, float side) -> XrVector3f {
+          const float u = (1.f + p.x * side) * .5f, v = (1.f + p.y) * .5f;
+          return {origin.x + u*across.x + v*down.x,
+                  origin.y + u*across.y + v*down.y,
+                  origin.z + u*across.z + v*down.z};
+        };
+        auto *edge = batarang_edge_srv();
+        const auto &outline = batarang_artwork().chest;
+        for (float side : {-1.f, 1.f}) {
+          for (size_t j = 1; j < outline.size(); ++j) {
+            const auto a = point(outline[j - 1], side);
+            const auto b = point(outline[j], side);
+            const XrVector3f wall[]{a, b, {a.x+rear.x, a.y+rear.y, a.z+rear.z},
+                                         {b.x+rear.x, b.y+rear.y, b.z+rear.z}};
+            drawCue(edge, wall);
+          }
+        }
+      }
+      drawCue(chestSRV, chestCorner);
     }
     // SCANHUD 2026-10-13 (JJ: "the lines and the box should all be at HUD depth for detective mode"; drones' boxes "miss
     // the mark a little"): the callout's box is a HUD piece on AKN's marker sheet; it is drawn ON THE HUD PLANE, shifted so the
@@ -3586,6 +4169,7 @@ XrCompositionLayerQuad g_dimQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
 bool g_dimHas = false;
 } // namespace
 
+
 void  akvr_xr_set_projvr(bool on) { g_projvrOn = on; }
 bool  akvr_xr_yawfold_on() { return g_yawFoldOn; }
 void  akvr_xr_yawfold_on_set(bool on) { g_yawFoldOn = on; }
@@ -3634,8 +4218,8 @@ bool akvr_xr_fov_measured() { return g_rawFovOk; }
 
 void  akvr_xr_eye_half_fov(float& h, float& v) {
   // MUST match the present-side half-angles (below) or render≠display → stretch/skew.
-  // Same FOV trim the layer uses is added here so the game renders exactly what we show.
-  float trimRad = akvr_head_fov_delta() * (3.14159265f / 180.0f) * 0.5f;
+  // In engine stereo, FOV scaling is applied directly to the per-eye frusta via g_fovScale.
+  float trimRad = akvr_engine_stereo() ? 0.0f : akvr_head_fov_delta() * (3.14159265f / 180.0f) * 0.5f;
   h = g_headHalfH + trimRad;
   v = g_headHalfV + trimRad;
 }
@@ -4086,7 +4670,9 @@ void akvr_xr_frame_begin() {
   if(XR_FAILED(headResult)) movementHead.locationFlags=0;
   constexpr XrSpaceLocationFlags tracked = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
       XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
-  g_attachmentHeadTracked = (movementHead.locationFlags & tracked) == tracked;
+  constexpr XrSpaceLocationFlags validHead = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+      XR_SPACE_LOCATION_POSITION_VALID_BIT;
+  g_attachmentHeadTracked = (movementHead.locationFlags & validHead) == validHead;
   publish_head_tracking(g_state == XR_SESSION_STATE_FOCUSED && (movementHead.locationFlags & tracked) == tracked);
   if (akvr_gamepad_menu()) akvr_arm_calibration_sample(g_input.snapshot(), movementHead);
   if (g_inputEnabled && akvr::trace::enabled()) {
@@ -4216,13 +4802,26 @@ void akvr_xr_frame_begin() {
     akvr_body_follow_publish(movementHead,identified && akvr_camera_roomscale_allowed() && g_state==XR_SESSION_STATE_FOCUSED,
         referenceYaw,baseYaw*.0174532925199433f,akvr_gamepad_recent_turn(),akvr_fp_level_view());
     float center[3]{};
-    const bool armView = (akvr_camera_arm_reference(referenceYaw) || akvr_camera_cockpit_arm_reference(referenceYaw)) &&
-        akvr_camera_base_yaw_deg(baseYaw);
+    const bool armReference = akvr_camera_arm_reference(referenceYaw) || akvr_camera_cockpit_arm_reference(referenceYaw);
+    const bool hasBaseYaw = akvr_camera_base_yaw_deg(baseYaw);
+    const bool armView = armReference && hasBaseYaw;
+    const bool exteriorSwitch = akvr_batmobile_exterior_battle_active() && hasBaseYaw;
     const bool hasCenter = akvr_arm_ik_drive_enabled() && armView && akvr_arm_camera_center(center);
     const akvr::ik::Vec3 cameraCenter{center[0],center[1],center[2]};
-    akvr_arm_ik_publish(g_input.snapshot(),movementHead,armView && g_state==XR_SESSION_STATE_FOCUSED,
+    akvr_arm_ik_publish(g_input.snapshot(),movementHead,(armView || exteriorSwitch) && g_state==XR_SESSION_STATE_FOCUSED,
         referenceYaw,baseYaw*.0174532925199433f,akvr_head_pos_scale(),hasCenter ? &cameraCenter : nullptr,
-        (!akvr_gamepad_menu() || akvr::hand_tuner::preview_active()) && !akvr_arm_calibration_active());
+        !exteriorSwitch && (!akvr_gamepad_menu() || akvr::hand_tuner::preview_active()) && !akvr_arm_calibration_active());
+    {   // GADGETAIM: the right controller's aim pose (its -Z is the pointing ray) for hand-aimed gadgets
+      const auto &aim = g_input.snapshot().hands[1].aim;
+      constexpr XrSpaceLocationFlags ok = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+      const float head[3] = {movementHead.pose.position.x, movementHead.pose.position.y, movementHead.pose.position.z};
+      const float position[3] = {aim.value.position.x, aim.value.position.y, aim.value.position.z};
+      const float rotation[4] = {aim.value.orientation.x, aim.value.orientation.y, aim.value.orientation.z, aim.value.orientation.w};
+      akvr_gadget_publish_xr(head, position, rotation,
+          armView && g_state == XR_SESSION_STATE_FOCUSED && aim.active && (aim.flags & ok) == ok &&
+              (movementHead.locationFlags & ok) == ok,
+          referenceYaw, baseYaw * .0174532925199433f, akvr_head_pos_scale());
+    }
   }
 
   // Measure the Quest 3's real per-eye FOV (drives both the display layer and
@@ -4295,21 +4894,41 @@ void akvr_xr_frame_begin() {
         g_headHalfH = hH;
         g_headHalfV = hV;
       }
-      // Keep the RAW per-eye frusta for diagnosis. We collapse them to one
-      // symmetric FOV above; a headset whose real frusta are asymmetric (they
-      // usually are) would then show a constant lateral offset, which is exactly
-      // the residual JJ reports. Measure it instead of assuming it.
-      for (int e = 0; e < 2; ++e) g_rawFov[e] = vv[e].fov;
+      // Keep the per-eye frusta for diagnosis and engine-stereo rendering.
+      // In engine stereo, apply g_fovScale uniformly in tangent space so rendered
+      // projection, OpenXR submission, camera FOV, and HUD frustum stay 1:1 locked
+      // while preserving square eye pixels.
+      for (int e = 0; e < 2; ++e) {
+        if (akvr_engine_stereo()) {
+          const AkvrFovAngles scaled = akvr_scale_fov_tangents(
+              AkvrFovAngles{vv[e].fov.angleLeft, vv[e].fov.angleRight,
+                            vv[e].fov.angleUp, vv[e].fov.angleDown},
+              g_fovScale);
+          g_rawFov[e] = XrFovf{scaled.left, scaled.right, scaled.up, scaled.down};
+        } else {
+          g_rawFov[e] = vv[e].fov;
+        }
+      }
       g_rawFovOk = true;
       // AKN M5: each eye renders exactly its own lens (asymmetric tangents) from its own position: half the measured
       // eye distance either side of the head, in game units (world scale = camera.cpp's lean gain, 1.00 = 1:1).
       if (akvr_engine_stereo()) {
+        float hL = 0.0f, vL = 0.0f, hR = 0.0f, vR = 0.0f;
+        const AkvrFovAngles fL{g_rawFov[0].angleLeft, g_rawFov[0].angleRight,
+                               g_rawFov[0].angleUp, g_rawFov[0].angleDown};
+        const AkvrFovAngles fR{g_rawFov[1].angleLeft, g_rawFov[1].angleRight,
+                               g_rawFov[1].angleUp, g_rawFov[1].angleDown};
+        if (akvr_engine_stereo_eye_half_fov(fL, g_aknLensMode, hL, vL) &&
+            akvr_engine_stereo_eye_half_fov(fR, g_aknLensMode, hR, vR)) {
+          g_headHalfH = 0.5f * (hL + hR);
+          g_headHalfV = 0.5f * (vL + vR);
+        }
         float tan8[8];
         for (int e = 0; e < 2; ++e) {
-          tan8[e * 4 + 0] = tanf(vv[e].fov.angleLeft);
-          tan8[e * 4 + 1] = tanf(vv[e].fov.angleRight);
-          tan8[e * 4 + 2] = tanf(vv[e].fov.angleUp);
-          tan8[e * 4 + 3] = tanf(vv[e].fov.angleDown);
+          tan8[e * 4 + 0] = tanf(g_rawFov[e].angleLeft);
+          tan8[e * 4 + 1] = tanf(g_rawFov[e].angleRight);
+          tan8[e * 4 + 2] = tanf(g_rawFov[e].angleUp);
+          tan8[e * 4 + 3] = tanf(g_rawFov[e].angleDown);
         }
         // MENUCLOSE (JJ's Quest test 2026-10-07: "Batman is completely out of focus" in the main menu): the main menu's
         // camera sits centimetres from Batman - true eye separation there cannot be fused. In the main menu both eyes
@@ -4645,20 +5264,22 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
       // the game camera, so the pause look goes live (captures 19:44 / 19:59: "pause look LIVE now", camera 3.5 s without
       // a finalize) and the HUD fell back to the linear-blended quad layer. The pause look's HUD is drawn into the eyes too.
       g_trFullNow = tr_decide();   // TRANSFULL
+      extern bool akvr_radial_wheel_open();
+      const bool wheel_open = akvr_radial_wheel_open();
       const bool hieNormal = g_hudInEye && g_aknFresh && effGameplay && (!g_hudMenuNow || g_pauseLive) && g_hudColour != 0;
       const bool attachment_gameplay = g_hudInEye && effGameplay && g_hudColour != 0 &&
-          g_hudLastQOk && g_rawFovOk && g_attachmentHeadTracked && !g_hudMenuNow &&
-          !g_pauseLive && !g_trFullNow && !akvr_xr_main_menu_detected();
+          g_hudLastQOk && g_rawFovOk && g_attachmentHeadTracked && (!g_hudMenuNow || wheel_open) &&
+          (!g_pauseLive || wheel_open) && !g_trFullNow && !akvr_xr_main_menu_detected();
       const bool can_attach = attachment_gameplay && g_aknFresh;
       const auto attachment_now = GetTickCount64();
       held_attachment_pair = attachment_gameplay && !g_aknFresh && g_sbsHasHud &&
-          last_attachment_pair && attachment_now - last_attachment_pair <= 100;
+          last_attachment_pair && attachment_now - last_attachment_pair <= 250;
       if (!held_attachment_pair) attachment_render::prepare(can_attach, submitPose);
       attachment_prepared = true;
       g_hieThisFrame = (hieNormal || (g_trFullNow && g_aknFresh)) && hud_in_eyes(g_aknSbs, submitPose);
       if (can_attach && !g_hieThisFrame) attachment_render::prepare(false, submitPose);
       if (!held_attachment_pair)
-          last_attachment_pair = can_attach && g_hieThisFrame && attachment_render::has_detached_card() ? attachment_now : 0;
+          last_attachment_pair = can_attach && g_hieThisFrame ? attachment_now : 0;
       if (g_hieThisFrame) g_sbsHasHud = true;   // PATHREC
       g_prSbsShown = true;   // PATHREC: this frame shows g_aknSbs
       mirrorEyeReady = g_aknFresh;
@@ -4817,8 +5438,7 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
                 g_eyeBaseYaw[e] = by;
               }
             }
-            XrSwapchainImageReleaseInfo ri{
-                XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             xrReleaseSwapchainImage(g_swap[e], &ri);
           }
         }
@@ -4974,6 +5594,21 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
     const float t = tanf(halfV);
     fov.angleUp = atanf((1.0f - g_vOffNdc) * t * kTan);
     fov.angleDown = -atanf((1.0f + g_vOffNdc) * t * kTan);
+  }
+  // Engine stereo gameplay HUD frustum: match the actual rendered per-eye horizontal
+  // span and real vertical asymmetry (up/down) so the HUD quad sits inside the visible
+  // lens instead of overshooting the top and sides.
+  if (akvr_engine_stereo() && g_rawFovOk && effGameplay && !g_forceScreen) {
+    AkvrFovAngles hudFov{};
+    const AkvrFovAngles fL{g_rawFov[0].angleLeft, g_rawFov[0].angleRight,
+                           g_rawFov[0].angleUp, g_rawFov[0].angleDown};
+    const AkvrFovAngles fR{g_rawFov[1].angleLeft, g_rawFov[1].angleRight,
+                           g_rawFov[1].angleUp, g_rawFov[1].angleDown};
+    if (akvr_engine_stereo_hud_fov(fL, fR, g_aknLensMode, hudFov)) {
+      fov = XrFovf{hudFov.left, hudFov.right, hudFov.up, hudFov.down};
+      g_subHalfH = 0.5f * (hudFov.right - hudFov.left);
+      g_subHalfV = 0.5f * (hudFov.up - hudFov.down);
+    }
   }
   // SCREENWIDE: crop the floating screen to a wider shape (see g_screenAspect).
   float vFrac = 1.0f;
@@ -5286,6 +5921,8 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
     snprintf(g_dispStatus, sizeof(g_dispStatus),
              "headset: session running, not displaying");
 }
+
+void akvr_batarang_emblem_menu_preview(const BatarangEmblemTuning& tuning) { draw_batarang_emblem_preview(tuning); }
 
 bool akvr_xr_ok() { return g_ok; }
 const char *akvr_xr_status() { return g_status; }
@@ -5706,6 +6343,21 @@ extern "C" __declspec(dllexport) const char* akvr_path_diag()   // PATHREC: coun
 extern "C" __declspec(dllexport) void akvr_scan_cut(int on, float r) { g_scanCut = on; if (r > 0.0f) g_scanCutR = r; }   // SCANCUT (AKN "scancut 0|1 [r]")
 extern "C" __declspec(dllexport) void akvr_set_detvig_test(int v) { g_detVigTest = v ? 1 : 0; }   // DETVIG test switch
 int akvr_xr_lens_mode() { return g_aknLensMode; }
+float akvr_xr_fov_scale() { return g_fovScale; }
+void akvr_xr_fov_scale_set(float s) { g_fovScale = akvr_clamp_fov_scale(s); }
+bool akvr_xr_ppd_diag(float& fovH, float& fovV, float& ppdH, float& ppdV) {
+  if (!g_rawFovOk) return false;
+  const AkvrFovAngles e0{g_rawFov[0].angleLeft, g_rawFov[0].angleRight,
+                         g_rawFov[0].angleUp, g_rawFov[0].angleDown};
+  if (!akvr_fov_valid(e0)) return false;
+  constexpr float kR2D = 180.0f / 3.14159265f;
+  fovH = (e0.right - e0.left) * kR2D;
+  fovV = (e0.up - e0.down) * kR2D;
+  const uint32_t w = g_eyeW ? g_eyeW : g_swW;
+  const uint32_t h = g_swH;
+  if (!akvr_ppd_estimate(w, h, e0, ppdH, ppdV)) { ppdH = 0.0f; ppdV = 0.0f; }
+  return true;
+}
 // SAMEDIR: the eye picture's shape (wide:tall x1000) for the lens AKN draws in engine stereo - square pixels at the next
 // start. 0 = not known yet (no headset lens).
 int akvr_xr_engine_shape() {

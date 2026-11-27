@@ -1,25 +1,22 @@
 using System;
-using System.Numerics;
 namespace AKVRRoomscale;
 
 // Smooth only the animation-facing request, never the HMD/camera pose.
 internal static class BodyFacingPolicy
 {
     internal static float Delta(float a,float b) => MathF.IEEERemainder(a-b,360);
-    internal static float TravelHeading(float controllerYaw, float right, float forward) =>
-        MathF.IEEERemainder(controllerYaw + MathF.Atan2(right, forward) * (180f / MathF.PI), 360f);
-
-    internal static Vector3 AlignTravel(Vector3 native, float heading)
-    {
-        float magnitude = new Vector2(native.X, native.Y).Length();
-        if (!(magnitude > 1e-3f) || !float.IsFinite(magnitude) || !float.IsFinite(heading))
-            return native;
-        float radians = heading * (MathF.PI / 180f);
-        return new Vector3(MathF.Cos(radians) * magnitude, MathF.Sin(radians) * magnitude, native.Z);
-    }
-
     internal static float? BrakingHeading(float? previous, float speedSquared) =>
         speedSquared >= 1f ? previous : null;
+    internal static float StandingHeading(float held, float headset, float deliberateTurn)
+    {
+        // Anchor neck freedom to the settled VR facing, not the actor yaw
+        // that native gadget/idle animation may have just overwritten.
+        held=MathF.IEEERemainder(held+(float.IsFinite(deliberateTurn)?deliberateTurn:0),360);
+        if(!float.IsFinite(headset)) return held;
+        float neck=Delta(headset,held);
+        if(MathF.Abs(neck)>35f) held+=neck-MathF.CopySign(35f,neck);
+        return MathF.IEEERemainder(held,360);
+    }
     internal static float Track(float current, float goal, float dt)
     {
         if (!float.IsFinite(current) || !float.IsFinite(goal) || !(dt > 0f && dt <= .1f))

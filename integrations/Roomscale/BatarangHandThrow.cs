@@ -1,0 +1,769 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
+using BmSDK;
+using BmSDK.BmGame;
+using BmSDK.BmScript;
+using BmSDK.Engine;
+using BmSDK.Framework;
+
+namespace AKVRRoomscale;
+
+// VR batarang throw (docs/BATARANG_HAND_THROW.md).
+// Squeeze either grip with that hand at the chest to draw the batarang (it appears in that hand).
+// - Quick throw: swing and release within HoldToAimMs. The script spawns the projectile itself from the
+//   tracked hand, curving onto the point the headset looks at. No game animation.
+// - Hold to aim: keep holding still. The runtime holds the stock LT batarang aim (pose, equip, reticle,
+//   target lock) while first person stays on. Release the grip to throw; the game's throw leaves the
+//   tracked hand and keeps its own target, or the headset aim point when nothing is locked.
+// Stock LT batarang throws also leave the tracked hand. Set batarang_hand_throw=0 in akvr_settings.ini
+// to turn all of this off. Each step is logged to Binaries\Win64\akn\batarang_hand_throw.log.
+[Script]
+public sealed unsafe class BatarangHandThrow : Script
+{
+    // Chest zone, metres relative to the headset eye. Tighter than the logged draws (30-39 cm below the
+    // eye, within about 16 cm of the body axis) so either grip must reach the sternum rather than the
+    // belt or the outside of the ribs (2026-11-22 tune: was -22/-48 cm, 22 cm radius).
+    private const float ChestRadius = .18f, ChestHalfHeight = .14f;
+    private static readonly FName ChestBone = new("Bip01_Spine3");
+    // Hold-to-aim (stock LT batarang aim from the chest hold) is paused at the user's request (2026-11-19):
+    // holding at the chest now only keeps the Batarang in the hand with its gadget hold pose.
+    private const bool HoldToAimEnabled = false;
+    private const long HoldToAimMs = 350;       // holding this long without swinging enters aim mode
+    private const float HoldStillTravel = .10f; // metres: more movement than this counts as a swing
+    private const long HandFreshMs = 150;       // a cached hand pose older than this is not used
+    private const float GripOn = .65f, GripOff = .45f;
+    private const float MinTravel = .18f;      // hand must leave the chest by this much
+    private const float MinSpeed = 1.2f;       // m/s, peak over the last 120 ms before release
+    private const float LaunchForward = .08f;  // metres ahead of the grip
+    private const float TraceRange = 6000f;    // world units (about 60 m)
+    private const float MinAimDistance = 1.5f; // metres: nearer hits are ignored
+    private const int MaxTraceSteps = 16;
+    private const float TraceStep = 150f;      // world units skipped past a volume per retry
+    private const float FreeThrowMeters = 20f; // aim distance when nothing is hit
+    private const float CurveMinDegrees = 15f, CurveMaxDegrees = 35f;
+    // Focus targeting: the enemy nearest the view centre inside this cone becomes the batarang target.
+    private const float FocusMinDegrees = 6f, FocusMaxDegrees = 18f;
+    private const float FocusMissMeters = 1.2f, FocusRangeMeters = 40f;
+    private const long Cooldown = 250;         // ms between throws
+    private const long MaxLogBytes = 2L * 1024 * 1024;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct GripPose
+    {
+        public Vector3 Position;
+        public Quaternion Rotation;
+        public uint Generation, CameraAnchored;
+        public float Span, GripForearm, WristOffset, UnitsPerMeter;
+        public Quaternion NeutralGrip;
+        public uint HasNeutralGrip;
+        public Vector3 ForwardGrip, CameraCenter;
+    }
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct ViewGripPose
+    {
+        public GripPose Grip;
+        public Vector3 PawnLocation;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FingerPose { public float Grip, Index, Thumb; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Gaze
+    {
+        public ulong Tick, Generation;
+        public Vector3 Position, Direction;
+        public int GamePitch, GameYaw;
+    }
+
+    private enum Phase { Idle, Blocked, Drawn, Aiming }
+    private struct Sample { public long Tick; public Vector3 Local; }
+    private sealed class Hand
+    {
+        public Phase Phase;
+        public Vector3 DrawLocal;
+        public long DrawTick, WorldTick;
+        public readonly Queue<Sample> History = new();
+        public Vector3 LastWorld, LastEye;
+        public float Units;
+        public bool HaveWorld;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+    private static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+    private delegate* unmanaged<uint, nint, ViewGripPose*, int> _readViewGrip;
+    private delegate* unmanaged<uint, GripPose*, int> _readGrip;
+    private delegate* unmanaged<uint, FingerPose*, int> _readFingers;
+    private delegate* unmanaged<int> _driveActive;
+    private delegate* unmanaged<Gaze*, uint> _readGaze;
+    private delegate* unmanaged<int, void> _aimHold;
+    private static BatarangHandThrow? _instance;
+    private static bool _selfSpawn;
+    private uint _aimSide;
+    private long _aimReleaseUntil;
+    private delegate* unmanaged<float, float, float, float, float, int, void> _chestCue;
+    private delegate* unmanaged<nint, float, float, float, float, float, void> _chestCueLocal;
+    private bool _resolved, _enabled;
+    private readonly Hand[] _hands = { new(), new() };
+    private RBatarang? _equipped;
+    private bool _heldByGadgetHold;
+    private long _lastThrow, _lastStatus;
+    private bool _status, _ticked;
+    private static StreamWriter? _log;
+    private static bool _logFailed;
+    private static long _start;
+
+    public override void OnEnterGame() { Reset(); Resolve(); }
+    public override void OnEnterMenu() => Reset();
+    public override void OnUnload()
+    {
+        try { _log?.Dispose(); } catch { }
+        _log = null;
+    }
+
+    private void Reset()
+    {
+        if (_aimHold != null && (_hands[0].Phase == Phase.Aiming || _hands[1].Phase == Phase.Aiming)) _aimHold(0);
+        Unequip("reset", true);
+        foreach (var hand in _hands) { hand.Phase = Phase.Idle; hand.History.Clear(); hand.HaveWorld = false; }
+    }
+
+    // BATARANGCHEST: the drawn Batarang is held like the holster gadgets (GadgetPoseOverride.HolsterHold): the
+    // gadget stance is blocked, the Batarang sits at its recorded native hand offset with the recorded native
+    // finger hold, mirrored for the left hand. Only the Batarang is equipped: a holster gadget in either hand is
+    // sent back to its holster first. Falls back to the plain hand attach when the pawn is not an RPawnPlayerBm.
+    private void Equip(RPawnPlayer pawn, RBatarang batarang, uint side)
+    {
+        try
+        {
+            if (pawn is RPawnPlayerBm bm)
+            {
+                if (GadgetPoseOverride.HolsterGadget is { } other && other.Ptr != batarang.Ptr)
+                    GadgetHolsters.StowForOther("Batarang drawn at the chest");
+                if (GadgetPoseOverride.HolsterGadget is { } still && still.Ptr != batarang.Ptr)
+                    GadgetPoseOverride.HolsterRelease("Batarang drawn at the chest");
+                GadgetPoseOverride.HolsterSafeStage = 0;
+                GadgetPoseOverride.HolsterHold(bm, batarang, (int)side);
+                GadgetPoseOverride.PlayGadgetSound(bm, batarang, true);
+                _heldByGadgetHold = true;
+            }
+            else
+            {
+                batarang.AttachToHand(side == 0 ? new FName("Gundummy02") : default);
+                _heldByGadgetHold = false;
+            }
+            batarang.PlayGadgetAnim(new FName("Open"));
+            _equipped = batarang;
+            Write($"equip side={side} gadget-hold={_heldByGadgetHold} state={StateName(batarang)}");
+        }
+        catch (Exception e) { Write("equip error: " + e.Message); }
+    }
+
+    private void Unequip(string why, bool close)
+    {
+        ClearChestCue();
+        var batarang = _equipped;
+        _equipped = null;
+        if (batarang is not { IsValid: true }) return;
+        try
+        {
+            if (_heldByGadgetHold)
+            {
+                // Release only our own hold: a holster grab may have taken the hand since.
+                if (GadgetPoseOverride.HolsterGadget is { } held && held.Ptr == batarang.Ptr)
+                    GadgetPoseOverride.HolsterRelease("Batarang " + why);
+                if (close && Game.GetPlayerController(0) is { IsValid: true } pc && pc.Pawn is RPawnPlayerBm bm)
+                    GadgetPoseOverride.PlayGadgetSound(bm, batarang, false);
+            }
+            else batarang.AttachToBelt();
+            if (close) batarang.PlayGadgetAnim(new FName("Close"));
+            Write($"unequip ({why}) state={StateName(batarang)}");
+        }
+        catch (Exception e) { Write("unequip error: " + e.Message); }
+        _heldByGadgetHold = false;
+    }
+
+    private void Resolve()
+    {
+        if (_resolved) return;
+        _resolved = true;
+        try
+        {
+            _enabled = ReadEnabled();
+            var runtime = GetModuleHandleW("dinput8Hooked.dll");
+            if (runtime == IntPtr.Zero) runtime = GetModuleHandleW("dinput8.dll");
+            if (runtime == IntPtr.Zero || sizeof(ViewGripPose) != 108 || sizeof(GripPose) != 96)
+            {
+                _enabled = false;
+                Write("disabled: runtime not loaded or layout mismatch");
+                return;
+            }
+            _readViewGrip = (delegate* unmanaged<uint, nint, ViewGripPose*, int>)GetProcAddress(runtime, "akvr_arm_ik_read_calibrated_grip_v4");
+            _readGrip = (delegate* unmanaged<uint, GripPose*, int>)GetProcAddress(runtime, "akvr_arm_ik_read_calibrated_grip_v3");
+            _readFingers = (delegate* unmanaged<uint, FingerPose*, int>)GetProcAddress(runtime, "akvr_read_hand_gesture");
+            _driveActive = (delegate* unmanaged<int>)GetProcAddress(runtime, "akvr_arm_ik_drive_active");
+            _chestCue = (delegate* unmanaged<float, float, float, float, float, int, void>)
+                GetProcAddress(runtime, "akvr_batarang_chest_cue");
+            _chestCueLocal = (delegate* unmanaged<nint, float, float, float, float, float, void>)
+                GetProcAddress(runtime, "akvr_batarang_chest_cue_v2");
+            _readGaze = (delegate* unmanaged<Gaze*, uint>)GetProcAddress(runtime, "akvr_gaze_read_v1");
+            _aimHold = (delegate* unmanaged<int, void>)GetProcAddress(runtime, "akvr_batarang_aim_hold");
+            if (_readGrip == null || _readFingers == null || _driveActive == null)
+            {
+                _enabled = false;
+                Write("disabled: runtime lacks grip or gesture exports");
+                return;
+            }
+            _instance = this;
+            Write($"ready enabled={_enabled} view-grip={(_readViewGrip != null)} hold-to-aim={(_aimHold != null)}");
+        }
+        catch (Exception e) { _enabled = false; Write("disabled: " + e.Message); }
+    }
+
+    public override void OnTick()
+    {
+        try
+        {
+            if (!_resolved) Resolve();
+            if (!_enabled) return;
+            long now = Environment.TickCount64;
+            if (!_ticked) { _ticked = true; Write("tick running"); }
+            var pc = Game.GetPlayerController(0);
+            var pawn = pc is { IsValid: true } ? pc.Pawn as RPawnPlayer : null;
+            var batarang = pawn is { IsValid: true } ? pawn.Batarang : null;
+            int drive = _driveActive();
+            if (pc is not { IsValid: true } || pawn is not { IsValid: true } || batarang is not { IsValid: true } || drive == 0)
+            {
+                if (now - _lastStatus >= 2000)
+                {
+                    _lastStatus = now;
+                    Write($"waiting pc={ClassName(pc)} pawn={ClassName(pc?.Pawn)} batarang={ClassName(batarang)} drive={drive}");
+                }
+                Reset();
+                return;
+            }
+            pc.GetPlayerViewPoint(out _, out Rotator view);
+            _status = now - _lastStatus >= 1000;
+            for (uint side = 0; side < 2; side++)
+                Update(side, _hands[side], pc, pawn, batarang, view, now);
+            if (_status) _lastStatus = now;
+        }
+        catch (Exception e) { Write("tick error: " + e.Message); }
+    }
+
+    private void Update(uint side, Hand hand, RPlayerController pc, RPawnPlayer pawn, RBatarang batarang,
+        Rotator view, long now)
+    {
+        FingerPose fingers;
+        bool haveGrip = _readFingers(side, &fingers) == 1 && float.IsFinite(fingers.Grip);
+        bool tracked = ReadHand(side, pawn, out Vector3 world, out Vector3 eye, out float units);
+        Vector3 chest = default, forward = default;
+        bool haveChest = tracked && TryChest(pawn, units, out chest, out forward);
+        Vector3 chestOffset = haveChest ? (world - chest) / units : default;
+        bool inChest = haveChest && MathF.Abs(chestOffset.Z) <= ChestHalfHeight &&
+            new Vector2(chestOffset.X, chestOffset.Y).LengthSquared() <= ChestRadius * ChestRadius;
+        if (tracked) { hand.LastEye = eye; hand.Units = units; }
+        if (_status && (hand.Phase != Phase.Idle || !haveGrip || fingers.Grip >= GripOff))
+            Write($"status side={side} phase={hand.Phase} grip={(haveGrip ? fingers.Grip.ToString("F2") : "n/a")} " +
+                  $"tracked={tracked} chest={(tracked ? V(chestOffset * 100) + "cm" : "n/a")} " +
+                  $"inChest={(inChest)} state={StateName(batarang)}");
+        if (!haveGrip)
+        {
+            if (hand.Phase == Phase.Drawn) { Write($"cancel side={side} (grip lost)"); Unequip("grip lost", true); }
+            if (hand.Phase == Phase.Aiming) { Write($"aim cancel side={side} (grip lost)"); _aimHold(0); }
+            hand.Phase = Phase.Idle;
+            hand.History.Clear();
+            return;
+        }
+        bool pressed = fingers.Grip >= (hand.Phase == Phase.Idle ? GripOn : GripOff);
+        if (tracked)
+        {
+            hand.LastWorld = world;
+            hand.WorldTick = now;
+            hand.HaveWorld = true;
+        }
+        // Pawn-relative position in metres, so walking does not count as a swing.
+        Vector3 local = tracked ? (world - pawn.Location) / units : default;
+        if (tracked)
+        {
+            hand.History.Enqueue(new Sample { Tick = now, Local = local });
+            while (hand.History.Count > 0 && now - hand.History.Peek().Tick > 150) hand.History.Dequeue();
+        }
+
+        switch (hand.Phase)
+        {
+            case Phase.Idle:
+                if (!pressed) break;
+                if (inChest && BatarangReady(batarang))
+                {
+                    hand.Phase = Phase.Drawn;
+                    hand.DrawLocal = local;
+                    hand.DrawTick = now;
+                    Write($"draw side={side} chest={V(chestOffset * 100)}cm grip={fingers.Grip:F2}");
+                    Equip(pawn, batarang, side);
+                }
+                else
+                {
+                    // Pressed elsewhere: ignore until released.
+                    hand.Phase = Phase.Blocked;
+                    string why = !tracked ? "hand untracked" : !haveChest ? "chest bone unavailable" : !inChest
+                        ? $"outside chest {V(chestOffset * 100)}cm" : $"batarang state {StateName(batarang)}";
+                    Write($"blocked side={side} grip={fingers.Grip:F2} ({why})");
+                }
+                break;
+            case Phase.Blocked:
+                if (!pressed) hand.Phase = Phase.Idle;
+                break;
+            case Phase.Drawn:
+                if (pressed)
+                {
+                    if (inChest && _equipped is { IsValid: true })
+                        PublishChestCue(pawn, chest, forward, units);
+                    else
+                        ClearChestCue();
+                    // Held still past HoldToAimMs: hand over to the game's own batarang aim (stock LT hold).
+                    float held = tracked ? Vector3.Distance(local, hand.DrawLocal) : 0;
+                    if (HoldToAimEnabled && _aimHold != null && now - hand.DrawTick >= HoldToAimMs && held < HoldStillTravel)
+                    {
+                        Unequip("native aim", false);
+                        hand.Phase = Phase.Aiming;
+                        _aimSide = side;
+                        _aimHold(1);
+                        Write($"aim side={side} (stock batarang aim held)");
+                    }
+                    break;
+                }
+                hand.Phase = Phase.Idle;
+                if (!hand.HaveWorld) { Write($"cancel side={side} (untracked)"); Unequip("untracked", true); break; }
+                float travel = tracked ? Vector3.Distance(local, hand.DrawLocal) : 0;
+                float speed = PeakSpeed(hand.History);
+                if (travel < MinTravel || speed < MinSpeed)
+                {
+                    Write($"cancel side={side} travel={travel:F2}m speed={speed:F1}m/s");
+                    Unequip("put away", true);
+                    break;
+                }
+                if (now - _lastThrow < Cooldown) { Write($"cancel side={side} (cooldown)"); Unequip("cooldown", true); break; }
+                Vector3 swing = SwingDirection(hand.History, pawn);
+                Unequip("thrown", false);
+                Throw(side, pc, pawn, batarang, hand.LastWorld, hand.Units, hand.LastEye, view, travel, speed, swing);
+                _lastThrow = now;
+                break;
+            case Phase.Aiming:
+                if (pressed) { _aimHold(1); break; }
+                // Releasing LT throws the stock way; the SpawnBatarangProjectile redirect moves it to the hand.
+                _aimHold(0);
+                hand.Phase = Phase.Idle;
+                _aimReleaseUntil = now + 2000;
+                Write($"aim release side={side} aimingWithBatarang={pc.bAimingWithBatarang}");
+                break;
+        }
+    }
+
+    // Stock batarang throws (aim release here, or LT): start at the tracked hand. Keep the game's locked
+    // target and its own (curving) launch direction; without a target, aim at the headset view point.
+    [Redirect(typeof(RBatarang), nameof(RBatarang.SpawnBatarangProjectile))]
+    private static RBatarangProjectile SpawnBatarangProjectile(RBatarang self, Class cls, Vector3 launch, Vector3 dir,
+        Vector3 targetPos, Actor target, FName bone, float rope, bool secondary, bool mirror, bool canCombo, bool managed)
+    {
+        var owner = _instance;
+        if (_selfSpawn || owner == null || !owner._enabled)
+            return self.SpawnBatarangProjectile(cls, launch, dir, targetPos, target, bone, rope, secondary, mirror, canCombo, managed);
+        Vector3 newLaunch = launch, newDir = dir, newTargetPos = targetPos;
+        Actor newTarget = target;
+        string note = "stock";
+        try
+        {
+            long now = Environment.TickCount64;
+            uint side = now < owner._aimReleaseUntil ? owner._aimSide : mirror ? 0u : 1u;
+            var hand = owner._hands[side];
+            if (hand.HaveWorld && now - hand.WorldTick <= HandFreshMs && hand.Units > 1 &&
+                Game.GetPlayerController(0) is { IsValid: true } pc && pc.Pawn is RPawnPlayer { IsValid: true } pawn)
+            {
+                bool locked = target is { IsValid: true };
+                if (!locked)
+                {
+                    newTargetPos = owner.HeadsetAim(pawn, self, hand.Units, hand.LastEye, pc, out _, out _,
+                        out Actor? focus, out _);
+                    if (focus is { IsValid: true }) newTarget = focus;
+                }
+                Vector3 toAim = newTargetPos - hand.LastWorld;
+                toAim = toAim.LengthSquared() < 1f ? SafeNormalize(dir) : Vector3.Normalize(toAim);
+                newLaunch = hand.LastWorld + toAim * (LaunchForward * hand.Units);
+                // Keep the stock curve when it is a sensible opening angle, otherwise open like a quick throw.
+                float opening = MathF.Acos(Math.Clamp(Vector3.Dot(SafeNormalize(dir), toAim), -1f, 1f)) * 180f / MathF.PI;
+                newDir = opening <= 50f ? SafeNormalize(dir) : CurvedLaunch(toAim, Vector3.Zero, side);
+                note = $"hand side={side} locked={locked} opening={opening:F0}deg";
+            }
+            else note = $"stock (hand pose not fresh, side={side})";
+        }
+        catch (Exception e)
+        {
+            newLaunch = launch; newDir = dir; newTargetPos = targetPos; newTarget = target;
+            note = "stock (error " + e.GetType().Name + ")";
+        }
+        var result = self.SpawnBatarangProjectile(cls, newLaunch, newDir, newTargetPos, newTarget, bone, rope, secondary,
+            mirror, canCombo, managed);
+        Write($"native throw {note} target={ClassName(target)}->{ClassName(newTarget)} launch={V(launch)}->{V(newLaunch)} dir={D(dir)}->{D(newDir)} " +
+              $"targetPos={V(targetPos)}->{V(newTargetPos)} proj={ClassName(result)}");
+        return result;
+    }
+
+    private static Vector3 SafeNormalize(Vector3 v) => v.LengthSquared() > 1e-6f ? Vector3.Normalize(v) : Vector3.UnitX;
+
+    // World hand position plus the headset eye the arm IK anchors it to. GetPlayerViewPoint is the
+    // stock camera, not the headset, so the chest zone must be measured from this eye instead.
+    private bool ReadHand(uint side, RPawnPlayer pawn, out Vector3 world, out Vector3 eye, out float units)
+    {
+        world = eye = default;
+        units = 0;
+        GripPose grip;
+        if (_readViewGrip != null)
+        {
+            ViewGripPose view;
+            if (_readViewGrip(side, pawn.Ptr, &view) == 1)
+            {
+                Vector3 carry = pawn.Location - view.PawnLocation;
+                if (Finite(carry) && carry.LengthSquared() <= 150f * 150f)
+                {
+                    world = view.Grip.Position + carry;
+                    eye = view.Grip.CameraCenter + carry;
+                    units = view.Grip.UnitsPerMeter;
+                    return Finite(world) && Finite(eye) && float.IsFinite(units) && units > 1;
+                }
+            }
+        }
+        if (_readGrip(side, &grip) != 1 || grip.CameraAnchored == 0) return false;
+        world = grip.Position;
+        eye = grip.CameraCenter;
+        units = grip.UnitsPerMeter;
+        return Finite(world) && Finite(eye) && eye != Vector3.Zero && float.IsFinite(units) && units > 1;
+    }
+
+    private static bool TryChest(RPawnPlayer pawn, float units, out Vector3 chest, out Vector3 forward)
+    {
+        chest = forward = default;
+        if (pawn.Mesh is not { IsValid: true } mesh || mesh.MatchRefBone(ChestBone) < 0)
+            return false;
+        Vector3 direction = pawn.Rotation.ToDirection();
+        float yaw = MathF.Atan2(direction.Y, direction.X);
+        if (!float.IsFinite(yaw)) return false;
+        forward = new Vector3(MathF.Cos(yaw), MathF.Sin(yaw), 0);
+        chest = mesh.GetBoneLocation(ChestBone, 0) + units * .14f * forward;
+        return Finite(chest);
+    }
+
+    private void ClearChestCue()
+    {
+        if (_chestCueLocal != null) _chestCueLocal(0, 0, 0, 0, 0, 0);
+        else if (_chestCue != null) _chestCue(0, 0, 0, 0, 0, 0);
+    }
+
+    private void PublishChestCue(RPawnPlayer pawn, Vector3 chest, Vector3 forward, float units)
+    {
+        Vector3 point = chest + units * .08f * forward;
+        float yaw = MathF.Atan2(forward.Y, forward.X);
+        if (_chestCueLocal != null)
+        {
+            point -= pawn.Location;
+            _chestCueLocal(pawn.Ptr, point.X, point.Y, point.Z, yaw, units);
+        }
+        else if (_chestCue != null) _chestCue(point.X, point.Y, point.Z, yaw, units, 1);
+    }
+
+    private static bool BatarangReady(RBatarang batarang) => StateName(batarang) == "GS_AttachedToBelt";
+    private static string StateName(RBatarang batarang)
+    {
+        try { return batarang.GadgetState.ToString(); }
+        catch { return "?"; }
+    }
+
+    // Direction of the swing over the last samples, pawn-relative (metres), as a unit vector or zero.
+    private static Vector3 SwingDirection(Queue<Sample> history, RPawnPlayer pawn)
+    {
+        if (history.Count < 2) return Vector3.Zero;
+        Sample first = default, last = default;
+        bool any = false;
+        foreach (var sample in history) { if (!any) { first = sample; any = true; } last = sample; }
+        Vector3 delta = last.Local - first.Local;
+        return delta.LengthSquared() > .0004f ? Vector3.Normalize(delta) : Vector3.Zero;
+    }
+
+    private static float PeakSpeed(Queue<Sample> history)
+    {
+        float peak = 0;
+        Sample? previous = null;
+        foreach (var sample in history)
+        {
+            if (previous is { } p && sample.Tick > p.Tick)
+                peak = MathF.Max(peak, Vector3.Distance(sample.Local, p.Local) / ((sample.Tick - p.Tick) / 1000f));
+            previous = sample;
+        }
+        return peak;
+    }
+
+    private void Throw(uint side, RPlayerController pc, RPawnPlayer pawn, RBatarang batarang, Vector3 hand, float units,
+        Vector3 eye, Rotator view, float travel, float speed, Vector3 swing)
+    {
+        Vector3 aimPoint = HeadsetAim(pawn, batarang, units, eye, pc, out eye, out Vector3 gaze, out Actor? target,
+            out string hitName);
+        string source = hitName.StartsWith("headset") ? "headset" : "fallback";
+        // Straight line from the hand to the aim point. Never let it leave the view cone.
+        Vector3 toAim = aimPoint - hand;
+        toAim = toAim.LengthSquared() < 1f ? gaze : Vector3.Normalize(toAim);
+        if (Vector3.Dot(toAim, gaze) < .5f)
+        {
+            toAim = gaze;
+            aimPoint = hand + gaze * (FreeThrowMeters * units);
+            hitName += " (gaze fallback)";
+        }
+        // Boomerang: like the stock throw, launch off to the side and let the projectile home onto the
+        // aim point. The launch follows the swing when it is usable, and always opens at least
+        // CurveMinDegrees towards the throwing hand's side.
+        Vector3 dir = CurvedLaunch(toAim, swing, side);
+        Vector3 launch = hand + toAim * (LaunchForward * units);
+        bool left = side == 0;
+        RBatarangProjectile? projectile = null;
+        string result;
+        try
+        {
+            batarang.AimLocation = launch;
+            batarang.AimDirection = dir;
+            _selfSpawn = true;
+            projectile = batarang.SpawnBatarangProjectile(batarang.BatarangProjectileClass, launch, dir, aimPoint,
+                target!, default, 0f, false, left, true, true);
+            _selfSpawn = false;
+            if (projectile is { IsValid: true })
+            {
+                batarang.ThrowBatarangCommon(projectile);
+                result = "thrown";
+            }
+            else result = "spawn failed";
+        }
+        catch (Exception e) { result = "error " + e.GetType().Name + ": " + e.Message; }
+        finally { _selfSpawn = false; }
+        float gazePitch = MathF.Asin(Math.Clamp(gaze.Z, -1f, 1f)) * 180f / MathF.PI;
+        float curve = MathF.Acos(Math.Clamp(Vector3.Dot(dir, toAim), -1f, 1f)) * 180f / MathF.PI;
+        Write($"throw side={side} {result} aim-from={source} gazePitch={gazePitch:F0}deg curve={curve:F0}deg " +
+              $"travel={travel:F2}m speed={speed:F1}m/s launch={V(launch)} dir={D(dir)} toAim={D(toAim)} swing={D(swing)} " +
+              $"aim={V(aimPoint)} dist={Vector3.Distance(eye, aimPoint) / units:F1}m hit={hitName} target={ClassName(target)} " +
+              $"proj={ClassName(projectile)}");
+    }
+
+    // Point the headset is looking at. The gaze sample is the camera after head tracking; when it is
+    // stale, fall back to the arm IK eye with the controller view rotation.
+    private Vector3 HeadsetAim(RPawnPlayer pawn, RBatarang batarang, float units, Vector3 fallbackEye,
+        RPlayerController pc, out Vector3 eye, out Vector3 gaze, out Actor? target, out string hitName)
+    {
+        pc.GetPlayerViewPoint(out _, out Rotator view);
+        eye = fallbackEye;
+        gaze = Direction(view);
+        hitName = "fallback:";
+        Gaze sample;
+        if (_readGaze != null && _readGaze(&sample) != 0 && sample.Generation != 0 && Finite(sample.Position) &&
+            Finite(sample.Direction) && sample.Direction.LengthSquared() > .5f)
+        {
+            eye = sample.Position;
+            gaze = Vector3.Normalize(sample.Direction);
+            hitName = "headset:";
+        }
+        bool aimed = false;
+        Vector3 aimPoint = default;
+        target = null;
+        // The enemy you are looking at wins over the scene trace, the same way the stock throw locks on.
+        if (FocusedEnemy(pawn, batarang, eye, gaze, units, out RPawnVillain? focused, out Vector3 focusPoint,
+            out float focusDegrees, out float focusMeters))
+        {
+            target = focused;
+            hitName += $"enemy {ClassName(focused)} {focusDegrees:F1}deg {focusMeters:F0}m";
+            return focusPoint;
+        }
+        // Walk the headset ray. Invisible volumes (audio, triggers, blocking volumes) and anything closer
+        // than MinAimDistance are skipped. A trace that starts inside a volume reports a hit at its start,
+        // so each retry starts well past the furthest point reached so far.
+        Vector3 end = eye + gaze * TraceRange;
+        float reached = 0;
+        var skipped = new List<string>();
+        try
+        {
+            for (int step = 0; step < MaxTraceSteps && reached < TraceRange; step++)
+            {
+                Vector3 start = eye + gaze * reached;
+                var hit = pawn.Trace(out Vector3 hitLocation, out _, end, start,
+                    Component.ECollisionFilter.COF_Projectile, Vector3.Zero, out _, 0);
+                if (hit is not { IsValid: true }) break;
+                string name = ClassName(hit);
+                float along = Vector3.Dot(hitLocation - eye, gaze);
+                if (name.Contains("Volume", StringComparison.OrdinalIgnoreCase) || hit is Volume ||
+                    along < MinAimDistance * units || !Finite(hitLocation))
+                {
+                    skipped.Add(name);
+                    reached = MathF.Max(reached + TraceStep, along + 10f);
+                    continue;
+                }
+                aimPoint = hitLocation;
+                aimed = true;
+                hitName += name;
+                if (hit is RPawnVillain villain)
+                {
+                    target = villain;
+                    Vector3 point = batarang.GetBatarangTargetPoint(villain);
+                    if (Finite(point) && point != Vector3.Zero) aimPoint = point;
+                }
+                break;
+            }
+        }
+        catch (Exception e) { hitName += "trace error " + e.GetType().Name; }
+        if (skipped.Count > 0) hitName += $" skipped={skipped.Count}x{skipped[0]}";
+        if (!aimed)
+        {
+            // Nothing solid on the view ray: use the game's own free-throw target, as an LT throw does.
+            try
+            {
+                Vector3 dumb = batarang.GetBatarangDumbTargetLocation(eye, Rotator.FromDirection(gaze));
+                float along = Vector3.Dot(dumb - eye, gaze);
+                if (Finite(dumb) && along > MinAimDistance * units &&
+                    Vector3.Dot(Vector3.Normalize(dumb - eye), gaze) > .97f)
+                {
+                    aimPoint = dumb;
+                    hitName += " (game free-throw point)";
+                    aimed = true;
+                }
+            }
+            catch { }
+            if (!aimed)
+            {
+                aimPoint = eye + gaze * (FreeThrowMeters * units);
+                hitName += " (default distance)";
+            }
+        }
+
+        return aimPoint;
+    }
+
+    // Living, visible enemy nearest the centre of the headset view. The cone is FocusMinDegrees wide up
+    // close and widens so that at distance anything within FocusMissMeters of the view line still counts,
+    // capped at FocusMaxDegrees. Line of sight is checked from the eye to the batarang target point.
+    private static bool FocusedEnemy(RPawnPlayer self, RBatarang batarang, Vector3 eye, Vector3 gaze, float units,
+        out RPawnVillain? best, out Vector3 bestPoint, out float bestDegrees, out float bestMeters)
+    {
+        best = null;
+        bestPoint = default;
+        bestDegrees = float.MaxValue;
+        bestMeters = 0;
+        try
+        {
+            var world = Game.GetWorldInfo();
+            int guard = 0;
+            for (var p = world.PawnList; p is { IsValid: true } && guard < 512; p = p.NextPawn, guard++)
+            {
+                if (p is not RPawnVillain villain || villain.bDeleteMe || villain.Health <= 0) continue;
+                try { if (!villain.IsAliveAndWell() || villain.IsIncapacitated()) continue; } catch { }
+                Vector3 point;
+                try { point = batarang.GetBatarangTargetPoint(villain); } catch { point = default; }
+                if (!Finite(point) || point == Vector3.Zero) point = villain.Location;
+                Vector3 offset = point - eye;
+                float distance = offset.Length();
+                float meters = distance / units;
+                if (meters < MinAimDistance || meters > FocusRangeMeters) continue;
+                float cos = Vector3.Dot(offset / distance, gaze);
+                float degrees = MathF.Acos(Math.Clamp(cos, -1f, 1f)) * 180f / MathF.PI;
+                float allowed = Math.Clamp(MathF.Atan(FocusMissMeters / meters) * 180f / MathF.PI,
+                    FocusMinDegrees, FocusMaxDegrees);
+                if (degrees > allowed || degrees >= bestDegrees) continue;
+                bool visible;
+                try { visible = self.FastTrace(point, eye, Vector3.Zero, false); } catch { visible = true; }
+                if (!visible) continue;
+                best = villain;
+                bestPoint = point;
+                bestDegrees = degrees;
+                bestMeters = meters;
+            }
+        }
+        catch (Exception e) { Write("focus error: " + e.Message); }
+        return best != null;
+    }
+
+    // Rotate the aim direction towards the swing, between CurveMinDegrees and CurveMaxDegrees. Without a
+    // usable swing, open towards the throwing hand's side (right hand starts right, left starts left).
+    private static Vector3 CurvedLaunch(Vector3 toAim, Vector3 swing, uint side)
+    {
+        Vector3 sideways = Vector3.Cross(Vector3.UnitZ, toAim); // UE: X forward, Y right, Z up
+        if (sideways.LengthSquared() < 1e-4f) return toAim;
+        sideways = Vector3.Normalize(sideways) * (side == 0 ? -1f : 1f);
+        Vector3 lateral = swing - toAim * Vector3.Dot(swing, toAim);
+        lateral.Z *= .3f; // keep the arc mostly horizontal
+        Vector3 axisTowards = lateral.LengthSquared() > .01f && Vector3.Dot(swing, toAim) > -.2f
+            ? Vector3.Normalize(lateral) : sideways;
+        float degrees = lateral.LengthSquared() > .01f
+            ? Math.Clamp(MathF.Asin(Math.Clamp(lateral.Length(), 0f, 1f)) * 180f / MathF.PI, CurveMinDegrees, CurveMaxDegrees)
+            : CurveMinDegrees;
+        float radians = degrees * MathF.PI / 180f;
+        return Vector3.Normalize(toAim * MathF.Cos(radians) + axisTowards * MathF.Sin(radians));
+    }
+
+    // UE3 rotator units: 65536 per turn.
+    private static Vector3 Direction(Rotator r)
+    {
+        float yaw = r.Yaw * (MathF.PI * 2f / 65536f), pitch = r.Pitch * (MathF.PI * 2f / 65536f);
+        return new Vector3(MathF.Cos(pitch) * MathF.Cos(yaw), MathF.Cos(pitch) * MathF.Sin(yaw), MathF.Sin(pitch));
+    }
+
+    private static bool ReadEnabled()
+    {
+        try
+        {
+            string path = Path.Combine(BinariesDirectory(), "akvr_settings.ini");
+            if (!File.Exists(path)) return true;
+            foreach (string raw in File.ReadLines(path))
+            {
+                int eq = raw.IndexOf('=');
+                if (eq > 0 && raw[..eq].Trim().Equals("batarang_hand_throw", StringComparison.OrdinalIgnoreCase))
+                    return raw[(eq + 1)..].Trim() != "0";
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static bool Finite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+    private static string V(Vector3 v) => $"({v.X:F0},{v.Y:F0},{v.Z:F0})";
+    private static string D(Vector3 v) => $"({v.X:F2},{v.Y:F2},{v.Z:F2})";
+    private static string ClassName(GameObject? o)
+    {
+        try { return o is { IsValid: true } ? o.Class?.Name.ToString() ?? "?" : "none"; }
+        catch { return "?"; }
+    }
+
+    private static string BinariesDirectory()
+    {
+        using var process = Process.GetCurrentProcess();
+        return Path.GetDirectoryName(process.MainModule?.FileName) ?? AppContext.BaseDirectory;
+    }
+
+    private static void Write(string text)
+    {
+        try
+        {
+            if (_logFailed) return;
+            if (_log == null)
+            {
+                string dir = Path.Combine(BinariesDirectory(), "akn");
+                Directory.CreateDirectory(dir);
+                _log = new StreamWriter(new FileStream(Path.Combine(dir, "batarang_hand_throw.log"), FileMode.Create,
+                    FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false)) { AutoFlush = true };
+                _start = Environment.TickCount64;
+                _log.WriteLine($"AKVR batarang hand throw {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            }
+            if (_log.BaseStream.Length > MaxLogBytes) return;
+            _log.WriteLine($"{Environment.TickCount64 - _start,8} {text}");
+        }
+        catch { _logFailed = true; }
+    }
+}

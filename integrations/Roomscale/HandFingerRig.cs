@@ -43,12 +43,20 @@ internal sealed class HandFingerRig
         public Quaternion Neutral;
         public Quaternion Basis;
         public Vector3 Axis;
+        public Vector3 BasePos;
+        public Vector3 SegVec;
     }
 
     private readonly Joint[,] _joints = new Joint[2, Joints];
+    private readonly Vector3[] _palmFacingLocal = new Vector3[2];
+    private readonly Vector3[] _palmForwardLocal = new Vector3[2];
+    private readonly AKVRRoomscale.FingerSurfaceSolver _surfaceSolver = new();
     private readonly long[] _freeSince = new long[2];
     private readonly long[] _lastPose = new long[2];
     private readonly Pose[] _poses = new Pose[2];
+    internal float LastGrip(int side) => side is 0 or 1 ? _poses[side].Grip : 0f;
+    internal Vector3 PalmFacingLocal(int side) => side is 0 or 1 ? _palmFacingLocal[side] : default;
+    internal Vector3 PalmForwardLocal(int side) => side is 0 or 1 ? _palmForwardLocal[side] : default;
     private ReadPose? _read;
     private ReadEvaluation? _readEvaluation;
     private Bind? _bind;
@@ -69,6 +77,16 @@ internal sealed class HandFingerRig
     private bool _calibrated;
     private long _reportAgain;
     internal static HandFingerRig? Active { get; private set; }
+    // GADGETHOLD: set by GadgetPoseOverride while the right hand holds a gadget. HoldRightPose is the game's own
+    // holding pose for that gadget (15 parent-space finger rotations, recorded from its native stance); without one
+    // the hand takes a full grip.
+    internal static bool HoldRight;
+    internal static float[]? HoldRightPose;
+    // GADGETHOLSTERS: the left hand holds a gadget; its pose is the right-hand recording mirrored through this rig's
+    // own joint bases (the same maths as CaptureNativePose's mirrored side), cached per recording.
+    internal static bool HoldLeft;
+    internal static float[]? HoldLeftSource;
+    private float[]? _mirroredFrom, _mirrored;
 
     private static FName BoneName(int side, int joint)
     {
@@ -172,6 +190,7 @@ internal sealed class HandFingerRig
     internal void Release(int side)
     {
         _freeSince[side] = _lastPose[side] = 0;
+        _surfaceSolver.Reset(side);
         uint bit = 1u << side;
         if ((_armed & bit) == 0) return;
         _armed &= ~bit;
@@ -210,7 +229,8 @@ internal sealed class HandFingerRig
     }
 
     internal unsafe void Update(RPlayerController controller, RPawnPlayerBm pawn, SkeletalMeshComponent mesh,
-        RVehicleBatmobileBase? vehicle, BatmobileHandles cockpit, uint tracked, uint free, long now)
+        RVehicleBatmobileBase? vehicle, BatmobileHandles cockpit, uint tracked, uint free, long now,
+        AKVRRoomscale.HandContactSolver? contactSolver = null)
     {
         if (_mesh != mesh || _read == null || _publish == null) return;
         if (HandPoseTuning.NativeAnimation)
@@ -246,6 +266,9 @@ internal sealed class HandFingerRig
         }
         Rotator* rotations = stackalloc Rotator[2 * Joints];
         new Span<Rotator>(rotations, 2 * Joints).Clear();
+        Span<Quaternion> baseRots = stackalloc Quaternion[Joints];
+        Span<float> contactBends = stackalloc float[Joints];
+        Span<AKVRRoomscale.HandPhysicsGeometry.Capsule> fingerCaps = stackalloc AKVRRoomscale.HandPhysicsGeometry.Capsule[14];
         for (int side = 0; side < 2; ++side)
         {
             uint bit = 1u << side;
@@ -254,7 +277,7 @@ internal sealed class HandFingerRig
             long previous = _lastPose[side];
             _lastPose[side] = now;
             int preview = HandPoseTuning.PreviewGesture;
-            var target = preview >= 0 ? Corner(preview) : targets[side];
+            var target = preview >= 0 ? Corner(preview) : (side == 1 && HoldRight) || (side == 0 && HoldLeft) ? Corner(7) : targets[side];
             float t = previous == 0 ? 1 : 1 - MathF.Exp(-Math.Clamp(now - previous, 0, 100) / 45f);
             ref var pose = ref _poses[side];
             pose.Grip = Lerp(pose.Grip, target.Grip, t);
@@ -262,12 +285,48 @@ internal sealed class HandFingerRig
             pose.Thumb = Lerp(pose.Thumb, target.Thumb, t);
             float strength = Math.Clamp((now - _freeSince[side] + 16) / (float)BlendMs, 0, 1);
             _armed |= bit;
+            var hold = preview >= 0 ? null : side == 1 && HoldRight ? HoldRightPose : side == 0 && HoldLeft ? MirroredHold(HoldLeftSource) : null;
             for (int joint = 0; joint < Joints; ++joint)
             {
                 var binding = _joints[side, joint];
-                rotations[side * Joints + joint] = ToRotator(preview >= 0
+                baseRots[joint] = hold != null
+                    ? Quaternion.Normalize(new Quaternion(hold[joint * 4], hold[joint * 4 + 1], hold[joint * 4 + 2], hold[joint * 4 + 3]))
+                    : preview >= 0
                     ? PresetRotation(preview, side, joint)
-                    : HandPoseTuning.HasPresets ? TunedRotation(pose, side, joint) : DefaultRotation(pose, binding, joint));
+                    : HandPoseTuning.HasPresets ? TunedRotation(pose, side, joint) : DefaultRotation(pose, binding, joint);
+            }
+
+            contactBends.Clear();
+            bool hasContactBends = false;
+            if (hold == null && preview < 0 && vehicle == null && contactSolver is { Enabled: true })
+            {
+                var hState = contactSolver.GetHandState(side);
+                if (hState.Active)
+                {
+                    var fingerInput = BuildFingerInput(side, pose, baseRots, hState, mesh.LocalToWorldBoneAtom.Scale);
+                    hasContactBends = _surfaceSolver.SolveHand(side, in fingerInput,
+                        hState.Planes, contactSolver.SelfCapsules, contactSolver.CharacterCapsules,
+                        contactSolver.GetHandState(1 - side).HandCapsules, now, contactBends, fingerCaps, out int capCount);
+                    if (capCount > 0)
+                        contactSolver.SetHandFingerCapsules(side, fingerCaps[..capCount]);
+                }
+                else
+                {
+                    _surfaceSolver.Reset(side);
+                }
+            }
+            else
+            {
+                _surfaceSolver.Reset(side);
+            }
+
+            for (int joint = 0; joint < Joints; ++joint)
+            {
+                var binding = _joints[side, joint];
+                Quaternion finalRot = hasContactBends && MathF.Abs(contactBends[joint]) > 1e-4f
+                    ? Quaternion.Normalize(baseRots[joint] * Quaternion.CreateFromAxisAngle(binding.Axis, contactBends[joint]))
+                    : baseRots[joint];
+                rotations[side * Joints + joint] = ToRotator(finalRot);
                 binding.Control.ControlStrength = binding.Control.StrengthTarget = strength;
             }
         }
@@ -301,6 +360,18 @@ internal sealed class HandFingerRig
         }
     }
 
+    // GADGETFP: any gadget aimed or firing on foot. Tracked arms and fingers stay on for these.
+    // Note: do NOT include controller.bGadgetButtonHeld alone — crouching (RT / right stick click) runs
+    // StealthOrGadgetPressed which sets bGadgetButtonHeld=true without aiming or firing a gadget.
+    internal static bool IsUsingGadget(RPlayerController controller, RInventoryGadget? gadget) =>
+        controller.bAimingWithBatarang || controller.bAimGadgetPressed ||
+        (gadget is { IsValid: true } && (gadget.bAiming || gadget.IsFiring()));
+
+    // GADGETFP: gadget aims that run as a special move. Scripted finishes and minigames stay native.
+    internal static bool IsGadgetMove(RSpecialMoveInstance move) =>
+        move is RSpecialMoveInstance_LineLauncher or RSpecialMoveInstance_LineLauncherFlipAndAim or
+            RSpecialMoveInstance_FireBatClaw or RSpecialMoveInstance_HarpoonFail or RSpecialMoveInstance_PlaceGooMine;
+
     internal static bool IsFreeCrouch(RPlayerController controller, RPawnPlayerBm pawn) =>
         controller.Pawn == pawn && controller.CurrentHidePoint == null &&
         pawn.CurrentSpecialMove == null && pawn.DrivenVehicle == null &&
@@ -312,30 +383,34 @@ internal sealed class HandFingerRig
         if (_controller is not { IsValid: true, bCinematicMode: false } controller ||
             _pawn is not { IsValid: true } pawn || pawn.Health <= 0 || pawn.Mesh != _mesh ||
             _mesh?.Animations != _tree || pawn.WorldInfo is not { IsValid: true, Pauser: null }) return "pawn or world";
+        bool keepGadgetIk = _vehicle == null && AKVRRoomscale.GadgetPoseOverride.KeepIkActive;
         if (pawn.CurrentSpecialMove is { } move &&
+            !(keepGadgetIk && AKVRRoomscale.GadgetPoseOverride.IsGadgetSpecialMove(move)) &&
             (_vehicle == null || move is not RSpecialMoveInstance_DriveCar { bSwitchedControl: true, bInCockpit: true }))
             return "special move";
-        if (controller.bAimingWithBatarang || controller.bAimGadgetPressed || controller.bGadgetButtonHeld ||
-            (_gadget is { IsValid: true } gadget && (gadget.bAiming || gadget.IsFiring()))) return "gadget";
+        // GADGETFP: gadgets no longer hand the fingers back to the game. Their aim pose plays in an animation slot, so the
+        // custom-animation checks below are skipped while one is in use.
+        bool gadgetInUse = _vehicle == null && IsUsingGadget(controller, _gadget);
         if (controller.AttackButtonHeld) return "attack input";
         if (_vehicle == null)
         {
             if (controller.Pawn != pawn || pawn.DrivenVehicle != null ||
-                (pawn.Physics != Actor.EPhysics.PHYS_Walking && !IsFreeCrouch(controller, pawn)) ||
+                (pawn.Physics != Actor.EPhysics.PHYS_Walking && !IsFreeCrouch(controller, pawn) && !keepGadgetIk) ||
                 pawn.IsGrappling || pawn.bGliding ||
                 pawn.GoingToHangFromVantagePoint || pawn.ClimbingBackToVantagePoint || pawn.bClimbingToShimmy ||
                 pawn.IsHangingFromGarg()) return "traversal";
             if ((pawn.CombatMove != null || pawn.RemovingCombatMove != null) && pawn.IsAttacking()) return "attack";
         }
         else if (controller.Pawn != _vehicle || _vehicle.Driver != pawn || _vehicle.bRemoteDrive ||
-            _vehicle.ArmouredMode || _vehicle.bBattleModeControlled || controller.bAimingBatmobile ||
-            controller.bShowingBatmobileAim ||
-            controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor } ||
+            (_cockpit?.UsesCockpitBattle(_vehicle.Ptr, pawn.Ptr) != true &&
+                (_vehicle.ArmouredMode || _vehicle.bBattleModeControlled || controller.bAimingBatmobile ||
+                 controller.bShowingBatmobileAim ||
+                 controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor })) ||
             _cockpit is not { ExitPending: false, ExteriorBattle: false }) return "Batmobile";
 
         if (!_animationGraphReady || _tree == null || (_tree.bRebuildAnimTickArray && _meshNodeCount <= 0))
             return "animation graph";
-        foreach (var slot in _animationSlots)
+        if (!gadgetInUse) foreach (var slot in _animationSlots)
         {
             if (!slot.IsValid || !float.IsFinite(slot.NodeTotalWeight)) return "slot unavailable";
             if (!slot.bRelevant && slot.NodeTotalWeight <= ActiveWeight) continue;
@@ -460,6 +535,22 @@ internal sealed class HandFingerRig
                 else parent = corrected[joint - 1];
                 binding.Neutral = Quaternion.Normalize(Quaternion.Conjugate(parent) * rotation);
                 binding.Axis = Vector3.Transform(axis, Quaternion.Conjugate(rotation));
+                if (segment == 0 && Rotation(wrist, out var wristRotCal))
+                    binding.BasePos = Vector3.Transform(atom.Translation - wrist.Translation, Quaternion.Conjugate(wristRotCal));
+                Vector3 segWorld = segment == 2 ? (atom.Translation - atoms[binding.Parent].Translation) * 0.72f
+                    : atoms[_joints[side, joint + 1].Bone].Translation - atom.Translation;
+                binding.SegVec = Vector3.Transform(segWorld, Quaternion.Conjugate(rotation));
+                if (joint == 6 && Rotation(wrist, out var wristRotPalm))
+                {
+                    // Exact palm-facing normal (direction middle finger curls toward under positive flexion)
+                    // and palm-forward axis (wrist toward middle finger) in wrist-bone local space.
+                    Quaternion invWrist = Quaternion.Conjugate(wristRotPalm);
+                    Vector3 flexDir = Vector3.Cross(axis, direction);
+                    if (Unit(flexDir, out flexDir))
+                        _palmFacingLocal[side] = Vector3.Transform(flexDir, invWrist);
+                    if (Unit(direction, out var fwdDir))
+                        _palmForwardLocal[side] = Vector3.Transform(fwdDir, invWrist);
+                }
                 var localForward = Vector3.Transform(direction, Quaternion.Conjugate(rotation));
                 var acrossJoint = binding.Axis * (side == 0 ? 1 : -1);
                 if (!Unit(acrossJoint - Vector3.Dot(acrossJoint, localForward) * localForward, out acrossJoint)) return false;
@@ -497,6 +588,36 @@ internal sealed class HandFingerRig
             WriteCapture(captures, 1 - side, joint, Quaternion.Normalize(mirrored));
         }
         return captures;
+    }
+
+    private float[]? MirroredHold(float[]? right)
+    {
+        if (right is not { Length: Joints * 4 } || !_calibrated) return null;
+        if (ReferenceEquals(right, _mirroredFrom) && _mirrored != null) return _mirrored;
+        var left = new float[Joints * 4];
+        for (int joint = 0; joint < Joints; ++joint)
+        {
+            var source = _joints[1, joint];
+            var other = _joints[0, joint];
+            var local = Quaternion.Normalize(new Quaternion(right[joint * 4], right[joint * 4 + 1], right[joint * 4 + 2], right[joint * 4 + 3]));
+            var delta = Quaternion.Conjugate(source.Neutral) * local;
+            var anatomical = Quaternion.Conjugate(source.Basis) * delta * source.Basis;
+            var mirrored = Quaternion.Normalize(other.Neutral * other.Basis * Mirror(anatomical) * Quaternion.Conjugate(other.Basis));
+            left[joint * 4] = mirrored.X; left[joint * 4 + 1] = mirrored.Y; left[joint * 4 + 2] = mirrored.Z; left[joint * 4 + 3] = mirrored.W;
+        }
+        _mirroredFrom = right;
+        _mirrored = left;
+        return left;
+    }
+
+    // GADGETHOLD: the right hand's animated finger rotations right now (parent space, before our finger controls).
+    internal float[]? CaptureRightHold()
+    {
+        var both = CaptureNativePose(1);
+        if (both == null) return null;
+        var right = new float[Joints * 4];
+        Array.Copy(both, Joints * 4, right, 0, Joints * 4);
+        return right;
     }
 
     private static void WriteCapture(float[] capture, int side, int joint, Quaternion rotation)
@@ -586,6 +707,67 @@ internal sealed class HandFingerRig
         float rest = joint < 6 ? Relaxed[segment] * (1 - p.Grip) : Relaxed[segment];
         return Lerp(rest, Closed[segment], curl);
     }
+    private AKVRRoomscale.FingerSurfaceSolver.FingerChainInput MakeFingerChain(
+        int side, int f, Pose pose, ReadOnlySpan<Quaternion> baseRots)
+    {
+        const float degToRad = MathF.PI / 180f;
+        int j0 = f * 3, j1 = j0 + 1, j2 = j0 + 2;
+        var b0 = _joints[side, j0];
+        var b1 = _joints[side, j1];
+        var b2 = _joints[side, j2];
+        return new AKVRRoomscale.FingerSurfaceSolver.FingerChainInput
+        {
+            BasePos = b0.BasePos,
+            BaseRot = Quaternion.Identity,
+            Seg0 = b0.SegVec,
+            Seg1 = b1.SegVec,
+            Seg2 = b2.SegVec,
+            Q0 = baseRots[j0],
+            Q1 = baseRots[j1],
+            Q2 = baseRots[j2],
+            Axis0 = b0.Axis,
+            Axis1 = b1.Axis,
+            Axis2 = b2.Axis,
+            Flex0 = JointAngle(pose, j0) * degToRad,
+            Flex1 = JointAngle(pose, j1) * degToRad,
+            Flex2 = JointAngle(pose, j2) * degToRad,
+            Moves0 = f != 0, // Thumb CMC stays in the palm
+            Moves1 = true,
+            Moves2 = true,
+        };
+    }
+
+    private AKVRRoomscale.FingerSurfaceSolver.HandInput BuildFingerInput(
+        int side, Pose pose, ReadOnlySpan<Quaternion> baseRots,
+        AKVRRoomscale.HandContactSolver.HandState handState, float scale)
+    {
+        Vector3 palmFacingWorld = _palmFacingLocal[side].LengthSquared() > 0.25f
+            ? Vector3.Transform(_palmFacingLocal[side], handState.ConstrainedRot)
+            : Vector3.Transform(side == 0 ? -Vector3.UnitZ : Vector3.UnitZ, handState.ConstrainedRot);
+        Vector3 palmForwardWorld = _palmForwardLocal[side].LengthSquared() > 0.25f
+            ? Vector3.Transform(_palmForwardLocal[side], handState.ConstrainedRot)
+            : Vector3.Transform(side == 0 ? Vector3.UnitX : -Vector3.UnitX, handState.ConstrainedRot);
+
+        return new AKVRRoomscale.FingerSurfaceSolver.HandInput
+        {
+            WristPos = handState.ConstrainedPos,
+            WristRot = handState.ConstrainedRot,
+            DesiredWristPos = handState.DesiredPos,
+            PalmFacingWorld = palmFacingWorld,
+            PalmForwardWorld = palmForwardWorld,
+            Scale = scale > 0.01f ? scale : 1f,
+            Touching = handState.IsTouching(handState.LastTick),
+            OnWorld = handState.IsOnWorld(handState.LastTick),
+            Gripping = pose.Grip > 0.55f,
+            HoldingEdge = false,
+            F0 = MakeFingerChain(side, 0, pose, baseRots),
+            F1 = MakeFingerChain(side, 1, pose, baseRots),
+            F2 = MakeFingerChain(side, 2, pose, baseRots),
+            F3 = MakeFingerChain(side, 3, pose, baseRots),
+            F4 = MakeFingerChain(side, 4, pose, baseRots),
+        };
+    }
+
     private static Rotator ToRotator(Quaternion q)
     {
         var x = Vector3.Transform(Vector3.UnitX, q);

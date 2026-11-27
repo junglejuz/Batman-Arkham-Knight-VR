@@ -9,6 +9,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $GameRoot 'Binaries\Win64'
 if (Get-Process -Name BatmanAK -ErrorAction SilentlyContinue) { throw 'Close Batman Arkham Knight before deployment.' }
 if ((Get-AkvrProxyName $bin) -ne 'dinput8Hooked.dll') { throw 'Expected the existing UAL/BmSDK chained installation.' }
+$hasLegacyBatmobile = Test-Path -LiteralPath (Join-Path $GameRoot 'BmGame\Mods\FPVBatmobile')
 $identity = (Get-ModHash (Join-Path $bin 'BatmanAK.exe')).Replace('-','')
 if ($identity -ne '2684B84DEC2C31E5A00BFF070B00AE41D4FED4FC4BADE51E0D5BC64BFE1B83DB') {
     throw 'Executable differs from the inspected build; deployment stopped.'
@@ -17,7 +18,7 @@ $sdk = Join-Path $bin 'sdk\BmSDK.dll'
 & rtk proxy dotnet build (Join-Path $repo 'integrations\Roomscale\Roomscale.csproj') -c Release "-p:BmSdkDll=$sdk" -v:q
 if ($LASTEXITCODE -ne 0) { throw 'Roomscale helper compilation failed.' }
 $dll = if ($RuntimePayload) { $RuntimePayload } else { Join-Path $repo '..\builds\current\runtime\Release\dinput8.dll' }
-foreach ($export in 'akvr_script_camera_finalize','akvr_roomscale_api_version','akvr_roomscale_prepare','akvr_roomscale_complete','akvr_roomscale_helper_report','akvr_body_follow_query','akvr_body_follow_observe','akvr_arm_ik_evaluate','akvr_direct_head_pose_read_v1') {
+foreach ($export in 'akvr_script_camera_finalize','akvr_roomscale_api_version','akvr_roomscale_prepare','akvr_roomscale_complete','akvr_roomscale_helper_report','akvr_body_follow_query','akvr_body_follow_observe','akvr_arm_ik_evaluate','akvr_direct_head_pose_read_v1','akvr_batmobile_battle_camera','akvr_batmobile_battle_ray','akvr_batmobile_battle_depth','akvr_batmobile_battle_hit','akvr_arm_ik_read_battle_switch_grip','akvr_batmobile_cockpit_driver') {
     if (-not (Test-ModExport $dll $export)) { throw "Built payload lacks $export; run tools/validate_input.ps1 first." }
 }
 $updates = @(
@@ -31,10 +32,30 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\ArmIkProbe.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ArmIkProbe.cs'); Name='ArmIkProbe.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HandFingerRig.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandFingerRig.cs'); Name='HandFingerRig.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HandPoseTuning.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandPoseTuning.cs'); Name='HandPoseTuning.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\HandPhysicsGeometry.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandPhysicsGeometry.cs'); Name='HandPhysicsGeometry.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\HandContactSolver.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandContactSolver.cs'); Name='HandContactSolver.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\FingerSurfaceSolver.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\FingerSurfaceSolver.cs'); Name='FingerSurfaceSolver.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\WorldPropGrab.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\WorldPropGrab.cs'); Name='WorldPropGrab.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CharacterContactGrab.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CharacterContactGrab.cs'); Name='CharacterContactGrab.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeGrab.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeGrab.cs'); Name='CapeGrab.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeStunTrace.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeStunTrace.cs'); Name='CapeStunTrace.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeStunSweep.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeStunSweep.cs'); Name='CapeStunSweep.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeStunPhysics.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeStunPhysics.cs'); Name='CapeStunPhysics.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeStunSkin.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeStunSkin.cs'); Name='CapeStunSkin.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\BatmobileHandles.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatmobileHandles.cs'); Name='BatmobileHandles.cs' },
-    @{ Source=(Join-Path $repo 'integrations\Roomscale\BatmobileBattleMonitor.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatmobileBattleMonitor.cs'); Name='BatmobileBattleMonitor.cs' }
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\BatmobileBattleMonitor.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatmobileBattleMonitor.cs'); Name='BatmobileBattleMonitor.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\BatarangHandThrow.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatarangHandThrow.cs'); Name='BatarangHandThrow.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\GadgetPoseOverride.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\GadgetPoseOverride.cs'); Name='GadgetPoseOverride.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\GadgetHolsterProbe.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\GadgetHolsterProbe.cs'); Name='GadgetHolsterProbe.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\GadgetHolsters.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\GadgetHolsters.cs'); Name='GadgetHolsters.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\HudModuleBridge.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HudModuleBridge.cs'); Name='HudModuleBridge.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\TorsoLeanPolicy.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\TorsoLeanPolicy.cs'); Name='TorsoLeanPolicy.cs' }
 )
+if (!$hasLegacyBatmobile) {
+    foreach ($name in 'BatmobileCamera.cs','BatmobileCameraState.cs') {
+        $updates += @{ Source=(Join-Path $repo "integrations\Roomscale\$name"); Target=(Join-Path $GameRoot "BmGame\Scripts\AKVRRoomscale\$name"); Name=$name }
+    }
+}
 if ($ArmRegistrationPayload) {
     if (-not (Test-ModExport $dll 'akvr_read_hand_gesture') -or
         -not (Test-ModExport $ArmRegistrationPayload 'akvr_finger_evaluation_bind_v2')) {
@@ -44,7 +65,7 @@ if ($ArmRegistrationPayload) {
 }
 $preserved = @{}
 foreach ($relative in 'Binaries\Win64\dinput8.dll','Binaries\Win64\XINPUT9_1_0.dll','Binaries\Win64\openvr_api.dll',
-    'Binaries\Win64\akvr_settings.ini','Binaries\Win64\sdk','Binaries\Win64\plugins','BmGame\Scripts','BmGame\Mods') {
+    'Binaries\Win64\akvr_settings.ini','Binaries\Win64\akvr_batmobile_handles.txt','Binaries\Win64\sdk','Binaries\Win64\plugins','BmGame\Scripts','BmGame\Mods') {
     $path = Join-Path $GameRoot $relative
     if (-not (Test-Path -LiteralPath $path)) { continue }
     $files = if (Test-Path -LiteralPath $path -PathType Container) { Get-ChildItem -LiteralPath $path -File -Recurse } else { Get-Item -LiteralPath $path }

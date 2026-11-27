@@ -11,6 +11,19 @@ inline Quat multiply(Quat a, Quat b) noexcept {
     return {xyz.x, xyz.y, xyz.z, a.w*b.w - dot(av, bv)};
 }
 
+// Rebase a submitted wrist for a small elevation change only. Component X/Y
+// still ride with the pawn, so normal walking does not inherit world-space lag.
+inline Vec3 step_effector_delta(float elevation, float scale, Quat component) noexcept {
+    Quat rotation{};
+    if (!std::isfinite(elevation) || std::fabs(elevation) < 1.f || std::fabs(elevation) > 24.f ||
+        !std::isfinite(scale) || scale < .25f || scale > 4.f || !unit(component, rotation))
+        return {};
+    const Vec3 axis{-rotation.x, -rotation.y, -rotation.z};
+    const Vec3 vertical{0.f, 0.f, -elevation / scale};
+    const Vec3 twice = cross(axis, vertical) * 2.f;
+    return vertical + twice * rotation.w + cross(axis, twice);
+}
+
 inline bool roll_segment(Vec3 segment, float degrees, Quat& rotation) noexcept {
     Vec3 axis{};
     if (!std::isfinite(degrees) || degrees == 0.f || !unit(segment, axis)) return false;

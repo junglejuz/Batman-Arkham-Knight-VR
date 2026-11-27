@@ -13,6 +13,7 @@
 void akvr_gamepad_install();
 unsigned long long akvr_gamepad_right_stick_ms();   // SWINGEASE: ms since the right stick was last off centre
 bool akvr_gamepad_recent_turn();
+bool akvr_gamepad_turn_active();
 unsigned long long akvr_gamepad_left_trigger_ms();  // AIMTRIGGER: ms since the left trigger was last held
 const char*        akvr_gamepad_trigger_diag();     // AIMTRIGGER2: status line
 

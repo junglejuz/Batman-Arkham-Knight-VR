@@ -81,5 +81,56 @@ int main() {
     CHECK(!bob.stabilize(center, root, 0, true, .1f));
     CHECK(bob.stabilize(center, root, 0, true, .1f));
     CHECK(near(center[0], 130) && near(center[1], 214) && near(center[2], 181));
-    std::puts("PASS locomotion head bob: stable sprint stop, pawn translation and yaw, and reset");
+
+    // When groundZ is supplied, UE3's instantaneous crouch capsule drop on
+    // pawn root Z must not teleport the blended camera Z on frame 1 of crouch.
+    bob.reset();
+    float groundRoot[3] = {100, 200, 86};
+    float groundZ = 0;
+    float crouchCenter[3] = {108, 204, 170};
+    CHECK(!bob.stabilize(crouchCenter, groundRoot, 0, true, .1f, false, groundZ));
+    CHECK(bob.stabilize(crouchCenter, groundRoot, 0, true, .1f, false, groundZ));
+    // First frame of crouch: capsule root drops 30 UU instantly, while groundZ
+    // and the animated head stay near standing height.
+    groundRoot[2] = 56;
+    crouchCenter[2] = 168;
+    CHECK(!bob.stabilize(crouchCenter, groundRoot, 0, true, .016f, true, groundZ));
+    // Must stay smoothly between 168 and 170 (no 30-unit jump down to ~140).
+    CHECK(crouchCenter[2] >= 167.9f && crouchCenter[2] <= 170.1f);
+
+    // A shallow step affects the camera and its published torso anchor
+    // together. Cuts and low-pose transitions discard the correction.
+    bob.reset();
+    float stepRoot[3] = {0, 0, 80};
+    float stepCenter[3] = {0, 0, 160};
+    CHECK(!bob.stabilize(stepCenter, stepRoot, 0, true, .1f, false, 0, true));
+    CHECK(bob.stabilize(stepCenter, stepRoot, 0, true, .1f, false, 0, true));
+    stepRoot[2] -= 16;
+    CHECK(bob.stabilize(stepCenter, stepRoot, 0, false, .016f, false, -16, true));
+    CHECK(stepCenter[2] > 155 && stepCenter[2] < 160);
+    CHECK(near(stepCenter[2], 144 + bob.step_offset()));
+    for (int i = 0; i < 25; ++i)
+        CHECK(bob.stabilize(stepCenter, stepRoot, 0, false, .016f, false, -16, true));
+    CHECK(std::fabs(stepCenter[2] - 144) < .05f);
+    stepRoot[2] += 16;
+    CHECK(bob.stabilize(stepCenter, stepRoot, 0, false, .016f, false, 0, true));
+    CHECK(stepCenter[2] > 144 && stepCenter[2] < 149);
+    CHECK(near(stepCenter[2], 160 + bob.step_offset()));
+    stepRoot[2] -= 55;
+    CHECK(bob.stabilize(stepCenter, stepRoot, 0, false, .016f, false, -55, true));
+    CHECK(near(stepCenter[2], 105) && near(bob.step_offset(), 0.f));
+    CHECK(!bob.stabilize(stepCenter, stepRoot, 0, false, .016f, true, -55, true));
+    CHECK(near(bob.step_offset(), 0.f));
+
+    // CrouchOffsetBlender ramps smoothly between standing (0) and crouched (1).
+    akvr::body::CrouchOffsetBlender crouchBlend;
+    CHECK(near(crouchBlend.step(false, .016f), 0.f));
+    float mid = crouchBlend.step(true, .09f);
+    CHECK(near(mid, .5f));
+    CHECK(near(crouchBlend.step(true, .09f), 1.f));
+    CHECK(near(crouchBlend.step(false, .09f), .5f));
+    crouchBlend.reset();
+    CHECK(near(crouchBlend.step(false, .016f), 0.f));
+
+    std::puts("PASS locomotion head bob: stable sprint stop, pawn translation and yaw, ground-Z crouch, and reset");
 }

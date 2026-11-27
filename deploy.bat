@@ -5,7 +5,7 @@ if exist "E:\Games\Steam\steamapps\common\Batman Arkham Knight\Binaries\Win64\ve
     echo Deploy refused: version.dll is present. Resolve the loader choice first.
     exit /b 1
 )
-set SRC="D:\Documents\Antigravity\VR_Modding\akvr\build-dinput8\Release\dinput8.dll"
+set SRC="..\builds\current\runtime\Release\dinput8.dll"
 set DST="E:\Games\Steam\steamapps\common\Batman Arkham Knight\Binaries\Win64\dinput8.dll"
 
 copy /Y %SRC% %DST%

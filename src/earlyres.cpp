@@ -50,15 +50,20 @@
 #include <MinHook.h>   // only for the HUD viewport hook, installed at first Present
 #include <intrin.h>    // _ReturnAddress (TEXDRAW)
 #include "camera.h"
+#include "input/gadget_aim.h"   // GADGETRETICLE: auto-learn while a gadget is aimed
 #include "desktop_mirror.h"
 #include "xr.h"
 #include "hud_projection.h"
 #include "hud_attachments.h"
+extern "C" int akvr_hud_attachment_request(int slot);
 #include "gamepad.h"   // AIMHUD: akvr_gamepad_left_trigger_ms
 void akvr_hud_layers_hook_vtable(void** vt);   // HUDLAYERS, defined below
 void akvr_hud_layers_discover();
 void akvr_hud_layers_discover_quick();
+void akvr_gadget_reticle_learn_tick();   // GADGETRETICLE (defined below)
 bool akvr_aim_part_live();          // AIMHUD2: a turret reticle part is in the list (defined below)
+bool akvr_batmobile_battle_active();
+bool akvr_batmobile_battle_reticle_depth(float& meters);
 volatile long g_aimRereads = 0;     // AIMHUD2: tree re-reads at a trigger hold
 bool akvr_hud_room_all();   // ROOMALL
 const char* akvr_hud_layer_xf_list();
@@ -2420,6 +2425,22 @@ namespace {
 
     void hook_set_virtuals(void* self);   // defined with the PROMPTTRACE hooks below
 
+    bool try_read_movie_view(void* movie, void*& view, void**& vt, void*& setp, void*& getp)
+    {
+        view = nullptr; vt = nullptr; setp = nullptr; getp = nullptr;
+        __try
+        {
+            memcpy(&view, (uint8_t*)movie + 0x3c, sizeof(view));     // deliberately unaligned
+            if (!view || (uintptr_t)view < 0x10000) return false;
+            vt = *(void***)view;
+            if (!in_exe_image(vt)) return false;
+            setp = vt[14];                                           // +0x70
+            getp = vt[15];                                           // +0x78
+            return in_exe_image(setp) && in_exe_image(getp);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
     // Re-push a scaled viewport for one movie, and make sure its class is hooked.
     void fix_one_movie(void* movie)
     {
@@ -2429,14 +2450,10 @@ namespace {
         // native (which this game evidently does not call for HUD prompts).
         hook_set_virtuals(movie);
         void* view = nullptr;
-        memcpy(&view, (uint8_t*)movie + 0x3c, sizeof(view));     // deliberately unaligned
-        if (!view || (uintptr_t)view < 0x10000) return;
-
-        void** vt = *(void***)view;
-        if (!in_exe_image(vt)) return;
-        void* setp = vt[14];                                     // +0x70
-        void* getp = vt[15];                                     // +0x78
-        if (!in_exe_image(setp) || !in_exe_image(getp)) return;
+        void** vt = nullptr;
+        void* setp = nullptr;
+        void* getp = nullptr;
+        if (!try_read_movie_view(movie, view, vt, setp, getp)) return;
 
         // Patch this class's SetViewport once, so every later caller is covered too.
         bool known = false;
@@ -3415,11 +3432,18 @@ void akvr_hud_tick()
             // AIMHUD2 2026-10-18 (JJ: only part of the Batmobile HUD moved with the head; log: "candidates 0"): the turret
             // reticle's ~96 children are made when battle mode first starts, after the reads above - so it never qualified. Read the
             // tree again 0.4 s into a left-trigger hold when no reticle part is in the list (once per hold, at most every 5 s).
-            static ULONGLONG s_ltSince = 0, s_aimRead = 0; static bool s_aimArmed = true;
+            static ULONGLONG s_ltSince = 0, s_aimRead = 0, s_battleSince = 0, s_battleRead = 0;
+            static bool s_aimArmed = true;
             const ULONGLONG now = GetTickCount64();
-            if (akvr_gamepad_left_trigger_ms() < 100) { if (!s_ltSince) s_ltSince = now; }
+            const bool battle = akvr_batmobile_battle_active();
+            if (battle) { if (!s_battleSince) { s_battleSince = now; s_battleRead = 0; } }
+            else s_battleSince = 0;
+            if (!battle && akvr_gamepad_left_trigger_ms() < 100) { if (!s_ltSince) s_ltSince = now; }
             else { s_ltSince = 0; s_aimArmed = true; }
-            if (want && s_ltSince && now - s_ltSince > 400 && s_aimArmed && now - s_aimRead > 5000 && !akvr_aim_part_live())
+            if (want && battle && now - s_battleSince > 400 &&
+                (!s_battleRead || (now - s_battleRead > 1500 && !akvr_aim_part_live())))
+            { s_battleRead = now; akvr_hud_layers_discover_quick(); InterlockedIncrement(&g_aimRereads); }
+            else if (want && s_ltSince && now - s_ltSince > 400 && s_aimArmed && now - s_aimRead > 5000 && !akvr_aim_part_live())
             { s_aimArmed = false; s_aimRead = now; akvr_hud_layers_discover_quick(); InterlockedIncrement(&g_aimRereads); }
         }
     }
@@ -3692,7 +3716,9 @@ namespace
     struct Layer
     {
         void* view; uintptr_t node, parentNode; int depth, parent, kids, flags;
-        char name[48]; char key[96]; char path[40];
+        int parts;                                  // PARTS: parts in this part's subtree, itself included
+        char name[48]; char key[96]; char path[40]; char movie[48];
+        float screenX, screenY; bool visible, screenValid;
         float s, dx, dy; bool hide;             // the player's adjustment
         float base[12], last[12]; bool haveLast;   // 2D uses the first 8 (2x4), 3D all 12 (3x4)
         bool hidByUs, baseVisible;                  // HIDE: our visible=false and the game's own state
@@ -3702,6 +3728,23 @@ namespace
         bool scan;                                  // DETCALLOUT: a part of detective mode's scan callout (its own mark)
         bool aim; ULONGLONG aimFreeSince;           // AIMHUD: the Batmobile turret reticle (its own mark); seen shown without the trigger since
     };
+    bool is_menu_movie(const char* name)
+    {
+        if (!name || !name[0]) return false;
+        auto has_ci = [](const char* hay, const char* needle) {
+            const size_t nlen = strlen(needle);
+            for (const char* p = hay; *p; ++p)
+                if (_strnicmp(p, needle, nlen) == 0) return true;
+            return false;
+        };
+        static const char* const kMenu[] = {
+            "Frontend", "PauseMenu", "MainMenu", "WorldMap", "MissionWheel",
+            "Leaderboard", "Loading", "TitleScreen", "Options", "Credits",
+            "SaveLoad", "Benchmark", "MoviePlayer"
+        };
+        for (const char* m : kMenu) if (has_ci(name, m)) return true;
+        return false;
+    }
     Layer   g_layers[2048];
     int     g_nLayers = 0;
     SRWLOCK g_layerLock = SRWLOCK_INIT;
@@ -3755,11 +3798,37 @@ namespace
     uintptr_t g_aimNot[32] = {}; int g_aimNotN = 0; long g_aimRuledOut = 0, g_aimShownFrames = 0;
     char g_aimNotKey[96] = "";
     bool aim_ruled_out(uintptr_t node) { for (int i = 0; i < g_aimNotN; ++i) if (g_aimNot[i] == node) return true; return false; }
-    bool aim_candidate(const char* key, int kids)
+    // GADGETRETICLE 2026-11-19 (hand-aimed gadgets: "make it so it follows the hand pointing at the raycast target"): the
+    // on-foot gadget reticle is not the turret's part, so it is learned once (panel: Gadgets > learn gadget reticle) as the
+    // parts shown while LT is held and hidden after it is released. Learned parts get the aim mark like the turret reticle
+    // (AKN routes them to the aim sheet; xr.cpp hangs that sheet on the hand ray's hit point) and are never ruled out.
+    constexpr int kGadgetKeyMax = 16;   // GADGETRETICLE5: parts from every gadget that has a reticle
+    char g_gadgetKeys[kGadgetKeyMax][96] = {}; int g_gadgetKeyN = 0;
+    bool gadget_key(const char* key)
+    {
+        for (int i = 0; i < g_gadgetKeyN; ++i) if (!strcmp(key, g_gadgetKeys[i])) return true;
+        return false;
+    }
+    // GADGETRETICLE7 (part dump 2026-11-20: every gadget's reticle pieces - Remote Hacking, Batarang, Batclaw, Magnetic
+    // Blast - are children of one container, .../0.0.0.0.1.0.0.0, the same path as the Batmobile turret reticle): on foot
+    // that container has a few children, and it is marked as the gadget reticle as a whole. Driving, the same path holds
+    // the Batmobile's 74-entry world-marker list, which keeps the old rule (48+ children, ruled out when shown off-trigger).
+    bool reticle_container(const char* key)
     {
         static const char kSuf[] = "/0.0.0.0.1.0.0.0";
         const size_t n = strlen(key), s = sizeof(kSuf) - 1;
-        return kids >= 48 && n > s && strcmp(key + n - s, kSuf) == 0;
+        return n > s && strcmp(key + n - s, kSuf) == 0;
+    }
+    bool gadget_container(const char* key, int kids) { return kids < 48 && reticle_container(key); }
+    bool under_container(const char* key) { return strstr(key, "/0.0.0.0.1.0.0.0.") != nullptr; }   // its children carry its mark
+    volatile LONG g_gadgetContainerSeen = 0;
+    bool aim_candidate(const char* key, int kids)
+    {
+        if (gadget_key(key)) return true;
+        if (gadget_container(key, kids)) { InterlockedExchange(&g_gadgetContainerSeen, 1); return true; }
+        // The captured turret container has about 96 children. The 74-child
+        // Batmobile world-marker container uses the same movie path.
+        return kids >= 80 && reticle_container(key);
     }
     void layer_load(Layer& L)
     {
@@ -4022,6 +4091,7 @@ namespace
     NameByKey g_nameCache[2048];
     int       g_nNameCache = 0;
     double    g_discoverMs = 0.0;
+    void register_batmobile_reticle_module(uintptr_t node);
     void tag_after_discover();                  // MARKCARRY: below, beside the colour guard's list
     void discover_layers(bool withNames = true)
     {
@@ -4080,12 +4150,34 @@ namespace
             Layer& R = g_layers[g_nLayers++];
             memset(&R, 0, sizeof(R));
             R.view = m.view; R.node = root; R.depth = 0; R.parent = -1; R.s = 1.0f;
+            _snprintf_s(R.movie, sizeof(R.movie), _TRUNCATE, "%s", m.name[0] ? m.name : "unnamed");
             _snprintf_s(R.path, sizeof(R.path), _TRUNCATE, "c%d", containers);
             for (int k = first; k < g_nLayers; ++k)
             {
                 Layer& L = g_layers[k];
                 L.flags = 0;
                 node_matrix(L.node, L.base, &L.flags);
+                L.visible = ((L.flags & 1) != 0) && (L.parent < 0 || g_layers[L.parent].visible);
+                if (m.bufW > 0 && m.bufH > 0 && !(L.flags & 0x200))
+                {
+                    float sx = 0.0f, sy = 0.0f;
+                    bool ok = true;
+                    for (int cur = k; cur >= first; cur = g_layers[cur].parent)
+                    {
+                        if (g_layers[cur].flags & 0x200) { ok = false; break; }
+                        const float* bm = g_layers[cur].base;
+                        const float nx = bm[0] * sx + bm[1] * sy + bm[3];
+                        const float ny = bm[4] * sx + bm[5] * sy + bm[7];
+                        sx = nx; sy = ny;
+                        if (cur == first) break;
+                    }
+                    if (ok && std::isfinite(sx) && std::isfinite(sy))
+                    {
+                        L.screenX = sx / (float)m.bufW;
+                        L.screenY = sy / (float)m.bufH;
+                        L.screenValid = true;
+                    }
+                }
                 if (L.depth >= 12) continue;          // compass/radar sit ~9 deep
                 uintptr_t kids[96];
                 const int n = node_children(L.node, kids, 96);
@@ -4096,6 +4188,7 @@ namespace
                     memset(&C, 0, sizeof(C));
                     C.view = m.view; C.node = kids[c]; C.parentNode = L.node;
                     C.depth = L.depth + 1; C.parent = k; C.s = 1.0f;
+                    strcpy_s(C.movie, R.movie);
                     _snprintf_s(C.path, sizeof(C.path), _TRUNCATE, "%s.%d", L.path, c);
                 }
             }
@@ -4140,6 +4233,16 @@ namespace
                 if (layer_custom(L)) ++g_layerAdjusted;
             }
         }
+        // PARTS 2026-11-21 — a mark on a part is composed into every descendant's draw (Scaleform carries
+        // the colour transform down the display list), so attaching a part captures its whole subtree.
+        // The tree shows this count so "Attach..." never silently takes 732 parts for a 26-part compass.
+        // Children always follow their parent in this list, so one backward pass sums every subtree.
+        for (int i = 0; i < g_nLayers; ++i) g_layers[i].parts = 1;
+        for (int i = g_nLayers - 1; i > 0; --i)
+        {
+            const int p = g_layers[i].parent;
+            if (p >= 0 && p < i) g_layers[p].parts += g_layers[i].parts;
+        }
         cont_fp_serialize();
         tag_after_discover();                    // MARKCARRY
         LARGE_INTEGER q1; QueryPerformanceCounter(&q1);
@@ -4148,7 +4251,17 @@ namespace
                     "HUD layers: %d in %d containers, %d named, %d adjusted, matrix sets %ld, last search %.1f ms (%s)",
                     g_nLayers, containers, named, g_layerAdjusted, g_layerSets, g_discoverMs,
                     withNames ? "with names" : "quick");
+        uintptr_t battleReticleNode = 0;
+        for (int i = 0; i < g_nLayers; ++i)
+        {
+            if (g_layers[i].node && reticle_container(g_layers[i].key) && g_layers[i].kids >= 80)
+            {
+                battleReticleNode = g_layers[i].node;
+                break;
+            }
+        }
         ReleaseSRWLockExclusive(&g_layerLock);
+        if (battleReticleNode) register_batmobile_reticle_module(battleReticleNode);
         log_add("hud-layers: search %.1f ms (%s), %d parts, %d named, %d adjusted",
                 g_discoverMs, withNames ? "with names" : "quick", g_nLayers, named, g_layerAdjusted);
     }
@@ -4245,12 +4358,60 @@ namespace
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
+    // Game-native HUD module registry (populated by BmSDK HudModuleBridge via synchronous SetColorTransform probe).
+    struct HudModuleReg
+    {
+        char id[64];
+        char label[64];
+        uintptr_t node;
+        bool worldOnly;
+        bool visible;
+        bool hideByUs;
+        bool taggedByUs;
+        bool hidByUs;
+        bool baseVisible;
+    };
+    HudModuleReg g_hudModules[256] = {};
+    int          g_nHudModules = 0;
+    SRWLOCK      g_hudModLock = SRWLOCK_INIT;
+    void register_batmobile_reticle_module(uintptr_t node)
+    {
+        if (!node) return;
+        AcquireSRWLockExclusive(&g_hudModLock);
+        int ridx = -1;
+        for (int i = 0; i < g_nHudModules; ++i)
+            if (strcmp(g_hudModules[i].id, "mod/BatmobileReticle") == 0) { ridx = i; break; }
+        if (ridx < 0 && g_nHudModules < 128)
+        {
+            ridx = g_nHudModules++;
+            memset(&g_hudModules[ridx], 0, sizeof(HudModuleReg));
+            strcpy_s(g_hudModules[ridx].id, "mod/BatmobileReticle");
+        }
+        if (ridx >= 0)
+        {
+            strcpy_s(g_hudModules[ridx].label, "Batmobile Battle Reticle");
+            g_hudModules[ridx].node = node;
+            g_hudModules[ridx].worldOnly = false;
+            g_hudModules[ridx].visible = true;
+        }
+        ReleaseSRWLockExclusive(&g_hudModLock);
+    }
+    volatile LONG g_hudModProbeOn = 0;
+    volatile LONG g_overheadGrappleActive = 0;
+    char         g_hudModProbeId[64] = "";
+    char         g_hudModProbeLabel[64] = "";
+    bool         g_hudModProbeWorld = false;
+    uintptr_t    g_hudModProbeNode = 0;
+    volatile LONG g_radialWheelOpen = 0;
+    volatile LONG g_hudModNeedDiscover = 0;
+
     void hkObjSetCxform(void* obj, const float* cx)
     {
         g_origObjCx(obj, cx);
         __try
         {
             const uintptr_t node = *(const uintptr_t*)((const uint8_t*)obj + 0x48);
+            if (node && g_hudModProbeOn) { g_hudModProbeNode = node; }
             if (node && g_scanLineNodeN && scan_line_node(node)) scan_line_clear(node);   // SCANLINE3
             if (node && g_treeWritable && tag_node(node))
             {
@@ -4261,6 +4422,541 @@ namespace
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
+    bool rt_node_data(uintptr_t node, uintptr_t& data)
+    {
+        const uintptr_t page = node & ~(uintptr_t)0xFFF;
+        if (node < page + 0x38 || !page_ok(page, 0x30)) return false;
+        const uintptr_t idx = (node - page - 0x38) / 0x38;
+        uintptr_t tbl = 0;
+        __try { tbl = *(uintptr_t*)(page + 0x28); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        if (!readable_ptr(tbl) || !page_ok(tbl + 0x28 + idx * 8, 8)) return false;
+        __try { data = *(uintptr_t*)(tbl + 0x28 + idx * 8) & ~(uintptr_t)1; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        return readable_ptr(data) && page_ok(data, 0xa0);
+    }
+    int rt_node_children(uintptr_t node, uintptr_t* out, int max)
+    {
+        uintptr_t d = 0;
+        if (!rt_node_data(node, d)) return 0;
+        uintptr_t s0 = 0, s1 = 0;
+        __try { s0 = *(uintptr_t*)(d + 0x90); s1 = *(uintptr_t*)(d + 0x98); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+        if (!s0) return 0;
+        int n = 0;
+        if (s0 & 1)
+        {
+            const uintptr_t a = s0 & ~(uintptr_t)1;
+            if (!page_ok(a, 0x10)) return 0;
+            uintptr_t cnt = 0;
+            __try { cnt = *(uintptr_t*)(a + 8); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+            if (cnt > 512 || !page_ok(a + 0x10, (size_t)cnt * 8)) return 0;
+            for (uintptr_t i = 0; i < cnt && n < max; ++i)
+            {
+                uintptr_t c = 0;
+                __try { c = *(uintptr_t*)(a + 0x10 + i * 8); } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+                if (is_child_of(c, node)) out[n++] = c;
+            }
+        }
+        else
+        {
+            if (is_child_of(s0, node) && n < max) out[n++] = s0;
+            if (s1 && is_child_of(s1, node) && n < max) out[n++] = s1;
+        }
+        return n;
+    }
+
+    using R2dDrawFn = void (*)(void*, void*);
+    using TcrFn = void (*)(void*);
+    R2dDrawFn g_origR2dDraw = nullptr;
+    TcrFn g_tcrChainUpdates = nullptr;
+    TcrFn g_tcrUpdateTreeData = nullptr;
+    bool g_r2dDrawHooked = false;
+
+    void tcn_set_visible_rt(uintptr_t node, bool visible)
+    {
+        uintptr_t d = 0;
+        if (!rt_node_data(node, d)) return;
+        uint16_t* flags = (uint16_t*)(d + 0x0a);
+        if (visible) *flags |= 1u; else *flags &= ~1u;
+        uintptr_t tcn = *(uintptr_t*)(node + 0x18);
+        if (readable_ptr(tcn))
+        {
+            uintptr_t vt = *(uintptr_t*)tcn;
+            if (readable_ptr(vt))
+            {
+                using HandleChangesFn = void (*)(void*, void*, unsigned);
+                auto hc = *(HandleChangesFn*)(vt + 0x10);
+                if (hc) hc((void*)tcn, (void*)d, 4u); // Change_Visible
+            }
+        }
+    }
+
+    void hkRenderer2DDraw(void* r2d, void* root)
+    {
+        if (!g_origR2dDraw) return;
+        if (!root || !g_nHudModules || !hud_attachments::frame_available() || !hud_attachments::any_routes() ||
+            !g_tcrChainUpdates || !g_tcrUpdateTreeData)
+        {
+            g_origR2dDraw(r2d, root);
+            return;
+        }
+        using BeginPassFn = int (*)(int, int);
+        using EndPassFn = void (*)(int);
+        static BeginPassFn p_beginPass = nullptr;
+        static EndPassFn p_endPass = nullptr;
+        if (!p_beginPass)
+        {
+            if (HMODULE m = GetModuleHandleW(L"XINPUT9_1_0.dll"))
+            {
+                p_beginPass = reinterpret_cast<BeginPassFn>(GetProcAddress(m, "akn_hud_attachment_begin_pass"));
+                p_endPass = reinterpret_cast<EndPassFn>(GetProcAddress(m, "akn_hud_attachment_end_pass"));
+            }
+        }
+        if (!p_beginPass || !p_endPass) { g_origR2dDraw(r2d, root); return; }
+
+        hud_attachments::RouteKey keys[hud_attachments::slot_count];
+        const int routes = hud_attachments::route_keys(keys);
+        if (!routes) { g_origR2dDraw(r2d, root); return; }
+
+        struct ActiveMod { uintptr_t node; int slot; int req; bool origVis; uintptr_t chain[16]; int depth; };
+        ActiveMod mods[16]{};
+        int nMods = 0;
+        const uintptr_t rootAddr = (uintptr_t)root;
+
+        AcquireSRWLockShared(&g_hudModLock);
+        for (int m = 0; m < g_nHudModules && nMods < 16; ++m)
+        {
+            const HudModuleReg& M = g_hudModules[m];
+            if (!M.node || M.worldOnly) continue;
+            int slot = -1;
+            for (int k = 0; k < routes && slot < 0; ++k)
+                if (strcmp(M.id, keys[k].key) == 0) slot = keys[k].slot;
+            if (slot < 0) continue;
+            const int req = ::akvr_hud_attachment_request(slot);
+            if (req <= 0) continue;
+            // Verify M.node is a descendant of this TreeRoot on the Render Thread.
+            ActiveMod am{};
+            am.node = M.node;
+            am.slot = slot;
+            am.req = req;
+            bool ok = false;
+            __try
+            {
+                uintptr_t cur = M.node;
+                int d = 0;
+                while (cur && d < 16)
+                {
+                    am.chain[d++] = cur;
+                    if (cur == rootAddr) { ok = true; break; }
+                    if (!readable_ptr(cur) || (cur & 7) || !page_ok(cur, 0x38)) break;
+                    cur = *(uintptr_t*)(cur + 0x20);
+                }
+                if (ok && d >= 2)
+                {
+                    uintptr_t nd = 0;
+                    if (rt_node_data(M.node, nd))
+                    {
+                        am.origVis = (*(const uint16_t*)(nd + 0x0a) & 1u) != 0;
+                        am.depth = d;
+                    }
+                    else ok = false;
+                }
+                else ok = false;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+            if (ok) mods[nMods++] = am;
+        }
+        ReleaseSRWLockShared(&g_hudModLock);
+
+        if (nMods == 0)
+        {
+            g_origR2dDraw(r2d, root);
+            return;
+        }
+
+        uintptr_t rootTcn = 0;
+        __try { rootTcn = *(uintptr_t*)(rootAddr + 0x18); } __except (EXCEPTION_EXECUTE_HANDLER) { rootTcn = 0; }
+        if (!readable_ptr(rootTcn))
+        {
+            g_origR2dDraw(r2d, root);
+            return;
+        }
+
+        auto flush_tree = [&]() {
+            g_tcrChainUpdates((void*)rootTcn);
+            g_tcrUpdateTreeData((void*)rootTcn);
+        };
+
+        // Pass 0: Render Flat HUD into g_hudRTV with all detached widgets natively hidden.
+        bool anyHidden = false;
+        __try
+        {
+            for (int i = 0; i < nMods; ++i)
+            {
+                if (mods[i].origVis && mods[i].req == 2)
+                {
+                    tcn_set_visible_rt(mods[i].node, false);
+                    anyHidden = true;
+                }
+            }
+            if (anyHidden) flush_tree();
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+        g_origR2dDraw(r2d, root);
+
+        // Pass 1..N: Render each visible attached widget alone into its dedicated capture texture.
+        for (int i = 0; i < nMods; ++i)
+        {
+            if (!mods[i].origVis) continue;
+            if (!p_beginPass(mods[i].slot, mods[i].req == 2 ? 1 : 0)) continue;
+
+            uintptr_t hiddenSibs[256]{};
+            int nHiddenSibs = 0;
+            __try
+            {
+                // Ensure the target widget is visible.
+                tcn_set_visible_rt(mods[i].node, true);
+                // Hide every visible sibling along the ancestor chain up to root so ONLY mods[i] draws.
+                for (int lvl = 0; lvl < mods[i].depth - 1; ++lvl)
+                {
+                    const uintptr_t keepChild = mods[i].chain[lvl];
+                    const uintptr_t parent = mods[i].chain[lvl + 1];
+                    uintptr_t kids[64]{};
+                    const int nk = rt_node_children(parent, kids, 64);
+                    for (int c = 0; c < nk; ++c)
+                    {
+                        if (kids[c] == keepChild) continue;
+                        uintptr_t kd = 0;
+                        if (rt_node_data(kids[c], kd) && (*(const uint16_t*)(kd + 0x0a) & 1u))
+                        {
+                            tcn_set_visible_rt(kids[c], false);
+                            if (nHiddenSibs < 256) hiddenSibs[nHiddenSibs++] = kids[c];
+                        }
+                    }
+                }
+                flush_tree();
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+            g_origR2dDraw(r2d, root);
+
+            __try
+            {
+                for (int s = 0; s < nHiddenSibs; ++s) tcn_set_visible_rt(hiddenSibs[s], true);
+                if (mods[i].req == 2) tcn_set_visible_rt(mods[i].node, false);
+                flush_tree();
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+            p_endPass(mods[i].slot);
+        }
+
+        // Restore all attached widgets to their exact original Render-Thread visibility.
+        __try
+        {
+            bool restored = false;
+            for (int i = 0; i < nMods; ++i)
+            {
+                if (mods[i].origVis) { tcn_set_visible_rt(mods[i].node, true); restored = true; }
+            }
+            if (restored) flush_tree();
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
+    typedef void (*HalDrawFn)(void* hal, void* range, void* r2d);
+    typedef void (*RqProcessFn)(void* rqp, int mode);
+    HalDrawFn   g_origHalDraw = nullptr;
+    RqProcessFn g_rqProcessQueue = nullptr;
+    bool        g_halDrawHooked = false;
+
+    void hkHalDraw(void* hal, void* rangePtr, void* r2d)
+    {
+        if (!g_origHalDraw) return;
+        static thread_local bool tl_inHalDraw = false;
+        float battleDepth = 0;
+        const bool isolateBattle = !tl_inHalDraw && !hud_attachments::batmobile_raycast_claimed() &&
+            akvr_batmobile_battle_reticle_depth(battleDepth);
+        if (tl_inHalDraw || !hal || !rangePtr ||
+            (!isolateBattle && (!g_nHudModules || !hud_attachments::frame_available() || !hud_attachments::any_routes())))
+        {
+            g_origHalDraw(hal, rangePtr, r2d);
+            return;
+        }
+        uint32_t halPass = 0;
+        __try { halPass = *(const uint32_t*)((const uint8_t*)hal + 0x14); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { halPass = 3; }
+        if (halPass == 3)
+        {
+            g_origHalDraw(hal, rangePtr, r2d);
+            return;
+        }
+        using IsHudBoundFn = int (*)();
+        using BeginPassFn = int (*)(int, int);
+        using EndPassFn = int (*)(int);
+        static IsHudBoundFn p_isHudBound = nullptr;
+        static BeginPassFn p_beginPass = nullptr;
+        static EndPassFn p_endPass = nullptr;
+        if (!p_beginPass)
+        {
+            if (HMODULE m = GetModuleHandleW(L"XINPUT9_1_0.dll"))
+            {
+                p_isHudBound = reinterpret_cast<IsHudBoundFn>(GetProcAddress(m, "akn_hud_attachment_is_hud_bound"));
+                p_beginPass = reinterpret_cast<BeginPassFn>(GetProcAddress(m, "akn_hud_attachment_begin_pass"));
+                p_endPass = reinterpret_cast<EndPassFn>(GetProcAddress(m, "akn_hud_attachment_end_pass"));
+            }
+        }
+        if (!p_isHudBound || !p_beginPass || !p_endPass || !p_isHudBound())
+        {
+            g_origHalDraw(hal, rangePtr, r2d);
+            return;
+        }
+
+        hud_attachments::RouteKey keys[hud_attachments::slot_count];
+        const int routes = hud_attachments::route_keys(keys);
+        const bool isolateReticle = !isolateBattle && akvr_gadget_reticle_active();
+        if (!routes && !isolateReticle && !isolateBattle) { g_origHalDraw(hal, rangePtr, r2d); return; }
+
+        struct NodeRoute { uintptr_t node; int slot; int req; };
+        NodeRoute map[64]{};
+        int mapN = 0;
+        if (isolateBattle && TryAcquireSRWLockShared(&g_layerLock))
+        {
+            for (int i = 0; i < g_nLayers && mapN < 64; ++i)
+            {
+                const Layer& layer = g_layers[i];
+                if (layer.node && reticle_container(layer.key) && layer.kids >= 80)
+                    map[mapN++] = { layer.node, hud_attachments::kGadgetReticleSlot, 2 };
+            }
+            ReleaseSRWLockShared(&g_layerLock);
+        }
+        const bool overheadNow = InterlockedCompareExchange(&g_overheadGrappleActive, 0, 0) != 0;
+        int overheadSlot = -1, overheadReq = 0;
+        if (overheadNow)
+        {
+            for (int k = 0; k < routes && overheadSlot < 0; ++k)
+                if (strcmp("mod/OverheadGrapple", keys[k].key) == 0) overheadSlot = keys[k].slot;
+            if (overheadSlot >= 0) overheadReq = ::akvr_hud_attachment_request(overheadSlot);
+            if (overheadReq <= 0) overheadSlot = -1;
+        }
+        AcquireSRWLockShared(&g_hudModLock);
+        for (int m = 0; m < g_nHudModules && mapN < 64; ++m)
+        {
+            const HudModuleReg& M = g_hudModules[m];
+            if (!M.node) continue;
+            bool routedBattle = false;
+            for (int i = 0; isolateBattle && i < mapN; ++i)
+                if (map[i].node == M.node) { routedBattle = true; break; }
+            if (routedBattle) continue;
+            if (isolateReticle &&
+                (strcmp(M.id, "mod/Targets/0") == 0 || strcmp(M.id, "mod/Targets/1") == 0))
+            {
+                // On-foot gadget reticle container (< 48 children; driving Batmobile world-marker list has 48+ children).
+                uintptr_t tmp[48];
+                if (node_children(M.node, tmp, 48) < 48)
+                {
+                    map[mapN++] = { M.node, hud_attachments::kGadgetReticleSlot, 1 };
+                    continue;
+                }
+            }
+            if (M.worldOnly)
+            {
+                // When the 2D overhead/off-screen grapple arrow ("GrappleLedgesOffScreen") is active
+                // and the user attached mod/OverheadGrapple, route Targets world children to that slot;
+                // regular on-target 3D grapple markers stay untouched on MKEYE.
+                if (overheadSlot >= 0 && strncmp(M.id, "mod/Targets/", 12) == 0)
+                    map[mapN++] = { M.node, overheadSlot, overheadReq };
+                continue;
+            }
+            if (strcmp(M.id, "mod/OverheadGrapple") == 0) continue;
+            int slot = -1;
+            for (int k = 0; k < routes && slot < 0; ++k)
+                if (strcmp(M.id, keys[k].key) == 0) slot = keys[k].slot;
+            if (slot < 0) continue;
+            const int req = ::akvr_hud_attachment_request(slot);
+            if (req <= 0) continue;
+            map[mapN++] = { M.node, slot, req };
+        }
+        ReleaseSRWLockShared(&g_hudModLock);
+
+        if (mapN == 0)
+        {
+            g_origHalDraw(hal, rangePtr, r2d);
+            return;
+        }
+
+        // Mirror HAL::Draw (0x1411D297B..0x1411D29CE) matrix-state update for Display_Prepass (1) / Display_Final (2).
+        if (halPass == 1 || halPass == 2)
+        {
+            __try
+            {
+                using GetMatricesFn = uint8_t* (*)(void*);
+                void** halVt = *(void***)hal;
+                auto getMatrices = reinterpret_cast<GetMatricesFn>(halVt[0x1E8 / 8]);
+                uint8_t* m = getMatrices(hal);
+                const uint32_t v = (halPass == 1) ? 1u : 0u;
+                *(uint32_t*)(m + 0x30) = v;
+                *(uint32_t*)(m + 0x2C) = v;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+
+        struct BundleEntryRange { uintptr_t pFirst; uintptr_t pLast; };
+        auto* range = static_cast<BundleEntryRange*>(rangePtr);
+        tl_inHalDraw = true;
+        static int s_halDumpFrames = 0;
+        static int s_halCalls = 0;
+        ++s_halCalls;
+        const bool doDump = (s_halCalls > 30 && s_halDumpFrames < 2);
+        FILE* df = nullptr;
+        if (doDump) {
+            fopen_s(&df, "akn\\hal_draw_diag.log", s_halDumpFrames == 0 ? "w" : "a");
+            if (df) {
+                ++s_halDumpFrames;
+                fprintf(df, "=== HAL::Draw call=%d mapN=%d pFirst=%p pLast=%p ===\n",
+                    s_halCalls, mapN, (void*)range->pFirst, (void*)range->pLast);
+                for (int i = 0; i < mapN; ++i)
+                    fprintf(df, "  map[%d]: slot=%d req=%d node=%p\n", i, map[i].slot, map[i].req, (void*)map[i].node);
+            }
+        }
+        auto classify_tcn = [&](uintptr_t tcn, int& outReq, bool& outNullNode) -> int {
+            outNullNode = false;
+            __try {
+                if (!readable_ptr(tcn) || (tcn & 7) || !page_ok(tcn, 0x30)) { outNullNode = true; return -1; }
+                uintptr_t node = *(const uintptr_t*)(tcn + 0x20);
+                // Text/filter sub-nodes (e.g. TreeCacheText) have tcn->pNode == nullptr;
+                // inherit the enclosing activeSlot so we never break out of a filter/mask pair.
+                if (!node) { outNullNode = true; return -1; }
+                for (int hop = 0; hop < 24 && node; ++hop) {
+                    for (int i = 0; i < mapN; ++i) {
+                        if (map[i].node == node) { outReq = map[i].req; return map[i].slot; }
+                    }
+                    if (!readable_ptr(node) || (node & 7) || !page_ok(node, 0x38)) break;
+                    node = *(const uintptr_t*)(node + 0x20);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            return -1;
+        };
+        static int s_halDropDumps = 0;
+        struct EntryRec { uintptr_t e, tcn, node, pImpl; int slot, chLen, chSlot; bool nullN; };
+        EntryRec recs[64]{};
+        int recN = 0;
+        int slot3Entries = 0;
+        int slot3Began = 0;
+        int slot3Draws = 0;
+        auto flush_rq = [&]() {
+            if (!g_rqProcessQueue) return;
+            __try {
+                using GetRqpFn = void* (*)(void*);
+                void** halVt = *(void***)hal;
+                auto getRqp = reinterpret_cast<GetRqpFn>(halVt[0x1E8 / 8]);
+                if (void* rqp = getRqp(hal)) {
+                    // RenderQueueProcessor::Flush (0x1411DB9C0) calls ProcessQueue(rqp, 2) (QPM_All),
+                    // which flushes QueueCaches ([rqp+0x18]) before EmitToHAL; mode=0 skips cache flush
+                    // and causes ProcessQueue to skip EmitToHAL whenever QueueMode==1 && NeedsFlush!=0.
+                    g_rqProcessQueue(rqp, 2);
+                    const uint8_t* pQueue = *(const uint8_t* const*)((const uint8_t*)rqp + 0x20);
+                    if (pQueue && *(const uint32_t*)(pQueue + 0x14) != *(const uint32_t*)(pQueue + 0x10))
+                        g_rqProcessQueue(rqp, 2);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        };
+        int activeSlot = -1;
+        int activeReq = 0;
+        int entryIdx = 0;
+        while (range->pFirst)
+        {
+            const uintptr_t e = range->pFirst;
+            int slot = -1, req = 0;
+            bool nullNode = false;
+            int chainLen = 0, chainMatchSlot = -1;
+            uintptr_t headTcn = 0, headNode = 0;
+            __try
+            {
+                headTcn = *(const uintptr_t*)(e + 0x38);
+                slot = classify_tcn(headTcn, req, nullNode);
+                if (nullNode && activeSlot >= 0) { slot = activeSlot; req = activeReq; }
+                if (readable_ptr(headTcn) && !(headTcn & 7) && page_ok(headTcn, 0x30))
+                    headNode = *(const uintptr_t*)(headTcn + 0x20);
+                uintptr_t ch = *(const uintptr_t*)(e + 0x08);
+                while (ch && chainLen < 64 && readable_ptr(ch) && !(ch & 7) && page_ok(ch, 0x40)) {
+                    ++chainLen;
+                    int cr = 0;
+                    bool cNull = false;
+                    int cs = classify_tcn(*(const uintptr_t*)(ch + 0x38), cr, cNull);
+                    if (cs >= 0 && chainMatchSlot < 0) chainMatchSlot = cs;
+                    ch = *(const uintptr_t*)(ch + 0x08);
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { slot = -1; }
+            if (slot == 3) ++slot3Entries;
+            if (recN < 64) {
+                recs[recN++] = { e, headTcn, headNode, readable_ptr(e + 0x18) ? *(uintptr_t*)(e + 0x18) : 0,
+                    slot, chainLen, chainMatchSlot, nullNode };
+            }
+            if (df && entryIdx < 80) {
+                fprintf(df, "  [%02d] e=%p tcn=%p node=%p slot=%d chLen=%d chSlot=%d pImpl=%p\n",
+                    entryIdx, (void*)e, (void*)headTcn, (void*)headNode, slot, chainLen, chainMatchSlot,
+                    readable_ptr(e + 0x18) ? *(void**)(e + 0x18) : nullptr);
+            }
+            ++entryIdx;
+
+            if (slot != activeSlot)
+            {
+                // Flush Scaleform's RenderQueue before changing render targets so queued draws
+                // (e.g. when a grapple icon or area-name widget allocates MeshCache buffers)
+                // never bleed across widget/flat-HUD boundaries into HAL::EndDisplay.
+                flush_rq();
+                if (activeSlot >= 0) {
+                    const int d = p_endPass(activeSlot);
+                    if (activeSlot == 3) slot3Draws += d;
+                    activeSlot = -1; activeReq = 0;
+                }
+                if (slot >= 0 && p_beginPass(slot, req == 2 ? 1 : 0)) { activeSlot = slot; activeReq = req; if (slot == 3) ++slot3Began; }
+            }
+
+            using DrawBundleEntryFn = void (*)(void* pImpl, void* keyData, void* entry, void* r2d);
+            void* pImpl = *(void**)(e + 0x18);
+            void* keyData = *(void**)(e + 0x20);
+            void** vt = *(void***)pImpl;
+            auto drawFn = reinterpret_cast<DrawBundleEntryFn>(vt[0x28 / 8]);
+            drawFn(pImpl, keyData, (void*)e, r2d);
+
+            if (range->pFirst == range->pLast)
+            {
+                range->pFirst = 0;
+                range->pLast = 0;
+            }
+            else
+            {
+                range->pFirst = *(const uintptr_t*)e;
+            }
+        }
+        if (activeSlot >= 0) {
+            flush_rq();
+            const int d = p_endPass(activeSlot);
+            if (activeSlot == 3) slot3Draws += d;
+        }
+        // Dump if slot 3 began a pass in this HAL::Draw call but emitted 0 GPU draws!
+        if (s_halDropDumps < 4 && slot3Began > 0 && slot3Draws == 0) {
+            FILE* dropF = nullptr;
+            fopen_s(&dropF, "akn\\hal_drop_diag.log", s_halDropDumps == 0 ? "w" : "a");
+            if (dropF) {
+                ++s_halDropDumps;
+                fprintf(dropF, "=== HAL ZERO-DRAW DROP call=%d halPass=%u entries=%d slot3Entries=%d slot3Began=%d slot3Draws=%d ===\n",
+                    s_halCalls, halPass, entryIdx, slot3Entries, slot3Began, slot3Draws);
+                for (int i = 0; i < recN; ++i) {
+                    const auto& r = recs[i];
+                    fprintf(dropF, "  [%02d] e=%p tcn=%p node=%p slot=%d null=%d chLen=%d chSlot=%d pImpl=%p\n",
+                        i, (void*)r.e, (void*)r.tcn, (void*)r.node, r.slot, r.nullN ? 1 : 0, r.chLen, r.chSlot, (void*)r.pImpl);
+                }
+                fclose(dropF);
+            }
+        }
+        if (df) { fprintf(df, "=== END entries=%d ===\n", entryIdx); fclose(df); }
+        tl_inHalDraw = false;
+    }
+
     TreeSetVisibleFn g_treeSetVisible = nullptr;
     TreeSetMatrix3Fn g_treeSetMatrix3 = nullptr;
     bool layer_fns_ready()
@@ -4293,6 +4989,26 @@ namespace
                 if (MH_CreateHook((void*)scx, (void*)&hkObjSetCxform, (void**)&g_origObjCx) != MH_OK ||
                     MH_EnableHook((void*)scx) != MH_OK) g_origObjCx = nullptr;
             }
+            // Hook Scaleform HAL::Draw (0x1411D28B0) for crash-free, read-only BundleEntry routing,
+            // and locate RenderQueueProcessor::ProcessQueue (0x1411DB870) to flush queued draws cleanly
+            // at every widget RTV boundary.
+            const uint8_t* rqpFn = (const uint8_t*)(base + (0x1411db870 - 0x140000000));
+            static const uint8_t rqpPro[] = { 0x40,0x53, 0x48,0x83,0xEC,0x30, 0x48,0x89,0x6C,0x24,0x40 };
+            if (memcmp(rqpFn, rqpPro, sizeof(rqpPro)) == 0)
+                g_rqProcessQueue = (RqProcessFn)rqpFn;
+            const uint8_t* hd = (const uint8_t*)(base + (0x1411d28b0 - 0x140000000));
+            static const uint8_t hdPro[] = { 0x48,0x89,0x5C,0x24,0x10, 0x48,0x89,0x74,0x24,0x18, 0x57, 0x48,0x83,0xEC,0x30 };
+            if (memcmp(hd, hdPro, sizeof(hdPro)) == 0)
+            {
+                MH_Initialize();
+                if (MH_CreateHook((void*)hd, (void*)&hkHalDraw, (void**)&g_origHalDraw) == MH_OK &&
+                    MH_EnableHook((void*)hd) == MH_OK)
+                    g_halDrawHooked = true;
+                else
+                    g_origHalDraw = nullptr;
+            }
+            // Note: mutating TreeCacheNode via HandleChanges/UpdateTreeData inside Renderer2DImpl::Draw
+            // conflicts with Context::NextCapture; keep g_r2dDrawHooked=false for crash-free operation.
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { state = -1; }
         log_add("hud-layers: visible/3D setters %s; colour mark %s; colour guard %s", state > 0 ? "found" : "NOT matched (hide/3D moves off)",
@@ -4332,9 +5048,10 @@ namespace
     bool hud_attachment_protected(int index)
     {
         const auto protected_layer = [](const Layer& layer) {
-            return layer.world || layer.aim || layer.scan || scan_key(layer.key, nullptr);
+            const bool is_battle_reticle = layer.aim && reticle_container(layer.key) && layer.kids >= 80;
+            return layer.world || (layer.aim && !is_battle_reticle) || layer.scan || scan_key(layer.key, nullptr);
         };
-        if (g_layers[index].depth == 0 || (g_layers[index].flags & 0x200)) return true;
+        if (g_layers[index].depth == 0 || (g_layers[index].flags & 0x200) || is_menu_movie(g_layers[index].movie)) return true;
         for (int parent = index; parent >= 0; parent = g_layers[parent].parent)
             if (protected_layer(g_layers[parent])) return true;
         for (int child = index + 1; child < g_nLayers && g_layers[child].view == g_layers[index].view; ++child)
@@ -4342,9 +5059,42 @@ namespace
         return false;
     }
 
+    struct PostAttachTag { uintptr_t node; uintptr_t parent; float tagV; };
+    PostAttachTag g_postAttachTags[64] = {};
+    int           g_nPostAttachTags = 0;
+    long          g_postAttachRepairs = 0;
+
+    void reapply_post_attach_tags()
+    {
+        if (!g_nPostAttachTags || !g_treeWritable) return;
+        for (int i = 0; i < g_nPostAttachTags; ++i)
+        {
+            const PostAttachTag& P = g_postAttachTags[i];
+            __try
+            {
+                if (!is_child_of(P.node, P.parent)) continue;
+                uintptr_t d = 0;
+                if (!node_data(P.node, d)) continue;
+                if (!has_value(d, P.tagV))
+                {
+                    if (uint8_t* w = (uint8_t*)g_treeWritable((void*)P.node, 2))
+                    {
+                        mark_rgb(w, P.tagV);
+                        ++g_tagRewrites;
+                        if (++g_postAttachRepairs <= 10)
+                            log_add("hud-attach: repaired tag wiped by movie update #%ld (node=%p)", g_postAttachRepairs, (void*)P.node);
+                    }
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    }
+
     void apply_layers(void* view)
     {
-        if ((!g_layerAdjusted && !g_layerRestores && !g_roomAll && g_tagNodeN == 0) || !g_treeSetMatrix || !layer_fns_ready()) return;
+        g_nPostAttachTags = 0;
+        if (InterlockedExchange(&g_hudModNeedDiscover, 0) != 0) discover_layers(false);
+        if ((!g_layerAdjusted && !g_layerRestores && !g_roomAll && g_tagNodeN == 0 && g_nHudModules == 0) || !g_treeSetMatrix || !layer_fns_ready()) return;
         if (!TryAcquireSRWLockShared(&g_layerLock)) return;
         static bool s_aimGrp[2048];   // AIMHUD3: the parent of a reticle part (aimgroup 1)
         if (g_autoDirty)
@@ -4398,7 +5148,20 @@ namespace
         static bool s_markAbove[2048];              // KEEPGLOW3: this part or one above it is marked
         const bool attachments_active = hud_attachments::frame_available() && hud_attachments::any_routes();
         static int attachment_slots[2048];
-        static bool attachment_below[2048], deferred_room_mark[2048];
+        static bool attachment_below[2048], deferred_room_mark[2048], mod_hide[2048];
+        for (int i = 0; i < g_nLayers; ++i) mod_hide[i] = false;
+        if (g_nHudModules > 0)
+        {
+            AcquireSRWLockShared(&g_hudModLock);
+            for (int m = 0; m < g_nHudModules; ++m)
+            {
+                const HudModuleReg& M = g_hudModules[m];
+                if (!M.node || !M.hideByUs) continue;
+                for (int i = 0; i < g_nLayers; ++i)
+                    if (g_layers[i].node == M.node) { mod_hide[i] = true; break; }
+            }
+            ReleaseSRWLockShared(&g_hudModLock);
+        }
         if (attachments_active)
         {
             hud_attachments::RouteKey keys[hud_attachments::slot_count];
@@ -4412,6 +5175,81 @@ namespace
                         if (strcmp(L.key, keys[k].key) == 0) slot = keys[k].slot;
                 attachment_slots[i] = slot >= 0 && !s_aimGrp[i] && !hud_attachment_protected(i) ? slot : -1;
                 attachment_below[i] = false;
+            }
+            // Game-native HUD modules: when Native Multi-Pass Scaleform Rendering is active,
+            // hkRenderer2DDraw isolates mod/* subtrees directly on the Render Thread without
+            // needing cxform tag smuggling. Fall back to cxform tagging only if unhooked.
+            if (g_nHudModules > 0 && !g_r2dDrawHooked && !g_halDrawHooked)
+            {
+                AcquireSRWLockShared(&g_hudModLock);
+                for (int m = 0; m < g_nHudModules; ++m)
+                {
+                    const HudModuleReg& M = g_hudModules[m];
+                    if (!M.node || M.worldOnly) continue;
+                    int slot = -1;
+                    for (int k = 0; k < routes && slot < 0; ++k)
+                        if (strcmp(M.id, keys[k].key) == 0) slot = keys[k].slot;
+                    if (slot < 0) continue;
+                    bool foundInLayers = false;
+                    for (int i = 0; i < g_nLayers; ++i)
+                    {
+                        if (g_layers[i].node == M.node)
+                        {
+                            attachment_slots[i] = slot;
+                            foundInLayers = true;
+                            break;
+                        }
+                    }
+                    // Fallback for dynamically created HUD modules (e.g. HealthBar) not yet in g_layers[]:
+                    // stamp the node directly and mark its nearest ancestor in g_layers[] as attachment_below
+                    // so GrandMasterMovie does not overwrite it with kPartTag.
+                    if (!foundInLayers && g_treeWritable)
+                    {
+                        const float tagV = hud_attachments::tag(slot);
+                        __try
+                        {
+                            if (readable_ptr(M.node) && page_ok(M.node, 0x38))
+                            {
+                                const uintptr_t parent = *(const uintptr_t*)(M.node + 0x20);
+                                uintptr_t d = 0;
+                                if (readable_ptr(parent) && node_data(M.node, d))
+                                {
+                                    if (!has_value(d, tagV))
+                                    {
+                                        if (uint8_t* w = (uint8_t*)g_treeWritable((void*)M.node, 2))
+                                        {
+                                            mark_rgb(w, tagV);
+                                            ++g_tagSets;
+                                        }
+                                    }
+                                    if (!tag_node(M.node) && g_tagNodeN < 1024)
+                                    {
+                                        g_tagVals[g_tagNodeN] = tagV;
+                                        g_tagNodes[g_tagNodeN] = M.node;
+                                        InterlockedIncrement(&g_tagNodeN);
+                                    }
+                                    else
+                                    {
+                                        const LONG n = g_tagNodeN;
+                                        for (LONG k = 0; k < n; ++k)
+                                            if (g_tagNodes[k] == M.node) { g_tagVals[k] = tagV; break; }
+                                    }
+                                    if (g_nPostAttachTags < 64)
+                                        g_postAttachTags[g_nPostAttachTags++] = { M.node, parent, tagV };
+                                    uintptr_t anc = parent;
+                                    for (int hop = 0; hop < 8 && readable_ptr(anc) && page_ok(anc, 0x38); ++hop)
+                                    {
+                                        for (int i = 0; i < g_nLayers; ++i)
+                                            if (g_layers[i].node == anc) { attachment_below[i] = true; break; }
+                                        anc = *(const uintptr_t*)(anc + 0x20);
+                                    }
+                                }
+                            }
+                        }
+                        __except (EXCEPTION_EXECUTE_HANDLER) {}
+                    }
+                }
+                ReleaseSRWLockShared(&g_hudModLock);
             }
             for (int i = g_nLayers - 1; i > 0; --i)
                 if ((attachment_below[i] || attachment_slots[i] >= 0) && g_layers[i].parent >= 0)
@@ -4434,7 +5272,7 @@ namespace
             const bool moved = layer_moved(L);
             // ZOOMHIDE 2026-09-30 — JJ: the game's own 2D zoom vignette is the same part as the gameplay tips, so a
             // plain hide took the tips too. "hide while zoomed" hides it only while our zoom vignette is on.
-            const bool hideNow = L.hide || (L.zoomHide && akvr_xr_vig_active());
+            const bool hideNow = L.hide || mod_hide[i] || (L.zoomHide && akvr_xr_vig_active());
             const bool roomNow0 = roomWanted && !above && !deferred_room_mark[i];
             const bool mkNow = (g_mkTagOn && L.world && !roomNow0) || aimPart;   // MKTAG: the marker part itself (its pieces inherit it); AIMHUD
             const bool roomNow = roomNow0 || mkNow || attachmentNow;
@@ -4447,12 +5285,12 @@ namespace
                 if (!is_child_of(L.node, L.parentNode)) continue;          // node gone or moved
                 float cur[12]; int flags = 0;
                 if (!node_matrix(L.node, cur, &flags)) continue;
-                if (L.aim)
+                if (L.aim && !gadget_key(L.key) && !gadget_container(L.key, L.kids))
                 {   // AIMHUD: shown with the trigger released for 3 s = not the reticle (the Batmobile's world-marker list)
                     const bool shown = (flags & 1) != 0;
                     if (shown) ++g_aimShownFrames;
                     const ULONGLONG now = GetTickCount64();
-                    if (!shown || akvr_gamepad_left_trigger_ms() < 400) L.aimFreeSince = 0;
+                    if (!shown || akvr_batmobile_battle_active() || akvr_gamepad_left_trigger_ms() < 400) L.aimFreeSince = 0;
                     else if (!L.aimFreeSince) L.aimFreeSince = now;
                     else if (now - L.aimFreeSince > 3000)
                     {
@@ -4483,6 +5321,8 @@ namespace
                         {
                             if (uint8_t* w = (uint8_t*)g_treeWritable((void*)L.node, 2)) mark_rgb(w, 0.0f);
                         }
+                        if (attachmentNow && g_nPostAttachTags < 64)
+                            g_postAttachTags[g_nPostAttachTags++] = { L.node, L.parentNode, tagV };
                         L.taggedByUs = roomNow;
                         if (!roomNow)   // PARTTAG2: off the guard's list, so the game's own colour stays
                             for (LONG k = 0; k < g_tagNodeN; ++k)
@@ -4551,6 +5391,42 @@ namespace
             }
             __except (EXCEPTION_EXECUTE_HANDLER) { L.node = 0; }
         }
+        // Directly tag native in-world target containers (mod/Targets/0, mod/Targets/1 — never Compass)
+        // with kMkTag so MKEYE routes grapple/gel/predator/objective billboards into stereo eye layers
+        // even when those containers sit deeper than discover_layers()'s tree snapshot.
+        if (g_mkTagOn && g_treeWritable && g_nHudModules > 0)
+        {
+            AcquireSRWLockShared(&g_hudModLock);
+            for (int m = 0; m < g_nHudModules; ++m)
+            {
+                const HudModuleReg& M = g_hudModules[m];
+                if (!M.node || !M.worldOnly || strncmp(M.id, "mod/Targets/", 12) != 0) continue;
+                __try
+                {
+                    uintptr_t d = 0;
+                    if (node_data(M.node, d))
+                    {
+                        if (!has_value(d, kMkTag))
+                        {
+                            if (uint8_t* w = (uint8_t*)g_treeWritable((void*)M.node, 2))
+                            {
+                                mark_rgb(w, kMkTag);
+                                ++g_tagSets;
+                                ++g_mkTagSets;
+                            }
+                        }
+                        if (!tag_node(M.node) && g_tagNodeN < 1024)
+                        {
+                            g_tagVals[g_tagNodeN] = kMkTag;
+                            g_tagNodes[g_tagNodeN] = M.node;
+                            InterlockedIncrement(&g_tagNodeN);
+                        }
+                    }
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+            ReleaseSRWLockShared(&g_hudModLock);
+        }
         ReleaseSRWLockShared(&g_layerLock);
     }
 
@@ -4566,6 +5442,7 @@ namespace
             if (RootState* rs = root_state(view, false)) if (rs->want) apply_root(view, false);
         apply_layers(view);                      // before the frame is captured
         const uintptr_t r27 = g_orig27 ? g_orig27(view, flag) : 0;
+        reapply_post_attach_tags();              // re-stamp any attachment tag wiped by movie update
         if (g_scanKillOn && g_scanBoxNode && g_scanOn && g_scanLineOn && g_treeSetVisible)   // SCANLINE4: after the movie's own update too (off since SCANBOX)
         {
             __try { if (is_child_of(g_scanBoxNode, g_scanBoxParent)) { scan_line_kill(g_scanBoxNode); ++g_scanLinePost; } else g_scanBoxNode = 0; }
@@ -4591,6 +5468,208 @@ void akvr_hud_layers_hook_vtable(void** vt)
 }
 void  akvr_hud_layers_discover() { discover_layers(true); }
 void  akvr_hud_layers_discover_quick() { discover_layers(false); }   // PAUSESTUTTER: no name search
+
+// GADGETRETICLE: learn the on-foot gadget reticle parts. Armed from the panel; then hold LT with a gadget in first
+// person for 0.7 s (parts shown = sample A), release LT for 0.7 s (parts shown = B). A minus B, top-most parts only,
+// becomes the learned list (up to 4), saved as gadget_reticle= in akvr_settings.ini.
+namespace {
+    volatile LONG g_gadgetLearn = 0;   // 0 idle, 1 waiting for an LT hold, 2 sampled, waiting for the release
+    struct LearnPart { char key[96], parent[96], name[48]; int kids; };
+    LearnPart g_gadgetSample[2048]; int g_gadgetSampleN = 0;   // GADGETRETICLE5: the whole part list (was 128 - cut off)
+    char g_gadgetLearnMsg[200] = "";
+    char g_gadgetLearnFor[64] = "";
+    struct LearnedGadget { char name[64]; int tries; };
+    LearnedGadget g_learnedGadgets[48]; int g_learnedGadgetN = 0;
+    int gadget_learn_tries(const char* name)   // 2 = done (learned, or no reticle after two tries)
+    {
+        for (int i = 0; i < g_learnedGadgetN; ++i) if (!strcmp(g_learnedGadgets[i].name, name)) return g_learnedGadgets[i].tries;
+        return 0;
+    }
+    void gadget_learn_result(const char* name, bool learned)
+    {
+        for (int i = 0; i < g_learnedGadgetN; ++i)
+            if (!strcmp(g_learnedGadgets[i].name, name)) { g_learnedGadgets[i].tries = learned ? 2 : g_learnedGadgets[i].tries + 1; return; }
+        if (g_learnedGadgetN < 48) { strcpy_s(g_learnedGadgets[g_learnedGadgetN].name, name); g_learnedGadgets[g_learnedGadgetN++].tries = learned ? 2 : 1; }
+    }
+    char g_gadgetKeyList[kGadgetKeyMax * 97] = "";
+
+    int shown_parts(LearnPart* out, int max)
+    {
+        int n = 0;
+        if (!TryAcquireSRWLockShared(&g_layerLock)) return -1;
+        for (int i = 0; i < g_nLayers && n < max; ++i)
+        {
+            const Layer& L = g_layers[i];
+            float m[12]; int flags = 0;
+            if (!L.node || !is_child_of(L.node, L.parentNode) || !node_matrix(L.node, m, &flags) || !(flags & 1)) continue;
+            strcpy_s(out[n].key, L.key);
+            strcpy_s(out[n].parent, L.parent >= 0 && L.parent < g_nLayers ? g_layers[L.parent].key : "");
+            strcpy_s(out[n].name, L.name);
+            out[n].kids = L.kids;
+            ++n;
+        }
+        ReleaseSRWLockShared(&g_layerLock);
+        return n;
+    }
+
+    void gadget_keys_changed()
+    {
+        g_gadgetKeyList[0] = 0;
+        for (int i = 0; i < g_gadgetKeyN; ++i) { if (i) strcat_s(g_gadgetKeyList, ";"); strcat_s(g_gadgetKeyList, g_gadgetKeys[i]); }
+        AcquireSRWLockExclusive(&g_layerLock);
+        for (int i = 0; i < g_nLayers; ++i) if (gadget_key(g_layers[i].key)) { g_layers[i].aim = true; g_layers[i].aimFreeSince = 0; }
+        ReleaseSRWLockExclusive(&g_layerLock);
+        g_autoDirty = true;
+    }
+}
+
+static volatile LONG g_gadgetLearnSaved = 0;   // a finished learn waits for hooks.cpp to save it
+// LEARNFREEZE (2026-11-21: every automatic learn froze the game ~1.2 s, 0.7 s into a gadget aim - the VR view went
+// black and first person / rotation settled wrong afterwards): the full HUD name search walks the whole Scaleform
+// object graph on the game thread. The automatic learn now uses the quick search (names already found are reused);
+// the full search runs only for the panel's "learn gadget reticle" button.
+static volatile LONG g_gadgetLearnManual = 0;
+void akvr_gadget_reticle_learn_tick()
+{
+    LONG state = g_gadgetLearn;
+    if (!state)
+    {   // GADGETRETICLE2 (2026-11-20: the reticle stayed flat - nothing had been learned): with no gadget reticle known,
+        // the first first-person gadget aim learns it automatically; a try that finds nothing is repeated after 30 s.
+        static ULONGLONG s_lastAuto = 0;
+        const ULONGLONG t = GetTickCount64();
+        // GADGETRETICLE4: say what the automatic learn is waiting for (shown in the gadget script's log)
+        // GADGETRETICLE5: each gadget has its own reticle - learn once per gadget (per session), two tries at most
+        const std::string gadget = akvr_gadget_current_name();
+        const int tries = gadget_learn_tries(gadget.c_str());
+        const char* wait = gadget.empty() ? "waiting: no gadget selected" :
+            tries >= 2 ? "" :
+            (akvr_gamepad_left_trigger_ms() >= 100 && !akvr_gadget_aiming_now()) ? "waiting: aim a gadget" :
+            !akvr_fp_level_view() ? "waiting: first person is not in its level view" :
+            (tries > 0 && s_lastAuto && t - s_lastAuto < 30000) ? "waiting: retry 30 s after the last try" : "";
+        if (wait[0] && strcmp(g_gadgetLearnMsg, wait) != 0 && strncmp(g_gadgetLearnMsg, "nothing learned", 15) != 0 &&
+            strncmp(g_gadgetLearnMsg, "learned", 7) != 0)
+            strcpy_s(g_gadgetLearnMsg, wait);
+        if (wait[0] || tries >= 2) return;
+        strcpy_s(g_gadgetLearnFor, gadget.c_str());
+        s_lastAuto = t;
+        InterlockedExchange(&g_gadgetLearnManual, 0);   // LEARNFREEZE
+        InterlockedExchange(&g_gadgetLearn, 1);
+        strcpy_s(g_gadgetLearnMsg, "learning the gadget reticle (automatic): keep aiming for a second, then stop aiming");
+        log_add("GADGETRETICLE: automatic learn started with %s", akvr_gadget_current_name().c_str());
+        state = 1;
+    }
+    static ULONGLONG s_since = 0;
+    const ULONGLONG now = GetTickCount64();
+    const bool held = akvr_gamepad_left_trigger_ms() < 100 || akvr_gadget_aiming_now();   // GADGETAIMING: LT or a gadget aim
+    if (state == 1)
+    {
+        if (!held || !akvr_fp_level_view()) { s_since = 0; return; }
+        if (!s_since) s_since = now;
+        if (now - s_since < 700) return;
+        // GADGETRETICLE6: with instance names (the reticle may have been made by this aim) - LEARNFREEZE: panel button only
+        if (g_gadgetLearnManual) akvr_hud_layers_discover(); else akvr_hud_layers_discover_quick();
+        const int n = shown_parts(g_gadgetSample, 2048);
+        if (n < 0) return;   // a read is running: next frame
+        g_gadgetSampleN = n; s_since = 0;
+        InterlockedExchange(&g_gadgetLearn, 2);
+        sprintf_s(g_gadgetLearnMsg, "aiming: %d parts shown - now stop aiming", n);
+        return;
+    }
+    if (held) { s_since = 0; return; }
+    if (!s_since) s_since = now;
+    if (now - s_since < 700) return;
+    static LearnPart s_now[2048];
+    const int n = shown_parts(s_now, 2048);
+    if (n < 0) return;
+    s_since = 0;
+    auto in = [](const LearnPart* list, int count, const char* key) {
+        for (int i = 0; i < count; ++i) if (!strcmp(list[i].key, key)) return true;
+        return false;
+    };
+    // shown while aiming, hidden after: the aim-only parts
+    static LearnPart s_only[2048]; int only = 0;
+    for (int i = 0; i < g_gadgetSampleN && only < 2048; ++i)
+        if (!in(s_now, n, g_gadgetSample[i].key)) s_only[only++] = g_gadgetSample[i];
+    // GADGETRETICLE6 (2026-11-20: 60-110 HUD parts appear only while aiming - prompts, counters, overlays - and the first
+    // 16 kept were noise): a reticle part is an aim-only part whose instance name says so. Every aim-only part is written
+    // to akn\gadget_reticle_parts.txt with its name, so the real reticle can be named if none of these words match.
+    auto reticleName = [](const char* name) {
+        static const char* kWords[] = { "reticle", "reticule", "crosshair", "cross_hair", "xhair", "sight", "target", "aim", "scope", "cursor" };
+        static const char* kNot[] = { "prompt", "button", "text", "label", "help", "tutorial" };
+        char low[48] = {};
+        for (int i = 0; i < 47 && name[i]; ++i) low[i] = (char)tolower((unsigned char)name[i]);
+        for (const char* w : kNot) if (strstr(low, w)) return false;
+        for (const char* w : kWords) if (strstr(low, w)) return true;
+        return false;
+    };
+    {
+        FILE* f = nullptr;
+        if (!fopen_s(&f, "akn\\gadget_reticle_parts.txt", "a") && f)
+        {
+            fprintf(f, "== %s: %d aim-only parts\n", g_gadgetLearnFor, only);
+            for (int i = 0; i < only; ++i)
+                fprintf(f, "%s%s  name=%s  kids=%d  parent=%s\n", reticleName(s_only[i].name) ? "* " : "  ", s_only[i].key,
+                    s_only[i].name[0] ? s_only[i].name : "-", s_only[i].kids, s_only[i].parent);
+            fclose(f);
+        }
+    }
+    auto matched = [&](int i) { return reticleName(s_only[i].name); };
+    int added = 0;
+    for (int i = 0; i < only && g_gadgetKeyN < kGadgetKeyMax; ++i)
+    {
+        if (!matched(i) || gadget_key(s_only[i].key) || under_container(s_only[i].key)) continue;
+        bool parentMatched = false;   // keep the top-most matching part only
+        for (int j = 0; j < only; ++j) if (j != i && matched(j) && !strcmp(s_only[j].key, s_only[i].parent)) { parentMatched = true; break; }
+        if (parentMatched) continue;
+        strcpy_s(g_gadgetKeys[g_gadgetKeyN++], s_only[i].key);
+        ++added;
+    }
+    const bool known = added > 0 || [&] { for (int i = 0; i < only; ++i) if (matched(i) && gadget_key(s_only[i].key)) return true; return false; }();
+    gadget_learn_result(g_gadgetLearnFor, known);
+    const int kept = added;
+    if (added) gadget_keys_changed();
+    InterlockedExchange(&g_gadgetLearn, 0);
+    if (known) sprintf_s(g_gadgetLearnMsg, "learned %s: %d new reticle part(s) (%d aim-only parts)", g_gadgetLearnFor, added, only);
+    else sprintf_s(g_gadgetLearnMsg, "nothing learned for %s: no aim-only part is named like a reticle (%d listed in akn\\gadget_reticle_parts.txt)", g_gadgetLearnFor, only);
+    log_add("GADGETRETICLE: %s: %s", g_gadgetLearnMsg, g_gadgetKeyList);
+    if (kept) InterlockedExchange(&g_gadgetLearnSaved, 1);
+}
+bool akvr_gadget_reticle_learned_take() { return InterlockedExchange(&g_gadgetLearnSaved, 0) != 0; }
+bool akvr_gadget_reticle_known() { return g_gadgetKeyN > 0 || g_gadgetContainerSeen; }   // GADGETRETICLE5/7: native reticle found
+// GADGETRETICLE2: the learn state, its last message and the learned parts, for the gadget script's log.
+extern "C" __declspec(dllexport) int akvr_gadget_reticle_status(char* out, int cap)
+{
+    if (out && cap > 0) _snprintf_s(out, cap, _TRUNCATE, "%s | parts: %s", g_gadgetLearnMsg, g_gadgetKeyList[0] ? g_gadgetKeyList : "none");
+    return (int)g_gadgetLearn;
+}
+
+void akvr_gadget_reticle_learn_start() { g_gadgetLearnMsg[0] = 0; InterlockedExchange(&g_gadgetLearnManual, 1); InterlockedExchange(&g_gadgetLearn, 1);
+    strcpy_s(g_gadgetLearnMsg, "hold LT with a gadget for a second, then let go"); }
+int  akvr_gadget_reticle_learning() { return (int)g_gadgetLearn; }
+const char* akvr_gadget_reticle_msg() { return g_gadgetLearnMsg; }
+const char* akvr_gadget_reticle_keys() { return g_gadgetKeyList; }
+void akvr_gadget_reticle_keys_set(const char* list)
+{
+    g_gadgetKeyN = 0;
+    if (list)
+        for (const char* p = list; *p && g_gadgetKeyN < kGadgetKeyMax; )
+        {
+            const char* end = strchr(p, ';');
+            size_t len = end ? (size_t)(end - p) : strlen(p);
+            // GADGETRETICLE4 (2026-11-20: an empty "gadget_reticle=" line counted its newline as a learned part, so the
+            // automatic learn never started): trim each entry and keep only real names.
+            while (len && (p[len - 1] == '\r' || p[len - 1] == '\n' || p[len - 1] == ' ')) --len;
+            while (len && *p == ' ') { ++p; --len; }
+            if (len > 0 && len < 96)
+            {
+                memcpy(g_gadgetKeys[g_gadgetKeyN], p, len); g_gadgetKeys[g_gadgetKeyN][len] = 0;
+                if (!under_container(g_gadgetKeys[g_gadgetKeyN])) ++g_gadgetKeyN;   // GADGETRETICLE7: the container covers them
+            }
+            if (!end) break;
+            p = end + 1;
+        }
+    gadget_keys_changed();
+}
 void  akvr_hud_steady_set(float v) { g_steady = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
 float akvr_hud_steady() { return g_steady; }
 const char* akvr_hud_steady_diag()
@@ -4627,6 +5706,301 @@ bool  akvr_hud_layer_get(int i, int& depth, int& parent, int& kids, const char*&
     depth = L.depth; parent = L.parent; kids = L.kids; label = L.name[0] ? L.name : L.path;
     s = L.s; x = L.dx; y = L.dy; hide = L.hide; is3d = (L.flags & 0x200) != 0;
     return true;
+}
+// PARTS: how many parts an attach on this part would capture (its whole subtree).
+int   akvr_hud_layer_subtree(int i)
+{
+    AcquireSRWLockShared(&g_layerLock);
+    const int parts = i >= 0 && i < g_nLayers ? g_layers[i].parts : 0;
+    ReleaseSRWLockShared(&g_layerLock);
+    return parts;
+}
+bool  akvr_hud_layer_meta(int i, const char*& movie, const char*& key, bool& visible, bool& menu, bool& world_like,
+                          float& sx, float& sy, bool& pos_ok)
+{
+    if (i < 0 || i >= g_nLayers) return false;
+    const Layer& L = g_layers[i];
+    movie = L.movie;
+    key = L.key;
+    visible = L.visible;
+    menu = is_menu_movie(L.movie);
+    world_like = L.world || L.aim || L.scan || scan_key(L.key, nullptr);
+    sx = L.screenX;
+    sy = L.screenY;
+    pos_ok = L.screenValid;
+    return true;
+}
+extern "C" __declspec(dllexport) void akvr_hud_module_probe_begin(const char* id, const char* label, int world_only)
+{
+    layer_fns_ready();
+    if (!id || !id[0]) return;
+    strcpy_s(g_hudModProbeId, id);
+    strcpy_s(g_hudModProbeLabel, (label && label[0]) ? label : id);
+    g_hudModProbeWorld = world_only != 0;
+    g_hudModProbeNode = 0;
+    InterlockedExchange(&g_hudModProbeOn, 1);
+}
+extern "C" __declspec(dllexport) int akvr_hud_module_probe_end()
+{
+    InterlockedExchange(&g_hudModProbeOn, 0);
+    const uintptr_t node = g_hudModProbeNode;
+    if (!node || !g_hudModProbeId[0]) return 0;
+    AcquireSRWLockExclusive(&g_hudModLock);
+    int idx = -1;
+    for (int i = 0; i < g_nHudModules; ++i)
+        if (strcmp(g_hudModules[i].id, g_hudModProbeId) == 0) { idx = i; break; }
+    if (idx < 0 && g_nHudModules < 128)
+    {
+        idx = g_nHudModules++;
+        memset(&g_hudModules[idx], 0, sizeof(HudModuleReg));
+        strcpy_s(g_hudModules[idx].id, g_hudModProbeId);
+    }
+    if (idx >= 0)
+    {
+        strcpy_s(g_hudModules[idx].label, g_hudModProbeLabel);
+        g_hudModules[idx].node = node;
+        g_hudModules[idx].worldOnly = g_hudModProbeWorld;
+        // For TargetsModule, auto-expose its immediate Scaleform children so the Compass can be
+        // attached independently while leaving the Grapple/world cursor siblings in 3D world space.
+        if (strcmp(g_hudModProbeId, "mod/Targets") == 0)
+        {
+            uintptr_t parentNode = node;
+            uintptr_t kids[16] = {};
+            int nk = node_children(parentNode, kids, 16);
+            if (nk == 1) {
+                uintptr_t grand[16] = {};
+                int ng = node_children(kids[0], grand, 16);
+                if (ng > 1) { parentNode = kids[0]; memcpy(kids, grand, sizeof(kids)); nk = ng; }
+            }
+            for (int c = 0; c < nk && g_nHudModules < 128; ++c)
+            {
+                char cid[64], clab[64];
+                _snprintf_s(cid, sizeof(cid), _TRUNCATE, "mod/Targets/%d", c);
+                int gkids = 0;
+                uintptr_t tmp[32];
+                gkids = node_children(kids[c], tmp, 32);
+                const bool isCompass = (c == 2);
+                if (isCompass)
+                    strcpy_s(clab, "Compass");
+                else
+                    _snprintf_s(clab, sizeof(clab), _TRUNCATE, "Targets World %d (%d sub)", c, gkids);
+                int cidx = -1;
+                for (int i = 0; i < g_nHudModules; ++i)
+                    if (strcmp(g_hudModules[i].id, cid) == 0) { cidx = i; break; }
+                if (cidx < 0 && g_nHudModules < 128) {
+                    cidx = g_nHudModules++;
+                    memset(&g_hudModules[cidx], 0, sizeof(HudModuleReg));
+                    strcpy_s(g_hudModules[cidx].id, cid);
+                }
+                if (cidx >= 0) {
+                    strcpy_s(g_hudModules[cidx].label, clab);
+                    g_hudModules[cidx].node = kids[c];
+                    g_hudModules[cidx].worldOnly = !isCompass;
+                    g_hudModules[cidx].visible = true;
+                }
+                log_add("hud-module: %s -> %s node=%p", cid, clab, (void*)kids[c]);
+            }
+            // Also register the dedicated attachable "Overhead Grapple Indicator" virtual module
+            // (active only when RHudModuleTargets.ScreenGrappleString == "GrappleLedgesOffScreen").
+            if (nk > 0)
+            {
+                int oidx = -1;
+                for (int i = 0; i < g_nHudModules; ++i)
+                    if (strcmp(g_hudModules[i].id, "mod/OverheadGrapple") == 0) { oidx = i; break; }
+                if (oidx < 0 && g_nHudModules < 128) {
+                    oidx = g_nHudModules++;
+                    memset(&g_hudModules[oidx], 0, sizeof(HudModuleReg));
+                    strcpy_s(g_hudModules[oidx].id, "mod/OverheadGrapple");
+                }
+                if (oidx >= 0) {
+                    strcpy_s(g_hudModules[oidx].label, "Overhead Grapple Indicator");
+                    g_hudModules[oidx].node = kids[0];
+                    g_hudModules[oidx].worldOnly = false;
+                    g_hudModules[oidx].visible = true;
+                }
+            }
+        }
+        // For BatmobileModule, auto-expose its immediate Scaleform children so the reticle,
+        // weapon ring, gauges, and other Batmobile widgets can be decoupled and attached independently.
+        else if (strcmp(g_hudModProbeId, "mod/Batmobile") == 0)
+        {
+            FILE* tf = nullptr;
+            fopen_s(&tf, "akn\\batmobile_hud_tree.log", "w");
+            if (tf) fprintf(tf, "mod/Batmobile root=%p\n", (void*)node);
+            uintptr_t parentNode = node;
+            uintptr_t kids[48] = {};
+            int nk = node_children(parentNode, kids, 48);
+            for (int unwrap = 0; unwrap < 2 && nk == 1; ++unwrap) {
+                uintptr_t grand[48] = {};
+                int ng = node_children(kids[0], grand, 48);
+                if (tf) fprintf(tf, "  unwrap[%d] node=%p -> %d kids\n", unwrap, (void*)kids[0], ng);
+                if (ng > 0) { parentNode = kids[0]; memcpy(kids, grand, sizeof(kids)); nk = ng; }
+                else break;
+            }
+            if (tf) fprintf(tf, "  top children=%d\n", nk);
+            for (int c = 0; c < nk && g_nHudModules < 256; ++c)
+            {
+                const uintptr_t kn = kids[c];
+                if (!kn) continue;
+                char cid[64], clab[64];
+                _snprintf_s(cid, sizeof(cid), _TRUNCATE, "mod/Batmobile/%d", c);
+                uintptr_t tmp[48] = {};
+                const int gkids = node_children(kn, tmp, 48);
+                _snprintf_s(clab, sizeof(clab), _TRUNCATE, "Batmobile Part %d (%d sub)", c, gkids);
+                int cidx = -1;
+                for (int i = 0; i < g_nHudModules; ++i)
+                    if (strcmp(g_hudModules[i].id, cid) == 0) { cidx = i; break; }
+                if (cidx < 0 && g_nHudModules < 256) {
+                    cidx = g_nHudModules++;
+                    memset(&g_hudModules[cidx], 0, sizeof(HudModuleReg));
+                    strcpy_s(g_hudModules[cidx].id, cid);
+                }
+                if (cidx >= 0) {
+                    strcpy_s(g_hudModules[cidx].label, clab);
+                    g_hudModules[cidx].node = kn;
+                    g_hudModules[cidx].worldOnly = false;
+                    g_hudModules[cidx].visible = true;
+                }
+                if (tf) fprintf(tf, "  [%d] %s node=%p gkids=%d\n", c, cid, (void*)kn, gkids);
+                log_add("hud-module: %s -> %s node=%p", cid, clab, (void*)kn);
+                // Expose 2nd-level sub-widgets (e.g. inner crosshair vs outer weapon ring inside Batmobile Part 0),
+                // unwrapping up to 2 single-child wrapper clips first.
+                uintptr_t subKids[48] = {};
+                int nSub = gkids;
+                memcpy(subKids, tmp, sizeof(subKids));
+                for (int su = 0; su < 2 && nSub == 1; ++su)
+                {
+                    uintptr_t nextKids[48] = {};
+                    int nNext = node_children(subKids[0], nextKids, 48);
+                    if (tf) fprintf(tf, "    sub-unwrap[%d] node=%p -> %d kids\n", su, (void*)subKids[0], nNext);
+                    if (nNext > 0) { memcpy(subKids, nextKids, sizeof(subKids)); nSub = nNext; }
+                    else break;
+                }
+                if (nSub > 1 && nSub <= 48)
+                {
+                    for (int s = 0; s < nSub && g_nHudModules < 256; ++s)
+                    {
+                        const uintptr_t sn = subKids[s];
+                        if (!sn) continue;
+                        char sid[64], slab[64];
+                        _snprintf_s(sid, sizeof(sid), _TRUNCATE, "mod/Batmobile/%d/%d", c, s);
+                        uintptr_t stmp[48] = {};
+                        const int skids = node_children(sn, stmp, 48);
+                        _snprintf_s(slab, sizeof(slab), _TRUNCATE, "Batmobile Part %d.%d (%d sub)", c, s, skids);
+                        int sidx = -1;
+                        for (int i = 0; i < g_nHudModules; ++i)
+                            if (strcmp(g_hudModules[i].id, sid) == 0) { sidx = i; break; }
+                        if (sidx < 0 && g_nHudModules < 256) {
+                            sidx = g_nHudModules++;
+                            memset(&g_hudModules[sidx], 0, sizeof(HudModuleReg));
+                            strcpy_s(g_hudModules[sidx].id, sid);
+                        }
+                        if (sidx >= 0) {
+                            strcpy_s(g_hudModules[sidx].label, slab);
+                            g_hudModules[sidx].node = sn;
+                            g_hudModules[sidx].worldOnly = false;
+                            g_hudModules[sidx].visible = true;
+                        }
+                        if (tf) fprintf(tf, "    [%d.%d] %s node=%p skids=%d\n", c, s, sid, (void*)sn, skids);
+                        log_add("hud-module: %s -> %s node=%p", sid, slab, (void*)sn);
+                    }
+                }
+            }
+            if (tf) fclose(tf);
+        }
+        // For GrandMasterMovie / HudRoot containers, auto-expose any direct children not already
+        // owned by a named RHudModule (catches Prompts, Equipped Gadget, and other HUD clips).
+        else if (strcmp(g_hudModProbeId, "mod/GrandMaster") == 0 || strcmp(g_hudModProbeId, "mod/HudRoot") == 0)
+        {
+            const bool isRoot = (strcmp(g_hudModProbeId, "mod/HudRoot") == 0);
+            uintptr_t kids[32] = {};
+            const int nk = node_children(node, kids, 32);
+            for (int c = 0; c < nk && g_nHudModules < 128; ++c)
+            {
+                const uintptr_t kn = kids[c];
+                if (!kn) continue;
+                bool covered = false;
+                for (int i = 0; i < g_nHudModules; ++i)
+                {
+                    const uintptr_t en = g_hudModules[i].node;
+                    if (!en || i == idx) continue;
+                    if (en == kn || is_child_of(en, kn) || is_child_of(kn, en)) { covered = true; break; }
+                }
+                if (covered) continue;
+                char cid[64], clab[64];
+                _snprintf_s(cid, sizeof(cid), _TRUNCATE, isRoot ? "mod/HudRoot/%d" : "mod/HUD/%d", c);
+                uintptr_t tmp[32];
+                const int gkids = node_children(kn, tmp, 32);
+                _snprintf_s(clab, sizeof(clab), _TRUNCATE, isRoot ? "HUD Root %d (%d sub)" : "HUD Extra %d (%d sub)", c, gkids);
+                int cidx = -1;
+                for (int i = 0; i < g_nHudModules; ++i)
+                    if (strcmp(g_hudModules[i].id, cid) == 0) { cidx = i; break; }
+                if (cidx < 0 && g_nHudModules < 128) {
+                    cidx = g_nHudModules++;
+                    memset(&g_hudModules[cidx], 0, sizeof(HudModuleReg));
+                    strcpy_s(g_hudModules[cidx].id, cid);
+                }
+                if (cidx >= 0) {
+                    strcpy_s(g_hudModules[cidx].label, clab);
+                    g_hudModules[cidx].node = kn;
+                    g_hudModules[cidx].worldOnly = false;
+                    g_hudModules[cidx].visible = true;
+                }
+                log_add("hud-module: %s -> %s node=%p", cid, clab, (void*)kn);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_hudModLock);
+    g_autoDirty = true;
+    InterlockedExchange(&g_hudModNeedDiscover, 1);
+    return 1;
+}
+extern "C" __declspec(dllexport) int akvr_hud_module_is_attached(const char* id)
+{
+    if (!id || !id[0]) return 0;
+    return (hud_attachments::attached_anchor(id) != hud_attachments::Anchor::Flat || hud_attachments::editing(id)) ? 1 : 0;
+}
+extern "C" __declspec(dllexport) void akvr_radial_wheel_set(int open)
+{
+    InterlockedExchange(&g_radialWheelOpen, open ? 1 : 0);
+}
+extern "C" __declspec(dllexport) void akvr_hud_set_overhead_grapple(int active)
+{
+    InterlockedExchange(&g_overheadGrappleActive, active ? 1 : 0);
+}
+bool akvr_radial_wheel_open() { return g_radialWheelOpen != 0; }
+extern "C" __declspec(dllexport) void akvr_hud_module_set_visible(const char* id, int visible)
+{
+    if (!id || !id[0]) return;
+    const bool isBatmobile = strcmp(id, "mod/Batmobile") == 0;
+    AcquireSRWLockShared(&g_hudModLock);
+    for (int i = 0; i < g_nHudModules; ++i)
+    {
+        if (strcmp(g_hudModules[i].id, id) == 0 ||
+            (isBatmobile && strncmp(g_hudModules[i].id, "mod/Batmobile/", 14) == 0))
+            g_hudModules[i].visible = visible != 0;
+    }
+    ReleaseSRWLockShared(&g_hudModLock);
+}
+extern "C" __declspec(dllexport) void akvr_hud_module_clear()
+{
+    AcquireSRWLockExclusive(&g_hudModLock);
+    g_nHudModules = 0;
+    ReleaseSRWLockExclusive(&g_hudModLock);
+}
+int akvr_hud_module_count() { return g_nHudModules; }
+bool akvr_hud_module_get(int i, const char*& id, const char*& label, bool& visible, bool& worldOnly, bool& hidden)
+{
+    if (i < 0 || i >= g_nHudModules) return false;
+    const HudModuleReg& M = g_hudModules[i];
+    id = M.id; label = M.label; visible = M.visible; worldOnly = M.worldOnly; hidden = M.hideByUs;
+    return true;
+}
+void akvr_hud_module_hide_set(int i, bool hide)
+{
+    AcquireSRWLockExclusive(&g_hudModLock);
+    if (i >= 0 && i < g_nHudModules) g_hudModules[i].hideByUs = hide;
+    ReleaseSRWLockExclusive(&g_hudModLock);
 }
 bool  akvr_hud_layer_room(int i) { return i >= 0 && i < g_nLayers && g_layers[i].room; }
 bool  akvr_hud_layer_zoomhide(int i) { return i >= 0 && i < g_nLayers && g_layers[i].zoomHide; }
@@ -5074,7 +6448,7 @@ extern "C" __declspec(dllexport) float akvr_aim_tag_value() { return kAimTag; }
 bool akvr_aim_part_live()   // AIMHUD2
 {
     bool any = false;
-    if (TryAcquireSRWLockShared(&g_layerLock)) { for (int i = 0; i < g_nLayers && !any; ++i) any = g_layers[i].aim; ReleaseSRWLockShared(&g_layerLock); }
+    if (TryAcquireSRWLockShared(&g_layerLock)) { for (int i = 0; i < g_nLayers && !any; ++i) any = g_layers[i].aim && !gadget_key(g_layers[i].key) && !gadget_container(g_layers[i].key, g_layers[i].kids); ReleaseSRWLockShared(&g_layerLock); }
     else any = true;   // a read is running: do not start another
     return any;
 }
@@ -5115,6 +6489,38 @@ int akvr_hud_target_points(float* xy, int max, int rtW, int rtH, float* off, flo
         while (r >= 0 && r < i && guard++ < 32) { if (g_layers[r].world) { top = false; break; } if (g_layers[r].depth == 0) break; r = g_layers[r].parent; }
         if (!top || r < 0 || r >= i || g_layers[r].depth != 0) continue;
         want[nWant++] = { L.node, g_layers[r].node, g_layers[r].view };
+    }
+    // Also include native in-world target containers (mod/Targets/0, mod/Targets/1 — never Compass)
+    // directly from g_hudModules so MKEYE gets the layout map and live target points even if those
+    // nodes are not in g_layers[].
+    if (g_nHudModules > 0 && nWant < 8 && TryAcquireSRWLockShared(&g_hudModLock))
+    {
+        for (int m = 0; m < g_nHudModules && nWant < 8; ++m)
+        {
+            const HudModuleReg& M = g_hudModules[m];
+            if (!M.node || !M.worldOnly || strncmp(M.id, "mod/Targets/", 12) != 0) continue;
+            bool dup = false;
+            for (int w = 0; w < nWant; ++w) if (want[w].node == M.node) { dup = true; break; }
+            if (dup) continue;
+            uintptr_t root = M.node;
+            __try
+            {
+                for (int up = 0; up < 40; ++up)
+                {
+                    uintptr_t p = *(uintptr_t*)(root + 0x20);
+                    if (!readable_ptr(p) || (p & 7)) break;
+                    root = p;
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { root = 0; }
+            if (!root) continue;
+            void* rootView = nullptr;
+            for (int i = 0; i < g_nLayers; ++i)
+                if (g_layers[i].depth == 0 && g_layers[i].node == root) { rootView = g_layers[i].view; break; }
+            if (!rootView && g_nViews > 0) rootView = g_views[0];
+            if (rootView) want[nWant++] = { M.node, root, rootView };
+        }
+        ReleaseSRWLockShared(&g_hudModLock);
     }
     ReleaseSRWLockShared(&g_layerLock);
     // TARGETMULTI 2026-10-02 — JJ: the Batmobile marker (one of the 74-marker list K4/0.0.0.0.1.0.0.0) "was moving around
@@ -5290,7 +6696,7 @@ void  akvr_hud_layers_dump(const wchar_t* path)
     if (_wfopen_s(&f, path, L"w") != 0 || !f) return;
     discover_layers(false);                       // F2 was slow: no name search here
     fprintf(f, "AKVR HUD layers (HUDLAYERS phase 2)\n%s\n"
-               "index depth parent kids 3D  key  |  a b tx / c d ty (twips)  |  adjustment  |  shown (self/all) at x,y (stage px)\n", g_layerDiag);
+               "index depth parent kids parts 3D  key  |  a b tx / c d ty (twips)  |  adjustment  |  shown (self/all) at x,y (stage px)\n", g_layerDiag);
     // AIMRETICLE 2026-10-03 - JJ: the Batmobile gun reticle must follow the head while aiming, the rest of the HUD stays
     // in the room. Parts have no names, so F2 now writes each part's live visible bit (own and with every parent) and
     // its position on the stage (all parent matrices applied): an F2 aiming vs not aiming shows which part appears at
@@ -5325,8 +6731,8 @@ void  akvr_hud_layers_dump(const wchar_t* path)
         }
         else { memcpy(M, m, sizeof(m)); s_vis[i] = own; }
         s_ax[i] = M[2] / 20.0f; s_ay[i] = M[5] / 20.0f;
-        fprintf(f, "%4d %*sd%d p%-3d kids %-3d %s %-40s | %.3f %.3f %.0f / %.3f %.3f %.0f | s %.2f x %.3f y %.3f %s%s%s%s | shown %d/%d at %.0f,%.0f\n",
-                i, L.depth * 2, "", L.depth, L.parent, L.kids, (L.flags & 0x200) ? "3D" : "  ", L.key,
+        fprintf(f, "%4d %*sd%d p%-3d kids %-3d parts %-4d %s %-40s | %.3f %.3f %.0f / %.3f %.3f %.0f | s %.2f x %.3f y %.3f %s%s%s%s | shown %d/%d at %.0f,%.0f\n",
+                i, L.depth * 2, "", L.depth, L.parent, L.kids, L.parts, (L.flags & 0x200) ? "3D" : "  ", L.key,
                 L.base[0], L.base[1], L.base[3], L.base[4], L.base[5], L.base[7],
                 L.s, L.dx, L.dy, L.hide ? "HIDDEN" : "", L.world ? " ON-TARGET" : "", L.room ? " ROOM" : "", mark,
                 own ? 1 : 0, s_vis[i] ? 1 : 0, s_ax[i], s_ay[i]);

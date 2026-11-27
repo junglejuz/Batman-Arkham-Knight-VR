@@ -74,7 +74,8 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
         _manualCar = seated ? car.Ptr : 0;
 
         // Possession transfers while the boarding animation is still running.
-        bool waitingForSeat = !seated || transition;
+        bool cockpitBattle = BatmobileHandles.Active?.UsesCockpitBattle(car.Ptr, batman.Ptr) == true;
+        bool waitingForSeat = !seated || (transition && !cockpitBattle);
         if (departure || (waitingForSeat && (BatmobileCameraState.IsBatmobileAnimation(batman, car, false) ||
             (transition && sameTransition))))
         {
@@ -92,8 +93,8 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
             return;
         }
 
-        if (waitingForSeat || _manualView || car.bRemoteDrive || car.ArmouredMode || car.bBattleModeControlled ||
-            controller.bAimingBatmobile || controller.bShowingBatmobileAim)
+        if (waitingForSeat || car.bRemoteDrive || (!cockpitBattle && (_manualView || car.ArmouredMode ||
+            car.bBattleModeControlled || car.IsInBattleMode() || controller.bAimingBatmobile || controller.bShowingBatmobileAim)))
         {
             ClearView();
             return;
@@ -104,12 +105,13 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
             RestoreCockpit();
             if (!BeginCockpit(car, batman, sameTransition && !_departing)) return;
         }
-        DrawCockpit(car, batman, dt);
+        DrawCockpit(car, batman, dt, cockpitBattle);
     }
 
     [ComponentRedirect(nameof(R3rdPersonCamera.ToggleDrivingCam))]
     private void ToggleDrivingCamera()
     {
+        if (BatmobileHandles.Active?.CockpitBattle == true) return;
         if (_car?.IsValid == true)
         {
             _manualView = true;
@@ -158,13 +160,19 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
         return true;
     }
 
-    private void DrawCockpit(RVehicleBatmobileBase car, RPawnPlayerBm driver, float dt)
+    private void DrawCockpit(RVehicleBatmobileBase car, RPawnPlayerBm driver, float dt, bool cockpitBattle)
     {
         Owner.DoAdamsCrazyCam = Owner.PawnHiddenByCamera = Owner.bHidePlayer = false;
         car.bDriverIsVisible = true;
         if (driver.bHidden) driver.SetHidden(false);
         driver.bIsTemporarilyHidden = false;
         if (driver.Mesh is { IsValid: true, HiddenGame: true } mesh) mesh.SetHidden(false);
+        if (cockpitBattle)
+        {
+            car.SetBatmobileViewMeshVisible(true);
+            car.HideDriverPitch = car.HideDriverYaw = int.MaxValue;
+            foreach (var state in _meshes) ShowMesh(state.Mesh);
+        }
 
         var rot = car.Rotation;
         float step = Math.Clamp(float.IsFinite(dt) ? dt : 0, 0, .05f);
@@ -187,6 +195,17 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
         {
             Owner.CameraCache = current;
             Owner.LastFrameCameraCache = history;
+        }
+        else if (cockpitBattle)
+        {
+            // Keep secondary camera pose fields synced to the cockpit eye so Battle Mode
+            // weapons (Vulcan/60mm) trace from the cockpit instead of the background 3rd-person camera.
+            var finalPov = Owner.CameraCache.POV;
+            Owner.ViewTarget.POV = finalPov;
+            Owner.CurrentCameraPosition = finalPov.Location;
+            Owner.ActualCameraPosition = finalPov.Location;
+            Owner.Location = finalPov.Location;
+            Owner.Rotation = finalPov.Rotation;
         }
         _settled = Math.Min(SettleTime, _settled + step);
     }
@@ -242,7 +261,13 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
         _meshes.Add(new(mesh, mesh.HiddenGame, mesh.bOwnerNoSee, mesh.bIgnoreOwnerHidden,
             mesh.bIgnoreHiddenActorsMembership, mesh.bBatmobileViewNoSee, mesh.bOnlyBatmobileViewSee,
             mesh.bUpdateSkelWhenNotRendered, mesh.bTickAnimNodesWhenNotRendered));
-        mesh.SetHidden(false);
+        ShowMesh(mesh);
+    }
+
+    private static void ShowMesh(SkeletalMeshComponent mesh)
+    {
+        if (!mesh.IsValid) return;
+        if (mesh.HiddenGame) mesh.SetHidden(false);
         mesh.bOwnerNoSee = mesh.bBatmobileViewNoSee = mesh.bOnlyBatmobileViewSee = false;
         mesh.bIgnoreOwnerHidden = mesh.bIgnoreHiddenActorsMembership = true;
         mesh.bUpdateSkelWhenNotRendered = mesh.bTickAnimNodesWhenNotRendered = true;
@@ -332,4 +357,32 @@ internal static class BatmobileCameraNative
     internal static bool Draw(nint camera, nint driver, nint car, Vector3 location, Rotator rot, float blend) =>
         _seat?.Invoke(camera, driver, car, location.X, location.Y, location.Z,
             rot.Pitch * blend, rot.Yaw, rot.Roll * blend, rot.Pitch, rot.Roll) == 1;
+}
+
+[ScriptComponent(AutoAttach = true)]
+public sealed class BatmobileCockpitDodge : ScriptComponent<RVehicleBatmobileBase>
+{
+    [ComponentRedirect(nameof(RVehicleBatmobileBase.BattleDodge))]
+    private void BattleDodge(Vector3 direction)
+    {
+        if (BatmobileHandles.Active?.CockpitBattle == true && Owner.IsValid)
+        {
+            Vector3 desired = default;
+            if (Owner.SimObj is RVehicleSimBatmobile { IsValid: true } sim)
+            {
+                var move = sim.AbsoluteMoveDirection;
+                move.Z = 0f;
+                if (float.IsFinite(move.LengthSquared()) && move.LengthSquared() > 1e-4f)
+                    desired = Vector3.Normalize(move);
+            }
+            if (desired.LengthSquared() <= 1e-4f)
+            {
+                float yawRad = Owner.Rotation.Yaw * (MathF.PI / 180f);
+                desired = new Vector3(MathF.Cos(yawRad), MathF.Sin(yawRad), 0f);
+            }
+            Owner.BattleDodge(desired);
+            return;
+        }
+        Owner.BattleDodge(direction);
+    }
 }

@@ -60,10 +60,14 @@ add_library(akvr SHARED
     src/hudprobe.cpp
     src/hudsplit.cpp
     src/camera.cpp
+    src/cape_stun_skin.cpp
     src/akn_link.cpp
     src/xr.cpp
     src/input/openxr_input.cpp
     src/input/gameplay_bridge.cpp
+    src/input/batarang_aim.cpp
+    src/input/gadget_aim.cpp
+    src/input/gadget_holsters.cpp
     src/input/roomscale_bridge.cpp
     src/input/body_follow.cpp
     src/ik/arm_input.cpp

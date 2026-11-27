@@ -1,6 +1,11 @@
 #include "gameplay_bridge.h"
+#include "batarang_aim.h"
+#include "cape_stun_swipe.h"
+#include "gadget_holsters.h"
 #include "gameplay_pad.h"
 #include "movement_intent.h"
+#include "../camera.h"
+#include "../hud_attachments.h"
 #include "../core/atomic_snapshot.h"
 namespace { akvr::input::GameplayPad pad(true); std::atomic<int> direction{0}; std::atomic<float> deadzone{.3f}; }
 namespace {
@@ -11,6 +16,9 @@ struct WheelInput { uint64_t tick; float steering; unsigned hands; };
 akvr::AtomicSnapshot<WheelInput> wheelInput;
 struct BattleInput { uint64_t tick; unsigned grips; };
 akvr::AtomicSnapshot<BattleInput> battleInput;
+struct BattleTurn { uint64_t tick; float axis; };
+akvr::AtomicSnapshot<BattleTurn> battleTurn;
+
 struct CapePawn { uint64_t tick; uintptr_t pawn; akvr::input::CapePawnMode mode; bool grounded; };
 akvr::AtomicSnapshot<CapePawn> capePawn;
 struct CapeGrabOffer { uint64_t tick; uintptr_t pawn; unsigned eligible, nearby; };
@@ -21,8 +29,50 @@ struct CapeGesture { uint64_t tick; uintptr_t pawn; uint64_t interruption; int p
 akvr::AtomicSnapshot<CapeGesture> capeGesture;
 struct CapeDiagnostic { uint64_t tick; unsigned flags; float hands[6]; };
 akvr::AtomicSnapshot<CapeDiagnostic> capeDiagnostic;
+struct CapeStunOffer { uint64_t tick; uintptr_t pawn; };
+struct CapeStunEvent { uint64_t tick; uintptr_t pawn; uint64_t interruption; int direction; float velocity; };
+struct CapeStunContext { uint64_t tick; uint64_t interruption; };
+akvr::AtomicSnapshot<CapeStunOffer> capeStunOffer;
+akvr::AtomicSnapshot<CapeStunEvent> capeStunEvent;
+akvr::AtomicSnapshot<CapeStunContext> capeStunContext;
+akvr::input::CapeStunSwipe capeStunSwipe;
 std::atomic<uint64_t> gripOwner{0}, ejectRequest{0};
 std::atomic<bool> calibration{false};
+}
+bool akvr_gameplay_batmobile_turn(float& turn)
+{
+    BattleTurn sample{};
+    const auto now = GetTickCount64();
+    if (!battleTurn.read(sample) || !sample.tick || now < sample.tick || now - sample.tick > 100) return false;
+    turn = sample.axis;
+    return true;
+}
+extern "C" __declspec(dllexport) void akvr_cape_stun_offer(void* pawn)
+{
+    capeStunOffer.publish({GetTickCount64(), reinterpret_cast<uintptr_t>(pawn)});
+}
+extern "C" __declspec(dllexport) int akvr_cape_stun_read_v2(void* pawn, uint64_t* lastTick, float* velocity)
+{
+    if (!pawn || !lastTick || !pad.enabled()) return 0;
+    CapeStunEvent event{};
+    const auto now = GetTickCount64();
+    if (!capeStunEvent.read(event) || event.pawn != reinterpret_cast<uintptr_t>(pawn) ||
+        event.tick <= *lastTick || event.tick > now || now - event.tick > 100 ||
+        event.interruption != pad.interruption()) return 0;
+    *lastTick = event.tick;
+    if (velocity) *velocity = event.velocity;
+    return event.direction;
+}
+extern "C" __declspec(dllexport) int akvr_cape_stun_read(void* pawn, uint64_t* lastTick)
+{
+    return akvr_cape_stun_read_v2(pawn,lastTick,nullptr);
+}
+extern "C" __declspec(dllexport) int akvr_cape_stun_context()
+{
+    CapeStunContext context{};
+    const auto now = GetTickCount64();
+    return pad.enabled() && capeStunContext.read(context) && context.tick &&
+        now >= context.tick && now - context.tick <= 125 && context.interruption == pad.interruption();
 }
 extern "C" __declspec(dllexport) void akvr_cape_pawn_state_v2(void* pawn, int mode, int grounded)
 {
@@ -100,13 +150,17 @@ extern "C" __declspec(dllexport) void akvr_batmobile_handle_input(int command)
     if (!command || command == 3 || command == 4) ejectRequest.store(0);
 }
 bool akvr_gameplay_enabled() { return pad.enabled(); }
-extern "C" __declspec(dllexport) int akvr_gameplay_movement_intent(float* right, float* forward) {
+extern "C" __declspec(dllexport) int akvr_gameplay_movement_state(float* right, float* forward) {
     if(!right || !forward) return 0;
     *right=0; *forward=0;
     XrVector2f axes{};
-    if(!pad.enabled() || !movementIntent.read(GetTickCount64(),pad.interruption(),axes)) return 0;
+    if(!pad.enabled()) return 0;
+    const auto state=movementIntent.read_state(GetTickCount64(),pad.interruption(),axes);
     *right=axes.x; *forward=axes.y;
-    return 1;
+    return static_cast<int>(state);
+}
+extern "C" __declspec(dllexport) int akvr_gameplay_movement_intent(float* right, float* forward) {
+    return akvr_gameplay_movement_state(right,forward)==static_cast<int>(akvr::input::MovementState::moving);
 }
 void akvr_gameplay_enable(bool value) { pad.enable(value); }
 void akvr_gameplay_suspend() { pad.suspend(); ejectRequest.store(0); }
@@ -155,6 +209,13 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
         wheelInput.read(wheel) && (wheel.hands & mask) && wheel.tick && now >= wheel.tick && now - wheel.tick < 100;
     BattleInput battle{};
     const bool reserve = !onFoot && battleInput.read(battle) && battle.tick && now >= battle.tick && now - battle.tick < 125;
+    const bool activeBattle = !onFoot && gameplayView && akvr_batmobile_battle_active();
+    const bool cockpitBattle = activeBattle && pad.enabled() && akvr_batmobile_cockpit_controls_active();
+    const auto& rightStick = snapshot.hands[1].stick;
+    const float rawTurn = rightStick.active && std::isfinite(rightStick.value.x)
+        ? std::clamp(rightStick.value.x, -1.f, 1.f) : 0.f;
+    const float turn = std::copysign(std::clamp((std::abs(rawTurn) - .20f) / .80f, 0.f, 1.f), rawTurn);
+    battleTurn.publish({cockpitBattle && snapshot.ready && snapshot.focused ? now : 0, turn});
     CapePawn pawn{};
     akvr::input::CapeFrame cape{};
     if (gameplayView && capePawn.read(pawn) && pawn.tick && now >= pawn.tick && now - pawn.tick < 125)
@@ -167,10 +228,31 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
     const bool samePawn = nextPawn == grabPawn;
     grabPawn = nextPawn;
     const auto interruption = pad.interruption();
+    const bool stunContext = pad.enabled() && onFoot && gameplayView && snapshot.ready && snapshot.focused;
+    capeStunContext.publish({stunContext ? now : 0, interruption});
+    const bool batarangAim = onFoot && gameplayView && akvr_batarang_aim_held(now);
     pad.publish(snapshot,now,orient,valid,heading,deadzone.load(),capture,ejectButton,
         calibrating, steering, wheel.steering, reserve ? battle.grips : 0, reserve, cape,
         usableGrab && samePawn ? offer.eligible : 0, usableGrab && samePawn ? offer.nearby : 0,
-        (mask >> 4) & 3, !gameplayView);
+        (mask >> 4) & 3, !gameplayView, batarangAim,
+        akvr_holsters_on(), activeBattle, cockpitBattle);
+    CapeStunOffer stunOffer{};
+    int gadgetHand = -1;
+    pad.gadget_pad_diag(nullptr, nullptr, &gadgetHand);
+    const bool stunEligible = stunContext && !batarangAim &&
+        gadgetHand < 0 && pad.wheel_state() == 0 && !pad.cape_grab_hands() &&
+        capeStunOffer.read(stunOffer) && stunOffer.pawn && stunOffer.tick <= now &&
+        now - stunOffer.tick < 100;
+    static uintptr_t stunPawn = 0;
+    const uintptr_t nextStunPawn = stunEligible ? stunOffer.pawn : 0;
+    float stunVelocity = 0.f;
+    const int stun = capeStunSwipe.update(snapshot, head,
+        stunEligible && nextStunPawn == stunPawn, interruption, &stunVelocity);
+    if (stun)
+        capeStunEvent.publish({now, nextStunPawn, interruption, stun, stunVelocity});
+    else if (!stunEligible || nextStunPawn != stunPawn || !snapshot.ready || !snapshot.focused)
+        capeStunEvent.publish({});
+    stunPawn = nextStunPawn;
     capeGrabResult.publish({now, nextPawn, interruption, pad.cape_grab_hands()});
     capeGesture.publish({now, snapshot.ready && snapshot.focused && gameplayView ? cape.pawn : 0,
         interruption, static_cast<int>(pad.cape_phase())});
@@ -196,6 +278,22 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
     capeDiagnostic.publish(diagnostic);
 }
 DWORD akvr_gameplay_read(DWORD slot,XINPUT_STATE* state) { return pad.read(slot,state,GetTickCount64()); }
+// GADGETWHEEL: the holster script asks for the gadget wheel held by one hand (0 left, 1 right); state 0 idle,
+// 1 holding, 2 released (read the chosen gadget, then call akvr_gadget_wheel_clear).
+extern "C" __declspec(dllexport) void akvr_gadget_wheel_request(int hand) { pad.request_wheel(hand); }
+extern "C" __declspec(dllexport) int akvr_gadget_wheel_state() { return pad.wheel_state(); }
+extern "C" __declspec(dllexport) void akvr_gadget_wheel_clear() { pad.clear_wheel(); }
+// GADGETFIRE: the holster script reports the hand holding a holster gadget (0 left, 1 right, -1 none) every tick.
+extern "C" __declspec(dllexport) void akvr_gadget_hand_hold(int hand)
+{
+    pad.set_gadget_hand(hand, GetTickCount64());
+    hud_attachments::set_equipped_gadget_hand(hand == 0 ? 0 : 1);
+}
+// GADGETFIRE2 diagnostics: the LT / RT values last sent to the game (0..255) and the gadget hand the pad applied.
+extern "C" __declspec(dllexport) void akvr_gadget_pad_diag(int* lt, int* rt, int* hand) { pad.gadget_pad_diag(lt, rt, hand); }
+extern "C" __declspec(dllexport) void akvr_gadget_stowed() { pad.gadget_stowed(GetTickCount64()); }
+extern "C" __declspec(dllexport) void akvr_gadget_throw_fire() { pad.request_throw_fire(GetTickCount64()); }
+
 extern "C" __declspec(dllexport) int akvr_gameplay_prompt_button(int action)
 {
     return pad.prompt_button(static_cast<akvr::input::PromptAction>(action), GetTickCount64());

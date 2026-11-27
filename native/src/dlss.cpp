@@ -37,7 +37,11 @@ struct Eye
     ID3D11Texture2D* mvOut = nullptr; ID3D11UnorderedAccessView* mvUav = nullptr;
 } g_eye[2];
 volatile LONG g_preset = 0;        // 0 = DLSS default for this build; else NVSDK_NGX_DLSS_Hint_Render_Preset_A.. (1..)
-volatile LONG g_depthInv = 1, g_mvJit = 1;
+// Arkham Knight uses standard depth (proj m22=1, m32=-10 => ndc.z = 1 - 10/z: near=0, far=1), NOT inverted depth.
+volatile LONG g_depthInv = 0, g_mvJit = 1;
+volatile LONG g_autoExp = 0;       // LDR tonemapped input (R8G8B8A8): AutoExposure is for linear HDR and can pump dark scenes
+volatile LONG g_jitSign = -1;      // NGX expects -jitter when proj adds (+2*jx/w, -2*jy/h); live toggle via dlssjitsign
+volatile LONG g_jitOn = 0;         // default off: non-zero proj.m[2][0..1] triggers AK deferred-decal popping; live toggle via dlssjit 0|1
 volatile LONG g_mvSignY = 1;       // test switch: +1 as Luma, -1 flips the vertical motion
 // CAMMV 2026-10-08 (JJ in the headset: "the background is still shimmering" with the rain off). AK's velocity buffer
 // holds MOVING objects only (motion blur reconstructs the camera's own motion from depth); in VR the head never stops,
@@ -203,8 +207,10 @@ bool make_feature(ID3D11DeviceContext* c, Eye& e, UINT rw, UINT rh)
 {
     if (e.h) { NVSDK_NGX_D3D11_ReleaseFeature(e.h); e.h = nullptr; }
     if (!e.p && NVSDK_NGX_FAILED(NVSDK_NGX_D3D11_AllocateParameters(&e.p))) return false;
-    const int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
-                      (g_depthInv ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0) | ((g_mvJit && g_mvMode == 0) ? NVSDK_NGX_DLSS_Feature_Flags_MVJittered : 0);
+    const int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+                      (g_autoExp ? NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0) |
+                      (g_depthInv ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0) |
+                      ((g_mvJit && g_mvMode == 0) ? NVSDK_NGX_DLSS_Feature_Flags_MVJittered : 0);
     if (g_preset > 0)
     {
         const char* const keys[] = { NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality,
@@ -231,7 +237,7 @@ void  akn_dlss_out_size(UINT& w, UINT& h) { load_settings(); w = g_outW; h = g_o
 void  akn_dlss_jitter(unsigned long long frame, float& jpx, float& jpy)
 {   // Halton(2,3) sub-pixel offset in render pixels, -0.5..0.5; phase count 8 x (out/in)^2 (NVIDIA's guide)
     load_settings();
-    if (g_mode <= 0) { jpx = jpy = 0; return; }
+    if (g_mode <= 0 || !g_jitOn) { jpx = jpy = 0; return; }
     const float ratio = g_scale > 0.01f ? 1.0f / g_scale : 1.0f;
     const int phases = (int)lrintf(8.0f * ratio * ratio);
     const int i = (int)(frame % (unsigned long long)(phases > 0 ? phases : 8)) + 1;
@@ -243,6 +249,9 @@ void akn_dlss_cmd(const char* what, int v)
 {
     if (!strcmp(what, "preset")) g_preset = v;
     else if (!strcmp(what, "depthinv")) g_depthInv = v;
+    else if (!strcmp(what, "autoexp")) g_autoExp = v ? 1 : 0;
+    else if (!strcmp(what, "jitsign")) { g_jitSign = v < 0 ? -1 : 1; return; }
+    else if (!strcmp(what, "jiton")) { g_jitOn = v ? 1 : 0; return; }
     else if (!strcmp(what, "mvjit")) g_mvJit = v;
     else if (!strcmp(what, "mvsigny")) { g_mvSignY = v; return; }
     else if (!strcmp(what, "mvmode")) g_mvMode = v;
@@ -315,7 +324,7 @@ ID3D11Texture2D* akn_dlss_eval(ID3D11DeviceContext* c, int eye, ID3D11Texture2D*
     NVSDK_NGX_D3D11_DLSS_Eval_Params ep{};
     ep.Feature.pInColor = e.in; ep.Feature.pInOutput = e.out;
     ep.pInDepth = e.depth; ep.pInMotionVectors = mvRes;
-    ep.InJitterOffsetX = jpx; ep.InJitterOffsetY = jpy;
+    ep.InJitterOffsetX = jpx * (float)g_jitSign; ep.InJitterOffsetY = jpy * (float)g_jitSign;
     ep.InRenderSubrectDimensions.Width = e.rw; ep.InRenderSubrectDimensions.Height = e.rh;
     ep.InReset = e.reset ? 1 : 0; e.reset = false;
     ep.InMVScaleX = mvScaleX; ep.InMVScaleY = mvScaleY;

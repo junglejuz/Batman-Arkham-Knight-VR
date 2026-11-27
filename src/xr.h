@@ -188,6 +188,9 @@ float       akvr_xr_yawfold();
 void        akvr_xr_yawfold_set(float gain);
 const char* akvr_xr_yawfold_diag();
 void        akvr_xr_eye_half_fov(float& h, float& v); // Quest per-eye half-angles (rad) for the projection hook
+float       akvr_xr_fov_scale();                      // engine stereo: tangent-space FOV scale (0.65..1.00, live)
+void        akvr_xr_fov_scale_set(float s);
+bool        akvr_xr_ppd_diag(float& fovH, float& fovV, float& ppdH, float& ppdV);
 void        akvr_xr_fov_report(char* buf, int n);     // raw per-eye frusta vs the symmetric FOV we submit
 bool        akvr_xr_fov_measured();                   // false until xrLocateViews has given us REAL frusta
 void        akvr_xr_notify_resize();   // hooks.cpp calls on ResizeBuffers so the eye swapchains rebuild

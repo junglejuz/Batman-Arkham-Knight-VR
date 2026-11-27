@@ -60,10 +60,13 @@ extern "C" __declspec(dllexport) int akvr_batmobile_cockpit_markers()
 #include "input/gameplay_bridge.h"
 #include "input/roomscale_bridge.h"
 #include "input/body_follow.h"
+#include "input/gadget_aim.h"   // GADGETPOSE / GADGETAIM
+#include "input/gadget_holsters.h"   // GADGETHOLSTERS
 #include "ik/arm_input.h"
 #include "ik/hand_pose_tuner.h"
 #include "ik/limb_orientation.h"
 #include "mouse_block.h"   // PANELMOUSE: the game's DirectInput mouse is still under the panel
+#include "mouse_input_policy.h"
 #include "desktop_mirror.h"
 #include <mutex>
 #include <string>
@@ -196,6 +199,12 @@ const char* akvr_hud_layers_diag();
 int         akvr_hud_layer_count();
 bool        akvr_hud_layer_get(int i, int& depth, int& parent, int& kids, const char*& label,
                                float& s, float& x, float& y, bool& hide, bool& is3d);
+int         akvr_hud_layer_subtree(int i);   // PARTS: parts an attach on this part would capture
+bool        akvr_hud_layer_meta(int i, const char*& movie, const char*& key, bool& visible, bool& menu, bool& world_like,
+                                float& sx, float& sy, bool& pos_ok);
+int         akvr_hud_module_count();
+bool        akvr_hud_module_get(int i, const char*& id, const char*& label, bool& visible, bool& worldOnly, bool& hidden);
+void        akvr_hud_module_hide_set(int i, bool hide);
 void        akvr_hud_layer_set(int i, float s, float x, float y, bool hide);
 bool        akvr_hud_layer_room(int i);              // PARTTAG: part marked "hang in the room"
 void        akvr_hud_layer_room_set(int i, bool on);
@@ -480,6 +489,7 @@ namespace
     std::recursive_mutex g_imguiInputLock;
     unsigned g_panelMouseButtons = 0;   // buttons pressed on the panel, so their releases reach ImGui after it closes
     bool panel_takes_mouse() { return g_imguiReady && g_panelToVR && (g_showOverlay || akvr_gamepad_menu()); }
+    std::atomic<bool> g_vrGameplayMouseBlock{false};
 
     // PANELMOUSE: the backend queues the cursor in window pixels (it reads it every frame while the game is in front);
     // map the queued positions from the part of the window on its monitor (the VR window can be bigger than the
@@ -588,6 +598,8 @@ namespace
             }
             if (panel_takes_mouse()) return 0;   // the panel's click, not Batman's
         }
+        if(akvr_mouse_block_window_message(msg,l))
+            return msg==WM_INPUT ? DefWindowProcW(h,msg,w,l) : 0;
         const bool isKeyMsg = (msg == WM_KEYDOWN || msg == WM_KEYUP ||
                                msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP ||
                                msg == WM_CHAR || msg == WM_SYSCHAR);
@@ -1088,6 +1100,7 @@ namespace
         fprintf(f, "menuflat=%d\n", akvr_xr_menu_flat() ? 1 : 0);
         fprintf(f, "menuonespot=%d\n", akvr_xr_menu_one_spot() ? 1 : 0);   // MENU3D
         fprintf(f, "lensmode=%d\n", akvr_xr_lens_mode());   // SAMEDIR (engine stereo): 2 turned eyes, 3 one direction
+        fprintf(f, "fovscale=%.3f\n", akvr_xr_fov_scale());
         fprintf(f, "hudineye=%d\n", akvr_xr_hud_in_eye());   // HUDINEYE
         fprintf(f, "markercut=%d\n", akvr_xr_markercut());   // MARKERCUT
         fprintf(f, "markersize=%.2f\n", akvr_xr_marker_scale());   // MARKERWORLD
@@ -1115,9 +1128,27 @@ namespace
         fprintf(f, "first_person=%d\n", akvr_fp() ? 1 : 0);   // FIRSTPERSON
         fprintf(f, "fp_forward_cm=%.1f\n", akvr_fp_fwd());
         fprintf(f, "fp_up_cm=%.1f\n", akvr_fp_up());
+        fprintf(f, "fp_crouch_forward_cm=%.1f\n", akvr_fp_crouch_fwd());
+        fprintf(f, "fp_crouch_up_cm=%.1f\n", akvr_fp_crouch_up());
+        fprintf(f, "fp_crouch_torso_upright=%.2f\n", akvr_fp_crouch_torso_upright());
+        fprintf(f, "fp_crouch_torso_lift_cm=%.1f\n", akvr_fp_crouch_torso_lift());
         fprintf(f, "fp_head=%d\n", akvr_fp_head() ? 1 : 0);
         fprintf(f, "fp_remove_locomotion_bob=%d\n", akvr_fp_remove_locomotion_bob() ? 1 : 0);
         fprintf(f, "fp_hide_head=%d\n", g_fpHideHead ? 1 : 0);
+        fprintf(f, "gadget_native_pose=%d\ngadget_pose_overrides=%d\n", akvr_gadget_pose_on() ? 1 : 0,
+            akvr_gadget_pose_mask());   // GADGETPOSE
+        fprintf(f, "gadget_aim=%s\n", akvr_gadget_aim_serialize().c_str());
+        fprintf(f, "gadget_use_ik=%s\n", akvr_gadget_use_ik_serialize().c_str());   // GADGETKEEPIK
+        fprintf(f, "gadget_throw_trigger=%s\n", akvr_gadget_throw_serialize().c_str());   // GADGETTHROW
+        fprintf(f, "gadget_reticle_parts=%s\n", akvr_gadget_reticle_keys());   // GADGETRETICLE6 (gadget_reticle= held noise)
+        fprintf(f, "holsters=%d\nholster_left=%s\nholster_right=%s\nholster_left_gadget=%s\nholster_right_gadget=%s\n",   // GADGETHOLSTERS
+            akvr_holsters_on() ? 1 : 0, akvr_holster_offset_text(HolsterLeft).c_str(), akvr_holster_offset_text(HolsterRight).c_str(),
+            akvr_holster_gadget(HolsterLeft).c_str(), akvr_holster_gadget(HolsterRight).c_str());
+        const auto emblem = akvr_batarang_emblem_tuning();
+        fprintf(f, "batarang_emblem=%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f\n",
+                emblem.width, emblem.height, emblem.thickness, emblem.pitch, emblem.yaw, emblem.roll,
+                emblem.forward, emblem.up, emblem.lateral);
+        fprintf(f, "left_hand_adjust=%s\n", akvr_left_hand_adjust_text().c_str());   // GADGETHOLSTERS step 8
         fprintf(f, "fp_head_smooth=%.3f\n", akvr_fp_smooth());
         fprintf(f, "afwmode=%d\n",      g_afwModeSet);
         fprintf(f, "engineshape=%d\n",  akvr_engine_shape());
@@ -1171,7 +1202,7 @@ namespace
         {
             float v; int iv;
             // 2026-10-06: newer keys as separate checks (the else-if chain below hit MSVC's nesting limit, C1061)
-            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0) hud_attachments::load_line(line);
+            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0) hud_attachments::load_line(line);
             if (sscanf_s(line, "headset_gaze=%d", &iv) == 1 && iv >= 0 &&
                 (iv & ~(AKVR_GAZE_HEAD | AKVR_GAZE_GRAPPLE | AKVR_GAZE_TRACE | AKVR_GAZE_DIRECT_HEAD)) == 0) {
                 akvr_gaze_set(AKVR_GAZE_HEAD, (iv & AKVR_GAZE_HEAD) != 0);
@@ -1188,9 +1219,31 @@ namespace
             if (sscanf(line, "first_person=%d", &iv) == 1) akvr_fp_set(iv != 0);   // FIRSTPERSON
             if (sscanf(line, "fp_forward_cm=%f", &v) == 1) akvr_fp_fwd_set(v);
             if (sscanf(line, "fp_up_cm=%f", &v) == 1) akvr_fp_up_set(v);
+            if (sscanf(line, "fp_crouch_forward_cm=%f", &v) == 1) akvr_fp_crouch_fwd_set(v);
+            if (sscanf(line, "fp_crouch_up_cm=%f", &v) == 1) akvr_fp_crouch_up_set(v);
+            if (sscanf(line, "fp_crouch_torso_upright=%f", &v) == 1) akvr_fp_crouch_torso_upright_set(v);
+            if (sscanf(line, "fp_crouch_torso_lift_cm=%f", &v) == 1) akvr_fp_crouch_torso_lift_set(v);
             if (sscanf(line, "fp_head=%d", &iv) == 1) akvr_fp_head_set(iv != 0);
             if (sscanf(line, "fp_remove_locomotion_bob=%d", &iv) == 1) akvr_fp_remove_locomotion_bob_set(iv != 0);
             if (sscanf(line, "fp_hide_head=%d", &iv) == 1) g_fpHideHead = iv != 0;
+            if (sscanf(line, "gadget_native_pose=%d", &iv) == 1) akvr_gadget_pose_on_set(iv != 0);   // GADGETPOSE
+            if (sscanf(line, "gadget_pose_overrides=%d", &iv) == 1) akvr_gadget_pose_mask_set(iv);   // GADGETSTATE: was gadget_pose_mask
+            if (!strncmp(line, "gadget_aim=", 11)) akvr_gadget_aim_parse(line + 11);
+            if (!strncmp(line, "gadget_use_ik=", 14)) akvr_gadget_use_ik_parse(line + 14);   // GADGETKEEPIK
+            if (!strncmp(line, "gadget_throw_trigger=", 21)) akvr_gadget_throw_parse(line + 21);   // GADGETTHROW
+            if (!strncmp(line, "gadget_reticle_parts=", 21)) akvr_gadget_reticle_keys_set(line + 21);   // GADGETRETICLE6
+            if (sscanf(line, "holsters=%d", &iv) == 1) akvr_holsters_on_set(iv != 0);   // GADGETHOLSTERS
+            if (!strncmp(line, "holster_left=", 13)) akvr_holster_offset_parse(HolsterLeft, line + 13);
+            if (!strncmp(line, "holster_right=", 14)) akvr_holster_offset_parse(HolsterRight, line + 14);
+            BatarangEmblemTuning emblem;
+            if (sscanf(line, "batarang_emblem=%f,%f,%f,%f,%f,%f,%f,%f,%f", &emblem.width, &emblem.height,
+                       &emblem.thickness, &emblem.pitch, &emblem.yaw, &emblem.roll, &emblem.forward, &emblem.up,
+                       &emblem.lateral) >= 8)
+                akvr_batarang_emblem_tuning_set(emblem);
+            if (!strncmp(line, "left_hand_adjust=", 17)) akvr_left_hand_adjust_parse(line + 17);
+            { char g[96] = "";
+              if (sscanf(line, "holster_left_gadget=%95s", g) == 1) akvr_holster_gadget_set(HolsterLeft, g);
+              else if (sscanf(line, "holster_right_gadget=%95s", g) == 1) akvr_holster_gadget_set(HolsterRight, g); }
             if (sscanf(line, "fp_head_smooth=%f", &v) == 1) akvr_fp_smooth_set(v);
             if (sscanf(line, "flareoff=%d", &iv) == 1) akvr_flareoff_set(iv);   // FLAREOFF3
             if (sscanf(line, "tonetest=%d", &iv) == 1) g_toneTest = iv != 0;   // TONETEST
@@ -1320,6 +1373,7 @@ namespace
             else if (sscanf(line, "menuflat=%d", &iv) == 1) akvr_xr_menu_flat_set(iv != 0);
             else if (sscanf(line, "menuonespot=%d", &iv) == 1) akvr_xr_menu_one_spot_set(iv != 0);   // MENU3D
             else if (sscanf(line, "lensmode=%d", &iv) == 1) akvr_xr_lens_mode_set(iv);   // SAMEDIR
+            if (sscanf(line, "fovscale=%f", &v) == 1) akvr_xr_fov_scale_set(v);
             else if (sscanf(line, "hudineye=%d", &iv) == 1) akvr_xr_hud_in_eye_set(iv);   // HUDINEYE
             else if (sscanf(line, "markercut=%d", &iv) == 1) akvr_xr_markercut_set(iv);   // MARKERCUT
             else if (sscanf(line, "menu3d=%d", &iv) == 1) akvr_xr_menu3d_set(iv != 0);
@@ -1692,7 +1746,7 @@ namespace
         ImGui::StyleColorsDark();
         ImGui_ImplWin32_Init(g_hwnd);
         ImGui_ImplDX11_Init(g_device, g_context);
-        akvr_mouse_block_install([] { return panel_takes_mouse() || g_panelMouseButtons != 0; }); // PANELMOUSE
+        akvr_mouse_block_install([] { return g_vrGameplayMouseBlock.load() || panel_takes_mouse() || g_panelMouseButtons != 0; });
         akvr_xr_set_device(g_device);   // hand the game's device to OpenXR for its session
 
         g_injectTick = GetTickCount64();
@@ -1807,6 +1861,9 @@ namespace
         if (akvr_arm_calibration_active() && (!g_showOverlay || !akvr_gamepad_menu())) akvr_arm_calibration_cancel();
         if (!g_showOverlay && !akvr_gamepad_menu() && hud_attachments::close()) settings_save();
         if (akvr_arm_calibration_saved()) settings_save();
+        akvr_gadget_reticle_learn_tick();   // GADGETRETICLE3: from Present, not inside the HUD tick (which can return early)
+        if (akvr_gadget_reticle_learned_take()) settings_save();   // GADGETRETICLE2: an automatic learn is kept
+        if (akvr_holster_save_take()) settings_save();   // GADGETHOLSTERS: a script assignment is kept
         if (!g_showOverlay) akvr::hand_tuner::close_preview();
 
         // F2 = the logs AND the pictures (was F1 for the logs). geo-11 0.7.11 binds
@@ -2037,12 +2094,264 @@ namespace
     }
     bool part_hint_any() { part_hint(-1); for (char c : s_partHint) if (c) return true; return false; }
 
+    // PARTS: "Narrow to child" - a mark covers a part's whole subtree, so offer its children as
+    // smaller selections without making the player leave the wizard and drill down the tree.
+    void narrow_to_children(int parent, const char* parent_key)
+    {
+        if (!hud_attachments::editing(parent_key)) return;
+        int shown = 0;
+        for (int c = 0; c < akvr_hud_layer_count(); ++c)
+        {
+            int cd, cp, ck; const char* cl; float cs, cx, cy; bool ch, c3;
+            if (!akvr_hud_layer_get(c, cd, cp, ck, cl, cs, cx, cy, ch, c3) || cp != parent) continue;
+            char child_key[96];
+            if (!akvr_hud_attachment_part(c, child_key)) continue;
+            if (shown == 0) ImGui::TextDisabled("Narrow to a child part:");
+            const int parts = akvr_hud_layer_subtree(c);
+            char text[160];
+            snprintf(text, sizeof(text), "%s  [%d]", cl, parts);
+            if (shown++ % 2) ImGui::SameLine();
+            ImGui::PushID(c);
+            if (ImGui::SmallButton(text)) { hud_attachments::begin(child_key, cl, parts); ImGui::PopID(); break; }
+            ImGui::PopID();
+        }
+    }
+
+    // Widget finder state (filters, hover-to-highlight, and diff-scan).
+    bool s_hudFlatList = true;
+    bool s_hudVisibleOnly = true;
+    bool s_hudGameplayOnly = true;
+    bool s_hudHoverHighlight = true;
+    int  s_hudMaxParts = 80;
+    char s_hudSearch[64] = "";
+    std::vector<std::string> s_hudBaselineVisible;
+    bool s_hudBaselineActive = false;
+    bool s_hudDiffOnly = false;
+    char s_hudHoveredKey[96] = "";
+
+    const char* hud_region_label(float sx, float sy, bool ok)
+    {
+        if (!ok) return "";
+        const int col = sx < 0.33f ? 0 : (sx > 0.67f ? 2 : 1);
+        const int row = sy < 0.33f ? 0 : (sy > 0.67f ? 2 : 1);
+        static const char* const kRegions[3][3] = {
+            { "top-left", "top-center", "top-right" },
+            { "mid-left", "center",     "mid-right" },
+            { "bot-left", "bot-center", "bot-right" },
+        };
+        return kRegions[row][col];
+    }
+
+    bool hud_contains_ci(const char* hay, const char* needle)
+    {
+        if (!needle || !needle[0]) return true;
+        if (!hay || !hay[0]) return false;
+        const size_t nlen = strlen(needle);
+        for (const char* p = hay; *p; ++p)
+            if (_strnicmp(p, needle, nlen) == 0) return true;
+        return false;
+    }
+
+    bool hud_in_baseline(const char* key)
+    {
+        for (const auto& k : s_hudBaselineVisible)
+            if (k == key) return true;
+        return false;
+    }
+
+    void hud_snapshot_visible()
+    {
+        akvr_hud_layers_discover();
+        s_hudBaselineVisible.clear();
+        const int n = akvr_hud_layer_count();
+        for (int i = 0; i < n; ++i)
+        {
+            const char *movie = "", *key = "";
+            bool vis = false, menu = false, world_like = false, pos_ok = false;
+            float sx = 0, sy = 0;
+            if (akvr_hud_layer_meta(i, movie, key, vis, menu, world_like, sx, sy, pos_ok) && vis && key[0])
+                s_hudBaselineVisible.emplace_back(key);
+        }
+        s_hudBaselineActive = true;
+        s_hudDiffOnly = false;
+    }
+
+    void hud_note_hover(const char* key)
+    {
+        if (s_hudHoverHighlight && key && key[0] && (ImGui::IsItemHovered() || ImGui::IsItemFocused()))
+            strcpy_s(s_hudHoveredKey, key);
+    }
+
+    // Hogwarts-Legacy-style named HUD Widgets panel backed by BmSDK RHudModule discovery.
+    void draw_hud_module_widgets()
+    {
+        const int n = akvr_hud_module_count();
+        if (n <= 0)
+        {
+            ImGui::TextDisabled("Waiting for gameplay HUD modules (enter gameplay for automatic detection).");
+            return;
+        }
+        static bool s_modVisibleOnly = false;
+        ImGui::Checkbox("Only visible modules", &s_modVisibleOnly);
+        ImGui::SameLine();
+        ImGui::Checkbox("Hover gold highlight", &s_hudHoverHighlight);
+        if (hud_attachments::batmobile_raycast_claimed())
+        {
+            ImGui::Separator();
+            if (hud_attachments::batmobile_raycast_panel()) settings_save();
+        }
+        ImGui::Separator();
+        for (int i = 0; i < n; ++i)
+        {
+            const char *id = "", *label = "";
+            bool visible = false, worldOnly = false, hidden = false;
+            if (!akvr_hud_module_get(i, id, label, visible, worldOnly, hidden)) continue;
+            const auto anchor = hud_attachments::attached_anchor(id);
+            const bool is_editing = hud_attachments::editing(id);
+            if (s_modVisibleOnly && !visible && anchor == hud_attachments::Anchor::Flat && !is_editing) continue;
+            char custom_name[64]{};
+            const char* display = hud_attachments::widget_name(id, custom_name) ? custom_name : label;
+            char title[192];
+            if (worldOnly)
+                snprintf(title, sizeof(title), "%s  [World-locked]%s##hmod%d", display, hidden ? "  [Hidden]" : "", i);
+            else
+                snprintf(title, sizeof(title), "%s  [%s]%s%s%s##hmod%d",
+                    display,
+                    visible ? "Visible" : "Hidden",
+                    anchor != hud_attachments::Anchor::Flat ? "  -> " : "",
+                    anchor != hud_attachments::Anchor::Flat ? hud_attachments::anchor_names[static_cast<int>(anchor)] : "",
+                    hidden ? "  [Hidden by mod]" : "",
+                    i);
+            ImGui::PushID(5000 + i);
+            const bool open = ImGui::TreeNode(title);
+            if (!worldOnly) hud_note_hover(id);
+            if (open)
+            {
+                bool h = hidden;
+                if (ImGui::Checkbox("Hide widget (blink test)", &h)) akvr_hud_module_hide_set(i, h);
+                if (worldOnly)
+                {
+                    ImGui::TextDisabled("In-world markers (grapple, waypoints) stay in 3D world space.");
+                }
+                else
+                {
+                    if (!is_editing)
+                    {
+                        if (ImGui::Button("Configure / Attach to Bone or Headset"))
+                            hud_attachments::begin(id, display, 1);
+                    }
+                    else
+                    {
+                        if (hud_attachments::panel()) settings_save();
+                    }
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
+
+    void draw_hud_widget_list()
+    {
+        const int n = akvr_hud_layer_count();
+        int shown = 0;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            int pass_shown = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                int d, par, kids; const char* lab; float ls, lx, ly; bool lh, l3;
+                if (!akvr_hud_layer_get(i, d, par, kids, lab, ls, lx, ly, lh, l3) || d == 0) continue;
+                const char *movie = "", *mkey = "";
+                bool vis = false, menu = false, world_like = false, pos_ok = false;
+                float sx = 0, sy = 0;
+                if (!akvr_hud_layer_meta(i, movie, mkey, vis, menu, world_like, sx, sy, pos_ok)) continue;
+                char key[96]{};
+                const bool attachable = akvr_hud_attachment_part(i, key);
+                const char* row_key = attachable ? key : mkey;
+                const auto anchor = row_key[0] ? hud_attachments::attached_anchor(row_key) : hud_attachments::Anchor::Flat;
+                const bool is_editing = attachable && hud_attachments::editing(key);
+                const bool is_attached = anchor != hud_attachments::Anchor::Flat || is_editing;
+                if ((pass == 0) != is_attached) continue;
+                if (pass == 1)
+                {
+                    if (s_hudGameplayOnly && menu) continue;
+                    if (s_hudVisibleOnly && !vis) continue;
+                    if (s_hudDiffOnly && (!vis || hud_in_baseline(row_key))) continue;
+                    const int parts = akvr_hud_layer_subtree(i);
+                    if (!s_hudSearch[0] && parts > s_hudMaxParts) continue;
+                }
+                char widget_name[64]{};
+                const char* display = lab;
+                if (attachable && hud_attachments::widget_name(key, widget_name)) display = widget_name;
+                const char* region = hud_region_label(sx, sy, pos_ok);
+                if (pass == 1 && s_hudSearch[0])
+                {
+                    if (!hud_contains_ci(display, s_hudSearch) &&
+                        !hud_contains_ci(row_key, s_hudSearch) &&
+                        !hud_contains_ci(movie, s_hudSearch) &&
+                        !hud_contains_ci(region, s_hudSearch))
+                        continue;
+                }
+                if (pass == 0 && pass_shown == 0) ImGui::TextColored(ImVec4(0.6f, 0.85f, 1.0f, 1.0f), "Attached / editing:");
+                if (pass == 1 && pass_shown == 0) ImGui::TextColored(ImVec4(0.6f, 0.85f, 1.0f, 1.0f),
+                    s_hudDiffOnly ? "Newly visible parts:" : "Matching HUD widgets:");
+                ++pass_shown;
+                ++shown;
+                const int parts = akvr_hud_layer_subtree(i);
+                ImGui::PushID(10000 + i);
+                if (attachable)
+                {
+                    if (ImGui::SmallButton(is_editing ? "Editing" : "Attach")) hud_attachments::begin(key, display, parts);
+                    hud_note_hover(key);
+                    ImGui::SameLine();
+                }
+                bool wd = akvr_hud_layer_world(i);
+                if (ImGui::Checkbox("World", &wd)) { akvr_hud_layer_world_set(i, wd); settings_save(); s_partHintDirty = true; }
+                ImGui::SameLine();
+                char row_text[256];
+                snprintf(row_text, sizeof(row_text), "%s%s%s%s  [%d]%s%s%s",
+                    display,
+                    region[0] ? "  @" : "", region,
+                    vis ? "" : "  (hidden)",
+                    parts,
+                    anchor != hud_attachments::Anchor::Flat ? "  ->" : "",
+                    anchor != hud_attachments::Anchor::Flat ? hud_attachments::anchor_names[static_cast<int>(anchor)] : "",
+                    world_like ? "  [world-protected]" : (menu ? "  [menu]" : ""));
+                ImGui::Selectable(row_text, is_editing);
+                if (attachable) hud_note_hover(key);
+                if (ImGui::IsItemClicked() && attachable) hud_attachments::begin(key, display, parts);
+                if (is_editing)
+                {
+                    ImGui::Indent();
+                    if (lh) ImGui::TextDisabled("This part is hidden. Clear its hide checkbox in Tree view to see it.");
+                    if (hud_attachments::panel()) settings_save();
+                    narrow_to_children(i, key);
+                    ImGui::Unindent();
+                }
+                ImGui::PopID();
+                if (pass == 1 && pass_shown >= 120)
+                {
+                    ImGui::TextDisabled("Showing first 120 matches. Narrow with the search box, Max parts, or Diff scan.");
+                    break;
+                }
+            }
+        }
+        if (shown == 0 && n > 0)
+            ImGui::TextDisabled("No HUD parts match the current filters. Try clearing filters or clicking 'find the HUD parts'.");
+    }
+
     void draw_hud_layer_children(int parent)
     {
         for (int i = 0; i < akvr_hud_layer_count(); ++i)
         {
             int d, par, kids; const char* lab; float ls, lx, ly; bool lh, l3;
             if (!akvr_hud_layer_get(i, d, par, kids, lab, ls, lx, ly, lh, l3) || par != parent) continue;
+            const char *movie = "", *mkey = "";
+            bool vis = false, menu = false, world_like = false, pos_ok = false;
+            float sx = 0, sy = 0;
+            akvr_hud_layer_meta(i, movie, mkey, vis, menu, world_like, sx, sy, pos_ok);
+            if (s_hudVisibleOnly && !vis && !part_hint(i)) continue;
             ImGui::PushID(i);
             bool hide = lh;
             if (ImGui::Checkbox("hide", &hide)) { akvr_hud_layer_set(i, ls, lx, ly, hide); settings_save(); s_partHintDirty = true; }
@@ -2058,19 +2367,32 @@ namespace
             if (ImGui::Checkbox("hide while zoomed", &zh)) { akvr_hud_layer_zoomhide_set(i, zh); settings_save(); s_partHintDirty = true; }
             ImGui::SameLine();
             if (part_hint(i)) ImGui::SetNextItemOpen(true, ImGuiCond_Once);   // PARTOPEN
-            char key[96], widget_name[64];
+            char key[96], widget_name[64], coverage[40];
             const bool attachable = akvr_hud_attachment_part(i, key);
             if (attachable && hud_attachments::widget_name(key, widget_name)) lab = widget_name;
-            const bool open = ImGui::TreeNode("part", "%s%s%s%s", lab, akvr_hud_layer_autoroom(i) ? "  [in the room]" : "", l3 ? "  (3D panel)" : "",
-                                              kids ? "" : "  (single)");
+            const int parts = akvr_hud_layer_subtree(i);
+            if (parts <= 1) strcpy_s(coverage, "  (single)");
+            else snprintf(coverage, sizeof(coverage), "  [%d parts]", parts);
+            const char* region = hud_region_label(sx, sy, pos_ok);
+            const auto anchor = attachable ? hud_attachments::attached_anchor(key) : hud_attachments::Anchor::Flat;
+            const bool open = ImGui::TreeNode("part", "%s%s%s%s%s%s%s%s", lab,
+                                              region[0] ? "  @" : "", region,
+                                              vis ? "" : "  (hidden)",
+                                              akvr_hud_layer_autoroom(i) ? "  [in the room]" : "",
+                                              l3 ? "  (3D panel)" : "",
+                                              coverage,
+                                              anchor != hud_attachments::Anchor::Flat ? "  [attached]" : "");
+            if (attachable) hud_note_hover(key);
             if (open)
             {
                 if (attachable)
                 {
-                    if (ImGui::Button("Attach...")) hud_attachments::begin(key, lab);
+                    if (ImGui::Button("Attach...")) hud_attachments::begin(key, lab, parts);
+                    hud_note_hover(key);
                     if (hud_attachments::editing(key)) {
                         if (lh) ImGui::TextDisabled("This part is hidden. Clear its hide checkbox to see it.");
                         if (hud_attachments::panel()) settings_save();
+                        narrow_to_children(i, key);
                     }
                 }
                 {
@@ -2306,9 +2628,143 @@ namespace
                         }
                         if (g_fpHideHead && ImGui::Button("Capture head draws")) akn_command("cowltrace");
                     }
+                    if (ImGui::TreeNode("Gadgets"))
+                    {   // GADGETPOSE / GADGETAIM
+                        bool natural = akvr_gadget_pose_on();
+                        if (ImGui::Checkbox("normal body while a gadget is out (no gadget stance)", &natural)) { akvr_gadget_pose_on_set(natural); settings_save(); }
+                        if (natural && ImGui::TreeNode("stance overrides (turn one off if a gadget stops firing)"))
+                        {
+                            static const char* kNames[] = { "no gadget pose (GetGadgetPose)", "no gadget pose (UseGadgetPose)",
+                                "skip gadget aim overlay", "keep normal weapon stance (ChangePose)", "attach the gadget to the hand ourselves",
+                                "attach without the native equip call (no equip sound)" };
+                            const int mask = akvr_gadget_pose_mask();
+                            for (int bit = 0; bit < 6; ++bit) {
+                                bool on = (mask & (1 << bit)) != 0;
+                                if (ImGui::Checkbox(kNames[bit], &on)) { akvr_gadget_pose_mask_set(on ? mask | (1 << bit) : mask & ~(1 << bit)); settings_save(); }
+                            }
+                            ImGui::TreePop();
+                        }
+                        const std::string current = akvr_gadget_current_name();
+                        ImGui::TextDisabled("aim with / trigger anim - current gadget: %s", current.empty() ? "none" : current.c_str());
+                        for (const auto& [name, mode] : akvr_gadget_modes()) {
+                            ImGui::PushID(name.c_str());
+                            int m = mode;
+                            int ik = akvr_gadget_use_ik(name);
+                            ImGui::TextUnformatted(name == current ? ">" : " "); ImGui::SameLine();
+                            if (ImGui::RadioButton("headset", &m, 0)) { akvr_gadget_mode_set(name, 0); settings_save(); }
+                            ImGui::SameLine();
+                            if (ImGui::RadioButton("hand", &m, 1)) { akvr_gadget_mode_set(name, 1); settings_save(); }
+                            ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+                            if (ImGui::RadioButton("native anim", &ik, 0)) { akvr_gadget_use_ik_set(name, 0); settings_save(); }
+                            ImGui::SameLine();
+                            if (ImGui::RadioButton("keep IK", &ik, 1)) { akvr_gadget_use_ik_set(name, 1); settings_save(); }
+                            ImGui::SameLine();
+                            bool thr = akvr_gadget_throw(name) != 0;
+                            if (ImGui::Checkbox("throw", &thr)) { akvr_gadget_throw_set(name, thr ? 1 : 0); settings_save(); }
+                            ImGui::SameLine(); ImGui::TextUnformatted(name.c_str());
+                            ImGui::PopID();
+                        }
+                        ImGui::TextDisabled("hand-aimed read-backs: %ld", akvr_gadget_hand_frames());
+                        {   // HOLSTERPROBE (docs/GADGET_HOLSTERS.md step 1)
+                            const int probe = akvr_holster_probe_state();
+                            if (probe == 0 && ImGui::Button("run holster probe (stand still on foot, ~25 s, results in akn\\gadget_holsters.log)"))
+                                akvr_holster_probe_start();
+                            else if (probe != 0) ImGui::TextDisabled("holster probe %s - when the wheel opens, move the right stick", probe == 1 ? "waiting for the script" : "running");
+                        }
+                        if (ImGui::TreeNode("Batarang chest emblem"))
+                        {
+                            auto emblem = akvr_batarang_emblem_tuning();
+                            bool changed = false;
+                            auto meters = [&](const char *label, float& value, float min, float max) {
+                                float cm = value * 100.f;
+                                if (ImGui::SliderFloat(label, &cm, min, max, "%.1f cm")) {
+                                    value = cm * .01f;
+                                    changed = true;
+                                }
+                            };
+                            meters("Width", emblem.width, 8.f, 50.f);
+                            meters("Height", emblem.height, 3.5f, 26.f);
+                            meters("Thickness", emblem.thickness, 0.f, 7.f);
+                            changed |= ImGui::SliderFloat("Tilt upward", &emblem.pitch, 0.f, 90.f, "%.0f deg");
+                            changed |= ImGui::SliderFloat("Turn", &emblem.yaw, -60.f, 60.f, "%.0f deg");
+                            changed |= ImGui::SliderFloat("Roll", &emblem.roll, -60.f, 60.f, "%.0f deg");
+                            meters("Forward offset", emblem.forward, -12.f, 20.f);
+                            meters("Vertical offset", emblem.up, -20.f, 20.f);
+                            meters("Left / right offset", emblem.lateral, -20.f, 20.f);
+                            if (ImGui::Button("Reset chest emblem")) { emblem = {}; changed = true; }
+                            static bool emblemDirty = false;
+                            if (changed) { akvr_batarang_emblem_tuning_set(emblem); emblemDirty = true; }
+                            ImGui::TextUnformatted("Live emblem preview");
+                            akvr_batarang_emblem_menu_preview(emblem);
+                            ImGui::TreePop();
+                            if (emblemDirty && !ImGui::IsAnyItemActive()) { settings_save(); emblemDirty = false; }
+                        }
+                        if (ImGui::TreeNode("Holsters"))
+                        {   // GADGETHOLSTERS (docs/GADGET_HOLSTERS.md step 2)
+                            static bool s_holsterDirty = false;
+                            bool on = akvr_holsters_on();
+                            if (ImGui::Checkbox("hip holsters", &on)) { akvr_holsters_on_set(on); settings_save(); }
+                            const auto known = akvr_gadget_modes();   // every gadget seen so far
+                            for (int side = 0; side < 2; ++side) {
+                                ImGui::PushID(side);
+                                const char* label = side == HolsterLeft ? "left holster" : "right holster";
+                                const std::string current = akvr_holster_gadget(side);
+                                if (ImGui::BeginCombo(label, current.empty() ? "(empty)" : current.c_str())) {
+                                    if (ImGui::Selectable("(empty)", current.empty())) { akvr_holster_gadget_set(side, ""); settings_save(); }
+                                    for (const auto& [name, mode] : known)
+                                        if (ImGui::Selectable(name.c_str(), name == current)) { akvr_holster_gadget_set(side, name); settings_save(); }
+                                    ImGui::EndCombo();
+                                }
+                                float o[HolsterOffsetCount];
+                                akvr_holster_offset(side, o);
+                                bool moved = false;
+                                moved |= SliderStep("   forward / back (cm)", &o[0], -30.0f, 30.0f, "%.1f");
+                                moved |= SliderStep("   out from the hip (cm)", &o[1], 0.0f, 45.0f, "%.1f");
+                                moved |= SliderStep("   up / down (cm)", &o[2], -40.0f, 25.0f, "%.1f");
+                                moved |= SliderStep("   pitch (deg)", &o[3], -180.0f, 180.0f, "%.0f");
+                                moved |= SliderStep("   yaw (deg)", &o[4], -180.0f, 180.0f, "%.0f");
+                                moved |= SliderStep("   roll (deg)", &o[5], -180.0f, 180.0f, "%.0f");
+                                if (moved) { akvr_holster_offset_set(side, o); s_holsterDirty = true; }
+                                if (ImGui::Button("reset this holster")) { akvr_holster_offset_reset(side); settings_save(); }
+                                ImGui::PopID();
+                            }
+                            if (ImGui::TreeNode("left-hand gadget fine-tune"))
+                            {   // step 8: on top of the mirrored right-hand offset, live while a gadget is held
+                                float a[HolsterOffsetCount];
+                                akvr_left_hand_adjust(a);
+                                bool moved = false;
+                                moved |= SliderStep("   shift x (cm)", &a[0], -15.0f, 15.0f, "%.1f");
+                                moved |= SliderStep("   shift y (cm)", &a[1], -15.0f, 15.0f, "%.1f");
+                                moved |= SliderStep("   shift z (cm)", &a[2], -15.0f, 15.0f, "%.1f");
+                                moved |= SliderStep("   pitch (deg)", &a[3], -180.0f, 180.0f, "%.0f");
+                                moved |= SliderStep("   yaw (deg)", &a[4], -180.0f, 180.0f, "%.0f");
+                                moved |= SliderStep("   roll (deg)", &a[5], -180.0f, 180.0f, "%.0f");
+                                if (moved) { akvr_left_hand_adjust_set(a); s_holsterDirty = true; }
+                                if (ImGui::Button("reset left-hand fine-tune")) { const float zero[HolsterOffsetCount] = {}; akvr_left_hand_adjust_set(zero); settings_save(); }
+                                ImGui::TreePop();
+                            }
+                            if (s_holsterDirty && !ImGui::IsAnyItemActive()) { settings_save(); s_holsterDirty = false; }
+                            ImGui::TreePop();
+                        }
+                        {   // GADGETRETICLE: which HUD part is the gadget reticle (moves onto the hand ray in hand mode)
+                            static int s_learnWas = 0;
+                            const int learning = akvr_gadget_reticle_learning();
+                            if (s_learnWas && !learning) settings_save();   // a finished learn saves its parts
+                            s_learnWas = learning;
+                            if (!learning && ImGui::Button("learn gadget reticle")) akvr_gadget_reticle_learn_start();
+                            if (!learning && akvr_gadget_reticle_keys()[0]) { ImGui::SameLine(); if (ImGui::Button("forget")) { akvr_gadget_reticle_keys_set(""); settings_save(); } }
+                            const char* msg = akvr_gadget_reticle_msg();
+                            if (msg[0]) ImGui::TextDisabled("%s", msg);
+                            else ImGui::TextDisabled("reticle parts: %s", akvr_gadget_reticle_keys()[0] ? akvr_gadget_reticle_keys() : "none learned");
+                        }
+                        ImGui::TreePop();
+                    }
                     float f = akvr_fp_fwd(), u = akvr_fp_up();
                     if (SliderStep("Camera forward / back (cm)", &f, kAkvrFpForwardMinCm, kAkvrFpForwardMaxCm, "%.0f")) { akvr_fp_fwd_set(f); s_fpDirty = true; }
                     if (SliderStep("Camera height offset (cm)", &u, kAkvrFpUpMinCm, kAkvrFpUpMaxCm, "%.0f")) { akvr_fp_up_set(u); s_fpDirty = true; }
+                    float ctu = akvr_fp_crouch_torso_upright() * 100.0f, ctl = akvr_fp_crouch_torso_lift();
+                    if (SliderStep("Crouch / perch torso raise (%)", &ctu, 0.0f, 100.0f, "%.0f%%")) { akvr_fp_crouch_torso_upright_set(ctu / 100.0f); s_fpDirty = true; }
+                    if (SliderStep("Crouch / perch torso lift (cm)", &ctl, -10.0f, 20.0f, "%.0f")) { akvr_fp_crouch_torso_lift_set(ctl); s_fpDirty = true; }
                     if (ImGui::Button("Chest framing preset")) {
                         akvr_fp_fwd_set(24.0f);
                         akvr_fp_up_set(-8.0f);
@@ -2475,7 +2931,27 @@ namespace
                 else
                     ImGui::TextDisabled("   off: the game picks its own size (now %u x %u)", bbw, bbh);
             }
-            if (akvr_xr_native())
+            if (akvr_engine_stereo())
+            {
+                float fs = akvr_xr_fov_scale();
+                if (SliderStep("VR FOV scale  (live, higher PPD when lower)", &fs, 0.65f, 1.00f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp))
+                { akvr_xr_fov_scale_set(fs); g_sliderDirty = true; }
+                ImGui::TextUnformatted("   ");
+                static const struct { const char* name; float v; } kFovPresets[] = {
+                    {"100% (full)", 1.00f}, {"92% (crisp)", 0.92f}, {"85% (high PPD)", 0.85f} };
+                for (const auto& p : kFovPresets)
+                {
+                    ImGui::SameLine();
+                    char lbl[48]; snprintf(lbl, sizeof(lbl), "%s##fovsc%d", p.name, (int)(p.v * 100.0f + 0.5f));
+                    if (ImGui::RadioButton(lbl, fabsf(fs - p.v) < 0.005f)) { akvr_xr_fov_scale_set(p.v); settings_save(); }
+                }
+                float fh = 0.0f, fv = 0.0f, ppdH = 0.0f, ppdV = 0.0f;
+                if (akvr_xr_ppd_diag(fh, fv, ppdH, ppdV))
+                    ImGui::TextDisabled("   per-eye FOV %.1f x %.1f deg  |  density %.1f x %.1f px/deg (PPD)",
+                                        fh, fv, ppdH, ppdV);
+            }
+            if (akvr_xr_native() && !akvr_engine_stereo())
             {
                 // EDGES (SKVR OVERSCAN + VEDGE): margins beyond the lenses.
                 float ft = akvr_head_fov_delta();
@@ -2614,34 +3090,72 @@ namespace
             if (g_showAdvanced && ImGui::Checkbox("menus and map use the full height", &menuFill))   // PANELTIDY2
             { akvr_hud_menu_fill_set(menuFill); settings_save(); }
             // HUDLAYERS (earlyres.cpp): move / resize / hide single parts inside the HUD.
+            s_hudHoveredKey[0] = 0;
             ImGui::SetNextItemOpen(false, ImGuiCond_Once);   // PARTSHUT: closed until opened
             if (ImGui::TreeNode("HUD parts (move, resize, attach)###move / resize single HUD parts  (radar, compass ...)"))
             {
-                if (ImGui::Button("find the HUD parts  (with the HUD on screen)")) akvr_hud_layers_discover();
-                ImGui::TextDisabled("%s", akvr_hud_layers_diag());
-                ImGui::TextDisabled("Open a part and choose Attach to highlight it and pick an anchor.");
-                if (g_showAdvanced)
-                {   // ROOMALL (settled, PANELTIDY2)
-                    bool all = akvr_hud_room_all();
-                    if (ImGui::Checkbox("whole HUD hangs in the room  (tick 'stays on its target' on parts that point at the world)", &all))
-                    { akvr_hud_room_all_set(all); settings_save(); }
-                }
-                ImGui::TextDisabled("'hang in the room': the whole part joins the room-fixed HUD (for parts that do not point at the world).");
-                ImGui::TextDisabled("   %s", akvr_hud_layer_tag_diag());
-                for (int i = 0; i < akvr_hud_layer_count(); ++i)
+                ImGui::TextColored(ImVec4(0.6f, 0.85f, 1.0f, 1.0f), "HUD Widgets (attach to Headset / Arms / Hands)");
+                draw_hud_module_widgets();
+                ImGui::Separator();
+                if (ImGui::TreeNode("Advanced: Raw Scaleform HUD Tree & Diff Scanner"))
                 {
-                    int d, par, kids; const char* lab; float ls, lx, ly; bool lh, l3;
-                    if (akvr_hud_layer_get(i, d, par, kids, lab, ls, lx, ly, lh, l3) && d == 0)
+                    if (ImGui::Button("find the HUD parts  (with the HUD on screen)")) { akvr_hud_layers_discover(); s_hudDiffOnly = false; }
+                    ImGui::SameLine();
+                    if (ImGui::Button("1. Snapshot before")) hud_snapshot_visible();
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(!s_hudBaselineActive);
+                    if (ImGui::Button("2. Find newly visible")) { akvr_hud_layers_discover(); s_hudDiffOnly = true; }
+                    ImGui::EndDisabled();
+                    if (s_hudDiffOnly) { ImGui::SameLine(); if (ImGui::SmallButton("Clear diff")) s_hudDiffOnly = false; }
+                    ImGui::TextDisabled("%s", akvr_hud_layers_diag());
+                    ImGui::TextDisabled("Hover a row to highlight it gold. Tick 'World' on world indicators (grapple, markers) to protect them.");
+                    ImGui::Checkbox("Widget list (flat)", &s_hudFlatList);
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Only visible", &s_hudVisibleOnly);
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Gameplay HUD only", &s_hudGameplayOnly);
+                    if (s_hudFlatList)
                     {
-                        int cn = 0; for (int j = 0; j < i; ++j) { int d2, p2, k2; const char* l2; float a2, b2, c2; bool h2, e2;
-                                                                   if (akvr_hud_layer_get(j, d2, p2, k2, l2, a2, b2, c2, h2, e2) && d2 == 0) ++cn; }
-                        char t[128]; _snprintf_s(t, sizeof(t), _TRUNCATE, "HUD container %d  (%s)##lc%d", cn, lab, i);
-                        if (part_hint(i)) ImGui::SetNextItemOpen(true, ImGuiCond_Once);   // PARTOPEN
-                        if (ImGui::TreeNode(t)) { draw_hud_layer_children(i); ImGui::TreePop(); }
+                        ImGui::InputTextWithHint("Filter", "name, key, movie, or region (e.g. top-center)", s_hudSearch, sizeof(s_hudSearch));
+                        ImGui::SliderInt("Max subtree parts", &s_hudMaxParts, 1, 300);
                     }
+                    if (g_showAdvanced)
+                    {   // ROOMALL (settled, PANELTIDY2)
+                        bool all = akvr_hud_room_all();
+                        if (ImGui::Checkbox("whole HUD hangs in the room  (tick 'stays on its target' on parts that point at the world)", &all))
+                        { akvr_hud_room_all_set(all); settings_save(); }
+                    }
+                    ImGui::TextDisabled("   %s", akvr_hud_layer_tag_diag());
+                    if (s_hudFlatList)
+                    {
+                        draw_hud_widget_list();
+                    }
+                    else
+                    {
+                        for (int i = 0; i < akvr_hud_layer_count(); ++i)
+                        {
+                            int d, par, kids; const char* lab; float ls, lx, ly; bool lh, l3;
+                            if (akvr_hud_layer_get(i, d, par, kids, lab, ls, lx, ly, lh, l3) && d == 0)
+                            {
+                                const char *movie = "", *mkey = "";
+                                bool vis = false, menu = false, world_like = false, pos_ok = false;
+                                float sx = 0, sy = 0;
+                                akvr_hud_layer_meta(i, movie, mkey, vis, menu, world_like, sx, sy, pos_ok);
+                                if (s_hudGameplayOnly && menu) continue;
+                                int cn = 0; for (int j = 0; j < i; ++j) { int d2, p2, k2; const char* l2; float a2, b2, c2; bool h2, e2;
+                                                                           if (akvr_hud_layer_get(j, d2, p2, k2, l2, a2, b2, c2, h2, e2) && d2 == 0) ++cn; }
+                                char t[160]; _snprintf_s(t, sizeof(t), _TRUNCATE, "HUD container %d  (%s - %s)%s##lc%d",
+                                                         cn, lab, movie[0] ? movie : "unnamed", menu ? "  [menu]" : "", i);
+                                if (part_hint(i)) ImGui::SetNextItemOpen(true, ImGuiCond_Once);   // PARTOPEN
+                                if (ImGui::TreeNode(t)) { draw_hud_layer_children(i); ImGui::TreePop(); }
+                            }
+                        }
+                    }
+                    ImGui::TreePop();
                 }
                 ImGui::TreePop();
             }
+            hud_attachments::set_hover(s_hudHoverHighlight && s_hudHoveredKey[0] ? s_hudHoveredKey : nullptr);
         }
 
         // ---- ZOOM VIGNETTE (ZOOMVIG 2026-09-29, JJ) --------------------------------------
@@ -4000,6 +4514,10 @@ namespace
         // consumes that exact pose; then submit the game frame to the headset.
         const double beginStart = akvr_probe_clock_ms();
         akvr_xr_frame_begin();
+        const bool mouseIsolation=akvr::mouse::isolate_gameplay(akvr_xr_session_running(),
+            akvr_xr_screen_mode(),akvr_xr_pause_live(),akvr_xr_menu_scene(),akvr_xr_main_menu_detected());
+        if(g_vrGameplayMouseBlock.exchange(mouseIsolation)!=mouseIsolation)
+            note("VRMOUSE: gameplay isolation %s; DirectInput reads suppressed=%u",mouseIsolation?"active":"released for flat/menu view",akvr_mouse_block_reads());
         const double xrBeginMs = akvr_probe_clock_ms() - beginStart;
         akvr_head_set_eye(akvr_xr_inject_eye());   // AER: which eye this frame renders for
         akvr_freecam_update();   // push our commanded camera in, if freecam is on

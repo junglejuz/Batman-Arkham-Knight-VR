@@ -607,7 +607,7 @@ volatile LONG g_hudSigOn = 0, g_hsigLines = 0;   // HUDSIG (hud_sig_note) - off 
 float g_flipR = 0.12f;   // FLIPRAD 2026-10-14: FLIPREC's search radius (command "fliprad <r>"; the flat distance number sits ~0.11-0.15 from the marker point)
 volatile LONG g_recOn = 0;   // HR5 quiet: HUDCOVER readback, SCANREC / SCANPIECE / FLIPREC / MKMISS event lines only with "recorders 1" (counters stay)
 volatile LONG g_mkCarry2 = 1, c_mkCarry2 = 0;   // MKCARRY2 (mk_eye_frame)
-volatile LONG g_mkCont = 1, c_mkContHeld = 0, c_mkContTake = 0, g_mkContLines = 0;   // MKCONT (mk_eye_frame)
+volatile LONG g_mkCont = 0, c_mkContHeld = 0, c_mkContTake = 0, g_mkContLines = 0;   // MKCONT (mk_eye_frame): off by default so grapple/world markers switch ledges immediately without a 2-frame HELDDROP blink
 volatile LONG g_mkHeldNow = 0, c_mkHeldDrop = 0;   // HELDDROP: this HUD frame's map / point was held back; marked pieces out of reach are left out, not drawn flat
 volatile LONG c_mkMissNone = 0, c_mkMissReach = 0, g_mkMissLines = 0;   // MKMISS
 volatile LONG c_mkPlaceJump = 0, g_mkPlaceLines = 0;   // MKPLACE
@@ -848,6 +848,9 @@ void do_command(char* line)
         else if (sscanf_s(line, "xeye %d", &v) == 1) { g_xeye = v; logf("command: cross-eye texture check for %d frames", v); }
         else if (sscanf_s(line, "dlsspreset %d", &v) == 1) { akn_dlss_cmd("preset", v); logf("command: DLSS preset %d", v); }
         else if (sscanf_s(line, "dlssdepthinv %d", &v) == 1) { akn_dlss_cmd("depthinv", v); logf("command: DLSS depth inverted %d", v); }
+        else if (sscanf_s(line, "dlssautoexp %d", &v) == 1) { akn_dlss_cmd("autoexp", v); logf("command: DLSS auto exposure %d", v); }
+        else if (sscanf_s(line, "dlssjitsign %d", &v) == 1) { akn_dlss_cmd("jitsign", v); logf("command: DLSS jitter sign %d", v); }
+        else if (sscanf_s(line, "dlssjit %d", &v) == 1) { akn_dlss_cmd("jiton", v); logf("command: DLSS projection jitter %d", v); }
         else if (sscanf_s(line, "dlssmvjit %d", &v) == 1) { akn_dlss_cmd("mvjit", v); logf("command: DLSS motion vectors jittered %d", v); }
         else if (sscanf_s(line, "dlssmv %d", &v) == 1) { akn_dlss_cmd("mvmode", v); logf("command: DLSS motion %d (0 game buffer, 1 camera, 2 camera + moving objects)", v); }
         else if (sscanf_s(line, "dlssmvsigny %d", &v) == 1) { akn_dlss_cmd("mvsigny", v); logf("command: DLSS motion vector y sign %d", v); }
@@ -1248,6 +1251,12 @@ void eye_build(M44& view, M44& proj, int eye, float w, float h, bool jit)
             const float jx = 0.0f, jy = 0.0f;
             proj.m[0][0] = 2.0f / (r - l); proj.m[2][0] = -(r + l) / (r - l) + jx;
             proj.m[1][1] = 2.0f / (u - d); proj.m[2][1] = -(u + d) / (u - d) + jy;
+            if (jit && akn_dlss_mode() > 0 && w > 0.0f && h > 0.0f)
+            {   // DLSS sub-pixel jitter in render pixels, matching turned-eye and mono paths
+                float djx = 0.0f, djy = 0.0f; akn_dlss_jitter(jitter_frame(), djx, djy);
+                proj.m[2][0] += 2.0f * djx / w; proj.m[2][1] += -2.0f * djy / h;
+                g_eyeJit[eye][0] = djx; g_eyeJit[eye][1] = djy;
+            }
             if (g_asymLogs < 2) { ++g_asymLogs; logf("eye %d lens tan l %.3f r %.3f u %.3f d %.3f (game x/y offsets %.5f %.5f)", eye, l, r, u, d, jx, jy); log_m("eye proj", &proj.m[0][0]); }
         }
         else if (w > 0 && h > 0)
@@ -2661,6 +2670,9 @@ void STDMETHODCALLTYPE hk_ClearRTV(ID3D11DeviceContext* c, ID3D11RenderTargetVie
 }
 void xe_rtvs(ID3D11RenderTargetView* const* v, UINT n, ID3D11DepthStencilView* d, bool deferred);   // XEYE, below
 bool g_hudBound = false;   // the game's context has our HUD texture bound (render thread only)
+bool g_inAttachPass = false;
+ID3D11RenderTargetView* g_attachPassRTV = nullptr;
+unsigned g_attachPassDraws = 0;
 // HUDVP (see g_hudVp): the game's requested viewport / scissor, and the sheet's version of a whole-window one
 using RSVPFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
 using RSScFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_RECT*);
@@ -2777,7 +2789,7 @@ void STDMETHODCALLTYPE hk_OMSetRT(ID3D11DeviceContext* c, UINT n, ID3D11RenderTa
         if (isBB && hud_ready(c))
         {
             ID3D11RenderTargetView* vv[8]; for (UINT i = 0; i < n; ++i) vv[i] = v[i];
-            vv[0] = g_hudRTV;
+            vv[0] = (g_inAttachPass && g_attachPassRTV) ? g_attachPassRTV : g_hudRTV;
             InterlockedIncrement(&c_hudRedirect); InterlockedIncrement(&f_hudRedir);
             o_OMSetRT(c, n, vv, hud_dsv_for(d));   // HUDDSV
             g_hudBound = true;   // HUDBLEND: the current blend gets its coverage variant
@@ -3688,7 +3700,7 @@ void STDMETHODCALLTYPE hkd_RT(ID3D11DeviceContext* c, UINT n, ID3D11RenderTarget
         if (isBB && g_hudDef && g_hudRTV)
         {
             ID3D11RenderTargetView* vv[8]; for (UINT i = 0; i < n; ++i) vv[i] = v[i];
-            vv[0] = g_hudRTV; InterlockedIncrement(&f_hudDefRedir);
+            vv[0] = (g_inAttachPass && g_attachPassRTV) ? g_attachPassRTV : g_hudRTV; InterlockedIncrement(&f_hudDefRedir);
             od_RT(c, n, vv, d); return;
         }
     }
@@ -3816,7 +3828,7 @@ void STDMETHODCALLTYPE hkd_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b
     rain_depth_post(c);
 }
 void STDMETHODCALLTYPE hkd_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { ++c_defDraw; if (skip_vs_d(c)) return; od_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { od_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
-void STDMETHODCALLTYPE hk_Exec(ID3D11DeviceContext* c, ID3D11CommandList* l, BOOL r) { if (g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::invalidate_filters(nullptr); InterlockedIncrement(&c_execCL); o_Exec(c, l, r); }
+void STDMETHODCALLTYPE hk_Exec(ID3D11DeviceContext* c, ID3D11CommandList* l, BOOL r) { if (g_hudDef && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::invalidate_filters(nullptr); InterlockedIncrement(&c_execCL); o_Exec(c, l, r); }
 // PANELTEST: open/close AKVR's VR panel from the test script (exactly as the double stick click), log its state
 using PanelSetFn = void(*)(int); using PanelStateFn = unsigned long long(*)();
 PanelSetFn p_panelSet = nullptr; PanelStateFn p_panelState = nullptr;
@@ -4883,12 +4895,30 @@ bool hud_skip_draw(ID3D11DeviceContext* c)   // HUDSKIP: only while the HUD shee
 // down (05154232: rows 16 / 17 + 6k, 4b432a87: rows 12 / 13 + 4k). Reading the game's mapped memory back is slow (write-
 // combined), so during the HUD phase Map hands the game OUR memory and Unmap copies it on (fast) - see hk_Map.
 constexpr UINT kCbShBytes = 4096;
-struct CbShadow { ID3D11Buffer* b; UINT bytes; float m[kCbShBytes / 4]; };   // rows 6 / 7: one-piece placement
-CbShadow g_cbSh[128] = {}; ID3D11Buffer* g_vsCb0 = nullptr;
+constexpr int kCbShCount = 4096;
+constexpr int kCbShMask = kCbShCount - 1;
+struct CbShadow { ID3D11Buffer* b; UINT bytes; uint32_t stamp; float m[kCbShBytes / 4]; };   // rows 6 / 7: one-piece placement
+CbShadow g_cbSh[kCbShCount] = {}; uint32_t g_cbShStamp = 0; ID3D11Buffer* g_vsCb0 = nullptr;
 struct MapSwap { ID3D11Resource* r; void* real; UINT bytes; std::vector<uint8_t> mem; };
 thread_local MapSwap tl_maps[4] = {};
 thread_local ID3D11Resource* tl_mapRes = nullptr; thread_local void* tl_mapPtr = nullptr;
-CbShadow& cb_slot(ID3D11Buffer* b) { return g_cbSh[((uintptr_t)b >> 4) & 127]; }
+CbShadow& cb_slot(ID3D11Buffer* b)
+{
+    if (!b) return g_cbSh[0];
+    const uint32_t h = (uint32_t)((((uintptr_t)b >> 4) * 2654435761ull) >> 20) & kCbShMask;
+    int empty = -1, oldest = (int)h;
+    uint32_t oldestStamp = UINT32_MAX;
+    for (int p = 0; p < 16; ++p)
+    {
+        const int idx = (int)((h + p) & kCbShMask);
+        if (g_cbSh[idx].b == b) { g_cbSh[idx].stamp = ++g_cbShStamp; return g_cbSh[idx]; }
+        if (!g_cbSh[idx].b && empty < 0) empty = idx;
+        if (g_cbSh[idx].stamp < oldestStamp) { oldestStamp = g_cbSh[idx].stamp; oldest = idx; }
+    }
+    const int pick = empty >= 0 ? empty : oldest;
+    g_cbSh[pick].stamp = ++g_cbShStamp;
+    return g_cbSh[pick];
+}
 bool hud_cb_buffer(ID3D11Resource* r, UINT& width)
 {
     D3D11_RESOURCE_DIMENSION dim; r->GetType(&dim);
@@ -5011,7 +5041,7 @@ void mk_scratch_set(ID3D11Resource* r, bool on, unsigned f)
 long long mk_reads_scratch_f(ID3D11DeviceContext* c)
 {
     if (!g_mkScratchN) return -1;
-    ID3D11ShaderResourceView* v[4] = {}; c->PSGetShaderResources(0, 4, v);
+    ID3D11ShaderResourceView* v[4] = {}; c->PSGetShaderResources(0, 1, v);
     long long best = -1;
     for (int i = 0; i < 4; ++i) if (v[i])
     {
@@ -5043,7 +5073,7 @@ int aim_scratch_find(ID3D11Resource* r) { for (int i = 0; i < g_aimScratchN; ++i
 long long aim_reads_scratch_f(ID3D11DeviceContext* c)
 {
     if (!g_aimScratchN) return -1;
-    ID3D11ShaderResourceView* v[4] = {}; c->PSGetShaderResources(0, 4, v);
+    ID3D11ShaderResourceView* v[4] = {}; c->PSGetShaderResources(0, 1, v);
     long long best = -1;
     for (int i = 0; i < 4; ++i) if (v[i])
     {
@@ -5110,6 +5140,7 @@ bool mk_sticky(unsigned long long vh)
     for (const auto& e : g_mkSticky) if (e.vh == vh) return now - e.t < 5000;   // MKSTICKY3: 5 s (the text is marked ~1 frame in 7)
     return false;
 }
+namespace attachment_capture { bool owns_exclusive(ID3D11DeviceContext* context, float mk_tag, float scan_tag, float aim_tag); }
 struct MkSplit { UINT bytes; float hud[kCbShBytes / 4], mk[kCbShBytes / 4]; } g_mkSplit = {}; volatile LONG c_mkSplit = 0;
 int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
 {
@@ -5121,6 +5152,18 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
     if (mkIdle && !aimOn) return 0;
     const CbShadow& e = cb_slot(g_vsCb0);
     if (!g_vsCb0 || e.b != g_vsCb0) { InterlockedIncrement(&c_mkNoCb); return 0; }
+    // Never let marker/aim scratch heuristics steal a draw exclusively owned by an attached HUD widget.
+    {
+        static float s_mkV = 0.0f, s_scV = 0.0f; static bool s_attTagTried = false;
+        if (!s_attTagTried) {
+            HMODULE hm = akvr_module(); s_attTagTried = hm != nullptr;
+            using Tf = float(*)();
+            Tf fmk = hm ? (Tf)GetProcAddress(hm, "akvr_marker_tag_value") : nullptr;
+            Tf fsc = hm ? (Tf)GetProcAddress(hm, "akvr_scan_tag_value") : nullptr;
+            s_mkV = fmk ? fmk() : 0.0f; s_scV = fsc ? fsc() : 0.0f;
+        }
+        if (attachment_capture::owns_exclusive(c, s_mkV, s_scV, s_aimV)) return 0;
+    }
     {   // MKSHEETONLY 2026-10-10 (JJ: the glow "flashing above it at a bigger size"): only draws aimed at the HUD sheet. A
         // Flash glow draws the marker again into a small scratch target (60x92), blurs it and pastes it back; routing those
         // scratch draws put them in the marker sheet at the scratch target's place and size.
@@ -5812,8 +5855,8 @@ void flat_rec(ID3D11DeviceContext* c)
     }
     logf("FLATREC flat vs %016llx (%u B) markers %d (first %.3f %.3f) | r6.w %.3f r7.w %.3f | marks:%s%s", vh, e.bytes, g_mkCN, g_mkCN ? g_mkC[0][0] : 0.0f, g_mkCN ? g_mkC[0][1] : 0.0f, nf > 27 ? e.m[27] : 0.0f, nf > 31 ? e.m[31] : 0.0f, nm ? marks : " none", pcs);
 }
-void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
-void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
+void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_Draw11(c, n, s0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
+void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_DrawIdx11(c, n, s0, b0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
 // JJ's 2nd Quest test 2026-10-07: "the latest device" was Virtual Desktop's (created last, in-process) and its context
 // function table is NOT the game's (D3D11 keeps different tables, e.g. single-threaded vs thread-safe devices) -> the
 // hooks never saw the game (pairs 0, mono). Now: the device AKVR hands over (the one behind the game's swap chain); with

@@ -7,6 +7,7 @@ built-in extractor refused the whole archive as "invalid" (JJ's test run).
 
 Usage (from anywhere): python akvr/tools/make_package.py
 """
+import glob
 import os
 import shutil
 import zipfile
@@ -22,6 +23,7 @@ FILES = {  # package path -> source path (relative to akvr/)
     'ModLoader.ps1': 'install/ModLoader.ps1',
     'Uninstall-AKVR.bat': 'install/Uninstall-AKVR.bat',
     'Uninstall-AKVR.ps1': 'install/Uninstall-AKVR.ps1',
+    'grapnel_prompt_locale.ps1': 'tools/grapnel_prompt_locale.ps1',
     'AKVR-Launch-VR.bat': 'install/AKVR-Launch-VR.bat',                  # the installer puts both in the game folder + shortcuts
     'AKVR-Launch-VR-SteamVR.bat': 'install/AKVR-Launch-VR-SteamVR.bat',
     'dinput8.dll': '../builds/current/runtime/Release/dinput8.dll',     # head tracking, headset output, panel
@@ -31,10 +33,35 @@ FILES = {  # package path -> source path (relative to akvr/)
     'MOD_COMPATIBILITY.md': 'MOD_COMPATIBILITY.md',
     'LICENSE-openvr.txt': '../references/openvr/LICENSE',
     'LICENSE-luma-framework.md': 'LICENSE-luma-framework.md',            # Luma's licence: names must be kept
+    'LICENSE-BmSDK.md': '../BmSDK-AK/LICENSE.md',                      # MIT licence for bundled BmSDK runtime
+    'LICENSE-Ultimate-ASI-Loader.txt': '../references/Ultimate-ASI-Loader/license',  # MIT licence for bundled UAL
     'files/nvngx_dlss.dll': 'native/third_party/ngx/bin/nvngx_dlss.dll', # NVIDIA DLSS 310.9.1 (the tested copy)
     'files/akvr_settings.ini': 'install/files/akvr_settings.ini',       # the tested setup, first install only
+    'files/akvr_batarang_art.txt': 'install/files/akvr_batarang_art.txt',
+    'files/akvr_batmobile_handles.txt': 'install/files/akvr_batmobile_handles.txt',
+    'files/akn/cape_shape.json': 'install/files/akn/cape_shape.json',
+    'files/akn/cape_stun_preview.enable': 'install/files/akn/cape_stun_preview.enable',
+    'files/akn/hand-poses/gadget_holds.json': 'install/files/akn/hand-poses/gadget_holds.json',
+    'files/akn/hand-poses/gadget_aim_axis.json': 'install/files/akn/hand-poses/gadget_aim_axis.json',
+    'files/akn/hand-poses/poses.json': 'install/files/akn/hand-poses/poses.json',
+    'files/plugins/AkvrArmRegistration.asi': '../builds/current/arm-registration/Release/AkvrArmRegistration.asi',
+    'files/plugins/AkvrSprintSteering.asi': '../builds/current/sprint-steering/Release/AkvrSprintSteering.asi',
     'files/README.txt': 'install/files/README.txt',
 }
+
+# Bundle all Roomscale BmSDK scripts so the release includes VR hands, holsters, cape, and cockpit.
+for _cs in sorted(glob.glob(os.path.join(AKVR, 'integrations', 'Roomscale', '*.cs'))):
+    _name = os.path.basename(_cs)
+    FILES[f'files/scripts/AKVRRoomscale/{_name}'] = f'integrations/Roomscale/{_name}'
+
+# Bundle self-contained Ultimate ASI Loader + BmSDK runtime so players need zero extra downloads.
+_bmsdk_rt = os.path.normpath(os.path.join(AKVR, '..', 'references', 'bmsdk-runtime'))
+if os.path.isdir(_bmsdk_rt):
+    for _root, _dirs, _fnames in os.walk(_bmsdk_rt):
+        for _fn in sorted(_fnames):
+            _full = os.path.join(_root, _fn)
+            _rel = os.path.relpath(_full, _bmsdk_rt).replace('\\', '/')
+            FILES[f'files/bmsdk-runtime/{_rel}'] = os.path.relpath(_full, AKVR).replace('\\', '/')
 
 
 def main():

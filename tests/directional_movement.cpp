@@ -89,5 +89,12 @@ int main() {
     snapshot.hands[0].stick.value={.1f,.1f};
     intent.publish(snapshot,1008,7,true,false,false,0,.3f);
     CHECK(!intent.read(1009,7,retained));
+    CHECK(intent.read_state(1009,7,retained)==MovementState::neutral);
+    CHECK(retained.x==0 && retained.y==0);
+    CHECK(intent.read_state(1109,7,retained)==MovementState::unavailable);
+    CHECK(intent.read_state(1009,8,retained)==MovementState::unavailable);
+    snapshot.focused=false;
+    intent.publish(snapshot,1010,7,true,false,false,0,.3f);
+    CHECK(intent.read_state(1010,7,retained)==MovementState::unavailable);
     puts("Horizontal yaw, recenter, pitch/pole safety, speed preservation and virtual-pad integration passed.");
 }

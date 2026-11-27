@@ -26,6 +26,7 @@ public sealed unsafe class RoomscaleScript : Script
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void BodyReport(int result);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void BodyObserve(IntPtr actor,float degrees,int transition,int animationsOff);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int TraversalObserve(IntPtr actor);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int TraversalObserveV2(IntPtr actor,int flags);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void CapeObserve(IntPtr actor,CapePawnMode mode);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void CapeObserveV2(IntPtr actor,CapePawnMode mode,int grounded);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int CapeLaunchReady(IntPtr actor);
@@ -42,13 +43,19 @@ public sealed unsafe class RoomscaleScript : Script
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadHeadPose(out float heading);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadMovementIntent(out float right, out float forward);
     private ReadHeadPose? _readHeadPose;
+    private ReadHeadPose? _readViewBaseYaw;
     private ReadMovementIntent? _readMovementIntent;
-    private static RoomscaleScript? _locomotion;
     private float? _movementFacing;
-    private float? _idleTurnFacing;
-    private bool _loggedWalkingDirection;
-    private bool _loggedMovementYawGuard;
-    private TraversalObserve? _traversalObserve;
+    private long _lastGroundedBodyAt;
+    private float? _standingFacing;
+    private float? _appliedStandingFacing;
+    private long _stopFacingUntil;
+    private float? _crouchFacing;
+    private bool? _lastFacingTravel, _lastFacingAim;
+    private long _nextFacingOwnershipLog;
+    private int _facingOwnershipLogs;
+    private long _nextRailBodyLog;
+    private TraversalObserveV2? _traversalObserve;
     private CapeObserveV2? _capeObserve;
     private Version? _capeGesturePhase;
     private CapeLaunchReady? _capeLaunchReady;
@@ -95,11 +102,11 @@ public sealed unsafe class RoomscaleScript : Script
 
     // Lifecycle notifications are advisory: some worlds never deliver entry.
     // Possessed pawn and native camera gates determine movement eligibility.
-    public override void OnLoad() { ClearCape(); _controller=null; _fault=false; _locomotion=this; }
+    public override void OnLoad() { ClearCape(); _controller=null; _fault=false; }
 
     public override void OnEnterMenu() { ClearCape(); BodyTick(null,false); _controller=null; }
     public override void OnEnterGame() { ClearCape(); BodyTick(null,false); _controller=null; _fault=false; }
-    public override void OnUnload() { ClearCape(); BodyTick(null,false); _prepare?.Invoke(IntPtr.Zero,0,0,0,0,out _,out _); if(_locomotion==this) _locomotion=null; }
+    public override void OnUnload() { ClearCape(); BodyTick(null,false); _prepare?.Invoke(IntPtr.Zero,0,0,0,0,out _,out _); }
     private void Resolve()
     {
         if(_prepare!=null || Environment.TickCount64<_nextResolve) return;
@@ -115,6 +122,9 @@ public sealed unsafe class RoomscaleScript : Script
             _prepare=Marshal.GetDelegateForFunctionPointer<Prepare>(prepare);
             _complete=Marshal.GetDelegateForFunctionPointer<Complete>(complete);
             _report=Marshal.GetDelegateForFunctionPointer<Report>(report);
+            var viewBaseYaw=GetProcAddress(module,"akvr_fp_view_base_yaw");
+            if(viewBaseYaw!=IntPtr.Zero)
+                _readViewBaseYaw=Marshal.GetDelegateForFunctionPointer<ReadHeadPose>(viewBaseYaw);
             var movementIntent=GetProcAddress(module,"akvr_gameplay_movement_intent");
             if(movementIntent!=IntPtr.Zero)
                 _readMovementIntent=Marshal.GetDelegateForFunctionPointer<ReadMovementIntent>(movementIntent);
@@ -123,6 +133,7 @@ public sealed unsafe class RoomscaleScript : Script
             var bodyReport=GetProcAddress(module,"akvr_body_follow_report");
             var observe=GetProcAddress(module,"akvr_body_follow_observe");
             var traversalObserve=GetProcAddress(module,"akvr_fp_traversal_observe");
+            var traversalObserveV2=GetProcAddress(module,"akvr_fp_traversal_observe_v2");
             var capeObserve=GetProcAddress(module,"akvr_cape_pawn_state");
             var capeObserveV2=GetProcAddress(module,"akvr_cape_pawn_state_v2");
             if (capeObserveV2 != IntPtr.Zero)
@@ -142,8 +153,12 @@ public sealed unsafe class RoomscaleScript : Script
                 _capeLaunchReady=Marshal.GetDelegateForFunctionPointer<CapeLaunchReady>(capeLaunch);
                 BmSDK.Framework.Debug.Log("AKVR cape gesture: edge launch bridge ready");
             }
-            if(traversalObserve!=IntPtr.Zero)
-                _traversalObserve=Marshal.GetDelegateForFunctionPointer<TraversalObserve>(traversalObserve);
+            if(traversalObserveV2!=IntPtr.Zero)
+                _traversalObserve=Marshal.GetDelegateForFunctionPointer<TraversalObserveV2>(traversalObserveV2);
+            else if(traversalObserve!=IntPtr.Zero) {
+                var legacyTraversal=Marshal.GetDelegateForFunctionPointer<TraversalObserve>(traversalObserve);
+                _traversalObserve=(actor,_) => legacyTraversal(actor);
+            }
             if(bodyVersion!=IntPtr.Zero && Marshal.GetDelegateForFunctionPointer<Version>(bodyVersion)()==2 && query!=IntPtr.Zero && bodyReport!=IntPtr.Zero && observe!=IntPtr.Zero) {
                 _bodyQuery=Marshal.GetDelegateForFunctionPointer<BodyQuery>(query);
                 _bodyReport=Marshal.GetDelegateForFunctionPointer<BodyReport>(bodyReport);
@@ -286,12 +301,13 @@ public sealed unsafe class RoomscaleScript : Script
                     pose="ladder or ledge";
             }
         } catch(Exception error) {
-            _traversalObserve(IntPtr.Zero);
+            _traversalObserve(IntPtr.Zero,0);
             _traversalObserve=null;
             BmSDK.Framework.Debug.Log("AKVR traversal pose query stopped: "+error.Message);
             return false;
         }
-        bool firstPerson=_traversalObserve(pose!=null ? pawn!.Ptr : IntPtr.Zero)==1;
+        int traversalFlags=pose=="railing balance" ? 1 : (pose=="gargoyle hang" ? 2 : 0);
+        bool firstPerson=_traversalObserve(pose!=null ? pawn!.Ptr : IntPtr.Zero,traversalFlags)==1;
         if(pose!=_traversalPose) {
             _traversalPose=pose;
             BmSDK.Framework.Debug.Log($"AKVR traversal pose: {pose ?? "released"}");
@@ -321,93 +337,21 @@ public sealed unsafe class RoomscaleScript : Script
         _stickTurnUntil=0;
         _lastGameplayYaw=null;
         _movementFacing=null;
-        _idleTurnFacing=null;
+        _standingFacing=null;
+        _appliedStandingFacing=null;
+        _stopFacingUntil=0;
+        _crouchFacing=null;
     }
 
-    private bool TryTravelHeading(float controllerYaw, out float heading)
-    {
-        heading = 0f;
-        if (_readMovementIntent == null || _readMovementIntent(out float right, out float forward) != 1 ||
-            !float.IsFinite(controllerYaw) || !float.IsFinite(right) || !float.IsFinite(forward) ||
-            right * right + forward * forward < .09f) return false;
-        heading = BodyFacingPolicy.TravelHeading(controllerYaw, right, forward);
-        return true;
-    }
+    private bool HasTravelIntent() =>
+        _readMovementIntent != null && _readMovementIntent(out float right, out float forward) == 1 &&
+        float.IsFinite(right) && float.IsFinite(forward) && right * right + forward * forward >= .09f;
 
-    private bool OwnsNeutralStickView(RPlayerController player)
+    private bool TryViewBaseYaw(out float yaw)
     {
-        if (_controller?.Ptr != player.Ptr || _firstPersonGameplay?.Invoke() != 1 ||
-            player.bCinematicMode || player.bForceCrouch || player.CurrentHidePoint != null ||
-            _traversalPose != null || player.PlayerInput is not RPlayerInput { IsValid: true } input ||
-            !(MathF.Abs(input.aRawRHJoyRight) <= .05f) ||
-            player.Pawn is not RPawnPlayer { IsValid: true, Health: > 0 } pawn ||
-            pawn.Physics != Actor.EPhysics.PHYS_Walking || pawn.bIsCrouched || pawn.CurrentSpecialMove != null ||
-            pawn.IsGrappling || pawn.IsLineLaunching || pawn.bGliding || pawn.bDoingAutonmousMovement ||
-            pawn.bLockDesiredRotation || pawn.bDesiredRotationSet ||
-            pawn.Anim is not { IsValid: true } anim || anim.PosePlayer.FaceAtRequest.Target.Active ||
-            (_capeLaunchPawn == pawn.Ptr && Environment.TickCount64 - _capeLaunchAt < 750))
-            return false;
-        return _movementFacing.HasValue || TryTravelHeading(player.Rotation.Yaw, out _);
-    }
-
-    [Redirect(typeof(RPlayerController), nameof(RPlayerController.UpdateControllerRotation))]
-    private static void UpdateLocomotionControllerRotation(RPlayerController player, float dt, Vector3 movement)
-    {
-        var helper = _locomotion;
-        bool holdYaw = helper?.OwnsNeutralStickView(player) == true;
-        float yaw = player.Rotation.Yaw;
-        player.UpdateControllerRotation(dt, movement);
-        if (holdYaw) helper!.RestoreMovementYaw(player, yaw);
-    }
-
-    [Redirect(typeof(RPlayerController), nameof(RPlayerController.WalkingPlayerMovement))]
-    private static void WalkWithTrackedView(RPlayerController player, float dt)
-    {
-        var helper = _locomotion;
-        bool holdYaw = helper?.OwnsNeutralStickView(player) == true;
-        float yaw = player.Rotation.Yaw;
-        player.WalkingPlayerMovement(dt);
-        if (holdYaw) helper!.RestoreMovementYaw(player, yaw);
-    }
-
-    private void RestoreMovementYaw(RPlayerController player, float yaw)
-    {
-        if (!OwnsNeutralStickView(player) || player.Rotation.Yaw == yaw) return;
-        // Preserve native pitch and roll. The first-person camera adds head
-        // rotation to the controller's base after this movement update.
-        player.Rotation.Yaw = yaw;
-        if (!_loggedMovementYawGuard)
-        {
-            _loggedMovementYawGuard = true;
-            BmSDK.Framework.Debug.Log("AKVR first-person view: discarded native locomotion yaw with right stick neutral");
-        }
-    }
-
-    [Redirect(typeof(RPawnPlayer), nameof(RPawnPlayer.AdjustMovementDirection))]
-    private static Vector3 AdjustWalkingMovement(RPawnPlayer pawn, Vector3 direction)
-    {
-        Vector3 native = pawn.AdjustMovementDirection(direction);
-        return _locomotion?.SteerWalk(pawn, native) ?? native;
-    }
-
-    private Vector3 SteerWalk(RPawnPlayer pawn, Vector3 native)
-    {
-        if (_controller is not { IsValid: true, bCinematicMode: false, bForceCrouch: false, CurrentHidePoint: null } player ||
-            player.Pawn?.Ptr != pawn.Ptr || _firstPersonGameplay?.Invoke() != 1 || pawn.Health <= 0 ||
-            pawn.Physics != Actor.EPhysics.PHYS_Walking || pawn.CurrentSpecialMove != null ||
-            pawn.bIsCrouched || pawn.bLockDesiredRotation || pawn.bDesiredRotationSet || pawn.bDoingAutonmousMovement ||
-            pawn.IsGrappling || pawn.bGliding || pawn.IsLineLaunching || _traversalPose != null ||
-            (_capeLaunchPawn == pawn.Ptr && Environment.TickCount64 - _capeLaunchAt < 750) ||
-            player.IsActuallyRunning() || pawn.Anim is not { IsValid: true } anim ||
-            anim.PosePlayer.FaceAtRequest.Target.Active || anim.IsInAnyTransition(RAnimUtil.EFuzziness.FUZZ_Exact) ||
-            !TryTravelHeading(player.Rotation.Yaw, out float heading)) return native;
-        Vector3 aligned = BodyFacingPolicy.AlignTravel(native, heading);
-        if (!_loggedWalkingDirection && (aligned.X != native.X || aligned.Y != native.Y))
-        {
-            _loggedWalkingDirection = true;
-            BmSDK.Framework.Debug.Log("AKVR walk: retained VR travel applied at AdjustMovementDirection");
-        }
-        return aligned;
+        if (_readViewBaseYaw != null && _readViewBaseYaw(out yaw) == 1 && float.IsFinite(yaw)) return true;
+        yaw = 0f;
+        return false;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SprintPublish(IntPtr pawn, IntPtr mesh, IntPtr controller);
@@ -422,7 +366,7 @@ public sealed unsafe class RoomscaleScript : Script
     private long _sprintResolveAt;
     private int _lastSprintState;
 
-    private void PublishSprint(RPawnPlayer? pawn, bool allowed)
+    private void PublishLocomotion(RPawnPlayer? pawn, bool allowed)
     {
         long now = Environment.TickCount64;
         if (_sprintPublish == null && now >= _sprintResolveAt)
@@ -446,22 +390,25 @@ public sealed unsafe class RoomscaleScript : Script
             }
         }
         if (_sprintPublish == null) return;
+        // Both gait speeds use the same root-motion consumer. Keep ownership
+        // through ordinary start/stop transitions and let physics check the mode.
         bool eligible = allowed && pawn is { IsValid: true, Health: > 0, bIsCrouched: false,
             bLockDesiredRotation: false, bDesiredRotationSet: false, bDoingAutonmousMovement: false } &&
             pawn.CurrentSpecialMove == null &&
             _controller is { IsValid: true, bCinematicMode: false, bForceCrouch: false, CurrentHidePoint: null } &&
-            _controller.Pawn?.Ptr == pawn.Ptr && _firstPersonGameplay?.Invoke() == 1 &&
+            _controller.Pawn?.Ptr == pawn.Ptr && _firstPersonGameplay?.Invoke() == 1 && TryViewBaseYaw(out _) &&
             !(_capeLaunchPawn == pawn.Ptr && now - _capeLaunchAt < 750) &&
-            _controller.IsActuallyRunning() && pawn.Mesh is { IsValid: true } &&
+            pawn.Mesh is { IsValid: true } &&
             pawn.Anim is { IsValid: true } anim && !anim.PosePlayer.FaceAtRequest.Target.Active &&
-            !anim.IsInAnyTransition(RAnimUtil.EFuzziness.FUZZ_Exact);
+            (!anim.IsInAnyTransition(RAnimUtil.EFuzziness.FUZZ_Exact) ||
+             anim.IsInAnyAutomaticTransition(RAnimUtil.EFuzziness.FUZZ_Exact, out _));
         _sprintPublish(eligible ? pawn!.Ptr : IntPtr.Zero,
             eligible ? pawn!.Mesh.Ptr : IntPtr.Zero, eligible ? _controller!.Ptr : IntPtr.Zero);
         int stateNow = _sprintState!();
         if (stateNow != _lastSprintState)
         {
             _lastSprintState = stateNow;
-            BmSDK.Framework.Debug.Log($"AKVR sprint SetVelocity state={stateNow} rootMode={_sprintRootMode!()} (1=CalcVelocity hook ready, 2=direction corrected before native movement)");
+            BmSDK.Framework.Debug.Log($"AKVR locomotion SetVelocity state={stateNow} rootMode={_sprintRootMode!()} (1=CalcVelocity hook ready, 2=direction corrected before native movement)");
         }
         if (pawn is { IsValid: true } && _sprintDiagnostics != null && now >= _nextSprintDiagnostic &&
             _sprintDiagnosticCount < 20 && _controller?.IsActuallyRunning() == true)
@@ -484,62 +431,100 @@ public sealed unsafe class RoomscaleScript : Script
             var anim=pawn.Anim;
             if(anim==null || !anim.IsValid) { ResetStickTurn(); _bodyReport?.Invoke(0); _motorVelocity=0; return; }
             var current=anim.PosePlayer.FaceAtRequest.Target;
-            bool scriptedFacing=pawn.bLockDesiredRotation || pawn.bDesiredRotationSet || current.Active;
+            bool onRailing=_traversalPose=="railing balance" || _controller?.CurrentHidePoint is RHidePointLedgePerch;
+            // On railings, native balance keeps FaceAtRequest active to hold
+            // an outward facing; allow the HMD +-35 deg deadzone to steer yaw
+            // unless rotation is hard-locked.
+            bool scriptedFacing=onRailing
+                ? pawn.bLockDesiredRotation
+                : (pawn.bLockDesiredRotation || pawn.bDesiredRotationSet || current.Active);
             const int MatchStickYaw = 3;
             long now=Environment.TickCount64;
             bool syncHeading=false;
             bool movingView=false;
+            bool settleFacing=false;
             float viewHeading=0;
             float controlYaw=0;
-            bool groundedLowPose=pawn.Physics==Actor.EPhysics.PHYS_Walking &&
-                (pawn.bIsCrouched || _controller?.bForceCrouch==true || _traversalPose=="railing balance");
+            bool groundedCrouch=pawn.Physics==Actor.EPhysics.PHYS_Walking &&
+                (pawn.bIsCrouched || _controller?.bForceCrouch==true || onRailing);
             if(!scriptedFacing && _firstPersonGameplay?.Invoke()==1 &&
                 _controller is { } controller &&
-                (controller.CurrentHidePoint==null || groundedLowPose) &&
-                float.IsFinite(controlYaw=controller.Rotation.Yaw)) {
-                // The game's controller yaw also captures turns below the
-                // XInput deadzone. HMD free look does not change this yaw.
+                (controller.CurrentHidePoint==null || groundedCrouch) &&
+                float.IsFinite(controlYaw=!groundedCrouch && TryViewBaseYaw(out float viewBaseYaw) ? viewBaseYaw : controller.Rotation.Yaw)) {
+                // The on-foot base changes only for deliberate stick turns.
                 float yawStep=_lastGameplayYaw is float prior ? AngleDelta(controlYaw,prior) : 0f;
                 _lastGameplayYaw=controlYaw;
                 Vector3 movement=pawn.Velocity;
-                if (groundedLowPose)
+                float speedSquared=movement.X*movement.X+movement.Y*movement.Y;
+                bool travelIntent=HasTravelIntent();
+                bool deliberateTurn=request==MatchStickYaw ||
+                    (controller.PlayerInput is RPlayerInput { IsValid:true } input && MathF.Abs(input.aRawRHJoyRight)>.08f);
+                bool ordinary=!groundedCrouch && !onRailing && !controller.bAimGadgetPressed && !controller.bAimingWithBatarang;
+                if (!ordinary || travelIntent || deliberateTurn) _stopFacingUntil=0;
+                else if (_lastFacingTravel==true && _appliedStandingFacing.HasValue) _stopFacingUntil=now+180;
+                settleFacing=now<_stopFacingUntil;
+                _stickTurnUntil=0;
+                if (travelIntent && !onRailing)
                 {
-                    if (request==MatchStickYaw || MathF.Abs(yawStep)>.02f) _stickTurnUntil=now+350;
-                    syncHeading=now<_stickTurnUntil;
-                    movingView=_readHeadPose?.Invoke(out viewHeading)==1;
-                    _movementFacing=null;
-                    _idleTurnFacing=null;
+                    // Stick direction steers travel. The torso faces the
+                    // headset during forward, lateral and backward movement
+                    // (both standing and crouched).
+                    if (_readHeadPose!=null && _readHeadPose(out float headset)==1 && float.IsFinite(headset))
+                        _movementFacing=headset;
+                    else _movementFacing=controlYaw;
                 }
                 else
                 {
-                    float speedSquared=movement.X*movement.X+movement.Y*movement.Y;
-                    bool deliberateTurn=request==MatchStickYaw ||
-                        (controller.PlayerInput is RPlayerInput { IsValid:true } input && MathF.Abs(input.aRawRHJoyRight)>.08f);
-                    _stickTurnUntil=0;
-                    if (TryTravelHeading(controlYaw, out _))
-                    {
-                        // Stick direction steers travel. The torso faces the
-                        // headset during forward, lateral and backward movement.
-                        if (_readHeadPose!=null && _readHeadPose(out float headset)==1 && float.IsFinite(headset))
-                            _movementFacing=headset;
-                        else _movementFacing=controlYaw;
-                    }
-                    else
-                    {
-                        _movementFacing=BodyFacingPolicy.BrakingHeading(_movementFacing,speedSquared);
-                        if (deliberateTurn && _movementFacing.HasValue) _movementFacing+=yawStep;
-                    }
-                    movingView=_movementFacing.HasValue;
-                    viewHeading=_movementFacing.GetValueOrDefault();
-                    syncHeading=deliberateTurn && !movingView;
-                    _idleTurnFacing=syncHeading ? (_idleTurnFacing ?? pawn.Rotation.Yaw)+yawStep : null;
-                    if (_idleTurnFacing.HasValue) controlYaw=_idleTurnFacing.Value;
+                    bool releasing = !onRailing && !groundedCrouch && !deliberateTurn && _movementFacing.HasValue;
+                    _movementFacing=onRailing ? null : BodyFacingPolicy.BrakingHeading(_movementFacing,speedSquared);
+                    if (deliberateTurn && _movementFacing.HasValue) _movementFacing+=yawStep;
+                    // Keep the visible facing when travel stops. A queued
+                    // headset target may be several frames ahead of the mesh.
+                    if (settleFacing) {
+                        _movementFacing=null;
+                        _standingFacing=_appliedStandingFacing;
+                    } else if (releasing && !_movementFacing.HasValue) _standingFacing = pawn.Rotation.Yaw;
                 }
-                GuardStickTurn(syncHeading || movingView ? anim : null);
-            } else ResetStickTurn();
+                if(_movementFacing.HasValue) _standingFacing=_movementFacing.Value;
+                else {
+                    // Use the same +-35 deg headset deadzone while crouched or
+                    // on a railing as while standing so looking around does not
+                    // spin the body, while preventing the view from turning into it.
+                    float standingHead=float.NaN;
+                    if(_readHeadPose!=null && _readHeadPose(out float freshHead)==1) standingHead=freshHead;
+                    _standingFacing=BodyFacingPolicy.StandingHeading(_standingFacing ?? pawn.Rotation.Yaw,
+                        standingHead,deliberateTurn?yawStep:0);
+                }
+                movingView=true;
+                viewHeading=_movementFacing ?? _standingFacing!.Value;
+                syncHeading=false;
+                if (!groundedCrouch)
+                {
+                    _crouchFacing=null;
+                    bool gadgetAim=controller.bAimGadgetPressed || controller.bAimingWithBatarang;
+                    bool changed=_lastFacingTravel!=travelIntent || _lastFacingAim!=gadgetAim;
+                    float nativeError=MathF.Abs(AngleDelta(pawn.Rotation.Yaw,viewHeading));
+                    if(_facingOwnershipLogs<96 && (changed || (nativeError>10 && now>=_nextFacingOwnershipLog))) {
+                        ++_facingOwnershipLogs; _nextFacingOwnershipLog=now+1000;
+                        BmSDK.Framework.Debug.Log($"AKVR body ownership: travel={travelIntent} aim={gadgetAim} actor={pawn.Rotation.Yaw:F2} held={viewHeading:F2} base={controlYaw:F2} controller={controller.Rotation.Yaw:F2} nativeError={nativeError:F2} guard={anim.ForceAnimatedAutomaticTransitionsOff}");
+                    }
+                    _lastFacingTravel=travelIntent; _lastFacingAim=gadgetAim;
+                }
+                GuardStickTurn(!onRailing && (syncHeading || movingView) ? anim : null);
+            } else {
+                if(scriptedFacing && _facingOwnershipLogs<96 && now>=_nextFacingOwnershipLog) {
+                    ++_facingOwnershipLogs; _nextFacingOwnershipLog=now+1000;
+                    BmSDK.Framework.Debug.Log($"AKVR body ownership yielded: lock={pawn.bLockDesiredRotation} desired={pawn.bDesiredRotationSet} faceAt={current.Active} actor={pawn.Rotation.Yaw:F2} held={_standingFacing} controller={_controller?.Rotation.Yaw:F2}");
+                }
+                ResetStickTurn();
+            }
             bool transition=anim.IsInAnyAutomaticTransition(RAnimUtil.EFuzziness.FUZZ_Exact,out _);
             _bodyObserve?.Invoke(pawn.Ptr,pawn.Rotation.Yaw,transition?1:0,anim.ForceAnimatedAutomaticTransitionsOff?1:0);
-            if(scriptedFacing || transition) {
+            if(scriptedFacing || (!onRailing && transition)) {
+                if (onRailing && now >= _nextRailBodyLog) {
+                    _nextRailBodyLog = now + 500;
+                    BmSDK.Framework.Debug.Log($"AKVR rail body yielded: req={request} lock={pawn.bLockDesiredRotation} desiredSet={pawn.bDesiredRotationSet} faceAt={current.Active} trans={transition} actor={pawn.Rotation.Yaw:F1} ctrl={_controller?.Rotation.Yaw:F1}");
+                }
                 _motorVelocity=0;
                 _bodyReport?.Invoke(2); TraceBody(pawn,desired,request,2,syncHeading); return;
             }
@@ -550,18 +535,42 @@ public sealed unsafe class RoomscaleScript : Script
                 return;
             }
             float before=pawn.Rotation.Yaw;
-            bool matchHeading=movingView || syncHeading || (groundedLowPose && request==MatchStickYaw);
+            bool matchHeading=movingView || syncHeading || (groundedCrouch && request==MatchStickYaw);
             if(matchHeading) _motorVelocity=0;
-            float next=matchHeading
-                ? (groundedLowPose ? goal : BodyFacingPolicy.Track(before,goal,dt))
-                : BodyFacingPolicy.Step(before,goal,dt,ref _motorVelocity);
+            float next;
+            if (matchHeading && groundedCrouch)
+            {
+                // Integrate from our own smoothed crouch heading instead of
+                // pawn.Rotation.Yaw so native backward crouch-walk rotation
+                // cannot fight the yaw override and shake the body/hands.
+                _crouchFacing = BodyFacingPolicy.Track(_crouchFacing ?? before, goal, dt);
+                next = _crouchFacing.Value;
+            }
+            else
+            {
+                next = matchHeading
+                    ? BodyFacingPolicy.Track(settleFacing ? _appliedStandingFacing ?? before : before, goal, dt)
+                    : BodyFacingPolicy.Step(before, goal, dt, ref _motorVelocity);
+            }
             int result=0;
             if(MathF.Abs(AngleDelta(next,before))>.0001f) {
                 pawn.SetYawRadians(next*(MathF.PI/180));
+                if (groundedCrouch && !onRailing) {
+                    // Align DesiredRotation with the smoothed crouch heading so
+                    // UE3 PhysicsRotation does not pull backward between ticks.
+                    var desiredRot = pawn.DesiredRotation;
+                    desiredRot.Yaw = (int)MathF.Round(next * (65536f / 360f));
+                    pawn.DesiredRotation = desiredRot;
+                }
                 float after=pawn.Rotation.Yaw;
                 result=MathF.Abs(AngleDelta(after,before))>.0001f && MathF.Abs(AngleDelta(after,next))<.02f?1:0;
                 _bodyReport?.Invoke(result);
             }
+            if (onRailing && now >= _nextRailBodyLog) {
+                _nextRailBodyLog = now + 500;
+                BmSDK.Framework.Debug.Log($"AKVR rail body: req={request} movingView={movingView} before={before:F1} goal={goal:F1} next={next:F1} after={pawn.Rotation.Yaw:F1} ctrl={_controller?.Rotation.Yaw:F1} desiredSet={pawn.bDesiredRotationSet} trans={transition}");
+            }
+            _appliedStandingFacing=matchHeading && !groundedCrouch && !onRailing ? pawn.Rotation.Yaw : null;
             _bodyObserve?.Invoke(pawn.Ptr,pawn.Rotation.Yaw,transition?1:0,anim.ForceAnimatedAutomaticTransitionsOff?1:0);
             TraceBody(pawn,matchHeading ? (int)MathF.Round(goal*(65536f/360f)) : desired,request,result,syncHeading);
         } catch(Exception error) {
@@ -596,16 +605,25 @@ public sealed unsafe class RoomscaleScript : Script
             var pawn=_controller?.Pawn as RPawnPlayer;
             int gate=_controller==null || !_controller.IsValid ? 3 : pawn==null || !pawn.IsValid ? 4 :
                 _controller.bCinematicMode ? 5 : pawn.Physics!=Actor.EPhysics.PHYS_Walking ? 6 : pawn.Health<=0 ? 7 :
-                pawn.CurrentSpecialMove!=null ? 8 : pawn.CollisionComponent==null ? 9 : !pawn.bCollideActors ? 10 :
+                pawn.CurrentSpecialMove!=null || pawn.CombatMove!=null || pawn.RemovingCombatMove!=null ? 8 :
+                pawn.CollisionComponent==null ? 9 : !pawn.bCollideActors ? 10 :
                 !pawn.bBlockActors ? 11 : !pawn.bCollideWorld ? 12 : 0;
             if(gate==0 && pawn!.Base is Actor platform && platform.IsValid && platform.Physics!=Actor.EPhysics.PHYS_None) gate=13;
             if(ObserveTraversal(pawn) && gate==0) gate=14;
             State(gate,pawn!=null && pawn.IsValid?(int)pawn.Physics:-1);
-            // Railing balance keeps roomscale translation gated, but grounded
-            // first-person facing can still follow the headset.
-            bool groundedRailing=gate==14 && _traversalPose=="railing balance";
-            BodyTick(pawn,gate==0 || groundedRailing);
-            PublishSprint(pawn,gate==0);
+            // On railings, FaceAtRequest owns actor yaw while ArmIkProbe rotates
+            // Bip01_Spine with the HMD +-35 deg deadzone. Do not fight actor yaw here.
+            long now=Environment.TickCount64;
+            if (gate==0) _lastGroundedBodyAt=now;
+            // A curb may report Falling for a few frames. Pause the facing
+            // motor until landing while retaining its previous heading.
+            bool shallowDrop=gate==6 && pawn==_motorPawn && _standingFacing.HasValue &&
+                now-_lastGroundedBodyAt<=120 && pawn is { Health: > 0, CurrentSpecialMove: null } &&
+                pawn.Physics==Actor.EPhysics.PHYS_Falling && pawn.Velocity.Z is <=0f and >=-250f &&
+                !pawn.IsGrappling && !pawn.IsLineLaunching && !pawn.bGliding &&
+                _controller?.CurrentHidePoint==null && _traversalPose==null && TryViewBaseYaw(out _);
+            if (!shallowDrop) BodyTick(pawn, gate==0 && _traversalPose!="railing balance");
+            PublishLocomotion(pawn,gate==0);
             if(gate!=0) { _prepare(IntPtr.Zero,0,0,0,0,out _,out _); return; }
             var before=pawn!.Location;
             var token=_prepare(pawn.Ptr,1,before.X,before.Y,before.Z,out float dx,out float dy);

@@ -407,6 +407,31 @@ int main() {
     CHECK(state.Gamepad.bLeftTrigger==255 && state.Gamepad.bRightTrigger==128);
     CHECK(state.Gamepad.sThumbLX==-32768 && state.Gamepad.sThumbLY==32767);
     CHECK(state.Gamepad.sThumbRX==16384 && state.Gamepad.sThumbRY==-16384);
+    {
+        GameplayPad battlePad(true);
+        InputSnapshot battleInput{};
+        battleInput.ready = battleInput.focused = true;
+        battleInput.hands[0].stick = {{-.5f, .75f}, true};
+        battleInput.hands[1].stick = {{.75f, -.5f}, true};
+        battleInput.hands[1].primary = {true, true};
+        auto readBattle = [&](uint64_t tick, bool cockpit, int eject = 0) {
+            battlePad.publish(battleInput, tick, false, false, 0, 0, cockpit, eject, false,
+                false, 0, 0, true, {}, 0, 0, 0, false, false, false, true, cockpit);
+            XINPUT_STATE result{};
+            CHECK(battlePad.read(0, &result, tick) == ERROR_SUCCESS);
+            return result.Gamepad;
+        };
+        const auto cockpit = readBattle(10, true);
+        CHECK(cockpit.sThumbLX == -16384 && cockpit.sThumbLY == 24575);
+        CHECK(cockpit.sThumbRX == 0 && cockpit.sThumbRY == 0);
+        CHECK(cockpit.wButtons == XINPUT_GAMEPAD_A);
+        const auto exterior = readBattle(11, false);
+        CHECK(exterior.sThumbRX == 24575 && exterior.sThumbRY == -16384);
+        CHECK(exterior.wButtons == XINPUT_GAMEPAD_A);
+        CHECK(readBattle(12, true, 2).wButtons == 0);
+        battleInput.hands[1].primary.value = false;
+        CHECK(readBattle(13, true, 1).wButtons == XINPUT_GAMEPAD_A);
+    }
     const auto packet=state.dwPacketNumber; pad.publish(input,101); pad.read(0,&state,101); CHECK(state.dwPacketNumber==packet);
     input.hands[0].squeeze.value=.5f; pad.publish(input,102); pad.read(0,&state,102);
     CHECK(state.Gamepad.wButtons&XINPUT_GAMEPAD_LEFT_SHOULDER);
@@ -547,6 +572,52 @@ int main() {
         CHECK(!(ls.Gamepad.wButtons & XINPUT_GAMEPAD_A));
     }
 
+    // A held by sprint must release and then create a physical interaction
+    // edge while the left stick keeps moving. A quick tap is not lost.
+    {
+        GameplayPad running(true);
+        InputSnapshot s{}; s.ready=s.focused=true;
+        s.hands[0].stick={{0,1},true};
+        s.hands[0].stickClick={true,true};
+        s.hands[1].primary={false,true};
+        XINPUT_STATE out{};
+        CapeFrame onFoot{}; onFoot.pawn=123; onFoot.mode=CapePawnMode::OnFoot;
+        auto poll=[&](uint64_t tick,bool menu=false) {
+            running.publish(s,tick,false,false,0,0,false,0,false,false,0,0,false,onFoot,0,0,0,menu);
+            running.read(0,&out,tick);
+        };
+        poll(7000); CHECK(out.Gamepad.wButtons&XINPUT_GAMEPAD_A);
+        s.hands[0].stickClick.value=false;
+        s.hands[1].primary.value=true;
+        poll(7010); CHECK(!(out.Gamepad.wButtons&(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER)));
+        CHECK(out.Gamepad.sThumbLY==32767); // no forced movement stop
+        s.hands[1].primary.value=false;
+        poll(7040); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+        poll(7070); CHECK((out.Gamepad.wButtons&(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER))==(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER));
+        poll(7130); CHECK(out.Gamepad.wButtons&XINPUT_GAMEPAD_A);
+        poll(7170); CHECK(!(out.Gamepad.wButtons&(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER)));
+        s.hands[1].primary.value=true;
+        poll(7180); CHECK(out.Gamepad.wButtons&XINPUT_GAMEPAD_A); // next ordinary press is immediate
+        s.hands[1].primary.value=false;
+        s.hands[0].stickClick.value=true;
+        poll(7200); CHECK(out.Gamepad.wButtons&XINPUT_GAMEPAD_A);
+        s.hands[0].stickClick.value=false; s.hands[1].primary.value=true;
+        poll(7210); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+        s.hands[1].primary.value=false;
+        poll(7230,true); // menu opening cancels a pending interaction
+        poll(7280); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+        s.hands[0].stickClick.value=true; poll(7300);
+        s.hands[0].stickClick.value=false; s.hands[1].primary.value=true;
+        poll(7310); running.suspend(); s.hands[1].primary.value=false;
+        poll(7380); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+        s.hands[0].stickClick.value=true; poll(7400);
+        s.hands[0].stickClick.value=false; s.hands[1].primary.value=true;
+        poll(7410); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+        poll(7480); CHECK(out.Gamepad.wButtons&XINPUT_GAMEPAD_A);
+        poll(7700); CHECK(out.Gamepad.wButtons&XINPUT_GAMEPAD_A); // native hold prompts still work
+        s.hands[1].primary.value=false;
+        poll(7710); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+    }
     // Menus read this same XINPUT state: right A still carries A + grapple, and a
     // gameplay run latch must not leak into a menu as an extra held A.
     {

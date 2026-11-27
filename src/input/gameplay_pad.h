@@ -31,13 +31,35 @@ public:
     unsigned cape_grab_hands() const { return capeGrab_.active(); } // Present thread
     uint64_t interruption() const { return interruption_.load(); }
     void suspend() { interruption_.fetch_add(1); usable_.store(false); }
+    // GADGETWHEEL (docs/GADGET_HOLSTERS.md step 6): the gadget wheel held from a holster. The game pauses while the
+    // wheel is open and scripts stop with it, so the hold lives here, on the Present thread: while the requesting
+    // hand's grip stays squeezed, D-pad Down (BmInput.ini: bGadgetSelectWheel) is held and that hand's stick drives
+    // both pad sticks; releasing the grip releases D-pad Down, so the game itself selects and closes the wheel.
+    // State: 0 idle, 1 holding, 2 released (the script reads the chosen gadget, then clears it).
+    void request_wheel(int hand) { wheelState_.store(1); wheelHand_.store(hand == 0 ? 0 : 1); wheelSince_.store(0); wheelStickX_ = wheelStickY_ = 0; }
+    int wheel_state() const { return wheelState_.load(); }
+    void clear_wheel() { int done = 2; wheelState_.compare_exchange_strong(done, 0); }
+    // GADGETFIRE (2026-11-20: holster gadgets were held but did not fire): a gadget only fires from the game's aim
+    // (LT held, then RT). While the holster script reports a gadget in a hand (refreshed every tick, 200 ms), that
+    // hand's trigger drives both: finger on the trigger (touch or a light press) holds LT, a full pull presses RT.
+    void set_gadget_hand(int hand, uint64_t now) { gadgetHand_.store(hand); gadgetHandTick_.store(hand >= 0 ? now : 0); }
+    // GADGETTHROW: one-shot aim+fire pulse triggered when releasing a throwable holster gadget during a swing.
+    void request_throw_fire(uint64_t now) { throwFireSince_.store(now ? now : 1); }
+    // GADGETSTOWQUIET (2026-11-21: a stowed gadget stayed the game's current gadget and the next LT aimed it again -
+    // Smoke Bomb trajectory left on, crash when the other holster was grabbed): after a stow both triggers are sent
+    // released for 350 ms and then until the player has let go of them (3 s at most).
+    void gadget_stowed(uint64_t now) { stowQuietSince_.store(now ? now : 1); }
+    void gadget_pad_diag(int* lt, int* rt, int* hand) const {
+        if (lt) *lt = padLeftTrigger_.load(); if (rt) *rt = padRightTrigger_.load(); if (hand) *hand = padGadgetHand_.load();
+    }
     void publish(const InputSnapshot& snapshot, uint64_t tick, bool orient=false,
         bool headingValid=false, float rightRadians=0, float nativeDeadzone=0,
         bool cockpitGrips=false, int ejectButton=0, bool calibrating=false,
         bool wheelActive=false, float wheelSteering=0,
         unsigned dashGrips=0, bool reserveRightClick=false, const CapeFrame& capeFrame={},
         unsigned grabEligible=0, unsigned grabNear=0, unsigned trackedGrips=0,
-        bool menuMode=false) {
+        bool menuMode=false, bool holdLeftTrigger=false, bool blockStockGadgetTrigger=false,
+        bool batmobileBattle=false, bool cockpitBattle=false) {
         XINPUT_GAMEPAD pad{};
         unsigned promptButtons = 0;
         const bool usable = snapshot.ready && snapshot.focused;
@@ -50,11 +72,17 @@ public:
             runToggle_ = false;
             leftClickWas_ = false;
             runIdleSince_ = 0;
+            runActionReleaseUntil_=runActionPressUntil_=0;
+            rightAWas_=false;
             publishedInterruption_ = interruption;
         }
         if(usable) {
             const auto& l=snapshot.hands[0]; const auto& r=snapshot.hands[1];
+            const bool onFoot = capeFrame.pawn && capeFrame.mode != CapePawnMode::Unavailable &&
+                !cockpitGrips && !reserveRightClick;
             pad.bLeftTrigger=trigger(l.trigger); pad.bRightTrigger=trigger(r.trigger);
+            // Batarang hold-to-aim from the chest grip (BatarangHandThrow): the stock LT hold.
+            if (holdLeftTrigger && !menuMode) pad.bLeftTrigger = 255;
             XrVector2f movement=l.stick.active?l.stick.value:XrVector2f{};
             if(orient) movement=headingValid?orient_stick(movement,rightRadians):XrVector2f{};
             if(orient && headingValid) movement=compensate_movement_deadzone(movement,nativeDeadzone);
@@ -67,8 +95,9 @@ public:
             // climb / menu select) and GRAPPLE (RB). Keep both bits in every context.
             for (unsigned i = A; i <= Y; ++i)
                 if (buttons[i]->active && buttons[i]->value) pad.wButtons |= faceMasks_[i];
-            if (buttons[grapnel_.physical]->active && buttons[grapnel_.physical]->value)
+            if (!batmobileBattle && buttons[grapnel_.physical]->active && buttons[grapnel_.physical]->value)
                 pad.wButtons |= grapnel_.gameButton;
+            if (cockpitBattle) pad.sThumbRX = pad.sThumbRY = 0;
             if (buttons[4]->active && buttons[4]->value) pad.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
             if (buttons[5]->active && buttons[5]->value) pad.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
             // Left stick click toggles RUN (A), but the latch releases shortly after
@@ -88,7 +117,22 @@ public:
                 else if (tick - runIdleSince_ >= 250) { runToggle_ = false; runIdleSince_ = 0; }
             }
             leftClickWas_ = leftClick;
+            const bool rightA=r.primary.active && r.primary.value;
+            if(menuMode || !onFoot || calibrating || ejectButton || !r.primary.active) {
+                runActionReleaseUntil_=runActionPressUntil_=0;
+            } else if(rightA && !rightAWas_ && runToggle_) {
+                // Sprint already holds native A. A physical interaction needs
+                // a new release/press edge, including a quick tap between polls.
+                runToggle_=false; runIdleSince_=0;
+                runActionReleaseUntil_=tick+60;
+                runActionPressUntil_=tick+160;
+            }
+            rightAWas_=rightA;
             if (runToggle_) pad.wButtons |= XINPUT_GAMEPAD_A;
+            constexpr WORD actionBits=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER;
+            if(runActionReleaseUntil_ && tick<runActionReleaseUntil_) pad.wButtons &= ~actionBits;
+            else if(runActionPressUntil_ && tick<runActionPressUntil_) pad.wButtons |= actionBits;
+            else runActionReleaseUntil_=runActionPressUntil_=0;
             pad.wButtons &= ~XINPUT_GAMEPAD_LEFT_THUMB;
             if (reserveRightClick) rightClickBlocked_ = true;
             else if (r.stickClick.active && !r.stickClick.value) rightClickBlocked_ = false;
@@ -98,8 +142,6 @@ public:
                 pad.wButtons &= ~XINPUT_GAMEPAD_A;
                 if (ejectButton == 1) pad.wButtons |= XINPUT_GAMEPAD_A;
             }
-            const bool onFoot = capeFrame.pawn && capeFrame.mode != CapePawnMode::Unavailable &&
-                !cockpitGrips && !reserveRightClick;
             const auto& callInput = *buttons[callBatmobile_.physical];
             if (callInput.active && !callInput.value)
                 xWasBatmobile_ = false;
@@ -128,15 +170,21 @@ public:
             capeGrab_.sample(trackedGrips, heldMask, grabEligible, grabNear);
             const unsigned freeGrips = heldMask & ~capeGrab_.reserved();
             const bool activeOnFoot = onFoot && !menuMode;
+            // With holsters enabled on foot, physical LT must not activate/aim gadgets directly (only a drawn holster
+            // gadget or throw pulse drives LT/RT), and R3 is reserved for crouch so it cannot trigger gadget zoom/fire.
+            if (activeOnFoot && blockStockGadgetTrigger && !holdLeftTrigger)
+                pad.bLeftTrigger = 0;
             const bool aiming = pad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
             onFootControls_.sample(snapshot, capeFrame, activeOnFoot, aiming,
                 cape_.phase() > CapeGlide::Phase::RightGrip, heldMask, capeGrab_.reserved(), tick);
             if (activeOnFoot) {
-                pad.wButtons &= ~OnFootControls::crouchButton;
+                pad.wButtons &= ~(OnFootControls::crouchButton | XINPUT_GAMEPAD_RIGHT_THUMB);
                 if (r.stickClick.active && r.stickClick.value) rightClickBlocked_ = true;
                 if (r.stickClick.active) promptButtons |= OnFootControls::crouchButton;
                 if (capeFrame.grounded && !aiming)
                     pad.bRightTrigger = onFootControls_.crouched() ? 255 : 0;
+                else if (blockStockGadgetTrigger && !aiming)
+                    pad.bRightTrigger = 0;
                 if (l.squeeze.active || r.squeeze.active) promptButtons |= XINPUT_GAMEPAD_DPAD_UP;
                 if (onFootControls_.detective_pulse(tick)) pad.wButtons |= XINPUT_GAMEPAD_DPAD_UP;
             }
@@ -157,11 +205,97 @@ public:
                 pad.sThumbLX = axis(cape.turn);
                 pad.sThumbLY = axis(l.stick.active ? l.stick.value.y : 0);
             }
+            {   // GADGETFIRE
+                const int gh = gadgetHand_.load();
+                const auto since = gadgetHandTick_.load();
+                const auto throwSince = throwFireSince_.load();
+                const bool throwActive = throwSince && tick >= throwSince && tick - throwSince < 380 && !menuMode;
+                if (throwSince && !throwActive) throwFireSince_.store(0);
+                if (throwActive) {
+                    const uint64_t dt = tick - throwSince;
+                    pad.bLeftTrigger = 255;
+                    pad.bRightTrigger = (dt >= 140 && dt < 290) ? 255 : 0;
+                    gadgetAimSince_ = gadgetAimUntil_ = gadgetFireUntil_ = 0;
+                    gadgetFireLatch_ = 0;
+                } else if (gh >= 0 && gh <= 1 && since && tick >= since && tick - since < 200 && !menuMode) {
+                    const auto& hand = snapshot.hands[gh];
+                    const float t = hand.trigger.active && std::isfinite(hand.trigger.value) ? hand.trigger.value : 0.f;
+                    const bool touch = hand.triggerTouch.active && hand.triggerTouch.value;
+                    // GADGETFIRE2 (log 2026-11-20: a short LT press became the game's quick-fire Batarang, and a fast pull
+                    // sent aim and fire in the same frame): once aim starts, LT stays held at least 400 ms, and RT only
+                    // goes out after aim has been held 150 ms.
+                    if (touch || t > .05f) {
+                        if (!gadgetAimSince_) gadgetAimSince_ = tick ? tick : 1;
+                        gadgetAimUntil_ = tick + 400;
+                    }
+                    // GADGETFIRE3 (pad log 2026-11-20: the first pull after an equip aimed but never fired - it ended
+                    // before aim had settled): a pull is latched and fired as soon as aim has been held 150 ms, for at
+                    // least 120 ms, even if the trigger is already released; aim is kept until it has gone out.
+                    const bool pull = t > .55f;
+                    if (pull && gadgetFireLatch_ == 0) gadgetFireLatch_ = 1;
+                    if (gadgetFireLatch_ && gadgetAimSince_ && gadgetAimUntil_ < tick + 200) gadgetAimUntil_ = tick + 200;
+                    const bool aimNow = gadgetAimSince_ && tick < gadgetAimUntil_;
+                    if (!aimNow) { gadgetAimSince_ = 0; gadgetFireLatch_ = 0; }
+                    const bool settled = aimNow && tick - gadgetAimSince_ >= 150;
+                    bool fire = settled && pull;
+                    if (settled && gadgetFireLatch_ == 1) { gadgetFireLatch_ = 2; gadgetFireUntil_ = tick + 120; }
+                    if (gadgetFireLatch_ == 2) {
+                        if (tick < gadgetFireUntil_) fire = true;
+                        else if (!pull) gadgetFireLatch_ = 0;
+                    }
+                    pad.bLeftTrigger = aimNow ? 255 : 0;
+                    pad.bRightTrigger = fire ? 255 : 0;
+                } else {
+                    gadgetAimSince_ = gadgetAimUntil_ = gadgetFireUntil_ = 0;
+                    gadgetFireLatch_ = 0;
+                    if (const auto quiet = stowQuietSince_.load()) {   // GADGETSTOWQUIET
+                        const bool early = tick < quiet + 350, held = pad.bLeftTrigger > 10 || pad.bRightTrigger > 10;
+                        if (tick >= quiet && tick - quiet < 3000 && (early || held)) pad.bLeftTrigger = pad.bRightTrigger = 0;
+                        else stowQuietSince_.store(0);
+                    }
+                }
+                // diagnostics for the holster log: what the game is sent, and for which gadget hand
+                padLeftTrigger_.store(pad.bLeftTrigger); padRightTrigger_.store(pad.bRightTrigger);
+                padGadgetHand_.store(gh >= 0 && since && tick >= since && tick - since < 200 ? gh : -1);
+            }
+            if (wheelState_.load() == 1) {   // GADGETWHEEL
+                const int h = wheelHand_.load();
+                if (!wheelSince_.load()) wheelSince_.store(tick ? tick : 1);
+                const bool tooLong = tick > wheelSince_.load() && tick - wheelSince_.load() > 30000;
+                // not gated on menuMode: the open wheel pauses the game, which the runtime reports as a menu
+                // (log 2026-11-20: D-pad Down was dropped in the first paused frame and the wheel stayed open)
+                if (held_[h] && !tooLong) {
+                    const auto& stick = snapshot.hands[h].stick;
+                    const float sx = stick.active ? stick.value.x : 0.f, sy = stick.active ? stick.value.y : 0.f;
+                    if (sx * sx + sy * sy > .25f) { wheelStickX_ = sx; wheelStickY_ = sy; }   // the last real pick
+                    pad.wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
+                    pad.sThumbLX = pad.sThumbRX = axis(sx);
+                    pad.sThumbLY = pad.sThumbRY = axis(sy);
+                } else if (menuMode && !tooLong) {
+                    // GADGETWHEEL2 (2026-11-20: releasing D-pad Down does not select - only A did): the wheel is still
+                    // open (the game is paused), so confirm with A for ~100 ms, holding the last picked stick direction
+                    wheelState_.store(3);
+                    wheelConfirmUntil_ = tick + 100;
+                } else {
+                    wheelState_.store(2);   // already closed (confirmed by hand, or cancelled): nothing to press
+                }
+            }
+            if (wheelState_.load() == 3) {   // GADGETWHEEL2: confirming
+                if (tick < wheelConfirmUntil_) {
+                    pad.wButtons |= XINPUT_GAMEPAD_A;
+                    pad.sThumbLX = pad.sThumbRX = axis(wheelStickX_);
+                    pad.sThumbLY = pad.sThumbRY = axis(wheelStickY_);
+                } else {
+                    wheelState_.store(2);
+                }
+            }
         } else {
             held_[0] = held_[1] = false;
             runToggle_ = false;
             leftClickWas_ = false;
             runIdleSince_ = 0;
+            runActionReleaseUntil_=runActionPressUntil_=0;
+            rightAWas_=false;
             cape_.interrupt();
             capeGrab_.interrupt();
             onFootControls_.reset();
@@ -225,6 +359,13 @@ private:
     }
     static_assert(sizeof(XINPUT_GAMEPAD)==12 && std::atomic<uint64_t>::is_always_lock_free);
     std::atomic<bool> enabled_{false},usable_{false};
+    std::atomic<int> wheelState_{0}, wheelHand_{1}, gadgetHand_{-1};
+    std::atomic<uint64_t> gadgetHandTick_{0}, stowQuietSince_{0}, throwFireSince_{0};
+    uint64_t gadgetAimSince_ = 0, gadgetAimUntil_ = 0, gadgetFireUntil_ = 0;   // Present thread only
+    int gadgetFireLatch_ = 0;   // 0 none, 1 pull waiting for aim to settle, 2 fired (until released)
+    float wheelStickX_ = 0, wheelStickY_ = 0; uint64_t wheelConfirmUntil_ = 0;   // GADGETWHEEL2 (Present thread)
+    std::atomic<int> padLeftTrigger_{0}, padRightTrigger_{0}, padGadgetHand_{-1};
+    std::atomic<uint64_t> wheelSince_{0};
     std::atomic<uint32_t> sequence_{0},last_{0},packetValue_{0};
     std::atomic<unsigned> promptButtons_{0};
     std::atomic<uint64_t> first_{0},tick_{0};
@@ -235,6 +376,8 @@ private:
     OnFootControls onFootControls_;
     bool xWasBatmobile_ = false;
     bool runToggle_ = false, leftClickWas_ = false;
+    bool rightAWas_=false;
+    uint64_t runActionReleaseUntil_=0,runActionPressUntil_=0;
     uint64_t runIdleSince_ = 0;
     XINPUT_GAMEPAD previous_{}; uint32_t packet_=1; bool held_[2]{}, gripBlocked_[2]{}, rightClickBlocked_{};
 };
