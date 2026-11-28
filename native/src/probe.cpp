@@ -413,6 +413,12 @@ extern char g_capTag[16]; extern volatile LONG g_traceWant;
 volatile LONG g_cowlTracePending = 0;
 volatile LONG g_cowlTraceEye = -1;
 volatile LONG g_cowlTraceDraws = 0;
+volatile LONG g_headCapturePending = 0;
+volatile LONG g_headSectionSweepPending = 0;
+volatile LONG g_headSectionTest = -1;
+volatile LONG g_headSectionMatches = 0;
+alignas(8) volatile LONG64 g_headTraceId = 0;
+constexpr LONG kHeadCaptureDrawLimit = 4096;
 alignas(8) volatile LONG64 g_cowlTraceIndexBuffer = 0;
 volatile LONG g_wheelTrace = 0;
 volatile LONG g_cowlTestEnabled = 0;
@@ -673,6 +679,16 @@ void do_command(char* line)
 {
         int v = 0; float x = 0;
         if (akn_afw_cmd(line)) return;   // AFW: afw / afwmode / afwwin / afwlum / afwdbg / afwlog (afw.cpp)
+        if (strncmp(line, "cowltrace", 9) == 0 && line[9 + strspn(line + 9, " \t\r\n")] == '\0') {
+            InterlockedExchange(&g_headSectionSweepPending, 1);
+            logf("command: head section comparison armed");
+            return;
+        }
+        if (strncmp(line, "headpair", 8) == 0 && line[8 + strspn(line + 8, " \t\r\n")] == '\0') {
+            InterlockedExchange(&g_headCapturePending, 1);
+            logf("command: head draw capture armed for one stereo pair");
+            return;
+        }
         if (sscanf_s(line, "rainrelight %d", &v) == 1) { g_rainRelight = v; logf("command: rain lit again in the second eye %d (RAINRELIGHT)", v);  return; }
         if (strncmp(line, "fxcollect", 9) == 0) { g_skipPs = 0; g_psN = 0; g_fxCollect = 1; g_psInv = 4; logf("command: FXSTEP collecting the effects on screen"); return; }   // DIAGKIT
         if (sscanf_s(line, "fxstep %d", &v) == 1) {   // DIAGKIT
@@ -1607,10 +1623,11 @@ float h2f(uint16_t h)
 }
 uint8_t f2b(float v) { v = v / (1.0f + v); v = v < 0 ? 0 : v > 1 ? 1 : v; return (uint8_t)(powf(v, 1.0f / 2.2f) * 255.0f + 0.5f); }   // Reinhard + gamma, just to see HDR content
 float f11(uint32_t v, int mb) { const uint32_t e = v >> mb, m = v & ((1u << mb) - 1); return e == 0 ? 0.0f : (1.0f + m / float(1u << mb)) * ldexpf(1.0f, (int)e - 15); }
-void save_bmp(ID3D11DeviceContext* ctx, ID3D11Resource* res, int eye, int idx = -1, const wchar_t* name = nullptr, bool alpha = false)
+bool save_bmp(ID3D11DeviceContext* ctx, ID3D11Resource* res, int eye, int idx = -1, const wchar_t* name = nullptr, bool alpha = false, const char* tag = nullptr)
 {
     ID3D11Texture2D* tex = nullptr;
-    if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) return;
+    if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) return false;
+    bool saved = false;
     D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
     D3D11_TEXTURE2D_DESC sd = d; sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ; sd.MiscFlags = 0;
     sd.MipLevels = 1; sd.ArraySize = 1; sd.SampleDesc.Count = 1; sd.SampleDesc.Quality = 0;
@@ -1626,22 +1643,22 @@ void save_bmp(ID3D11DeviceContext* ctx, ID3D11Resource* res, int eye, int idx = 
                       : (f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16_FLOAT || f == DXGI_FORMAT_R32_FLOAT ||
                          f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_UNORM ||
                          f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8X8_UNORM) ? 4 : 0;
-        if (bpp == 0) { logf("capture skipped: format %d not readable here", f); st->Release(); tex->Release(); return; }
+        if (bpp == 0) { logf("capture skipped: format %d not readable here", f); st->Release(); tex->Release(); return false; }
         if (SUCCEEDED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m)))
         {
             const int w = (int)d.Width, h = (int)d.Height, row = (w * 3 + 3) & ~3;
             wchar_t fn[MAX_PATH];
-            if (name) swprintf_s(fn, L"%s%s_%S.bmp", g_dir, name, g_capTag);
+            if (name) swprintf_s(fn, L"%s%s_%S.bmp", g_dir, name, tag ? tag : g_capTag);
             else if (idx < 0) swprintf_s(fn, L"%seye%d_%S_bb.bmp", g_dir, eye, g_capTag); else swprintf_s(fn, L"%seye%d_%S_%02d_f%d.bmp", g_dir, eye, g_capTag, idx, (int)d.Format);
-            FILE* f = _wfopen(fn, L"wb");
+            uint8_t* line = static_cast<uint8_t*>(calloc(row, 1));
+            FILE* f = line ? _wfopen(fn, L"wb") : nullptr;
             if (f)
             {
                 BITMAPFILEHEADER fh{}; BITMAPINFOHEADER ih{};
                 fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(ih); fh.bfSize = fh.bfOffBits + row * h;
                 ih.biSize = sizeof(ih); ih.biWidth = w; ih.biHeight = h; ih.biPlanes = 1; ih.biBitCount = 24;
-                fwrite(&fh, sizeof(fh), 1, f); fwrite(&ih, sizeof(ih), 1, f);
-                uint8_t* line = (uint8_t*)calloc(row, 1);
-                for (int y = h - 1; y >= 0; --y)
+                saved = fwrite(&fh, sizeof(fh), 1, f) == 1 && fwrite(&ih, sizeof(ih), 1, f) == 1;
+                for (int y = h - 1; y >= 0 && saved; --y)
                 {
                     const uint8_t* src = (const uint8_t*)m.pData + (size_t)y * m.RowPitch;
                     for (int x = 0; x < w; ++x)
@@ -1664,17 +1681,20 @@ void save_bmp(ID3D11DeviceContext* ctx, ID3D11Resource* res, int eye, int idx = 
                         if (alpha) { const uint8_t a = (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ? src[x * 4 + 3] : 255; r = g = b = a; }
                         line[x * 3] = b; line[x * 3 + 1] = g; line[x * 3 + 2] = r;
                     }
-                    fwrite(line, row, 1, f);
+                    saved = fwrite(line, row, 1, f) == 1;
                 }
-                free(line); fclose(f);
+                saved = fclose(f) == 0 && saved;
+                if (saved && tag) logf("headcapture %s eye %d image=%ls", tag, eye, fn);
             }
+            free(line);
             ctx->Unmap(st, 0);
-            logf("captured eye %d #%d: %p %ux%u format %d", eye, idx, (void*)res, d.Width, d.Height, (int)d.Format);
+            if (saved) logf("captured eye %d #%d: %p %ux%u format %d", eye, idx, (void*)res, d.Width, d.Height, (int)d.Format);
         }
         st->Release();
     }
     else logf("capture eye %d: cannot read %ux%u format %d samples %u", eye, d.Width, d.Height, (int)d.Format, d.SampleDesc.Count);
     tex->Release();
+    return saved;
 }
 IDXGISwapChain* g_sc = nullptr;
 void res_desc(ID3D11Resource* r, char* b, size_t n);
@@ -3494,6 +3514,7 @@ struct HeadEyeDraw {
     bool deferred;
     unsigned long long vertexShader, pixelShader;
     uintptr_t caller;
+    UINT indexBufferBytes = 0;
 };
 
 // Gold-symbol V8 draw signatures recorded in the two main eye renders.
@@ -3509,6 +3530,17 @@ constexpr HeadEyeDraw kHeadEyeDraws[] = {
     {209355,   240, 0, false, 0x6eb0233fb4e8e978ull, 0x4762798063a0763full, 0x7D961B }, // Mouth fog overlay
 };
 
+// Still drawn for both eyes in the failing capture. Only one section is tested per pair.
+constexpr HeadEyeDraw kHeadSectionDraws[] = {
+    {     0, 12432, 1, true, 0x74b325c10e9ff441ull, 0x99454033ff8cb97cull, 0x811232, 446790 },
+    { 12432,  6252, 1, true, 0xc2a7778979efadf4ull, 0xb21b079342e5c8efull, 0x811232, 446790 },
+    { 18684, 17430, 1, true, 0xc2a7778979efadf4ull, 0x6a94cf2c6ae43842ull, 0x811232, 446790 },
+    { 36114,  4368, 1, true, 0x74b325c10e9ff441ull, 0xebfe045aa5bb5cc0ull, 0x811232, 446790 },
+    {113442, 53739, 1, true, 0xc2a7778979efadf4ull, 0xebfe045aa5bb5cc0ull, 0x811232, 446790 },
+    {209595, 13446, 1, true, 0xc2a7778979efadf4ull, 0x1559af347af46f08ull, 0x811232, 446790 },
+};
+constexpr int kHeadSectionCount = static_cast<int>(std::size(kHeadSectionDraws));
+
 bool cowl_test_skip(ID3D11DeviceContext* c, UINT count, UINT instances, UINT start, INT base, bool deferred)
 {
     const LONG eye = g_cowlTestEye;
@@ -3516,6 +3548,12 @@ bool cowl_test_skip(ID3D11DeviceContext* c, UINT count, UINT instances, UINT sta
         return false;
 
     const HeadEyeDraw* match = nullptr;
+    const LONG testSection = g_headSectionTest;
+    if (testSection >= 0 && testSection < kHeadSectionCount) {
+        const auto& draw = kHeadSectionDraws[testSection];
+        if (draw.start == start && draw.count == count && draw.instances == instances && draw.deferred == deferred)
+            match = &draw;
+    }
     for (const auto& draw : kHeadEyeDraws) {
         if (draw.start == start && draw.count == count && draw.instances == instances && draw.deferred == deferred) {
             match = &draw;
@@ -3543,23 +3581,52 @@ bool cowl_test_skip(ID3D11DeviceContext* c, UINT count, UINT instances, UINT sta
         eyeDraw |= reinterpret_cast<uintptr_t>(frames[i]) == g_base + match->caller;
     if (!eyeDraw) return false;
 
+    if (match->indexBufferBytes) {
+        // Match the captured suit mesh and a color-writing eye pass.
+        Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        UINT offset = 0;
+        c->IAGetIndexBuffer(buffer.GetAddressOf(), &format, &offset);
+        if (!buffer || format != DXGI_FORMAT_R16_UINT || offset) return false;
+        D3D11_BUFFER_DESC desc{};
+        buffer->GetDesc(&desc);
+        if (desc.ByteWidth != match->indexBufferBytes) return false;
+        D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        c->IAGetPrimitiveTopology(&topology);
+        if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) return false;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> color;
+        c->OMGetRenderTargets(1, color.GetAddressOf(), nullptr);
+        if (!color) return false;
+        InterlockedIncrement(&g_headSectionMatches);
+    }
+
+    if (g_cowlTraceEye == eye) {
+        const auto captureId = static_cast<unsigned long long>(InterlockedCompareExchange64(&g_headTraceId, 0, 0));
+        if (captureId)
+            logf("headcapture %llx eye %ld suppressed start=%u count=%u instances=%u deferred=%d vs=%016llx ps=%016llx caller=%llx",
+                 captureId, eye, start, count, instances, deferred, match->vertexShader, match->pixelShader,
+                 static_cast<unsigned long long>(match->caller));
+    }
     if (g_cowlTestReports > 0 && InterlockedDecrement(&g_cowlTestReports) >= 0)
         logf("cowltest eye %ld skipped gold-symbol head draw start=%u count=%u instances=%u", eye, start, count, instances);
     return true;
 }
-void trace_cowl_draw(ID3D11DeviceContext* c, UINT count, UINT start, INT base, bool deferred, UINT instances = 0)
+void trace_cowl_draw(ID3D11DeviceContext* c, UINT count, UINT start, INT base, bool deferred, UINT instances = 0,
+                     const char* drawKind = nullptr, bool indexed = true)
 {
     const LONG eye = g_cowlTraceEye;
     if (eye < 0 || where_now(deferred) != eye) return;
-    const auto expectedBuffer = static_cast<uintptr_t>(g_cowlTraceIndexBuffer);
-    const bool wheelTrace = g_wheelTrace != 0;
+    const auto captureId = static_cast<unsigned long long>(InterlockedCompareExchange64(&g_headTraceId, 0, 0));
+    if (!captureId && drawKind) return;
+    const auto expectedBuffer = captureId ? 0 : static_cast<uintptr_t>(g_cowlTraceIndexBuffer);
+    const bool wheelTrace = !captureId && g_wheelTrace != 0;
     if (!expectedBuffer && wheelTrace) {
         // The two MK2 LOD0 sections containing the wheel have 27330 and
         // 13014 triangles. Include subdraws in the estimated section span.
         constexpr UINT mk2Begin = 725217, mk2End = 846249;
         const bool inSection = start >= mk2Begin && start < mk2End && count <= mk2End - start;
         if (!inSection && count != 81990 && count != 39042) return;
-    } else if (!expectedBuffer) {
+    } else if (!captureId && !expectedBuffer) {
         // The V8 cowl can be drawn in subranges. Full material counts also locate its index buffer.
         constexpr UINT goldCowlBegin = 40482, goldCowlEnd = 92118;
         constexpr UINT standardCowlBegin = 53916, standardCowlEnd = 105414;
@@ -3575,9 +3642,9 @@ void trace_cowl_draw(ID3D11DeviceContext* c, UINT count, UINT start, INT base, b
     ID3D11Buffer* index = nullptr;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     UINT offset = 0;
-    c->IAGetIndexBuffer(&index, &format, &offset);
+    if (indexed) c->IAGetIndexBuffer(&index, &format, &offset);
     if ((expectedBuffer && reinterpret_cast<uintptr_t>(index) != expectedBuffer) ||
-        InterlockedIncrement(&g_cowlTraceDraws) > 96) {
+        InterlockedIncrement(&g_cowlTraceDraws) > (captureId ? kHeadCaptureDrawLimit : 96)) {
         if (index) index->Release();
         return;
     }
@@ -3605,21 +3672,32 @@ void trace_cowl_draw(ID3D11DeviceContext* c, UINT count, UINT start, INT base, b
             used += sprintf_s(callers + used, sizeof(callers) - used, " %llX",
                               static_cast<unsigned long long>(address - g_base));
     }
+    char traceLabel[40];
+    if (captureId) sprintf_s(traceLabel, "headcapture %llx", captureId);
+    else strcpy_s(traceLabel, wheelTrace ? "wheeltrace" : "cowltrace");
+    if (!drawKind) drawKind = instances ? "DrawIndexedInstanced" : "DrawIndexed";
     logf("%s eye %ld %s %s count=%u start=%u base=%d instances=%u ib=%p offset=%u fmt=%u vs=%016llx ps=%016llx color=%s depth=%s callers:%s",
-         wheelTrace ? "wheeltrace" : "cowltrace", eye, deferred ? "deferred" : "immediate", instances ? "DrawIndexedInstanced" : "DrawIndexed", count, start, base, instances, static_cast<void*>(index), offset,
+         traceLabel, eye, deferred ? "deferred" : "immediate", drawKind, count, start, base, instances, static_cast<void*>(index), offset,
          static_cast<unsigned>(format), sh_hash_c(vs), sh_hash_c(ps), colorDesc, depthDesc, callers);
-    if (wheelTrace) {
+    if (wheelTrace || captureId) {
         ID3D11Buffer* vertex[4] = {};
         UINT strides[4] = {}, offsets[4] = {};
         c->IAGetVertexBuffers(0, 4, vertex, strides, offsets);
         D3D11_BUFFER_DESC desc{};
         if (index) index->GetDesc(&desc);
-        logf("wheeltrace eye %ld ib=%p bytes=%u first=%u streams=%p/%u/%u %p/%u/%u %p/%u/%u %p/%u/%u",
-             eye, static_cast<void*>(index), desc.ByteWidth, start,
+        char pass[100] = {};
+        if (captureId) {
+            D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+            c->IAGetPrimitiveTopology(&topology);
+            sprintf_s(pass, " rtv=%p dsv=%p topology=%u", static_cast<void*>(target),
+                      static_cast<void*>(depth), static_cast<unsigned>(topology));
+        }
+        logf("%s eye %ld ib=%p bytes=%u first=%u streams=%p/%u/%u %p/%u/%u %p/%u/%u %p/%u/%u%s",
+             traceLabel, eye, static_cast<void*>(index), desc.ByteWidth, start,
              static_cast<void*>(vertex[0]), strides[0], offsets[0],
              static_cast<void*>(vertex[1]), strides[1], offsets[1],
              static_cast<void*>(vertex[2]), strides[2], offsets[2],
-             static_cast<void*>(vertex[3]), strides[3], offsets[3]);
+             static_cast<void*>(vertex[3]), strides[3], offsets[3], pass);
         for (auto* buffer : vertex) if (buffer) buffer->Release();
     }
     if (z) z->Release();
@@ -3789,7 +3867,7 @@ template <class F> void rain_mask_draw(ID3D11DeviceContext* c, F draw)
     }
     for (auto* x : rt) if (x) x->Release(); if (ds) ds->Release();
 }
-void STDMETHODCALLTYPE hkd_Draw(ID3D11DeviceContext* c, UINT n, UINT s0) { ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_Draw(c, n, s0); rain_depth_post(c); }
+void STDMETHODCALLTYPE hkd_Draw(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, true, 0, "Draw", false); ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_Draw(c, n, s0); rain_depth_post(c); }
 void STDMETHODCALLTYPE hkd_DrawIdx(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, true); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, true)) return; ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_DrawIdx(c, n, s0, b0); rain_depth_post(c); }
 bool mk2_wheel_color_draw(ID3D11DeviceContext* context, UINT count, UINT instances, UINT start, INT base, int eye)
 {
@@ -3830,7 +3908,7 @@ void STDMETHODCALLTYPE hkd_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b
     if (tl_rainMaskNow) rain_mask_draw(c, [&] { od_DrawII(c, a, n, b, d, e); });
     rain_depth_post(c);
 }
-void STDMETHODCALLTYPE hkd_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { ++c_defDraw; if (skip_vs_d(c)) return; od_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { od_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
+void STDMETHODCALLTYPE hkd_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, 0, true, n, "DrawInstanced", false); ++c_defDraw; if (skip_vs_d(c)) return; od_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { od_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
 void STDMETHODCALLTYPE hk_Exec(ID3D11DeviceContext* c, ID3D11CommandList* l, BOOL r) { if (g_hudDef && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::invalidate_filters(nullptr); InterlockedIncrement(&c_execCL); o_Exec(c, l, r); }
 // PANELTEST: open/close AKVR's VR panel from the test script (exactly as the double stick click), log its state
 using PanelSetFn = void(*)(int); using PanelStateFn = unsigned long long(*)();
@@ -4569,9 +4647,9 @@ bool skip_vs_any(ID3D11DeviceContext* c, bool deferred)
     return h && (h == g_skipVs || (g_skipHi && h >= g_skipLo && h <= g_skipHi));
 }
 void STDMETHODCALLTYPE hk_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, INT d, UINT e) { if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, false, n); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 3); o_DrawII(c, a, n, b, d, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawII(c, a, n, b, d, e); }); rain_depth_post(c); }
-void STDMETHODCALLTYPE hk_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 2); o_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
-void STDMETHODCALLTYPE hk_DrawIIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 1); o_DrawIIInd(c, b, o); }
-void STDMETHODCALLTYPE hk_DrawIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 2); o_DrawIInd(c, b, o); }
+void STDMETHODCALLTYPE hk_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, 0, false, n, "DrawInstanced", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 2); o_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
+void STDMETHODCALLTYPE hk_DrawIIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, 0, o, 0, false, 0, "DrawIndexedInstancedIndirect"); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 1); o_DrawIIInd(c, b, o); }
+void STDMETHODCALLTYPE hk_DrawIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, 0, o, 0, false, 0, "DrawInstancedIndirect", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 2); o_DrawIInd(c, b, o); }
 ID3D11Buffer* g_mkStage = nullptr;
 void mk_dump_draw(ID3D11DeviceContext* c, const char* kind, UINT n)
 {
@@ -5858,7 +5936,7 @@ void flat_rec(ID3D11DeviceContext* c)
     }
     logf("FLATREC flat vs %016llx (%u B) markers %d (first %.3f %.3f) | r6.w %.3f r7.w %.3f | marks:%s%s", vh, e.bytes, g_mkCN, g_mkCN ? g_mkC[0][0] : 0.0f, g_mkCN ? g_mkC[0][1] : 0.0f, nf > 27 ? e.m[27] : 0.0f, nf > 31 ? e.m[31] : 0.0f, nm ? marks : " none", pcs);
 }
-void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_Draw11(c, n, s0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
+void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, false, 0, "Draw", false); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_Draw11(c, n, s0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
 void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_DrawIdx11(c, n, s0, b0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
 // JJ's 2nd Quest test 2026-10-07: "the latest device" was Virtual Desktop's (created last, in-process) and its context
 // function table is NOT the game's (D3D11 keeps different tables, e.g. single-threaded vs thread-safe devices) -> the
@@ -6082,17 +6160,100 @@ void mark_eye(ID3D11DeviceContext* ctx, int eye, const D3D11_TEXTURE2D_DESC& d)
     }
     ctx->CopySubresourceRegion(g_pair, 0, eye == 0 ? 0 : d.Width, (d.Height - bandH) / 2, 0, g_markTex[eye], 0, nullptr);
 }
-void after_eye_render(int eye)
+unsigned long long head_capture_id()
+{
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    return (static_cast<unsigned long long>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+}
+
+// Render-thread state. Keep only the right-eye game color for each trial, and
+// read it back after all seven pairs so the trials run at the same camera pose.
+struct HeadSectionSweep {
+    unsigned long long id = 0;
+    unsigned long long stamp = 0;
+    int step = 0;
+    bool waitingForLeft = false;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> images[kHeadSectionCount + 1];
+
+    void reset()
+    {
+        for (auto& image : images) image.Reset();
+        id = 0;
+        step = 0;
+        waitingForLeft = false;
+    }
+
+    bool begin_eye(int eye, bool first, bool afw, unsigned long long eyeStamp, bool cowlTest)
+    {
+        if (first && InterlockedExchange(&g_headSectionSweepPending, 0)) {
+            reset();
+            id = head_capture_id();
+        }
+        if (!id || eye < 0) return false;
+        if (afw || !cowlTest || (first ? waitingForLeft : !waitingForLeft || stamp != eyeStamp)) {
+            logf("headsections %llx canceled: requires a matching Native stereo pair in first person with Hide head enabled", id);
+            reset();
+            return false;
+        }
+        if (first) stamp = eyeStamp;
+        InterlockedExchange(&g_headSectionMatches, 0);
+        InterlockedExchange(&g_headSectionTest, step - 1);
+        return true;
+    }
+
+    void save_right_eye(ID3D11DeviceContext* ctx, ID3D11Texture2D* eye)
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        eye->GetDesc(&desc);
+        if (static_cast<uint64_t>(desc.Width) * desc.Height > 8'000'000) return;
+        if (make_like(eye, desc.Width, 0, images[step].GetAddressOf()))
+            ctx->CopySubresourceRegion(images[step].Get(), 0, 0, 0, 0, eye, 0, nullptr);
+    }
+
+    void finish_eye(int eye, LONG matches)
+    {
+        const int section = step - 1;
+        logf("headsections %llx eye %d section_start=%d suppressed=%ld", id, eye,
+             section < 0 ? -1 : static_cast<int>(kHeadSectionDraws[section].start), matches);
+        waitingForLeft = eye == 1;
+        if (waitingForLeft || ++step <= kHeadSectionCount) return;
+
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+        if (g_dev) g_dev->GetImmediateContext(ctx.GetAddressOf());
+        char tag[17];
+        sprintf_s(tag, "%llx", id);
+        for (int i = 0; i <= kHeadSectionCount; ++i) {
+            wchar_t name[40] = L"headsection_baseline";
+            if (i) swprintf_s(name, L"headsection_%06u", kHeadSectionDraws[i - 1].start);
+            if (!ctx || !images[i] || !save_bmp(ctx.Get(), images[i].Get(), 1, -1, name, false, tag))
+                logf("headsections %llx image unavailable: %ls", id, name);
+        }
+        logf("headsections %llx finished", id);
+        reset();
+    }
+};
+HeadSectionSweep g_headSectionSweep;
+
+void after_eye_render(int eye, unsigned long long headCaptureId, bool sectionSweep)
 {
     if (!g_dev) return;
     ID3D11DeviceContext* ctx = nullptr; g_dev->GetImmediateContext(&ctx);
     if (!ctx) return;
+    static Microsoft::WRL::ComPtr<ID3D11Texture2D> headRightEye;
+    static unsigned long long headRightEyeId = 0;
+    ID3D11Texture2D* headLeftEye = nullptr;
+    if (headCaptureId && eye == 1) {
+        headRightEye.Reset();
+        headRightEyeId = headCaptureId;
+    }
     if (g_bb)
     {
         ID3D11Texture2D* bb = nullptr;
         if (SUCCEEDED(g_bb->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&bb)))
         {
             D3D11_TEXTURE2D_DESC d; bb->GetDesc(&d);
+            if (sectionSweep && eye == 1) g_headSectionSweep.save_right_eye(ctx, bb);
             // DLSS D1: the eye picture is the small render; DLSS writes the full-size eye (headset size) instead
             if (eye == 0 && g_depthProbe > 0) depth_probe_after(ctx);   // DEPTHPROBE
             if (eye == 0 && g_rendVPok && g_scanOn && g_scanRay.ok) scan_pass(ctx, mul44(g_rendV, g_rendP));   // DETCALLOUT: the left eye's depth, still there
@@ -6164,8 +6325,29 @@ void after_eye_render(int eye)
                             if (g_lum[0][i] && g_lum[1][i] && g_lum[0][i] != g_lum[1][i]) { ctx->CopyResource(g_lum[1][i], g_lum[0][i]); InterlockedIncrement(&c_lumCopies); }
                 }
             }
+            if (headCaptureId) {
+                if (eye == 1) {
+                    // Avoid a blocking readback until the left eye has rendered.
+                    if (make_like(eyePic, d.Width, 0, headRightEye.GetAddressOf()))
+                        ctx->CopySubresourceRegion(headRightEye.Get(), 0, 0, 0, 0, eyePic, 0, nullptr);
+                } else {
+                    headLeftEye = eyePic;
+                    headLeftEye->AddRef();
+                }
+            }
             bb->Release();
         }
+    }
+    if (headCaptureId && eye == 0) {
+        char tag[17];
+        sprintf_s(tag, "%llx", headCaptureId);
+        if (!headLeftEye || !save_bmp(ctx, headLeftEye, 0, -1, L"head_eye0", false, tag))
+            logf("headcapture %llx eye 0 image unavailable", headCaptureId);
+        if (headLeftEye) headLeftEye->Release();
+        if (headRightEyeId != headCaptureId || !headRightEye || !save_bmp(ctx, headRightEye.Get(), 1, -1, L"head_eye1", false, tag))
+            logf("headcapture %llx eye 1 image unavailable", headCaptureId);
+        headRightEye.Reset();
+        headRightEyeId = 0;
     }
     ID3D11Resource* res = tl_lastRT;
     if (res) res->AddRef();
@@ -6258,13 +6440,30 @@ void __fastcall hk_RenderVF(void* r)
     if (eye >= 0 && g_histSwap && g_dev) { ID3D11DeviceContext* hc = nullptr; g_dev->GetImmediateContext(&hc); if (hc) { hist_swap(hc, eye, true); hc->Release(); } }
     tl_inEyeRender = eye >= 0; tl_lastRT = nullptr; tl_rtSets = 0; tl_rtList[0] = 0; tl_prevRT = nullptr; tl_bigN = 0;
     if (eye >= 0) g_eyeNow = eye;   // DEFERRED: worker threads record for this eye
-    const bool cowlTest = eye >= 0 && g_cowlTestEnabled && cowl_test_first_person();
+    static unsigned long long headPairStamp = 0; // render thread, right eye first
+    static unsigned long long headPairId = 0;
+    if (first) {
+        if (headPairId) logf("headcapture %llx incomplete: missing matching left eye", headPairId);
+        headPairId = 0;
+        if (InterlockedExchange(&g_headCapturePending, 0)) {
+            if (afw) logf("headcapture: select Native stereo and capture again to trace both rendered eyes");
+            else { headPairId = head_capture_id(); headPairStamp = stamp; }
+        }
+    }
+    const auto headCaptureId = eye >= 0 && stamp == headPairStamp ? headPairId : 0;
+    const bool hideHead = g_cowlTestEnabled != 0;
+    const bool firstPerson = eye >= 0 && (hideHead || headCaptureId) && cowl_test_first_person();
+    const bool cowlTest = hideHead && firstPerson;
     if (cowlTest) InterlockedExchange(&g_cowlTestEye, eye);
-    const bool cowlTrace = eye >= 0 && (InterlockedAnd(&g_cowlTracePending, ~(1 << eye)) & (1 << eye)) != 0;
+    const bool headSectionSweep = g_headSectionSweep.begin_eye(eye, first, afw, stamp, cowlTest);
+    const bool cowlTrace = headCaptureId || (eye >= 0 && (InterlockedAnd(&g_cowlTracePending, ~(1 << eye)) & (1 << eye)) != 0);
     if (cowlTrace) {
+        InterlockedExchange64(&g_headTraceId, static_cast<LONG64>(headCaptureId));
         InterlockedExchange(&g_cowlTraceDraws, 0);
         InterlockedExchange(&g_cowlTraceEye, eye);
-        logf("%s eye %d begin", g_wheelTrace ? "wheeltrace" : "cowltrace", eye);
+        if (headCaptureId)
+            logf("headcapture %llx eye %d begin render_stamp=%llu hide_setting=%d first_person=%d filter_active=%d", headCaptureId, eye, stamp, hideHead, firstPerson, cowlTest);
+        else logf("%s eye %d begin", g_wheelTrace ? "wheeltrace" : "cowltrace", eye);
     }
     GpuT* gq = nullptr; ID3D11DeviceContext* gc = nullptr;   // DLSS D0 timing
     if (eye >= 0 && g_d0 && g_dev) { g_dev->GetImmediateContext(&gc); if (gc) gq = gt_begin(g_dev, gc, eye); }
@@ -6275,10 +6474,17 @@ void __fastcall hk_RenderVF(void* r)
     }
     o_RenderVF(r);
     if (eye >= 0) mk2_wheel::end_eye();
+    LONG headSectionMatches = 0;
+    if (headSectionSweep) {
+        InterlockedExchange(&g_headSectionTest, -1);
+        headSectionMatches = g_headSectionMatches;
+    }
     if (cowlTest) InterlockedExchange(&g_cowlTestEye, -1);
     if (cowlTrace) {
         InterlockedExchange(&g_cowlTraceEye, -1);
-        logf("%s eye %d end candidates=%ld", g_wheelTrace ? "wheeltrace" : "cowltrace", eye, g_cowlTraceDraws);
+        if (headCaptureId)
+            logf("headcapture %llx eye %d end candidates=%ld truncated=%d", headCaptureId, eye, g_cowlTraceDraws, g_cowlTraceDraws > kHeadCaptureDrawLimit);
+        else logf("%s eye %d end candidates=%ld", g_wheelTrace ? "wheeltrace" : "cowltrace", eye, g_cowlTraceDraws);
     }
     if (eye >= 0) { InterlockedAdd64(&t_eyeCpu[eye], qpc() - tEye0); InterlockedIncrement(&c_eyeCpu[eye]); }
     if (gc) { gt_end(gc, gq); gc->Release(); }
@@ -6328,7 +6534,9 @@ void __fastcall hk_RenderVF(void* r)
     if (last) { g_eye0Done = true; if (g_hudOn) { if (!g_hudAll) g_hudClearPending = true; g_hudPhase = true; } }   // HUDTRACE: hudall clears at akn_present
     if (eye >= 0 && g_rtListLogs > 0) { --g_rtListLogs; logf("eye %d render targets in order:%s", eye, tl_rtList); }
     if (g_trace10 > 0) { logf("TRACE10 render thread: RenderViewFamily %p eye %d end", r, eye); if (last) InterlockedDecrement(&g_trace10); }
-    if (eye >= 0) { InterlockedIncrement(&c_rtEye[eye]); __try { after_eye_render(eye); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    if (eye >= 0) { InterlockedIncrement(&c_rtEye[eye]); __try { after_eye_render(eye, headCaptureId, headSectionSweep); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    if (headSectionSweep) g_headSectionSweep.finish_eye(eye, headSectionMatches);
+    if (headCaptureId && last) headPairId = 0;
     if (eye >= 0 && g_hooked && !g_dev)
     {
         static int s_miss = 0;
@@ -7045,6 +7253,8 @@ void akn_start(HMODULE self)
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpf = (double)f.QuadPart;
     logf("AKN probe M1 build " __DATE__ " " __TIME__ ", exe base %llX", (unsigned long long)g_base);
     logf("Hide head at startup: %s", g_cowlTestEnabled ? "on" : "off");
+    logf("Head draw capture: stereo eye images and draw traces available");
+    logf("Head section comparison: six gold-symbol mesh sections available");
     AddVectoredExceptionHandler(1, akn_veh);
     CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
 }

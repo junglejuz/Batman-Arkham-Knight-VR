@@ -56,9 +56,14 @@ Vec3 limit_reach(Vec3 origin, Vec3 target, float reach) {
     return length > reach ? origin+delta*(reach/length) : target;
 }
 float smooth(float t) { return t*t*(3.f-2.f*t); }
+Vec3 rotate_vec(Quat q, Vec3 v) {
+    const Vec3 qv{q.x, q.y, q.z};
+    const Vec3 t = cross(qv, v) * 2.f;
+    return v + t * q.w + cross(qv, t);
+}
 
 bool shape_chain(const SkinChain& chain, const Basis& basis, float det, Bone* bones, int count,
-                 Bone (&saved)[links], Trace* sample, Vec3 (*worldPoints)[3]=nullptr) {
+                 Bone (&saved)[links], Trace* sample, Vec3 (*worldPoints)[3]=nullptr, bool rigid=false) {
     if (chain.count < 5 || chain.count > links || !std::isfinite(chain.weight) ||
         chain.weight < 0 || chain.weight > 1) return false;
     const int tip=chain.count-1, mid=(tip+1)/2;
@@ -76,6 +81,42 @@ bool shape_chain(const SkinChain& chain, const Basis& basis, float det, Bone* bo
     }
     if (distance[mid] < 1.f || distance[tip]-distance[mid] < 1.f) return false;
     const auto root=saved[0].translation;
+    if (rigid) {
+        Vec3 from{}, to{};
+        if (!finite(chain.middle) || !unit(saved[mid].translation - root, from) ||
+            !unit(chain.middle, to))
+            return false;
+        const float cosA = std::clamp(dot(from, to), -1.f, 1.f);
+        const float angle = std::acos(cosA) * chain.weight;
+        Quat q{0.f, 0.f, 0.f, 1.f};
+        Vec3 axis{};
+        if (angle > 1e-4f && unit(cross(from, to), axis)) {
+            const float half = angle * .5f;
+            const float s = std::sin(half);
+            q = {axis.x * s, axis.y * s, axis.z * s, std::cos(half)};
+        }
+        guided[0] = root;
+        for (int i = 1; i <= tip; ++i) {
+            guided[i] = root + rotate_vec(q, saved[i].translation - root);
+            auto& bone = bones[chain.indices[i]];
+            bone.translation = guided[i];
+            Quat rot{};
+            if (unit(multiply(q, saved[i].rotation), rot)) bone.rotation = rot;
+        }
+        if (sample) {
+            const int marks[3]{0, mid, tip};
+            for (int j = 0; j < 3; ++j) {
+                sample->physics[j] = to_world(basis, saved[marks[j]].translation);
+                sample->uploaded[j] = to_world(basis, guided[marks[j]]);
+            }
+        }
+        if (worldPoints) {
+            (*worldPoints)[0] = to_world(basis, guided[0]);
+            (*worldPoints)[1] = to_world(basis, guided[mid]);
+            (*worldPoints)[2] = to_world(basis, guided[tip]);
+        }
+        return true;
+    }
     // Allow the spread to pull the cloth taut near the peak, then return to
     // the solver's reach as the guide fades out.
     const auto targetMid=limit_reach(root,to_local(basis,chain.middle,det),
@@ -148,11 +189,13 @@ void __fastcall upload(void* object, int lod, void* component, void* weights) {
     bool changed[chainCount]{};
     Trace sample{};
     ContactPose contact{};
+    const bool rigid = (state.pose.traceChain & 0x80000000u) != 0;
+    const unsigned traceIndex = state.pose.traceChain & 0x7fffffffu;
     bool allChanged=state.pose.count==chainCount;
     for (unsigned i=0;i<state.pose.count;++i)
     {
         changed[i]=shape_chain(state.pose.chains[i],basis,det,bones,array.count,saved[i],
-                               i==state.pose.traceChain ? &sample : nullptr,&contact.points[i]);
+                               i==traceIndex ? &sample : nullptr,&contact.points[i],rigid);
         allChanged=allChanged && changed[i];
     }
     original(object,lod,component,weights);
@@ -170,7 +213,7 @@ void __fastcall upload(void* object, int lod, void* component, void* weights) {
             for (int j=1;j<c.count;++j) bones[c.indices[j]]=saved[i][j];
         }
     }
-    if (changed[state.pose.traceChain]) {
+    if (traceIndex < chainCount && changed[traceIndex]) {
         sample.serial=uploads.fetch_add(1)+1;
         const auto edge=state.pose.count-1;
         if (edge && changed[0] && changed[edge])
@@ -202,7 +245,8 @@ extern "C" __declspec(dllexport) int akvr_cape_skin_bind(void* mesh) {
 }
 
 extern "C" __declspec(dllexport) void akvr_cape_skin_publish(void* mesh,const Pose* pose) {
-    if (!mesh || !pose || !pose->count || pose->count>chainCount || pose->traceChain>=pose->count) {
+    const unsigned traceIndex = pose ? (pose->traceChain & 0x7fffffffu) : 0;
+    if (!mesh || !pose || !pose->count || pose->count>chainCount || traceIndex>=pose->count) {
         active.store(0);
         return;
     }

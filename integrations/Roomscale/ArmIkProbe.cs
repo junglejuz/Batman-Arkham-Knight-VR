@@ -2046,10 +2046,13 @@ public sealed class ArmIkProbe : Script
             requestedReach = fromNeutral.Length();
             // Ease the shoulder in over the last 6 cm of reach. Beyond that
             // zone, move with the hand until the clavicle travel limit.
+            // Keep clavicle shift tight during glide so the shoulder socket stays
+            // sealed and does not pull into the first-person near plane.
+            float maxClavicle = (contactPawn == null && _armVehicle == 0 && binding.ComponentTargets && _locomotionUpperBodyWeight <= 0f ? 3f : 18f) * component.Scale;
             float lead = 6f * component.Scale;
             float excess = requestedReach - binding.MaxReach;
             float onset = Math.Clamp((excess + lead) / lead, 0f, 1f);
-            float extension = Math.Min(18f * component.Scale,
+            float extension = Math.Min(maxClavicle,
                 .5f * lead * onset * onset + MathF.Max(0f, excess));
             Vector3 shift = extension > 0f ? fromNeutral * (extension / requestedReach) : Vector3.Zero;
             float blend = 1f - MathF.Exp(-(now - binding.LastTick) / 70f);
@@ -2082,9 +2085,12 @@ public sealed class ArmIkProbe : Script
                 $"shoulderLocal={shoulderInBody} shoulder={shoulder} elbow={elbow} wrist={wrist}");
             binding.NextLog = now + 500;
         }
-        binding.LastTarget = shoulder + displacement * (Math.Clamp(distance, binding.MinReach, binding.MaxReach) / distance);
-        binding.LastWrist = Quaternion.Slerp(binding.StartWrist, desiredWrist,
+        bool smoothGlide = contactPawn == null && _armVehicle == 0 && binding.ComponentTargets && _locomotionUpperBodyWeight <= 0f;
+        float glideSmooth = smoothGlide ? 1f - MathF.Exp(-Math.Clamp(now - binding.LastTick, 1f, 50f) / 24f) : 1f;
+        Vector3 nextTargetWorld = shoulder + displacement * (Math.Clamp(distance, binding.MinReach, binding.MaxReach) / distance);
+        Quaternion nextWrist = Quaternion.Slerp(binding.StartWrist, desiredWrist,
             Math.Clamp((now - binding.StartTick) / 250f, 0f, 1f));
+        binding.LastWrist = smoothGlide ? Quaternion.Slerp(binding.LastWrist, nextWrist, glideSmooth) : nextWrist;
         Quaternion gripDelta = localGripRotation * Quaternion.Conjugate(binding.NeutralGrip);
         Vector3 steeredPole = cameraAnchored ? binding.PoleOffset :
             Vector3.Lerp(binding.PoleOffset, Vector3.Transform(binding.PoleOffset, gripDelta), .30f);
@@ -2102,12 +2108,19 @@ public sealed class ArmIkProbe : Script
         Quaternion poleRotation = _railPelvisActive
             ? Quaternion.Normalize(rotation * _pelvisRotation)
             : rotation;
-        binding.LastPole = shoulder + Vector3.Transform(steeredPole, poleRotation);
-        binding.LastPole.Z -= 20f * capeArmWeight;
+        Vector3 nextPoleWorld = shoulder + Vector3.Transform(steeredPole, poleRotation);
+        nextPoleWorld.Z -= 20f * capeArmWeight;
         if (binding.ComponentTargets)
         {
-            binding.LastTarget = ComponentPosition(binding.LastTarget, component, inverse);
-            binding.LastPole = ComponentPosition(binding.LastPole, component, inverse);
+            Vector3 nextTargetComp = ComponentPosition(nextTargetWorld, component, inverse);
+            Vector3 nextPoleComp = ComponentPosition(nextPoleWorld, component, inverse);
+            binding.LastTarget = smoothGlide ? Vector3.Lerp(binding.LastTarget, nextTargetComp, glideSmooth) : nextTargetComp;
+            binding.LastPole = smoothGlide ? Vector3.Lerp(binding.LastPole, nextPoleComp, glideSmooth) : nextPoleComp;
+        }
+        else
+        {
+            binding.LastTarget = nextTargetWorld;
+            binding.LastPole = nextPoleWorld;
         }
         binding.LastTick = now;
         if (!UsesStepRebase(binding)) active.EffectorLocation = binding.LastTarget;
