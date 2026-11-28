@@ -47,6 +47,37 @@ public sealed unsafe class RoomscaleScript : Script
     private ReadMovementIntent? _readMovementIntent;
     private float? _movementFacing;
     private long _lastGroundedBodyAt;
+    private bool _fpCoverDisabled;
+    private long _nextCoverDisableAt;
+
+    private void UpdateFirstPersonCover(RPawnPlayer? pawn, long now)
+    {
+        bool disableCover = _controller is { IsValid: true, bCinematicMode: false } &&
+            _firstPersonGameplay?.Invoke() == 1 &&
+            pawn is { IsValid: true, Health: > 0 } &&
+            pawn.Physics == Actor.EPhysics.PHYS_Walking;
+        if (disableCover)
+        {
+            var ctrl = _controller!;
+            if (!ctrl.bDisableUseCover) ctrl.bDisableUseCover = true;
+            if (ctrl.InSoftCover) ctrl.InSoftCover = false;
+            if (!_fpCoverDisabled || now >= _nextCoverDisableAt)
+            {
+                _nextCoverDisableAt = now + 400;
+                ctrl.DisableCover(1.0f);
+            }
+            _fpCoverDisabled = true;
+        }
+        else if (_fpCoverDisabled)
+        {
+            if (_controller is { IsValid: true } ctrl)
+            {
+                ctrl.bDisableUseCover = false;
+                ctrl.EnableCover();
+            }
+            _fpCoverDisabled = false;
+        }
+    }
     private float? _standingFacing;
     private float? _appliedStandingFacing;
     private long _stopFacingUntil;
@@ -614,6 +645,7 @@ public sealed unsafe class RoomscaleScript : Script
             // On railings, FaceAtRequest owns actor yaw while ArmIkProbe rotates
             // Bip01_Spine with the HMD +-35 deg deadzone. Do not fight actor yaw here.
             long now=Environment.TickCount64;
+            UpdateFirstPersonCover(pawn, now);
             if (gate==0) _lastGroundedBodyAt=now;
             // A curb may report Falling for a few frames. Pause the facing
             // motor until landing while retaining its previous heading.

@@ -44,3 +44,4 @@ native/configure.log
 
 # Local source backups made before scripted edits
 backups/
+installation-backups/

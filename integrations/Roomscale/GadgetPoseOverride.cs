@@ -347,7 +347,11 @@ public sealed unsafe class GadgetPoseOverride : Script
                     }
                 }
                 catch { }
-                bool nonNormalStance = moveStance is not ("" or "Standing" or "Crouching" or "Falling" or "None");
+                // Only treat a non-normal movement stance (e.g. RHDIdle, HarpoonAim) as a gadget
+                // stance when a gadget is actually in use; otherwise traversal stances like
+                // railing balance, ladders, perches, or combat knockdowns would freeze the body.
+                bool nonNormalStance = GadgetInUse() &&
+                    moveStance is not ("" or "Standing" or "Crouching" or "Falling" or "None");
                 bool coreHold = gadgetMove || firing || nonNormalStance || latched;
                 if (coreHold)
                 {

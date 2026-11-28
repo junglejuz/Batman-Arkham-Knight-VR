@@ -24,3 +24,4 @@ unsigned akvr_body_follow_errors();
 bool akvr_body_follow_anchor(uintptr_t actor,float& yawRadians);
 bool akvr_body_follow_animating();
 bool akvr_body_follow_animation_disabled();
+extern "C" __declspec(dllexport) int akvr_body_follow_heading(float* degrees);

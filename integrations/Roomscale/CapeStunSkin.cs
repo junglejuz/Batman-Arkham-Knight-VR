@@ -19,6 +19,7 @@ internal sealed unsafe class CapeStunSkin
     private delegate* unmanaged<nint, Pose*, void> publish;
     private delegate* unmanaged<Trace*, int> trace;
     private delegate* unmanaged<SpanTrace*, int> traceSpan;
+    private delegate* unmanaged<nint, ContactPose*, int> readContact;
     private RPawnPlayerBm? pawn;
     private RCapeComponent? cape;
     private RCapeSkeletalMeshComponent? mesh;
@@ -62,6 +63,14 @@ internal sealed unsafe class CapeStunSkin
         public ulong serial;
         public Vector3 left, right;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ContactPose
+    {
+        public nint mesh;
+        public long guideTick, sampleTick;
+        public uint count;
+        public fixed float points[Chains * 9];
+    }
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern nint GetProcAddress(nint module, string name);
@@ -73,6 +82,25 @@ internal sealed unsafe class CapeStunSkin
         publish = (delegate* unmanaged<nint, Pose*, void>)GetProcAddress(module, "akvr_cape_skin_publish");
         trace = (delegate* unmanaged<Trace*, int>)GetProcAddress(module, "akvr_cape_skin_trace");
         traceSpan = (delegate* unmanaged<SpanTrace*, int>)GetProcAddress(module, "akvr_cape_skin_span");
+        if (sizeof(ContactPose) == 280)
+            readContact = (delegate* unmanaged<nint, ContactPose*, int>)GetProcAddress(module, "akvr_cape_skin_contact_v1");
+    }
+
+    internal bool TryReadContact(long now, long started, Span<Vector3> points, out long sampleTick)
+    {
+        sampleTick = 0;
+        if (readContact == null || mesh is not { IsValid: true } current ||
+            points.Length != CapeStunContact.PointCount) return false;
+        ContactPose sample;
+        if (readContact(current.Ptr, &sample) == 0 || sample.count != Chains ||
+            sample.guideTick < started || sample.sampleTick < started ||
+            now - sample.sampleTick is < 0 or > 80 || now - sample.guideTick is < 0 or > 100)
+            return false;
+        new ReadOnlySpan<Vector3>(sample.points, CapeStunContact.PointCount).CopyTo(points);
+        foreach (var point in points)
+            if (!float.IsFinite(point.X) || !float.IsFinite(point.Y) || !float.IsFinite(point.Z)) return false;
+        sampleTick = sample.sampleTick;
+        return true;
     }
 
     internal string Diagnostic => $"armSamples={armSamples} skinUploads={uploads} " +

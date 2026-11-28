@@ -616,6 +616,8 @@ namespace
     std::atomic<bool> g_fpRemoveLocomotionBob{true};
     akvr::body::LocomotionBob g_fpLocomotionBob;
     akvr::body::CrouchOffsetBlender g_fpCrouchBlend;
+    float g_fpLowPoseYaw = 0.0f;
+    bool g_fpLowPoseYawValid = false;
     struct FpTraversal { uintptr_t pawn; ULONGLONG tick; int flags; };
     akvr::AtomicSnapshot<FpTraversal> g_fpTraversal;
     struct TorsoAnchor { uintptr_t mesh, pawn; ULONGLONG tick; float offset[3]; };
@@ -903,7 +905,7 @@ namespace
              fp_class_is(name, "RSpecialMoveInstance_PlaceGooMine"));
         return s_gadget;
     }
-    bool fp_on_foot_pawn(float root[3], float& yaw, bool& standing, bool& lowPose, bool& traversal, bool& crouchFraming, bool& smoothSteps)
+    bool fp_on_foot_pawn(float root[3], float& yaw, bool& standing, bool& lowPose, bool& traversal, bool& crouchFraming, bool& smoothSteps, bool& stabilizeLowPose, bool& railingTraversal)
     {
         // Layouts from the BmSDK bindings for the executable checked by fp_init.
         constexpr uintptr_t kClass = 68;
@@ -982,6 +984,8 @@ namespace
             lowPose = poseAttached;
             traversal = animatedTraversal;
             crouchFraming = crouched || (perched && !hangingTraversal) || crouchedTraversal;
+            stabilizeLowPose = crouched && !perched && !animatedTraversal && physics == kWalking;
+            railingTraversal = crouchedTraversal;
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
         return std::fabs(root[0]) < 1e7f && std::fabs(root[1]) < 1e7f && std::fabs(root[2]) < 1e7f;
@@ -1001,11 +1005,11 @@ namespace
             g_fpBobHeadOn = g_fpHeadOn;
         }
         float root[3], pawnYaw, center[3];
-        bool standing = false, lowPose = false, traversal = false, crouchFraming = false, smoothSteps = false;
+        bool standing = false, lowPose = false, traversal = false, crouchFraming = false, smoothSteps = false, stabilizeLowPose = false, railingTraversal = false;
         const uint64_t tracking = akvr_xr_head_tracking_generation();
         // GADGETFP: on foot is checked first, so a left-trigger gadget aim (g_rbHead) keeps the level view.
         const bool onFoot = tracking && (!akvr_xr_pause_live() || ::akvr_radial_wheel_open()) &&
-            fp_on_foot_pawn(root, pawnYaw, standing, lowPose, traversal, crouchFraming, smoothSteps) &&
+            fp_on_foot_pawn(root, pawnYaw, standing, lowPose, traversal, crouchFraming, smoothSteps, stabilizeLowPose, railingTraversal) &&
             std::fabs(head[0] - root[0]) < 400.0f && std::fabs(head[1] - root[1]) < 400.0f &&
             std::fabs(head[2] - root[2]) < 400.0f;
         g_fpAimOnFoot.store(onFoot);
@@ -1062,7 +1066,24 @@ namespace
         for (int axis = 0; axis < 3; ++axis) center[axis] = org[axis] + g_fpOff[axis];
         const bool useStableAnchor = level && g_fpRemoveLocomotionBob.load();
         if (!useStableAnchor) g_fpLocomotionBob.interrupt();
-        const bool stabilized = useStableAnchor && g_fpLocomotionBob.stabilize(center, root, pawnYaw, standing, dt, lowPose, org[2], smoothSteps);
+        float lowPoseYaw = pawnYaw;
+        if (level && lowPose) {
+            float headDeg = 0.0f;
+            if (akvr_body_follow_heading(&headDeg)) {
+                const float headRad = headDeg * DEG2RAD;
+                if (!g_fpLowPoseYawValid) g_fpLowPoseYaw = standing ? pawnYaw : headRad;
+                g_fpLowPoseYaw = standing
+                    ? akvr::body::free_look_target(g_fpLowPoseYaw, headRad)
+                    : headRad;
+                g_fpLowPoseYawValid = true;
+                lowPoseYaw = g_fpLowPoseYaw;
+            }
+        } else {
+            g_fpLowPoseYaw = pawnYaw;
+            g_fpLowPoseYawValid = false;
+        }
+        const float bobYaw = (level && lowPose) ? lowPoseYaw : pawnYaw;
+        const bool stabilized = useStableAnchor && g_fpLocomotionBob.stabilize(center, root, bobYaw, standing, dt, lowPose, org[2], smoothSteps, stabilizeLowPose);
         if (stabilized) {
             // Rebase on the current pawn location when the animation helper
             // reads this sample, even if the pawn moved after the camera pass.
@@ -1076,8 +1097,8 @@ namespace
         const float fwdCm = g_fpFwdCm + crouchW * g_fpCrouchFwdCm;
         const float upCm = g_fpUpCm + crouchW * g_fpCrouchUpCm;
         const float zero[3] = {};
-        akvr::body::anchor_eye(eye, center, zero, (stabilized || traversal || (level && lowPose)) ? pawnYaw : yaw,
-                               fwdCm, upCm, unitsPerCm);
+        const float eyeYaw = (level && lowPose) ? lowPoseYaw : ((stabilized || traversal) ? pawnYaw : yaw);
+        akvr::body::anchor_eye(eye, center, zero, eyeYaw, fwdCm, upCm, unitsPerCm);
         ++g_fpFrames;
         return true;
     }

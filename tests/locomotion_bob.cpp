@@ -122,6 +122,24 @@ int main() {
     CHECK(!bob.stabilize(stepCenter, stepRoot, 0, false, .016f, true, -55, true));
     CHECK(near(bob.step_offset(), 0.f));
 
+    // Grounded crouch stabilization eliminates crouch-walking head bob once settled.
+    bob.reset();
+    float cRoot[3] = {100, 200, 86};
+    float cCenter[3] = {108, 204, 170};
+    CHECK(!bob.stabilize(cCenter, cRoot, 0, true, .1f, false, 0, true, false));
+    CHECK(bob.stabilize(cCenter, cRoot, 0, true, .1f, false, 0, true, false));
+    // Transition into crouch over 0.15s, then ramp crouch anchor over 0.10s.
+    cRoot[2] = 56;
+    for (int i = 0; i < 6; ++i) {
+        cCenter[0] = 108; cCenter[1] = 204; cCenter[2] = 115;
+        CHECK(!bob.stabilize(cCenter, cRoot, 0, true, .05f, true, 0, true, true));
+    }
+    // Now walk while crouched: animated head bobs +/-8 UU, stabilized eye stays steady.
+    cRoot[0] += 20;
+    cCenter[0] = 136; cCenter[1] = 212; cCenter[2] = 123;
+    CHECK(!bob.stabilize(cCenter, cRoot, 0, false, .016f, true, 0, true, true));
+    CHECK(near(cCenter[0], 128) && near(cCenter[1], 204) && near(cCenter[2], 115));
+
     // CrouchOffsetBlender ramps smoothly between standing (0) and crouched (1).
     akvr::body::CrouchOffsetBlender crouchBlend;
     CHECK(near(crouchBlend.step(false, .016f), 0.f));

@@ -14,14 +14,25 @@ internal sealed class CapeStunSweep
     private const string SweepState = "CapeDistractCloseForward";
     private const float Reach = 245f;
     private const long Duration = 940, Impact = 390, Recovery = 1060;
-    private readonly List<RPawnVillain> hitVictims = new();
+    private const long SoundAt = 235, ContactStart = 188, ContactEnd = 714, PushDuration = 150;
+    private sealed class Target(RPawnVillain pawn)
+    {
+        internal readonly RPawnVillain Pawn = pawn;
+        internal Vector3 PreviousPosition, PushDirection;
+        internal long PositionTick, HitTick, PushTick;
+        internal bool Attempted, ConfirmPending;
+        internal float PushRemaining, PushRate;
+    }
+    private readonly List<Target> targets = new();
+    private readonly Vector3[] previousCloth = new Vector3[CapeStunContact.PointCount];
+    private readonly Vector3[] currentCloth = new Vector3[CapeStunContact.PointCount];
     private readonly CapeStunSkin visual = new();
     private RPawnPlayerBm? attacker;
     private RCapeComponent? cape;
     private RCapeStateController? controller;
     private FName previousState, previousAnimation, sweepState, sweepAnimation;
-    private bool previousMirrored, mirrored, impactPending, visualPlaying;
-    private long started;
+    private bool previousMirrored, mirrored, impactPending, soundPending, visualPlaying, haveTargets;
+    private long started, previousClothTick;
     private float aimYaw;
 
     internal void Bind(nint module) => visual.Bind(module);
@@ -32,6 +43,7 @@ internal sealed class CapeStunSweep
         attacker = pawn;
         started = now;
         impactPending = true;
+        soundPending = true;
         aimYaw = viewYaw;
         bool hasView = HeadsetGaze.TryReadView(out var eye, out float gazeYaw, out var gaze) &&
                        Vector3.DistanceSquared(eye, pawn.Location) < 250f * 250f;
@@ -83,22 +95,50 @@ internal sealed class CapeStunSweep
             }
         }
 
+        if (soundPending && elapsed >= SoundAt)
+        {
+            soundPending = false;
+            if (attacker.StunSoundEvent is { IsValid: true } sound)
+            {
+                attacker.StartAudioEvent(sound);
+                log($"cape stun sound event={sound.GetPathName()}");
+            }
+            else
+            {
+                log("cape stun sound event unavailable");
+            }
+        }
+
+        bool activeContact = elapsed is >= ContactStart and <= ContactEnd;
+        bool haveCloth = activeContact && visualPlaying &&
+            visual.TryReadContact(now, started, currentCloth, out _);
+        if (haveCloth)
+        {
+            HitEnemies(attacker, now, contact: true, log);
+            currentCloth.CopyTo(previousCloth, 0);
+            previousClothTick = now;
+        }
+        else
+        {
+            previousClothTick = 0;
+        }
+
         if (impactPending && elapsed >= Impact)
         {
             impactPending = false;
-            HitEnemies(attacker, aimYaw, cape?.GetCurrentCapeStateName().ToString() ?? "none", log);
+            if (!haveCloth) HitEnemies(attacker, now, contact: false, log);
         }
-        if (elapsed >= Impact + 120 && hitVictims.Count != 0)
+        foreach (var target in targets)
         {
-            foreach (var victim in hitVictims)
-            {
-                if (!victim.IsValid || victim.bDeleteMe || victim.Health <= 0) continue;
-                var behaviour = victim.AIController is { IsValid: true } ai ? ai.GetBehaviour() : null;
-                log($"stun confirmed target={victim.GetPathName()} stunned={victim.IsStunned()} " +
-                    $"behaviour={behaviour?.Class.GetPathName()} " +
-                    $"reactionStunned={(behaviour as RBMBehaviour_HitReaction)?.bStunned}");
-            }
-            hitVictims.Clear();
+            var victim = target.Pawn;
+            if (!Alive(victim)) continue;
+            if (target.PushRemaining > 0f) AdvancePush(target, now, log);
+            if (!target.ConfirmPending || now - target.HitTick < 120) continue;
+            target.ConfirmPending = false;
+            var behaviour = victim.AIController is { IsValid: true } ai ? ai.GetBehaviour() : null;
+            log($"stun confirmed target={victim.GetPathName()} stunned={victim.IsStunned()} " +
+                $"behaviour={behaviour?.Class.GetPathName()} " +
+                $"reactionStunned={(behaviour as RBMBehaviour_HitReaction)?.bStunned}");
         }
     }
 
@@ -107,7 +147,10 @@ internal sealed class CapeStunSweep
         ReleaseCape();
         attacker = null;
         impactPending = false;
-        hitVictims.Clear();
+        soundPending = false;
+        haveTargets = false;
+        previousClothTick = 0;
+        targets.Clear();
     }
 
     private void ReleaseCape()
@@ -134,58 +177,134 @@ internal sealed class CapeStunSweep
         return default;
     }
 
-    private void HitEnemies(RPawnPlayerBm pawn, float yaw, string capeState, Action<string> log)
+    private static bool Alive(RPawnVillain victim) =>
+        victim is { IsValid: true, bDeleteMe: false, Health: > 0 };
+
+    private void FindTargets()
     {
-        if (Game.GetWorldInfo() is not { IsValid: true } world) return;
-        float angle = yaw * MathF.PI / 180f;
-        var forward = new Vector2(MathF.Cos(angle), MathF.Sin(angle));
-        Vector3 origin = pawn.Location;
-        // Knight's UnrealScript damage locals inherit these struct defaults.
-        // PlayHitReaction uses HitReactionClass to spawn and initialise the stun.
-        var hitTemplate = RBMBehaviour_HitReaction.DefaultObject.HitDmgInfo;
-        hitTemplate.Attacker = pawn;
-        hitTemplate.DamageType = RDmgType_BlockBreakerWeak.StaticClass();
-        hitTemplate.DamageAmount = 0f;
-        hitTemplate.StunTime = 2f;
-        hitTemplate.bCanBeBlocked = false;
+        if (haveTargets || Game.GetWorldInfo() is not { IsValid: true } world) return;
+        haveTargets = true;
         var seen = new HashSet<nint>();
-        var targets = new List<RPawnVillain>();
         for (var actor = world.PawnList; actor is { IsValid: true } && seen.Count < 512 && seen.Add(actor.Ptr);
              actor = actor.NextPawn)
         {
-            if (actor is RPawnVillain { Health: > 0, bDeleteMe: false } victim)
-                targets.Add(victim);
+            if (actor is RPawnVillain victim && Alive(victim))
+                targets.Add(new Target(victim));
         }
+    }
+
+    private void HitEnemies(RPawnPlayerBm pawn, long now, bool contact, Action<string> log)
+    {
+        FindTargets();
+        float angle = aimYaw * MathF.PI / 180f;
+        var forward = new Vector2(MathF.Cos(angle), MathF.Sin(angle));
+        var origin = pawn.Location;
+        var chestHeight = Vector3.UnitZ * 25f;
+        bool canInterpolate = previousClothTick != 0 && now - previousClothTick <= 80;
         int inReach = 0, combatants = 0, inSweep = 0, vulnerable = 0, attempted = 0, landed = 0;
-        foreach (var victim in targets)
+        foreach (var target in targets)
         {
-            if (!victim.IsValid || victim.Health <= 0) continue;
-            Vector3 delta = victim.Location - origin;
+            var victim = target.Pawn;
+            if (target.Attempted || !Alive(victim)) continue;
+            var location = victim.Location;
+            var previous = canInterpolate && target.PositionTick == previousClothTick
+                ? target.PreviousPosition : location;
+            target.PreviousPosition = location;
+            target.PositionTick = now;
+            var delta = location - origin;
             var horizontal = new Vector2(delta.X, delta.Y);
             float distance = horizontal.Length();
-            if (distance <= 1f || distance > Reach || MathF.Abs(delta.Z) > 80f) continue;
+            float broadReach = contact ? Reach + 100f : Reach;
+            if (distance <= 1f || distance > broadReach || MathF.Abs(delta.Z) > (contact ? 160f : 80f)) continue;
             ++inReach;
             if (!victim.bHostile || !victim.bIsValidCombatant || !victim.bCanBeHitInCombat) continue;
             ++combatants;
-            if (Vector2.Dot(horizontal, forward) < distance * .5f) continue;
+            float radius = 0f, height = 0f;
+            if (contact)
+            {
+                if (Vector2.Dot(horizontal, forward) < 0f) continue;
+                radius = victim.GetCollisionRadius();
+                height = victim.GetCollisionHeight();
+                if (!float.IsFinite(radius) || !float.IsFinite(height) || radius < 1f || height < 1f) continue;
+                if (!CapeStunContact.Swept(canInterpolate ? previousCloth : ReadOnlySpan<Vector3>.Empty,
+                        currentCloth, previous, location, radius, height))
+                    continue;
+            }
+            else if (Vector2.Dot(horizontal, forward) < distance * .5f) continue;
             ++inSweep;
             if (!victim.IsVulnerableToStunStrike(pawn)) continue;
             ++vulnerable;
-            var chestHeight = Vector3.UnitZ * 25f;
-            if (!pawn.FastTrace(victim.Location + chestHeight, origin + chestHeight, Vector3.Zero, false)) continue;
-            var hit = hitTemplate;
-            hit.HitReactionHeading = new Vector3(horizontal / distance, 0);
+            if (!pawn.FastTrace(location + chestHeight, origin + chestHeight, Vector3.Zero, false)) continue;
+            var outward = new Vector3(horizontal / distance, 0f);
+            // Copy Knight's hit-reaction defaults, including the behaviour class.
+            var hit = RBMBehaviour_HitReaction.DefaultObject.HitDmgInfo;
+            hit.Attacker = pawn;
+            hit.DamageType = RDmgType_BlockBreakerWeak.StaticClass();
+            hit.DamageAmount = 0f;
+            hit.StunTime = 2f;
+            hit.bCanBeBlocked = false;
+            hit.HitReactionHeading = outward;
+            target.Attempted = true;
             var result = victim.DamagedBy(hit);
             ++attempted;
             if (result == RPawnCombat.DamageResult.DMG_Hit)
             {
                 ++landed;
-                hitVictims.Add(victim);
+                target.HitTick = now;
+                target.ConfirmPending = true;
+                if (contact && Alive(victim) && victim.Physics == Actor.EPhysics.PHYS_Walking)
+                {
+                    target.PushDirection = outward;
+                    target.PushRemaining = CapeStunContact.Clearance(currentCloth, location, outward, radius, height);
+                    target.PushRate = target.PushRemaining / PushDuration;
+                    target.PushTick = now;
+                }
             }
-            log($"stun target={victim.GetPathName()} distance={distance:F1} result={result} " +
+            log($"stun target={victim.GetPathName()} clothContact={contact} distance={distance:F1} " +
+                $"push={target.PushRemaining:F1} result={result} " +
                 $"reactionClass={hit.HitReactionClass?.GetPathName()} stunned={victim.IsStunned()}");
         }
-        log($"cape stun impact cape={capeState} villains={targets.Count} nearby={inReach} combatants={combatants} inSweep={inSweep} " +
-            $"vulnerable={vulnerable} targets={attempted} landed={landed}");
+        if (!contact)
+            log($"cape stun fallback villains={targets.Count} nearby={inReach} combatants={combatants} inSweep={inSweep} " +
+                $"vulnerable={vulnerable} targets={attempted} landed={landed}");
+    }
+
+    private static void AdvancePush(Target target, long now, Action<string> log)
+    {
+        var victim = target.Pawn;
+        long end = target.HitTick + PushDuration;
+        if (victim.Physics != Actor.EPhysics.PHYS_Walking || target.PushTick >= end)
+        {
+            target.PushRemaining = 0f;
+            return;
+        }
+        float step = Math.Min(8f, Math.Min(target.PushRemaining, (Math.Min(now, end) - target.PushTick) * target.PushRate));
+        if (step <= 0f) return;
+        target.PushTick = now;
+        var before = victim.Location;
+        var move = target.PushDirection * step;
+        var foot = before + move - Vector3.UnitZ * victim.GetCollisionHeight();
+        var leadingFoot = foot + target.PushDirection * (victim.GetCollisionRadius() * .65f);
+        if (victim.FastTrace(foot - Vector3.UnitZ * 18f, foot + Vector3.UnitZ * 12f) ||
+            victim.FastTrace(leadingFoot - Vector3.UnitZ * 18f, leadingFoot + Vector3.UnitZ * 12f))
+        {
+            target.PushRemaining = 0f;
+            log($"cape shove stopped target={victim.GetPathName()} reason=noFloor");
+            return;
+        }
+        victim.Move(move);
+        float moved = Vector3.Dot(victim.Location - before, target.PushDirection);
+        if (moved < step * .9f)
+        {
+            target.PushRemaining = 0f;
+            log($"cape shove stopped target={victim.GetPathName()} reason=blocked step={step:F1} moved={moved:F1}");
+            return;
+        }
+        target.PushRemaining -= Math.Min(step, moved);
+        if (target.PushRemaining <= .1f)
+        {
+            target.PushRemaining = 0f;
+            log($"cape shove completed target={victim.GetPathName()}");
+        }
     }
 }

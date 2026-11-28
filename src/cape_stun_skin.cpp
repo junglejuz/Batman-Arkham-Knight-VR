@@ -21,8 +21,14 @@ static_assert(sizeof(SkinChain) == 72 && sizeof(Pose) == 512);
 struct Guide { uintptr_t mesh; uint64_t tick; Pose pose; };
 struct Trace { uint64_t serial; Vec3 physics[3], uploaded[3]; };
 struct SpanTrace { uint64_t serial; Vec3 left, right; };
+struct ContactPose {
+    uint64_t mesh, guideTick, sampleTick;
+    uint32_t count;
+    Vec3 points[chainCount][3];
+};
 static_assert(sizeof(Trace) == 80);
 static_assert(sizeof(SpanTrace) == 32);
+static_assert(sizeof(ContactPose) == 280);
 struct Basis { float m[4][4]; };
 using Update = void(__fastcall*)(void*, int, void*, void*);
 Update original{};
@@ -33,6 +39,7 @@ std::atomic<uint64_t> uploads{};
 akvr::AtomicSnapshot<Guide> guide;
 akvr::AtomicSnapshot<Trace> trace;
 akvr::AtomicSnapshot<SpanTrace> spanTrace;
+akvr::AtomicSnapshot<ContactPose> contactPose;
 
 Vec3 row(const Basis& b, int n) { return {b.m[n][0], b.m[n][1], b.m[n][2]}; }
 Vec3 to_world(const Basis& b, Vec3 v) {
@@ -51,7 +58,7 @@ Vec3 limit_reach(Vec3 origin, Vec3 target, float reach) {
 float smooth(float t) { return t*t*(3.f-2.f*t); }
 
 bool shape_chain(const SkinChain& chain, const Basis& basis, float det, Bone* bones, int count,
-                 Bone (&saved)[links], Trace* sample, Vec3* worldMiddle=nullptr) {
+                 Bone (&saved)[links], Trace* sample, Vec3 (*worldPoints)[3]=nullptr) {
     if (chain.count < 5 || chain.count > links || !std::isfinite(chain.weight) ||
         chain.weight < 0 || chain.weight > 1) return false;
     const int tip=chain.count-1, mid=(tip+1)/2;
@@ -103,7 +110,11 @@ bool shape_chain(const SkinChain& chain, const Basis& basis, float det, Bone* bo
             sample->uploaded[j]=to_world(basis,guided[marks[j]]);
         }
     }
-    if (worldMiddle) *worldMiddle=to_world(basis,guided[mid]);
+    if (worldPoints) {
+        (*worldPoints)[0]=to_world(basis,guided[0]);
+        (*worldPoints)[1]=to_world(basis,guided[mid]);
+        (*worldPoints)[2]=to_world(basis,guided[tip]);
+    }
     return true;
 }
 
@@ -136,11 +147,22 @@ void __fastcall upload(void* object, int lod, void* component, void* weights) {
     Bone saved[chainCount][links]{};
     bool changed[chainCount]{};
     Trace sample{};
-    Vec3 midpoints[chainCount]{};
+    ContactPose contact{};
+    bool allChanged=state.pose.count==chainCount;
     for (unsigned i=0;i<state.pose.count;++i)
+    {
         changed[i]=shape_chain(state.pose.chains[i],basis,det,bones,array.count,saved[i],
-                               i==state.pose.traceChain ? &sample : nullptr,&midpoints[i]);
+                               i==state.pose.traceChain ? &sample : nullptr,&contact.points[i]);
+        allChanged=allChanged && changed[i];
+    }
     original(object,lod,component,weights);
+    if (allChanged) {
+        contact.mesh=mesh;
+        contact.guideTick=state.tick;
+        contact.sampleTick=GetTickCount64();
+        contact.count=state.pose.count;
+        contactPose.publish(contact);
+    }
     if (array.data==bones) {
         for (unsigned i=0;i<state.pose.count;++i) {
             if (!changed[i]) continue;
@@ -152,7 +174,7 @@ void __fastcall upload(void* object, int lod, void* component, void* weights) {
         sample.serial=uploads.fetch_add(1)+1;
         const auto edge=state.pose.count-1;
         if (edge && changed[0] && changed[edge])
-            spanTrace.publish({sample.serial,midpoints[0],midpoints[edge]});
+            spanTrace.publish({sample.serial,contact.points[0][1],contact.points[edge][1]});
         trace.publish(sample);
     }
 }
@@ -194,4 +216,9 @@ extern "C" __declspec(dllexport) int akvr_cape_skin_trace(Trace* sample) {
 }
 extern "C" __declspec(dllexport) int akvr_cape_skin_span(SpanTrace* sample) {
     return sample && spanTrace.read(*sample) && sample->serial!=0;
+}
+extern "C" __declspec(dllexport) int akvr_cape_skin_contact_v1(void* mesh, ContactPose* sample) {
+    const auto address=reinterpret_cast<uintptr_t>(mesh);
+    return address && sample && active.load(std::memory_order_relaxed)==address &&
+           contactPose.read(*sample) && sample->mesh==address && sample->count==chainCount;
 }

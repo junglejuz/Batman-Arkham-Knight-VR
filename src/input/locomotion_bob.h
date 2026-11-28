@@ -18,17 +18,21 @@ inline float smoothstep01(float t) {
 }
 
 struct LocomotionBob {
-    void reset() { hasAnchor_ = false; hasGroundZ_ = false; interrupt(); }
-    void interrupt() { standingSeconds_ = 0.f; poseWeight_ = 0.f; reset_step(); }
+    void reset() { hasAnchor_ = false; hasGroundZ_ = false; reset_crouch(); interrupt(); }
+    void interrupt() { standingSeconds_ = 0.f; poseWeight_ = 0.f; reset_crouch(); reset_step(); }
 
     // Use the same pawn-relative offset throughout grounded movement and idle.
     // Low poses follow the animation and cannot seed the standing offset.
     // When groundZ (e.g. mesh world origin Z) is provided, use it for the
     // upright Z reference so UE3's instantaneous crouch capsule-height shift on
     // pawn Location.Z does not teleport the camera during crouch transitions.
+    // When stabilizeLowPose is true (grounded crouch), once the crouch transition
+    // completes, anchor the crouched eye to a pawn-relative offset to eliminate
+    // crouch-walking head bob while preserving smooth stand/crouch transitions.
     // Return true only when the matching standing torso anchor can be applied.
     bool stabilize(float center[3], const float root[3], float yaw, bool standing, float dt,
-                   bool lowPose = false, float groundZ = NAN, bool smoothSteps = false) {
+                   bool lowPose = false, float groundZ = NAN, bool smoothSteps = false,
+                   bool stabilizeLowPose = false) {
         const bool validGroundZ = std::isfinite(groundZ);
         if (!hasAnchor_) {
             if (lowPose || !standing || !(dt > 0.f && dt <= .1f)) interrupt();
@@ -62,7 +66,63 @@ struct LocomotionBob {
         if (validGroundZ && hasGroundZ_) {
             upright[2] = groundZ + groundZOffset_;
         }
+
+        if (!stabilizeLowPose && (lowPose || poseWeight_ <= 0.f)) {
+            reset_crouch();
+        }
+        if (lowPose && stabilizeLowPose && poseWeight_ >= 0.999f) {
+            const float c = std::cos(yaw), s = std::sin(yaw);
+            const float dx = center[0] - root[0], dy = center[1] - root[1];
+            const float sampleLocal[3] = {c * dx + s * dy, -s * dx + c * dy, center[2] - root[2]};
+            if (!hasCrouchAnchor_) {
+                for (int axis = 0; axis < 3; ++axis) crouchLocal_[axis] = sampleLocal[axis];
+                if (validGroundZ) {
+                    crouchGroundZOffset_ = center[2] - groundZ;
+                    hasCrouchGroundZ_ = true;
+                } else {
+                    hasCrouchGroundZ_ = false;
+                }
+                hasCrouchAnchor_ = true;
+                crouchWeight_ = 0.f;
+                if (smoothSteps && validGroundZ) previousStepZ_ = center[2];
+            } else if (standing && dt > 0.f && dt <= .1f) {
+                const float a = 1.f - std::exp(-dt / .25f);
+                for (int axis = 0; axis < 3; ++axis)
+                    crouchLocal_[axis] += (sampleLocal[axis] - crouchLocal_[axis]) * a;
+                if (validGroundZ && hasCrouchGroundZ_)
+                    crouchGroundZOffset_ += ((center[2] - groundZ) - crouchGroundZOffset_) * a;
+            }
+            if (dt > 0.f && dt <= .1f)
+                crouchWeight_ = std::fmin(1.f, crouchWeight_ + dt / .10f);
+            else
+                crouchWeight_ = 1.f;
+        } else if (!lowPose && poseWeight_ <= 0.f) {
+            reset_crouch();
+        }
+
+        if (hasCrouchAnchor_ && (lowPose || poseWeight_ > 0.f)) {
+            float crouchedPos[3];
+            place_body_offset(crouchedPos, root, crouchLocal_, yaw);
+            if (validGroundZ && hasCrouchGroundZ_) {
+                crouchedPos[2] = groundZ + crouchGroundZOffset_;
+            }
+            if (smoothSteps && validGroundZ && lowPose && poseWeight_ >= 0.999f && dt > 0.f && dt <= .1f) {
+                if (!std::isfinite(previousStepZ_)) previousStepZ_ = crouchedPos[2];
+                const float change = crouchedPos[2] - previousStepZ_;
+                stepOffset_ = std::fabs(change) <= 24.f
+                    ? std::fmax(-16.f, std::fmin(16.f, stepOffset_ - change)) * std::exp(-dt / .065f) : 0.f;
+                previousStepZ_ = crouchedPos[2];
+                crouchedPos[2] += stepOffset_;
+            } else if (lowPose) {
+                reset_step();
+            }
+            const float crouchBlend = smoothstep01(crouchWeight_);
+            for (int axis = 0; axis < 3; ++axis)
+                center[axis] += (crouchedPos[axis] - center[axis]) * crouchBlend;
+        }
+
         if (smoothSteps && validGroundZ && !lowPose && poseWeight_ == 0.f && dt > 0.f && dt <= .1f) {
+            if (!std::isfinite(previousStepZ_)) previousStepZ_ = upright[2];
             const float change = upright[2] - previousStepZ_;
             // Ease small elevation changes in either direction. Rebase at cuts
             // and keep the vertical offset bounded on consecutive steps.
@@ -70,7 +130,9 @@ struct LocomotionBob {
                 ? std::fmax(-16.f, std::fmin(16.f, stepOffset_ - change)) * std::exp(-dt / .065f) : 0.f;
             previousStepZ_ = upright[2];
             upright[2] += stepOffset_;
-        } else reset_step();
+        } else if (!hasCrouchAnchor_) {
+            reset_step();
+        }
         const float blend = smoothstep01(poseWeight_);
         for (int axis = 0; axis < 3; ++axis)
             center[axis] += (upright[axis] - center[axis]) * (1.f - blend);
@@ -82,14 +144,20 @@ struct LocomotionBob {
 
 private:
     void reset_step() { previousStepZ_ = NAN; stepOffset_ = 0.f; }
+    void reset_crouch() { hasCrouchAnchor_ = false; hasCrouchGroundZ_ = false; crouchWeight_ = 0.f; }
     float local_[3] = {};
     float groundZOffset_ = 0.f;
+    float crouchLocal_[3] = {};
+    float crouchGroundZOffset_ = 0.f;
+    float crouchWeight_ = 0.f;
     float standingSeconds_ = 0.f;
     float poseWeight_ = 0.f;
     float previousStepZ_ = NAN;
     float stepOffset_ = 0.f;
     bool hasAnchor_ = false;
     bool hasGroundZ_ = false;
+    bool hasCrouchAnchor_ = false;
+    bool hasCrouchGroundZ_ = false;
 };
 
 struct CrouchOffsetBlender {

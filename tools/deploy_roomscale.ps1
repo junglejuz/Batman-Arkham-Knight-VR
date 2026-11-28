@@ -42,6 +42,7 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeStunSweep.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeStunSweep.cs'); Name='CapeStunSweep.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeStunPhysics.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeStunPhysics.cs'); Name='CapeStunPhysics.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeStunSkin.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeStunSkin.cs'); Name='CapeStunSkin.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CapeStunContact.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CapeStunContact.cs'); Name='CapeStunContact.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\BatmobileHandles.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatmobileHandles.cs'); Name='BatmobileHandles.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\BatmobileBattleMonitor.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatmobileBattleMonitor.cs'); Name='BatmobileBattleMonitor.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\BatarangHandThrow.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatarangHandThrow.cs'); Name='BatarangHandThrow.cs' },

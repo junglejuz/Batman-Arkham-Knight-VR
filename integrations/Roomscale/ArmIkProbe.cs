@@ -82,6 +82,10 @@ public sealed class ArmIkProbe : Script
     private long _torsoBlendAt;
     private float? _perchTorsoFacing;
     private float? _perchTorsoSmoothYaw;
+    private float? _lastLowPoseControlYaw;
+    private bool _railPelvisActive;
+    private Quaternion _pelvisRotation = Quaternion.Identity;
+    private float _pelvisAppliedStrength;
     private Quaternion? _standingSpine;
     private Vector3 _standingChestOffset;
     private readonly float[] _standingShoulderHeight = new float[2];
@@ -346,8 +350,8 @@ public sealed class ArmIkProbe : Script
             bControlledByAnimMetada = false,
             bApplyTranslation = true,
             bAddTranslation = true,
-            bApplyRotation = name == TorsoControlName,
-            bAddRotation = name == TorsoControlName,
+            bApplyRotation = name == TorsoControlName || name == PelvisControlName,
+            bAddRotation = name == TorsoControlName || name == PelvisControlName,
             BoneRotationSpace = SkelControlBase.EBoneControlSpace.BCS_ComponentSpace,
             bRemoveMeshRotation = false,
             BoneTranslationSpace = SkelControlBase.EBoneControlSpace.BCS_ComponentSpace,
@@ -651,9 +655,25 @@ public sealed class ArmIkProbe : Script
         catch (Exception error) { BmSDK.Framework.Debug.Log("AKVR hand gesture registration: " + error.Message); }
     }
 
+    private void ReleaseRailPelvis()
+    {
+        if (!_railPelvisActive) return;
+        _railPelvisActive = false;
+        _pelvisRotation = Quaternion.Identity;
+        _pelvisAppliedStrength = 0f;
+        if (_registeredPelvis is { IsValid: true } pelvis)
+        {
+            pelvis.StrengthTarget = 0f;
+            pelvis.ControlStrength = 0f;
+            pelvis.BoneTranslation = default;
+            pelvis.BoneRotation = default;
+        }
+    }
+
     private void ReleaseTorso()
     {
         _locomotionUpperBodyWeight = 0f;
+        ReleaseRailPelvis();
         ReleaseFeet();
         _legCrouch = false;
         _crouchDrop = 0f;
@@ -678,6 +698,7 @@ public sealed class ArmIkProbe : Script
         _torsoBlendAt = 0;
         _perchTorsoFacing = null;
         _perchTorsoSmoothYaw = null;
+        _lastLowPoseControlYaw = null;
         _torsoPoseTick = null;
         _torsoAnchorGapStart = null;
     }
@@ -732,27 +753,116 @@ public sealed class ArmIkProbe : Script
         float weight = SmoothCrouchWeight(_crouchTorsoBlend);
 
         // Pure open-loop component-space pitch-up + vertical lift on Bip01_Spine.
-        // Avoids any SpaceBases feedback loop so the crouched torso cannot shake.
+        // Avoids any SpaceBases pitch feedback loop so the crouched torso cannot shake.
         float pitchRad = (32f * MathF.PI / 180f) * uprightRatio * weight;
         Quaternion pitchRot = Quaternion.CreateFromAxisAngle(Vector3.UnitY, -pitchRad);
 
-        // On railings and gargoyle perches, FaceAtRequest locks the actor's
-        // feet/yaw to the rail or perch. Rotate Bip01_Spine yaw directly using
-        // the same +-35 deg HMD deadzone so the upper body turns with you.
+        // Stabilize body yaw across railings, gargoyle perches, and crouched
+        // wall-hug/cover animations by counter-rotating Bip01_Pelvis so the
+        // animated chest (rawSpine) stays aligned with the HMD heading:
+        // - Stationary (all low poses): +-35 deg HMD deadzone.
+        // - Moving (railing or crouch): tracks HMD heading smoothly so walking
+        //   backward on a rail or crouching near a wall never turns the body
+        //   into the player or dislocates the tracked arms.
         Quaternion yawRot = Quaternion.Identity;
-        if (followHeadOnPerch)
+        bool directComponentRot = false;
+        float headDeg = float.NaN;
+        if (_readHeadHeading != null && _readHeadHeading(out float freshHead) == 1 && float.IsFinite(freshHead))
+            headDeg = freshHead;
+
+        if (float.IsFinite(headDeg))
         {
-            float actorYaw = pawn.Rotation.Yaw;
-            float headDeg = float.NaN;
-            if (_readHeadHeading != null && _readHeadHeading(out float freshHead) == 1)
-                headDeg = freshHead;
-            _perchTorsoFacing = BodyFacingPolicy.StandingHeading(_perchTorsoFacing ?? actorYaw, headDeg, 0f);
-            _perchTorsoSmoothYaw = BodyFacingPolicy.Track(_perchTorsoSmoothYaw ?? actorYaw, _perchTorsoFacing.Value, dt);
-            float yawDeltaDeg = Math.Clamp(BodyFacingPolicy.Delta(_perchTorsoSmoothYaw.Value, actorYaw), -110f, 110f);
-            yawRot = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, yawDeltaDeg * (MathF.PI / 180f) * weight);
+            const float degToRad = MathF.PI / 180f;
+            float meshYaw = pawn.Rotation.Yaw;
+            bool hasCompRot = TryReadPose(component, out var compRot);
+            if (hasCompRot)
+            {
+                Vector3 fwd = Vector3.Transform(Vector3.UnitX, compRot);
+                if (fwd.X * fwd.X + fwd.Y * fwd.Y > 0.01f)
+                    meshYaw = MathF.Atan2(fwd.Y, fwd.X) * (180f / MathF.PI);
+            }
+
+            bool moving = !isPerched && pawn.Velocity.LengthSquared() > 25f;
+            var pawnController = pawn.Controller;
+            float controlYaw = pawnController is { IsValid: true } ? pawnController.Rotation.Yaw : float.NaN;
+            float yawStep = _lastLowPoseControlYaw is float priorYaw && float.IsFinite(controlYaw)
+                ? BodyFacingPolicy.Delta(controlYaw, priorYaw)
+                : 0f;
+            _lastLowPoseControlYaw = float.IsFinite(controlYaw) ? controlYaw : null;
+            bool deliberateTurn = pawnController is RPlayerController turnRpc &&
+                turnRpc.PlayerInput is RPlayerInput { IsValid: true } turnInput &&
+                MathF.Abs(turnInput.aRawRHJoyRight) > 0.08f;
+
+            if (moving)
+            {
+                _perchTorsoFacing = headDeg;
+                if (deliberateTurn && _perchTorsoSmoothYaw.HasValue)
+                    _perchTorsoSmoothYaw += yawStep;
+                _perchTorsoSmoothYaw = BodyFacingPolicy.Track(_perchTorsoSmoothYaw ?? headDeg, headDeg, dt);
+            }
+            else
+            {
+                _perchTorsoFacing = BodyFacingPolicy.StandingHeading(
+                    _perchTorsoFacing ?? meshYaw, headDeg, deliberateTurn ? yawStep : 0f);
+                if (deliberateTurn && _perchTorsoSmoothYaw.HasValue)
+                    _perchTorsoSmoothYaw += yawStep;
+                _perchTorsoSmoothYaw = BodyFacingPolicy.Track(
+                    _perchTorsoSmoothYaw ?? _perchTorsoFacing.Value, _perchTorsoFacing.Value, dt);
+            }
+
+            float targetYawDeg = _perchTorsoSmoothYaw.Value;
+            float yawDeltaRad = BodyFacingPolicy.Delta(targetYawDeg, meshYaw) * degToRad;
+
+            // When standing reference and SpaceBases are available, compute yaw
+            // from rawSpine so internal animation twists (rail 180 deg turnarounds
+            // and crouch-near-wall cover turns) are cancelled as well as actor yaw.
+            var poses = mesh.SpaceBases;
+            if (_standingSpine is Quaternion standing && hasCompRot &&
+                poses.Stride == 32 && poses.Count == 473 && poses.Count <= poses.Capacity &&
+                _chestSpineIndex >= 0 && _chestSpineIndex < poses.Count &&
+                TryReadPose(poses[_chestSpineIndex], out var spineRotation))
+            {
+                Quaternion effectiveTorso = _torsoAppliedStrength >= 0.999f
+                    ? _torsoRotation
+                    : Quaternion.Slerp(Quaternion.Identity, _torsoRotation, _torsoAppliedStrength);
+                Quaternion effectivePelvis = _pelvisAppliedStrength >= 0.999f
+                    ? _pelvisRotation
+                    : Quaternion.Slerp(Quaternion.Identity, _pelvisRotation, _pelvisAppliedStrength);
+                Quaternion rawSpine = Quaternion.Conjugate(effectiveTorso * effectivePelvis) * spineRotation;
+                Quaternion inverse = Quaternion.Conjugate(compRot);
+                Quaternion bodyHeading = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, targetYawDeg * degToRad);
+                Quaternion difference = inverse * bodyHeading * standing * Quaternion.Conjugate(rawSpine);
+                if (difference.Z * difference.Z + difference.W * difference.W > 0.0025f)
+                    yawDeltaRad = MathF.IEEERemainder(2f * MathF.Atan2(difference.Z, difference.W), 2f * MathF.PI);
+                else
+                    yawDeltaRad = 0f;
+            }
+
+            float appliedYawRad = yawDeltaRad * weight;
+            if (_registeredPelvis is { IsValid: true } pelvis && pelvis.Outer == _verifiedTree)
+            {
+                var pelvisRot = Rotator.FromRuu(0, (int)MathF.Round(appliedYawRad * Rotator.RadiansToRuuFactor), 0);
+                pelvis.BoneTranslation = default;
+                pelvis.BoneRotation = pelvisRot;
+                pelvis.StrengthTarget = 1f;
+                pelvis.ControlStrength = 1f;
+                _railPelvisActive = true;
+                _pelvisRotation = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, pelvisRot.Yaw * degToRad);
+                _pelvisAppliedStrength = 1f;
+                Vector3 pitchAxis = Vector3.Transform(Vector3.UnitY, _pelvisRotation);
+                pitchRot = Quaternion.CreateFromAxisAngle(pitchAxis, -pitchRad);
+                directComponentRot = true;
+            }
+            else
+            {
+                ReleaseRailPelvis();
+                yawRot = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, appliedYawRad);
+                directComponentRot = true;
+            }
         }
         else
         {
+            ReleaseRailPelvis();
             _perchTorsoFacing = null;
             _perchTorsoSmoothYaw = null;
         }
@@ -765,7 +875,9 @@ public sealed class ArmIkProbe : Script
             : Quaternion.Slerp(Quaternion.Identity, _torsoRotation, _torsoAppliedStrength);
         float smooth = 1f - MathF.Exp(-dt / 0.06f);
         Vector3 nextShift = Vector3.Lerp(_torsoShift * _torsoAppliedStrength, targetShift, smooth);
-        Quaternion applied = Quaternion.Normalize(Quaternion.Slerp(effectiveRotation, targetRot, smooth));
+        Quaternion applied = directComponentRot
+            ? targetRot
+            : Quaternion.Normalize(Quaternion.Slerp(effectiveRotation, targetRot, smooth));
         var rotator = QuantizeTorsoRotation(ref applied);
 
         _torsoShift = nextShift;
@@ -799,6 +911,12 @@ public sealed class ArmIkProbe : Script
         torso.StrengthTarget = strength;
         torso.ControlStrength = strength;
         _torsoAppliedStrength = strength;
+        if (_railPelvisActive && _registeredPelvis is { IsValid: true } railPelvis)
+        {
+            railPelvis.StrengthTarget = strength;
+            railPelvis.ControlStrength = strength;
+            _pelvisAppliedStrength = strength;
+        }
         if (_feetPlanted)
         {
             if (_registeredPelvis is { IsValid: true } pelvis)
@@ -831,6 +949,7 @@ public sealed class ArmIkProbe : Script
             pelvis.StrengthTarget = 0f;
             pelvis.ControlStrength = 0f;
             pelvis.BoneTranslation = default;
+            pelvis.BoneRotation = default;
         }
     }
 
@@ -917,6 +1036,7 @@ public sealed class ArmIkProbe : Script
         _feetPlanted = true;
         var pelvis = _registeredPelvis!;
         pelvis.BoneTranslation = shift;
+        pelvis.BoneRotation = default;
         pelvis.StrengthTarget = 1f;
         pelvis.ControlStrength = 1f;
         for (int side = 0; side < 2; side++)
@@ -1089,8 +1209,10 @@ public sealed class ArmIkProbe : Script
             return;
         }
         _lastLowPoseLog = null;
+        ReleaseRailPelvis();
         _perchTorsoFacing = null;
         _perchTorsoSmoothYaw = null;
+        _lastLowPoseControlYaw = null;
         _crouchTorsoBlend = 0f;
         if (_readTorsoAnchor(mesh.Ptr, out var target, out float heading) != 1)
         {
@@ -1974,7 +2096,10 @@ public sealed class ArmIkProbe : Script
             float elbowFollow = .55f * roll * (.35f + .65f * bendWeight);
             steeredPole = Vector3.Transform(steeredPole, Quaternion.CreateFromAxisAngle(reachAxis, elbowFollow));
         }
-        binding.LastPole = shoulder + Vector3.Transform(steeredPole, rotation);
+        Quaternion poleRotation = _railPelvisActive
+            ? Quaternion.Normalize(rotation * _pelvisRotation)
+            : rotation;
+        binding.LastPole = shoulder + Vector3.Transform(steeredPole, poleRotation);
         binding.LastPole.Z -= 20f * capeArmWeight;
         if (binding.ComponentTargets)
         {
