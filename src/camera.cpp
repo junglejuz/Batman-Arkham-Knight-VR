@@ -3757,6 +3757,14 @@ bool  akvr_fp_level_view() {
         !pause_blocks_fp() && !akvr_xr_screen_frozen() && !aim_blocks_fp();   // GADGETFP
 }
 extern "C" __declspec(dllexport) int akvr_fp_tracked_prompts() { return akvr_fp_level_view() ? 1 : 0; }
+extern "C" __declspec(dllexport) int akvr_fp_head_hide_active()
+{
+    const auto tick = g_fpActiveAt.load(), now = GetTickCount64();
+    const bool wheel = akvr_radial_wheel_open();
+    return g_fpActive.load() && tick && now >= tick && (now - tick < 100 || wheel) && g_htOn &&
+        !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected() &&
+        !pause_blocks_fp() && !akvr_xr_screen_frozen() ? 1 : 0;
+}
 extern "C" __declspec(dllexport) int akvr_fp_traversal_observe(uintptr_t pawn)
 {
     g_fpTraversal.publish({pawn, GetTickCount64(), 0});

@@ -1590,10 +1590,13 @@ public sealed class ArmIkProbe : Script
             !pawn.IsGrappling && !pawn.bGliding && !pawn.GoingToHangFromVantagePoint &&
             !pawn.ClimbingBackToVantagePoint && !pawn.bClimbingToShimmy && !pawn.IsHangingFromGarg() &&
             (pawn.CurrentSpecialMove is not { } km || GadgetPoseOverride.IsGadgetSpecialMove(km));
+        bool glideIk = !seated && pawn is { IsValid: true } && pawn.bGliding &&
+            pawn.Physics is Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying &&
+            !pawn.IsGrappling && !pawn.IsLineLaunching && !controller.bInGlideKickPose;
         if (pawn == null || !pawn.IsValid || pawn.Health <= 0 || controller.bCinematicMode ||
             // GADGETKEEPIK: per-gadget choice between keeping tracked IK arms (even during PHYS_Custom special moves)
             // or handing off to the native trigger animation.
-            (!seated && !keepGadgetIk && ((!nativeCrouch && pawn.Physics != Actor.EPhysics.PHYS_Walking) ||
+            (!seated && !keepGadgetIk && !glideIk && ((!nativeCrouch && pawn.Physics != Actor.EPhysics.PHYS_Walking) ||
                 pawn.CurrentSpecialMove != null)) ||
             pawn.Mesh is not { } mesh || !mesh.IsValid || !mesh.bEnableSkeletalMeshSkelControls ||
             mesh.Animations is not AnimTree tree || tree != _verifiedTree)
@@ -1722,9 +1725,9 @@ public sealed class ArmIkProbe : Script
             {
                 // A late camera sample or a brief one-hand dropout can miss a
                 // tick. Keep the target only within the same tracking generation.
-                if (viewUnavailable[side] && (pawn.Physics == Actor.EPhysics.PHYS_Walking || IsShallowDescent(pawn)) &&
+                if (viewUnavailable[side] && (pawn.Physics == Actor.EPhysics.PHYS_Walking || IsShallowDescent(pawn) || glideIk) &&
                     controller.CurrentHidePoint == null && !pawn.IsGrappling && !pawn.IsLineLaunching &&
-                    !pawn.bGliding && pawn.CombatMove == null && pawn.RemovingCombatMove == null &&
+                    (!pawn.bGliding || glideIk) && pawn.CombatMove == null && pawn.RemovingCombatMove == null &&
                     _armBindings[side] is { CameraAnchored: true, ComponentTargets: true } binding &&
                     binding.Tree == tree && now - binding.LastTick is >= 0 and <= 45 &&
                     binding.Limb is { IsValid: true, ControlStrength: 1f, StrengthTarget: 1f } limb &&

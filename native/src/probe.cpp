@@ -3480,8 +3480,11 @@ bool cowl_test_first_person()
     using FirstPersonFn = int(*)();
     static FirstPersonFn firstPerson = nullptr;
     if (!firstPerson) {
-        if (HMODULE module = akvr_module())
-            firstPerson = reinterpret_cast<FirstPersonFn>(GetProcAddress(module, "akvr_fp_tracked_prompts"));
+        if (HMODULE module = akvr_module()) {
+            firstPerson = reinterpret_cast<FirstPersonFn>(GetProcAddress(module, "akvr_fp_head_hide_active"));
+            if (!firstPerson)
+                firstPerson = reinterpret_cast<FirstPersonFn>(GetProcAddress(module, "akvr_fp_tracked_prompts"));
+        }
     }
     return firstPerson && firstPerson() == 1;
 }

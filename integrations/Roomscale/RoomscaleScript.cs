@@ -277,9 +277,12 @@ public sealed unsafe class RoomscaleScript : Script
             if (!pawn.IsGrappling && !pawn.IsLineLaunching && !controller.bInGlideKickPose) {
                 if (pawn.bGliding && physics is Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying)
                     mode = CapePawnMode.Gliding;
+                else if (physics is Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying &&
+                         (!controller.bCapeGlideDisabled || phase is CapePhase.Starting or CapePhase.Gliding))
+                    mode = CapePawnMode.CanGlide;
                 else if (!controller.bCapeGlideDisabled) {
                     var perch = controller.CurrentHidePoint;
-                    if (physics == Actor.EPhysics.PHYS_Falling ||
+                    if (controller.IsRailingMode() ||
                         (perch is RHidePoint_GargoyleBase or RHidePointLedgePerch &&
                          !pawn.GoingToHangFromVantagePoint && !pawn.ClimbingBackToVantagePoint && !pawn.IsHangingFromGarg()))
                         mode = CapePawnMode.CanGlide;

@@ -261,8 +261,8 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
         (gameplayView ? 4u : 0u) | (cape.pawn ? 8u : 0u) |
         (((mask >> 4) & 3) << 6) | (pad.cape_grab_hands() << 8);
     for (unsigned hand = 0; hand < 2; ++hand) {
-        const auto squeeze = snapshot.hands[hand].squeeze;
-        if (squeeze.active && std::isfinite(squeeze.value) && squeeze.value >= .45f)
+        const auto trigger = snapshot.hands[hand].trigger;
+        if (trigger.active && std::isfinite(trigger.value) && trigger.value >= .45f)
             diagnostic.flags |= 1u << (hand + 4);
     }
     float yaw = 0;

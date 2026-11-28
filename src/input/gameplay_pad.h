@@ -69,6 +69,7 @@ public:
             capeGrab_.interrupt();
             onFootControls_.reset();
             held_[0] = held_[1] = false;
+            triggerHeld_[0] = triggerHeld_[1] = false;
             runToggle_ = false;
             leftClickWas_ = false;
             runIdleSince_ = 0;
@@ -161,6 +162,9 @@ public:
                 const auto& grip=snapshot.hands[h].squeeze;
                 const float v=grip.active && std::isfinite(grip.value)?grip.value:0;
                 held_[h]=v>=(held_[h]?.45f:.65f);
+                const auto& trig=snapshot.hands[h].trigger;
+                const float tv=trig.active && std::isfinite(trig.value)?trig.value:0;
+                triggerHeld_[h]=tv>=(triggerHeld_[h]?.45f:.65f);
                 if (cockpitGrips || (dashGrips & (1u << h)) || (onFoot && h == 0 && held_[h]))
                     gripBlocked_[h] = true;
                 else if (grip.active && std::isfinite(grip.value) && v < .45f)
@@ -170,26 +174,38 @@ public:
             capeGrab_.sample(trackedGrips, heldMask, grabEligible, grabNear);
             const unsigned freeGrips = heldMask & ~capeGrab_.reserved();
             const bool activeOnFoot = onFoot && !menuMode;
+            const int gh = gadgetHand_.load();
+            const auto since = gadgetHandTick_.load();
+            const auto throwSince = throwFireSince_.load();
+            const bool throwActive = throwSince && tick >= throwSince && tick - throwSince < 380 && !menuMode;
+            if (throwSince && !throwActive) throwFireSince_.store(0);
+            const bool gadgetActive = throwActive ||
+                (gh >= 0 && gh <= 1 && since && tick >= since && tick - since < 200 && !menuMode);
+            const bool capeAllowed = activeOnFoot && !gadgetActive && !holdLeftTrigger;
+            const auto cape = cape_.sample(snapshot, capeAllowed ? capeFrame : CapeFrame{},
+                capeAllowed && triggerHeld_[0], capeAllowed && triggerHeld_[1], tick);
+            if (cape.consumeTriggers) {
+                pad.bLeftTrigger = 0;
+                pad.bRightTrigger = 0;
+            }
             // With holsters enabled on foot, physical LT must not activate/aim gadgets directly (only a drawn holster
             // gadget or throw pulse drives LT/RT), and R3 is reserved for crouch so it cannot trigger gadget zoom/fire.
             if (activeOnFoot && blockStockGadgetTrigger && !holdLeftTrigger)
                 pad.bLeftTrigger = 0;
             const bool aiming = pad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
             onFootControls_.sample(snapshot, capeFrame, activeOnFoot, aiming,
-                cape_.phase() > CapeGlide::Phase::RightGrip, heldMask, capeGrab_.reserved(), tick);
+                cape_.active(), heldMask, capeGrab_.reserved(), tick);
             if (activeOnFoot) {
                 pad.wButtons &= ~(OnFootControls::crouchButton | XINPUT_GAMEPAD_RIGHT_THUMB);
                 if (r.stickClick.active && r.stickClick.value) rightClickBlocked_ = true;
                 if (r.stickClick.active) promptButtons |= OnFootControls::crouchButton;
-                if (capeFrame.grounded && !aiming)
+                if (capeFrame.grounded && !aiming && !cape.consumeTriggers)
                     pad.bRightTrigger = onFootControls_.crouched() ? 255 : 0;
                 else if (blockStockGadgetTrigger && !aiming)
                     pad.bRightTrigger = 0;
                 if (l.squeeze.active || r.squeeze.active) promptButtons |= XINPUT_GAMEPAD_DPAD_UP;
                 if (onFootControls_.detective_pulse(tick)) pad.wButtons |= XINPUT_GAMEPAD_DPAD_UP;
             }
-            const auto cape = cape_.sample(snapshot, onFoot ? capeFrame : CapeFrame{},
-                (freeGrips & 1) != 0, (freeGrips & 2) != 0, tick);
             if (!onFoot && (freeGrips & 1) && !gripBlocked_[0])
                 pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
             // Arm only the stock glide action during a fall or at a native perch.
@@ -201,16 +217,21 @@ public:
                 pad.sThumbLX = 0;
                 pad.sThumbLY = axis(1.f);
             }
-            if (cape.steer) {
-                pad.sThumbLX = axis(cape.turn);
-                pad.sThumbLY = axis(l.stick.active ? l.stick.value.y : 0);
+            if (cape.gliding) {
+                const float rx = r.stick.active && std::isfinite(r.stick.value.x) ? r.stick.value.x : 0.f;
+                const float lx = l.stick.active && std::isfinite(l.stick.value.x) ? l.stick.value.x : 0.f;
+                const float ly = l.stick.active && std::isfinite(l.stick.value.y) ? l.stick.value.y : 0.f;
+                float steer = lx;
+                if (std::fabs(rx) >= 0.08f) {
+                    const float mag = std::clamp((std::fabs(rx) - 0.08f) / 0.92f, 0.f, 1.f);
+                    steer = std::copysign(0.38f + 0.62f * std::sqrt(mag), rx);
+                }
+                pad.sThumbLX = axis(steer);
+                pad.sThumbLY = axis(ly);
+                pad.sThumbRX = axis(std::fabs(rx) >= 0.08f ? rx : 0.f);
+                pad.sThumbRY = 0;
             }
             {   // GADGETFIRE
-                const int gh = gadgetHand_.load();
-                const auto since = gadgetHandTick_.load();
-                const auto throwSince = throwFireSince_.load();
-                const bool throwActive = throwSince && tick >= throwSince && tick - throwSince < 380 && !menuMode;
-                if (throwSince && !throwActive) throwFireSince_.store(0);
                 if (throwActive) {
                     const uint64_t dt = tick - throwSince;
                     pad.bLeftTrigger = 255;
@@ -291,6 +312,7 @@ public:
             }
         } else {
             held_[0] = held_[1] = false;
+            triggerHeld_[0] = triggerHeld_[1] = false;
             runToggle_ = false;
             leftClickWas_ = false;
             runIdleSince_ = 0;
@@ -379,6 +401,6 @@ private:
     bool rightAWas_=false;
     uint64_t runActionReleaseUntil_=0,runActionPressUntil_=0;
     uint64_t runIdleSince_ = 0;
-    XINPUT_GAMEPAD previous_{}; uint32_t packet_=1; bool held_[2]{}, gripBlocked_[2]{}, rightClickBlocked_{};
+    XINPUT_GAMEPAD previous_{}; uint32_t packet_=1; bool held_[2]{}, triggerHeld_[2]{}, gripBlocked_[2]{}, rightClickBlocked_{};
 };
 }
