@@ -74,7 +74,7 @@ void akvr_batarang_emblem_tuning_set(BatarangEmblemTuning tuning);
 void akvr_batarang_emblem_geometry(const BatarangEmblemTuning& tuning, float corners[4][3], float rear[3]);
 void akvr_batarang_emblem_menu_preview(const BatarangEmblemTuning& tuning);
 bool akvr_batarang_chest_quad(float corners[4][3], float rear[3]);
-unsigned akvr_counter_cue_quads(float (&corners)[2][4][3]);
+unsigned akvr_combat_cue_quads(float (&corners)[8][4][3], unsigned (&kinds)[8]);
 bool akvr_batarang_reticle();
 
 // GADGETAIMING 2026-11-20 ("why hold left trigger when we use the holsters?"): the gadget script reports every tick

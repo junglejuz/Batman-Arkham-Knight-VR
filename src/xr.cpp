@@ -57,6 +57,7 @@ float akvr_head_pos_scale();   // camera.cpp: game units per metre (world scale)
 #include "desktop_mirror.h"
 #include <dxgi.h>
 #include <dxgi1_2.h>   // SHAREPROBE: IDXGIFactory2
+#include <wincodec.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <mmsystem.h>
@@ -2865,18 +2866,145 @@ static bool batarang_inside(const std::vector<BatarangPoint> &outline, float x, 
   return inside;
 }
 
-static ID3D11ShaderResourceView *counter_cue_srv() {
-  static ID3D11ShaderResourceView *view = nullptr;
+static ID3D11ShaderResourceView *load_combat_cue_png(const wchar_t *fileName) {
+  if (!g_device || !fileName) return nullptr;
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&load_combat_cue_png), &self))
+    return nullptr;
+  wchar_t modulePath[MAX_PATH]{};
+  if (!GetModuleFileNameW(self, modulePath, MAX_PATH)) return nullptr;
+  std::wstring dir(modulePath);
+  const auto slash = dir.find_last_of(L"\\/");
+  if (slash != std::wstring::npos) dir.resize(slash + 1);
+  const std::wstring candidates[] = {
+    dir + L"akvr_assets\\combat\\" + fileName,
+    dir + L"assets\\combat\\" + fileName,
+  };
+  const std::wstring *found = nullptr;
+  for (const auto &c : candidates) {
+    if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) { found = &c; break; }
+  }
+  if (!found) return nullptr;
+  const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool needUninit = SUCCEEDED(comHr);
+  ID3D11ShaderResourceView *srv = nullptr;
+  {
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+      Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+      Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+      Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+      UINT width = 0, height = 0;
+      if (SUCCEEDED(factory->CreateDecoderFromFilename(found->c_str(), nullptr, GENERIC_READ,
+                                                       WICDecodeMetadataCacheOnLoad, &decoder)) &&
+          SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+          SUCCEEDED(frame->GetSize(&width, &height)) && width > 0 && height > 0 && width <= 1024 && height <= 1024 &&
+          SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+          SUCCEEDED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPRGBA,
+                                          WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+        if (SUCCEEDED(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(rgba.size()), rgba.data()))) {
+          D3D11_TEXTURE2D_DESC desc{};
+          desc.Width = width;
+          desc.Height = height;
+          desc.MipLevels = desc.ArraySize = 1;
+          desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+          desc.SampleDesc.Count = 1;
+          desc.Usage = D3D11_USAGE_IMMUTABLE;
+          desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+          D3D11_SUBRESOURCE_DATA data{rgba.data(), width * 4, 0};
+          ID3D11Texture2D *texture = nullptr;
+          if (SUCCEEDED(g_device->CreateTexture2D(&desc, &data, &texture))) {
+            g_device->CreateShaderResourceView(texture, nullptr, &srv);
+            texture->Release();
+          }
+        }
+      }
+    }
+  }
+  if (needUninit) CoUninitialize();
+  return srv;
+}
+
+static ID3D11ShaderResourceView *combat_cue_srv(unsigned kind) {
+  static constexpr unsigned kCombatCueCount = 62;
+  static ID3D11ShaderResourceView *views[kCombatCueCount]{};
+  if (kind >= kCombatCueCount) return nullptr;
+  auto &view = views[kind];
   if (view || !g_device) return view;
+  static constexpr const wchar_t *kCueFiles[kCombatCueCount]{
+    L"counter_onscreen_cyan.png",
+    L"punch_ring.png",
+    L"swing_left.png",
+    L"swing_right.png",
+    L"counter_offscreen_cyan.png",
+    L"hit_flash.png",
+    L"reticle_punch_to.png",
+    L"swing_uppercut.png",
+    L"hit_flash_crit.png",
+    L"counter_onscreen_yellow.png",
+    L"counter_onscreen_red.png",
+    L"reticle_cape_stun.png",
+    L"punch_ring_next.png",
+    L"swing_down.png",
+    L"flurry_5.png",
+    L"flurry_4.png",
+    L"flurry_3.png",
+    L"flurry_2.png",
+    L"flurry_1.png",
+    L"hit_burst_0.png", L"hit_burst_1.png", L"hit_burst_2.png",
+    L"hit_burst_3.png", L"hit_burst_4.png", L"hit_burst_5.png",
+    L"hit_burst_6.png", L"hit_burst_7.png", L"hit_burst_8.png",
+    L"crit_burst_0.png", L"crit_burst_1.png", L"crit_burst_2.png",
+    L"crit_burst_3.png", L"crit_burst_4.png", L"crit_burst_5.png",
+    L"crit_burst_6.png", L"crit_burst_7.png", L"crit_burst_8.png",
+    L"hit_ring_0.png", L"hit_ring_1.png", L"hit_ring_2.png", L"hit_ring_3.png",
+    L"hit_ring_4.png", L"hit_ring_5.png", L"hit_ring_6.png", L"hit_ring_7.png",
+    L"crit_ring_0.png", L"crit_ring_1.png", L"crit_ring_2.png", L"crit_ring_3.png",
+    L"crit_ring_4.png", L"crit_ring_5.png", L"crit_ring_6.png", L"crit_ring_7.png",
+    L"counter_ring_0.png", L"counter_ring_1.png", L"counter_ring_2.png", L"counter_ring_3.png",
+    L"counter_ring_4.png", L"counter_ring_5.png", L"counter_ring_6.png", L"counter_ring_7.png",
+    L"punch_ring_anim.png",
+  };
+  if (auto *loaded = load_combat_cue_png(kCueFiles[kind])) {
+    view = loaded;
+    return view;
+  }
+  // Procedural fallback if akvr_assets\combat\*.png is not deployed beside the DLL.
   constexpr unsigned edge = 48;
   uint32_t pixels[edge * edge]{};
   for (unsigned y = 0; y < edge; ++y) {
     for (unsigned x = 0; x < edge; ++x) {
-      const float side = fabsf(static_cast<float>(x) - 23.5f);
-      const float row = static_cast<float>(y) - side * .65f;
-      const float distance = fminf(fabsf(row - 12.f), fabsf(row - 24.f));
-      if (side < 19.f && distance < 2.75f)
-        pixels[y * edge + x] = distance < 1.5f ? 0xfffff38cu : 0xffb36b16u;
+      const float dx = static_cast<float>(x) - 23.5f, dy = static_cast<float>(y) - 23.5f;
+      const float radius = sqrtf(dx * dx + dy * dy);
+      float line = 99.f;
+      if (kind == 0 || kind == 9 || kind == 10) {
+        if (dy < 3.f && fabsf(dx) > 2.5f)
+          line = fminf(fabsf(radius - 19.f), fabsf(radius - 13.f));
+      } else if (kind == 1 || kind == 6 || kind == 11) {
+        line = fabsf(radius - 16.f);
+        if (kind == 6 && radius < 6.f) line = 0.f;
+      } else if (kind == 2 || kind == 3) {
+        const float sweep = (kind == 2 ? -dx : dx) + fabsf(dy) * .75f;
+        if (fabsf(dy) < 16.f) line = fminf(fabsf(sweep - 10.f), fabsf(sweep + 2.f));
+      } else if (kind == 7) {
+        const float sweep = dy + fabsf(dx) * .75f;
+        if (fabsf(dx) < 16.f) line = fminf(fabsf(sweep - 8.f), fabsf(sweep + 4.f));
+      } else if (kind == 4) {
+        if (fabsf(dx) < 18.f) line = fabsf(dy - fabsf(dx) * .75f + 6.f);
+      } else if (radius < 20.f) {
+        line = fminf(fabsf(dx), fabsf(dy));
+      }
+      if (line < 2.75f) {
+        uint32_t color = 0xff52cdffu; // gold ABGR
+        if (kind == 0 || kind == 4 || kind == 11) color = 0xfffff38cu; // cyan
+        else if (kind == 9) color = 0xff52f0ffu; // yellow
+        else if (kind == 10 || kind == 8) color = 0xff4048ffu; // red/orange
+        else if (kind == 5) color = 0xffb4f7ffu; // bright flash
+        else if (kind == 6) color = 0xffd2f4ffu; // reticle
+        pixels[y * edge + x] = color;
+      }
     }
   }
   D3D11_TEXTURE2D_DESC desc{};
@@ -3683,8 +3811,9 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     }
   }
   ID3D11ShaderResourceView *chestSRV = nullptr;
-  float counterQuads[2][4][3]{};
-  const unsigned counterCount = !trFull && !keyNow ? akvr_counter_cue_quads(counterQuads) : 0;
+  float combatQuads[8][4][3]{};
+  unsigned combatKinds[8]{};
+  const unsigned combatCount = !trFull && !keyNow ? akvr_combat_cue_quads(combatQuads, combatKinds) : 0;
   XrVector3f chestCorner[4]{};
   float chestQuad[4][3], chestRear[3]{};
   if (!cut && !trFull && !keyNow && akvr_batarang_chest_quad(chestQuad, chestRear)) {
@@ -3875,15 +4004,15 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
       return front;
     };
     if (drawCue(stowSRV, stowCorner)) InterlockedIncrement(&g_gadgetStowDraws);
-    for (unsigned i = 0; i < counterCount; ++i) {
+    for (unsigned i = 0; i < combatCount; ++i) {
       XrVector3f corners[4];
       for (int j = 0; j < 4; ++j)
-        corners[j] = {counterQuads[i][j][0], counterQuads[i][j][1], counterQuads[i][j][2]};
-      if (drawCue(counter_cue_srv(), corners)) {
+        corners[j] = {combatQuads[i][j][0], combatQuads[i][j][1], combatQuads[i][j][2]};
+      if (drawCue(combat_cue_srv(combatKinds[i]), corners)) {
         static bool logged[2]{};
         if (!logged[e]) {
           logged[e] = true;
-          mode_log(e == 0 ? "counter cue drawn left eye" : "counter cue drawn right eye");
+          mode_log(e == 0 ? "Freeflow cue drawn left eye" : "Freeflow cue drawn right eye");
         }
       }
     }
@@ -5161,6 +5290,7 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
   }
   const ULONGLONG nowMf = GetTickCount64();
   const bool camTicking = s_mfTicks[2] && nowMf - s_mfTicks[0] < 150 && s_mfTicks[0] - s_mfTicks[2] < 500;
+  const bool fpWheel = akvr_camera_fp_wheel_held();
   {
     // It may start within 1 s of gameplay ending (the FOV check can lag the pause by a few frames), never later:
     // once a screen has settled as a window, it stays one.
@@ -5181,8 +5311,8 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
     // without a finalize (g_pauseCand), the pause look starts after 2, and the picture of the first 2 is held.
     g_stillPresents = s_pStill;
     const bool camStopped = s_pStill >= 2;
-    const bool fits = g_pauseLook && g_anamorphic && !g_forceScreen && !akvr_xr_screen_mode() &&
-                      (!g_autoMainMenu || g_menuPhase >= 2) && akvr_camera_main_view_live();
+    const bool fits = g_anamorphic && !g_forceScreen && !akvr_xr_screen_mode() && (!g_autoMainMenu || g_menuPhase >= 2) &&
+                      (fpWheel || (g_pauseLook && akvr_camera_main_view_live()));
     // MAPFLY 2026-10-06 - JJ: the map "flies in and rotates from the bottom ... all the HUD elements are strangely flying
     // in". F2 16:34 mode timeline: every map open went "pause look on" -> 0.1 s "screen" -> "pause look off": for its
     // first frames the map still passes the pause test (the game draws the player view while it fades), so the pause
@@ -5191,7 +5321,7 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
     // is held meanwhile (pauseHold below), so a real pause still freezes cleanly and the map goes straight to its screen.
     static ULONGLONG s_fitsSince = 0;
     if (!fits) s_fitsSince = 0; else if (!s_fitsSince) s_fitsSince = nowMs;
-    g_pauseWaiting = fits && !g_pauseLive && s_fitsSince && nowMs - s_fitsSince < 250;
+    g_pauseWaiting = !fpWheel && fits && !g_pauseLive && s_fitsSince && nowMs - s_fitsSince < 250;
     // UNPAUSE 2026-10-01 — JJ: "when exiting the pause menu, I'm seeing the entire thing being framed in a small window
     // before it pops back out to the full 360". It ended on the first camera tick, but gameplay was only shown again
     // once the camera was clearly running (or the slower verdict): a few frames fell back to the floating window.
@@ -5201,11 +5331,11 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
     // not restart. It ends only on a NEW tick (s_pStill == 0) with the camera clearly running.
     if (g_pauseLive) {
       if (!fits || (s_pStill == 0 && camTicking)) { g_pauseLive = false; mode_log("pause look off"); hud_pause_anchor(false); s_lastGame = 0; if (akvr_engine_stereo()) akn_command("hudskipon 0"); }
-    } else if (fits && camStopped && s_lastGame && nowMs - s_lastGame < 1000 && nowMs - s_fitsSince >= 250) {
-      g_pauseLive = true; mode_log("pause look on"); hud_pause_anchor(true); if (akvr_engine_stereo()) akn_command("hudskipon 1");   // HUDSKIP: pause / wheel backdrops off
+    } else if (fits && camStopped && (fpWheel || (s_lastGame && nowMs - s_lastGame < 1000 && nowMs - s_fitsSince >= 250))) {
+      g_pauseLive = true; mode_log(fpWheel ? "pause look on (first-person gadget wheel)" : "pause look on"); hud_pause_anchor(true); if (akvr_engine_stereo()) akn_command("hudskipon 1");   // HUDSKIP: pause / wheel backdrops off
     }
     if (gameplay && !camStopped && !akvr_xr_screen_mode()) s_lastGame = nowMs;
-    g_pauseCand = g_pauseLive || (fits && s_lastGame && nowMs - s_lastGame < 1000);
+    g_pauseCand = g_pauseLive || (fits && (fpWheel || (s_lastGame && nowMs - s_lastGame < 1000)));
   }
   // MENUFIRST 2026-10-01 — JJ: "when exiting out of the title screens and coming into the main menu, for a second or two,
   // before the three D camera calibrates, it shows Batman at the very bottom of the screen". His F2: the menu camera ran
@@ -5309,7 +5439,7 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
       // a finalize) and the HUD fell back to the linear-blended quad layer. The pause look's HUD is drawn into the eyes too.
       g_trFullNow = tr_decide();   // TRANSFULL
       extern bool akvr_radial_wheel_open();
-      const bool wheel_open = akvr_radial_wheel_open();
+      const bool wheel_open = fpWheel || akvr_radial_wheel_open();
       const bool hieNormal = g_hudInEye && g_aknFresh && effGameplay && (!g_hudMenuNow || g_pauseLive) && g_hudColour != 0;
       const bool attachment_gameplay = g_hudInEye && effGameplay && g_hudColour != 0 &&
           g_hudLastQOk && g_rawFovOk && g_attachmentHeadTracked && (!g_hudMenuNow || wheel_open) &&

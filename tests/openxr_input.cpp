@@ -77,11 +77,13 @@ XrResult XRAPI_CALL suggest(XrInstance, const XrInteractionProfileSuggestedBindi
         }
         return XR_SUCCESS;
     }
-    REQUIRE(fake.attachCount == 0); REQUIRE(info->countSuggestedBindings == 2 * ActionCount);
+    REQUIRE(fake.attachCount == 0); REQUIRE(info->countSuggestedBindings == 2 * ActionCount - 1);
     REQUIRE(!strcmp(fake.pathNames[info->interactionProfile - 1], "/interaction_profiles/oculus/touch_controller"));
     for (unsigned i = 0; i < info->countSuggestedBindings; ++i) {
         const char* path = fake.pathNames[info->suggestedBindings[i].binding - 1];
-        REQUIRE(!strstr(path, "menu")); REQUIRE(!strstr(path, "system"));
+        REQUIRE(!strstr(path, "system"));
+        if (i == Menu) REQUIRE(!strcmp(path, "/user/hand/left/input/menu/click"));
+        else REQUIRE(!strstr(path, "menu"));
         if (i == Primary) REQUIRE(strstr(path, "left/input/x/click"));
         if (i == ActionCount + Primary) REQUIRE(strstr(path, "right/input/a/click"));
     }
@@ -110,7 +112,8 @@ XrResult XRAPI_CALL vector2(XrSession, const XrActionStateGetInfo* info, XrActio
     out->isActive = active(info); out->currentState = { .5f, -.5f }; return query(info);
 }
 XrResult XRAPI_CALL boolean(XrSession, const XrActionStateGetInfo* info, XrActionStateBoolean* out) {
-    out->isActive = active(info); out->currentState = XR_TRUE; return query(info);
+    out->isActive = active(info) && (action(info) != Menu || side(info) == 0);
+    out->currentState = XR_TRUE; return query(info);
 }
 XrResult XRAPI_CALL locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation* out) {
     REQUIRE(base == fake.expectedBase); REQUIRE(time == fake.expectedTime); ++fake.locates;
@@ -134,7 +137,7 @@ void neutral(const OpenXRInput& input) {
         REQUIRE(!hand.stick.active && hand.stick.value.x == 0 && hand.stick.value.y == 0);
         REQUIRE(!hand.primary.active && !hand.primary.value && !hand.secondary.value && !hand.stickClick.value);
         REQUIRE(!hand.triggerTouch.value && !hand.stickTouch.value && !hand.primaryTouch.value &&
-            !hand.secondaryTouch.value && !hand.thumbrestTouch.value);
+            !hand.secondaryTouch.value && !hand.thumbrestTouch.value && !hand.menu.active && !hand.menu.value);
     }
 }
 }
@@ -160,6 +163,8 @@ int main() {
     REQUIRE(fake.syncs == 1 && fake.locates == 4 && fake.profiles == 2);
     REQUIRE(input.snapshot().time == fake.expectedTime && input.snapshot().baseSpace == fake.expectedBase);
     REQUIRE(input.snapshot().hands[0].trigger.value == .75f && input.snapshot().hands[1].primary.value);
+    REQUIRE(input.snapshot().hands[0].menu.active && input.snapshot().hands[0].menu.value);
+    REQUIRE(!input.snapshot().hands[1].menu.active && !input.snapshot().hands[1].menu.value);
     REQUIRE(input.snapshot().hands[0].grip.value.position.x == 1);
     REQUIRE(!(input.snapshot().hands[0].grip.flags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT));
     sample(input); REQUIRE(fake.syncs == 2 && fake.profiles == 2);

@@ -6,7 +6,7 @@ namespace akvr::input {
 // All methods and snapshot reads belong to the Present thread. No game bindings.
 enum Action : unsigned { Grip, Aim, Trigger, Squeeze, Stick, StickClick,
     Primary, Secondary, TriggerTouch, StickTouch, PrimaryTouch, SecondaryTouch,
-    ThumbrestTouch, ActionCount };
+    ThumbrestTouch, Menu, ActionCount };
 template<class T> struct Value { T value{}; bool active = false; };
 struct Pose {
     XrPosef value{{0, 0, 0, 1}, {0, 0, 0}};
@@ -18,7 +18,7 @@ struct Hand {
     Value<float> trigger{}, squeeze{};
     Value<XrVector2f> stick{};
     Value<bool> stickClick{}, primary{}, secondary{}, triggerTouch{}, stickTouch{},
-        primaryTouch{}, secondaryTouch{}, thumbrestTouch{};
+        primaryTouch{}, secondaryTouch{}, thumbrestTouch{}, menu{};
     XrPath profile = XR_NULL_PATH;
     char profileName[XR_MAX_PATH_LENGTH]{};
 };

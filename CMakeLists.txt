@@ -83,7 +83,7 @@ target_include_directories(akvr PRIVATE
     "${REFS}/minhook/include"
     "${REFS}/openvr/headers")
 target_compile_definitions(akvr PRIVATE XR_USE_GRAPHICS_API_D3D11 XR_USE_PLATFORM_WIN32)
-target_link_libraries(akvr PRIVATE minhook imgui_dx11 openxr_loader d3d11 d3dcompiler dwmapi dxgi xinput9_1_0
+target_link_libraries(akvr PRIVATE minhook imgui_dx11 openxr_loader d3d11 d3dcompiler dwmapi dxgi xinput9_1_0 windowscodecs ole32
     "${REFS}/openvr/lib/win64/openvr_api.lib")
 set_target_properties(akvr PROPERTIES OUTPUT_NAME "${AKVR_PROXY}" PREFIX "")
 

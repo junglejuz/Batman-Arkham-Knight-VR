@@ -472,9 +472,12 @@ public sealed unsafe class RoomscaleScript : Script
             // On railings, native balance keeps FaceAtRequest active to hold
             // an outward facing; allow the HMD +-35 deg deadzone to steer yaw
             // unless rotation is hard-locked.
-            bool scriptedFacing=onRailing
-                ? pawn.bLockDesiredRotation
-                : (pawn.bLockDesiredRotation || pawn.bDesiredRotationSet || current.Active);
+            bool hitReaction = pawn is RPawnPlayerCombat bm && bm.CombatMove is RCombatMove_BatmanHit;
+            bool scriptedFacing=hitReaction
+                ? false
+                : (onRailing
+                    ? pawn.bLockDesiredRotation
+                    : (pawn.bLockDesiredRotation || pawn.bDesiredRotationSet || current.Active));
             const int MatchStickYaw = 3;
             long now=Environment.TickCount64;
             bool syncHeading=false;

@@ -79,6 +79,7 @@ public:
         }
         if(usable) {
             const auto& l=snapshot.hands[0]; const auto& r=snapshot.hands[1];
+            if (l.menu.active && l.menu.value) pad.wButtons |= XINPUT_GAMEPAD_START;
             const bool onFoot = capeFrame.pawn && capeFrame.mode != CapePawnMode::Unavailable &&
                 !cockpitGrips && !reserveRightClick;
             pad.bLeftTrigger=trigger(l.trigger); pad.bRightTrigger=trigger(r.trigger);

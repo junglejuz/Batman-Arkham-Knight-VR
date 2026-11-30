@@ -50,8 +50,19 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\GadgetHolsterProbe.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\GadgetHolsterProbe.cs'); Name='GadgetHolsterProbe.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\GadgetHolsters.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\GadgetHolsters.cs'); Name='GadgetHolsters.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HudModuleBridge.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HudModuleBridge.cs'); Name='HudModuleBridge.cs' },
-    @{ Source=(Join-Path $repo 'integrations\Roomscale\TorsoLeanPolicy.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\TorsoLeanPolicy.cs'); Name='TorsoLeanPolicy.cs' }
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\TorsoLeanPolicy.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\TorsoLeanPolicy.cs'); Name='TorsoLeanPolicy.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CombatHandMotion.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CombatHandMotion.cs'); Name='CombatHandMotion.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CounterCueGeometry.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CounterCueGeometry.cs'); Name='CounterCueGeometry.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CounterIndicators.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CounterIndicators.cs'); Name='CounterIndicators.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\FreeflowContact.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\FreeflowContact.cs'); Name='FreeflowContact.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\MotionCombat.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\MotionCombat.cs'); Name='MotionCombat.cs' }
 )
+$combatAssetsDir = Join-Path $repo 'assets\combat'
+if (Test-Path -LiteralPath $combatAssetsDir -PathType Container) {
+    foreach ($asset in Get-ChildItem -LiteralPath $combatAssetsDir -Filter '*.png' -File) {
+        $updates += @{ Source=$asset.FullName; Target=(Join-Path $bin "akvr_assets\combat\$($asset.Name)"); Name="combat-$($asset.Name)" }
+    }
+}
 if (!$hasLegacyBatmobile) {
     foreach ($name in 'BatmobileCamera.cs','BatmobileCameraState.cs') {
         $updates += @{ Source=(Join-Path $repo "integrations\Roomscale\$name"); Target=(Join-Path $GameRoot "BmGame\Scripts\AKVRRoomscale\$name"); Name=$name }

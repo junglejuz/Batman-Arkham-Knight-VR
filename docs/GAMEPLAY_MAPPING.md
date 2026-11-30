@@ -28,8 +28,8 @@ installation already has `motiongamepad=1`. The off switch remains available.
 - Stick clicks map to L3/R3. Existing both-stick-click hold opens the VR menu;
   both clicks together are hidden from gameplay. The existing double-tap gesture
   for first-person mode remains unchanged. F8 is always the keyboard fallback.
-- Pause, map and D-pad shortcuts are not included in this first test. Use the
-  game's existing keyboard controls for those until this mapping is verified.
+- The Quest left Menu button sends Xbox Start to open the game's pause menu.
+- Use the game's existing keyboard controls for the map and D-pad shortcuts.
 
 First confirm movement and release-to-stop, camera input, the four face buttons,
 both triggers and both grips. Next open/close the VR menu: it must navigate without

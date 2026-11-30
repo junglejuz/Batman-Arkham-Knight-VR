@@ -320,6 +320,20 @@ void test_cape_glide() {
 int main() {
     using namespace akvr::input;
     {
+        CapeReplay replay;
+        auto& menu = replay.input.hands[0].menu;
+        menu = {true, false};
+        CHECK(replay.step().wButtons == 0);
+        menu.active = true;
+        CHECK(replay.step(10).wButtons == XINPUT_GAMEPAD_START);
+        CHECK(replay.step(10, false, true).wButtons == XINPUT_GAMEPAD_START);
+        replay.input.focused = false;
+        CHECK(replay.step(10).wButtons == 0);
+        replay.input.focused = true;
+        menu.value = false;
+        CHECK(replay.step(10).wButtons == 0);
+    }
+    {
         GameplayPad grabPad(true);
         InputSnapshot hands{};
         hands.ready = hands.focused = true;

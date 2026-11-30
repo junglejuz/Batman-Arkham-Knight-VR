@@ -28,7 +28,7 @@ internal static class CounterCueGeometry
             center = target;
             across = right;
             axis = up;
-            size = Math.Clamp(range * .037f, 5, 18);
+            size = Math.Clamp(range * .065f, 10f, 24f);
         }
         else
         {
@@ -41,7 +41,7 @@ internal static class CounterCueGeometry
             const float angle = 16f * MathF.PI / 180f;
             center = eye + 82 * (MathF.Cos(angle) * forward + MathF.Sin(angle) * axis);
             across = direction.Y * right - direction.X * up;
-            size = 4;
+            size = 5.5f;
         }
         return true;
     }

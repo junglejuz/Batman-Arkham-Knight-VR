@@ -54,6 +54,13 @@ public:
                 stroke.released = true;
                 continue;
             }
+            // A clenched boxing fist above hip height is a hook/side punch, not a cape grab!
+            const bool clenchedPunchFist = hand.squeeze.active && std::isfinite(hand.squeeze.value) &&
+                                           hand.squeeze.value >= .60f && relative.y > -.34f;
+            if (clenchedPunchFist) {
+                stroke.start = 0;
+                continue;
+            }
             const int sign = side == 0 ? 1 : -1;
             if (stroke.released && hand.trigger.value >= .65f) {
                 stroke.released = false;

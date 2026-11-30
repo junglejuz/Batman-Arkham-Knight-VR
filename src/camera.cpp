@@ -636,6 +636,15 @@ namespace
     // GADGETFP: the aim read-back ends first-person gameplay only when Batman is not on foot in first person.
     bool aim_blocks_fp() { return g_rbHead && !(g_fpAimOnFoot.load() && g_fpActive.load()); }
     std::atomic<ULONGLONG> g_fpLevelAt{0};
+    struct FpWheelView {
+        uintptr_t camera, controller, pawn;
+        uint64_t tick;
+        int32_t yaw;
+        float eye[3];
+    };
+    akvr::AtomicSnapshot<FpWheelView> g_lastFpWheelView;
+    FpWheelView g_heldFpWheelView{}; // Present thread
+    std::atomic<bool> g_fpWheelHeld{false};
     struct FpViewYawSample { uint64_t tick; int32_t yaw; };
     akvr::AtomicSnapshot<FpViewYawSample> g_fpViewYaw;
     late_camera::ViewYaw g_fpYawAccumulator;
@@ -903,6 +912,43 @@ namespace
         return true;
     }
     constexpr uintptr_t kControllerPawn = 668, kPawnLocation = 196, kPawnYaw = 212;
+    bool fp_gadget_wheel_open(const FpWheelView& view)
+    {
+        // Steam layout from BmSDK: RPlayerController.RadialGadgetSelect and
+        // RGFxMovieRadialGadgetSelect.bWheelOpen. GameInfo ticks stop while the wheel is open.
+        constexpr uintptr_t kRadialGadgetSelect = 1948, kWheelFlags = 696, kObjectClass = 68;
+        uintptr_t pawn = 0, movie = 0, movieClass = 0;
+        if (!fp_rd(view.controller + kControllerPawn, pawn) || pawn != view.pawn ||
+            !fp_rd(view.controller + kRadialGadgetSelect, movie) || !movie ||
+            !fp_rd(movie + kObjectClass, movieClass) || !movieClass) return false;
+        static uintptr_t verifiedClass = 0;
+        if (!verifiedClass || movieClass != verifiedClass) {
+            char name[160];
+            if (!fp_fullname(movie, name, sizeof(name)) ||
+                !fp_class_is(name, "RGFxMovieRadialGadgetSelect")) return false;
+            verifiedClass = movieClass;
+        }
+        __try { return (*reinterpret_cast<const uint32_t*>(movie + kWheelFlags) & 1) != 0; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
+    void refresh_fp_wheel_view()
+    {
+        const uintptr_t camera = cam_base();
+        const auto now = GetTickCount64();
+        const bool eligible = g_fpOn && camera && akvr_xr_head_tracking_generation() &&
+            !akvr_xr_screen_mode() && !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected() &&
+            !akvr_gamepad_menu();
+        FpWheelView view{};
+        if (eligible) {
+            if (g_heldFpWheelView.camera == camera) view = g_heldFpWheelView;
+            else if (!g_lastFpWheelView.read(view) || view.camera != camera || !view.tick ||
+                now < view.tick || now - view.tick > 250) view = {};
+            if (view.camera && !fp_gadget_wheel_open(view)) view = {};
+        }
+        g_heldFpWheelView = view;
+        g_fpWheelHeld.store(view.camera != 0);
+    }
     // GADGETMOVE 2026-11-19 (gadget capture: first person dropped and the head showed only during these special moves):
     // the Batclaw shot and its miss, and placing Explosive Gel. They keep the on-foot view. Looked up once per move.
     bool fp_gadget_move(uintptr_t move)
@@ -1498,6 +1544,9 @@ namespace
                     const auto correction=akvr_roomscale_camera_correction();
                     e[0]-=correction.x; e[1]-=correction.z;
                     for (int i = 0; i < 3; ++i) { P[i] = e[i]; g_smoothApplied[i] = e[i] - p[i]; }
+                    if (level && cam == cam_base() && g_fpPc && g_fpActor)
+                        g_lastFpWheelView.publish({cam, g_fpPc, g_fpActor, GetTickCount64(),
+                            camera_view_yaw(), {e[0], e[1], e[2]}});
                     publish_arm_view(e);
                     g_smHave = false;
                     return;
@@ -2622,8 +2671,9 @@ namespace {
         g_pauseStill = fc == g_pauseFc ? g_pauseStill + 1 : 0;
         g_pauseFc = fc;
         const uintptr_t b = cam_base();
+        const bool wheel = b && g_heldFpWheelView.camera == b;
         // PAUSEEDGE: from the first Present without a finalize (it was 2), whenever a pause could be starting
-        if (!(akvr_xr_pause_live() || akvr_xr_pause_candidate()) || g_pauseStill < 1 || !b) { g_pauseWriting = false; return; }
+        if (!(wheel || akvr_xr_pause_live() || akvr_xr_pause_candidate()) || g_pauseStill < 1 || !b) { g_pauseWriting = false; return; }
         __try
         {
             if (!g_pauseWriting)
@@ -2634,6 +2684,7 @@ namespace {
                 g_pauseBase[2] = *(float*)(b + OFF_Z) - (own ? 0.0f : *g_dPosZ);
                 g_pauseWriting = true;
             }
+            if (wheel) memcpy(g_pauseBase, g_heldFpWheelView.eye, sizeof(g_pauseBase));
             *(int32_t*)(b + OFF_YAW)   = (int32_t)((uint32_t)*g_bYaw   + (uint32_t)*g_dYaw);
             *(int32_t*)(b + OFF_PITCH) = (int32_t)((uint32_t)*g_bPitch + (uint32_t)*g_dPitch);
             *(int32_t*)(b + OFF_ROLL)  = (int32_t)((uint32_t)*g_bRoll  + (uint32_t)*g_dRoll);
@@ -2657,6 +2708,10 @@ uint64_t akvr_camera_write_count() { return akvr_camera_finalize_count() + (uint
 
 void akvr_head_update()
 {
+    if (!g_htOn || !g_dYaw || !akvr_xr_session_running()) {
+        g_heldFpWheelView = {};
+        g_fpWheelHeld.store(false);
+    }
     if (!g_htOn || !g_dYaw) { g_pauseWriting = false; g_exOn = false; return; }
     if (!akvr_xr_session_running())
     {   // pass base through unchanged (FULL rotator = base, so the overwrite is a
@@ -2667,6 +2722,9 @@ void akvr_head_update()
 
     // CAMRESTORE: what the stub added at the finalize that just ran (the slots are rewritten below)
     const uint64_t rsFc = akvr_camera_finalize_count();
+    refresh_fp_wheel_view();
+    const bool fpWheel = g_fpWheelHeld.load();
+    const bool fpFraming = g_fpActive.load() || fpWheel;
     const float rsPos[3] = { *g_dPosX + g_smoothApplied[0], *g_dPosY + g_smoothApplied[1], *g_dPosZ + g_smoothApplied[2] };   // + CAMSMOOTH
     const bool rsFovAbs = g_fovAbs && *g_fovAbs != 0;
     const float rsCopy[2] = { g_copyApplied[0], g_copyApplied[1] };   // AIMHEAD
@@ -2694,7 +2752,7 @@ void akvr_head_update()
     euler_nearest(b2yaw, b2pitch, b2roll, byaw, bpitch, broll);
     // TPPITCH2: the view's tilt limited like the camera's orbit (only matters when the view follows the game's tilt)
     const float b2pitchV = tp_limit_on() && g_charOk && b2pitch < -g_tpPitchMax * DEG2RAD ? -g_tpPitchMax * DEG2RAD : b2pitch;
-    const bool fpLevel = akvr_fp_level_view();
+    const bool fpLevel = fpWheel || akvr_fp_level_view();
 
     // Head offset: strip ONLY the recenter heading (delta = Ry(-refYaw) * cur), which
     // leaves pitch/roll gravity-absolute — see g_refYawDeg. Note neither plain
@@ -2716,7 +2774,7 @@ void akvr_head_update()
         if (syncDt < 0.0f) syncDt = 0.0f;
         if (syncDt > 0.05f) syncDt = 0.05f;
         int32_t fpYawDummy = 0;
-        const bool syncEligible = fpLevel && !g_fpGrappling.load() && read_fp_view_yaw(fpYawDummy) &&
+        const bool syncEligible = fpLevel && !fpWheel && !g_fpGrappling.load() && read_fp_view_yaw(fpYawDummy) &&
             !akvr_xr_screen_frozen() && !akvr_xr_pause_live() &&
             !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected() &&
             !akvr_gamepad_menu() && !akvr_gamepad_turn_active() &&
@@ -2792,7 +2850,7 @@ void akvr_head_update()
     // still in the world for you to look around. The FOV lock below is deliberately left
     // alone, because that is what F11 disturbs and why F11 "zooms in" instead of being a
     // clean test.
-    const bool screenFrozen = akvr_xr_screen_frozen();   // SCREENTRACK: F6-style screen may keep the head
+    const bool screenFrozen = !fpWheel && akvr_xr_screen_frozen();   // SCREENTRACK: F6-style screen may keep the head
     if (screenFrozen) g_htYaw = g_htPitch = g_htRoll = 0.0f;
     float gy = g_htYaw * DEG2RAD, gp = g_htPitch * DEG2RAD, gr = g_htRoll * DEG2RAD;
     // History kept because it explains why the terms are what they are: head yaw must
@@ -2862,7 +2920,8 @@ void akvr_head_update()
         const bool unlink = g_pitchUnlink != 0 && !screenFrozen && !akvr_xr_main_menu_detected();
         const float basePitch = fpLevel ? 0.0f : b2pitchV * (screenFrozen || unlink ? 1.0f : g_basePitchKeep);
         V3 bf, brv, bu;
-        build_basis(b2yaw, basePitch, 0.0f, bf, brv, bu);
+        const float baseHeading = fpWheel ? g_heldFpWheelView.yaw * ROT2DEG * DEG2RAD : b2yaw;
+        build_basis(baseHeading, basePitch, 0.0f, bf, brv, bu);
         const float pitchDeg = fabsf(basePitch * RAD2DEG);
         float t = (pitchDeg - 40.0f) / 20.0f;
         t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
@@ -2987,7 +3046,7 @@ void akvr_head_update()
     // camera sideways (reported in-game 2026-07-25 as "positional translation during
     // head yaw"). Your room doesn't rotate when you turn your neck; the boom's heading
     // is what the room hangs off.
-    float baseYawRad = (float)camera_view_yaw() * ROT2DEG * DEG2RAD;
+    float baseYawRad = (float)(fpWheel ? g_heldFpWheelView.yaw : camera_view_yaw()) * ROT2DEG * DEG2RAD;
     float cy = cosf(baseYawRad), sy = sinf(baseYawRad);
     // World-unit displacement = head lean (meters * posScale) + AER stereo eye offset.
     // The eye offset shifts the camera left/right along its right vector each frame,
@@ -3064,7 +3123,7 @@ void akvr_head_update()
     static float s_lift = 0.0f;   // HEIGHTLIMIT: rise only, eased; none while the head aims (the read-back pitch holds the head)
     const float liftWant = (stickLiftUU > 0.0f && !g_rbHead) ? stickLiftUU : 0.0f;
     s_lift += (liftWant - s_lift) * 0.15f;
-    const float stickLiftUseUU = g_fpActive ? 0.0f : s_lift;
+    const float stickLiftUseUU = fpFraming ? 0.0f : s_lift;
     // MENUSIDE5 2026-10-10 (JJ: "when it does open the first menu screen and Batman appears, he's in the center of the
     // screen. Then he quickly pops over to the right where he belongs"): the slide waited for "MAIN MENU on" (3 s of
     // the menu scene). Now from the menu scene's first frame (start-up phase, camera live), eased over ~0.3 s.
@@ -3072,11 +3131,11 @@ void akvr_head_update()
     const float menuSideTarget = akvr_xr_menu_scene() ? g_menuSideUU : 0.0f;
     s_menuSide += (menuSideTarget - s_menuSide) * 0.12f;
     if (fabsf(menuSideTarget - s_menuSide) < 0.05f) s_menuSide = menuSideTarget;
-    const float menuSideUU = g_fpActive ? 0.0f : s_menuSide;   // MENUSIDE (FIRSTPERSON: none)
+    const float menuSideUU = fpFraming ? 0.0f : s_menuSide;   // MENUSIDE (FIRSTPERSON: none)
     ox += -sy * menuSideUU;   // MENUSIDE2: the base camera's level right (-sin, cos), not the head's
     oy +=  cy * menuSideUU;
     // FIRSTPERSON: the third-person framing offsets (shoulder, up, forward) are not used at Batman's head
-    const float fpShoulder = g_fpActive ? 0.0f : g_shoulderUU, fpUp = g_fpActive ? 0.0f : g_offUpUU, fpFwd = g_fpActive ? 0.0f : g_offFwdUU;
+    const float fpShoulder = fpFraming ? 0.0f : g_shoulderUU, fpUp = fpFraming ? 0.0f : g_offUpUU, fpFwd = fpFraming ? 0.0f : g_offFwdUU;
     {   // TPOFFSET: level right (-sin, cos) and forward (cos, sin) of the game's heading, world up; none in menus / the frozen screen
         const bool tpOk = !screenFrozen && !akvr_xr_main_menu_detected() && !akvr_xr_menu_scene();
         const float sR = tpOk ? fpShoulder : 0.0f, sF = tpOk ? fpFwd : 0.0f, sU = tpOk ? fpUp : 0.0f;
@@ -3893,6 +3952,7 @@ void akvr_cam_aim_head_set(bool on) { g_aimHead = on; }
 void  akvr_fp_set(bool on) { g_fpOn = on; if (!on) { g_fpActive = false; g_fpOffOk = false; } }
 bool  akvr_fp() { return g_fpOn; }
 bool  akvr_fp_active() { return g_fpActive; }
+bool  akvr_camera_fp_wheel_held() { return g_fpWheelHeld.load(); }
 bool  akvr_fp_level_view() {
     const auto tick = g_fpLevelAt.load(), now = GetTickCount64();
     const bool wheel = akvr_radial_wheel_open();
@@ -3903,6 +3963,7 @@ bool  akvr_fp_level_view() {
 extern "C" __declspec(dllexport) int akvr_fp_tracked_prompts() { return akvr_fp_level_view() ? 1 : 0; }
 extern "C" __declspec(dllexport) int akvr_fp_head_hide_active()
 {
+    if (g_fpOn && akvr_camera_fp_wheel_held()) return 1;
     const auto tick = g_fpActiveAt.load(), now = GetTickCount64();
     const bool wheel = akvr_radial_wheel_open();
     return g_fpActive.load() && tick && now >= tick && (now - tick < 100 || wheel) && g_htOn &&

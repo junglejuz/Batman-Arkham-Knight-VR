@@ -450,6 +450,22 @@ if ($presetCopied -or $presetKept) {
     Say "   tuned presets & art: $presetCopied installed, $presetKept existing kept" 'Green'
 }
 
+# Mod visual assets (combat indicator textures, etc.): always updated to match this release.
+$assetsSrcDir = @('files\akvr_assets', '..\assets') |
+    ForEach-Object { Join-Path $PSScriptRoot $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+if ($assetsSrcDir) {
+    $assetsDstDir = Join-Path $GameDir 'akvr_assets'
+    $assetCount = 0
+    foreach ($assetFile in Get-ChildItem -LiteralPath $assetsSrcDir -File -Recurse) {
+        $rel = $assetFile.FullName.Substring($assetsSrcDir.Length).TrimStart('\', '/')
+        $dst = Join-Path $assetsDstDir $rel
+        New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+        Copy-Item -LiteralPath $assetFile.FullName -Destination $dst -Force
+        $assetCount++
+    }
+    if ($assetCount) { Say "   mod assets installed ($assetCount file(s) in akvr_assets)" 'Green' }
+}
+
 # Roomscale / VR-hands ASI plugins and BmSDK scripts (if bundled in the package or built in the repo).
 $pluginSources = [ordered]@{
     'AkvrArmRegistration.asi' = @('files\plugins\AkvrArmRegistration.asi', '..\..\builds\current\arm-registration\Release\AkvrArmRegistration.asi')

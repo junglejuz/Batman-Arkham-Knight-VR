@@ -182,25 +182,31 @@ bool akvr_gadget_stow_point(float point[3])
 namespace {
 struct ChestCue { float point[3], yaw, units; uint64_t tick; uintptr_t pawn; };
 akvr::AtomicSnapshot<ChestCue> chestCue;
-struct CounterCues { float corners[2][4][3]; uint64_t tick; unsigned count; };
+struct CounterCues { float corners[8][4][3]; uint64_t tick; unsigned count; unsigned kinds[8]; };
 akvr::AtomicSnapshot<CounterCues> counterCues;
 }
 
-extern "C" __declspec(dllexport) void akvr_publish_counter_cues(const float* vertices, unsigned count)
+extern "C" __declspec(dllexport) void akvr_publish_combat_cues_v2(const float* vertices, unsigned count)
 {
     CounterCues cues{};
-    if (vertices && count <= 2) {
-        cues.count = count;
+    if (vertices && count <= 8) {
         cues.tick = GetTickCount64();
-        for (unsigned i = 0; i < count; ++i)
+        unsigned written = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const float kind = vertices[i * 13 + 12];
+            if (!(kind >= 0 && kind <= 61)) continue;
+            cues.kinds[written] = static_cast<unsigned>(kind);
             for (int corner = 0; corner < 4; ++corner)
                 for (int axis = 0; axis < 3; ++axis)
-                    cues.corners[i][corner][axis] = vertices[i * 12 + corner * 3 + axis];
+                    cues.corners[written][corner][axis] = vertices[i * 13 + corner * 3 + axis];
+            ++written;
+        }
+        cues.count = written;
     }
     counterCues.publish(cues);
 }
 
-unsigned akvr_counter_cue_quads(float (&corners)[2][4][3])
+unsigned akvr_combat_cue_quads(float (&corners)[8][4][3], unsigned (&kinds)[8])
 {
     CounterCues cues{};
     XrAim aim{};
@@ -213,7 +219,7 @@ unsigned akvr_counter_cue_quads(float (&corners)[2][4][3])
         bool valid = true;
         for (int corner = 0; corner < 4; ++corner)
             valid = world_to_tracking(cues.corners[i][corner], corners[written][corner], aim, view) && valid;
-        if (valid) ++written;
+        if (valid) kinds[written++] = cues.kinds[i];
     }
     return written;
 }
