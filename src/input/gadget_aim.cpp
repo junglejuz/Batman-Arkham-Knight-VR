@@ -182,6 +182,40 @@ bool akvr_gadget_stow_point(float point[3])
 namespace {
 struct ChestCue { float point[3], yaw, units; uint64_t tick; uintptr_t pawn; };
 akvr::AtomicSnapshot<ChestCue> chestCue;
+struct CounterCues { float corners[2][4][3]; uint64_t tick; unsigned count; };
+akvr::AtomicSnapshot<CounterCues> counterCues;
+}
+
+extern "C" __declspec(dllexport) void akvr_publish_counter_cues(const float* vertices, unsigned count)
+{
+    CounterCues cues{};
+    if (vertices && count <= 2) {
+        cues.count = count;
+        cues.tick = GetTickCount64();
+        for (unsigned i = 0; i < count; ++i)
+            for (int corner = 0; corner < 4; ++corner)
+                for (int axis = 0; axis < 3; ++axis)
+                    cues.corners[i][corner][axis] = vertices[i * 12 + corner * 3 + axis];
+    }
+    counterCues.publish(cues);
+}
+
+unsigned akvr_counter_cue_quads(float (&corners)[2][4][3])
+{
+    CounterCues cues{};
+    XrAim aim{};
+    akvr::ik::ArmView view{};
+    if (!counterCues.read(cues) || !cues.count || !recent(cues.tick) ||
+        GetTickCount64() - cues.tick > 100 || !fresh_aim(aim) || !akvr_arm_ik_latest_view(view))
+        return 0;
+    unsigned written = 0;
+    for (unsigned i = 0; i < cues.count; ++i) {
+        bool valid = true;
+        for (int corner = 0; corner < 4; ++corner)
+            valid = world_to_tracking(cues.corners[i][corner], corners[written][corner], aim, view) && valid;
+        if (valid) ++written;
+    }
+    return written;
 }
 
 extern "C" __declspec(dllexport) void akvr_batarang_chest_cue(

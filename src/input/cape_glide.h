@@ -63,7 +63,7 @@ public:
         const bool tracked = triggerValid &&
             valid_pose(frame.head.locationFlags, frame.head.pose.position) &&
             valid_hand(input.hands[0]) && valid_hand(input.hands[1]);
-        const bool holdingPose = phase_ == Phase::Ready || phase_ == Phase::Starting || phase_ == Phase::Gliding;
+        const bool holdingPose = gliding || phase_ == Phase::Ready || phase_ == Phase::Starting || phase_ == Phase::Gliding;
         const bool posed = tracked && leftTrigger && rightTrigger &&
             arms_raised(input, frame, holdingPose);
 
@@ -115,7 +115,7 @@ private:
         const auto head = frame.head.pose.position;
         const auto left = input.hands[0].grip.value.position;
         const auto right = input.hands[1].grip.value.position;
-        const float minY = holding ? -0.48f : -0.38f;
+        const float minY = holding ? -0.54f : -0.46f;
         const float minSpan = holding ? 0.20f : 0.28f;
         const float leftY = left.y - head.y;
         const float rightY = right.y - head.y;

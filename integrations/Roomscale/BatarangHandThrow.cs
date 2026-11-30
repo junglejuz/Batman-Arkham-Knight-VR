@@ -123,6 +123,7 @@ public sealed unsafe class BatarangHandThrow : Script
     public override void OnEnterMenu() => Reset();
     public override void OnUnload()
     {
+        if (ReferenceEquals(_instance, this)) _instance = null;
         try { _log?.Dispose(); } catch { }
         _log = null;
     }
@@ -419,6 +420,26 @@ public sealed unsafe class BatarangHandThrow : Script
 
     // World hand position plus the headset eye the arm IK anchors it to. GetPlayerViewPoint is the
     // stock camera, not the headset, so the chest zone must be measured from this eye instead.
+    internal static bool TryReadCombatHand(uint side, RPawnPlayer pawn, out Vector3 relative,
+        out float grip, out float index, out uint generation)
+    {
+        relative = default; grip = index = 0; generation = 0;
+        var self = _instance;
+        if (self == null || side > 1 || self._driveActive() == 0 ||
+            self._equipped is { IsValid: true } || GadgetHolsters.HasDrawnGadget) return false;
+        ViewGripPose view;
+        GripPose pose;
+        FingerPose fingers;
+        if (self._readViewGrip != null && self._readViewGrip(side, pawn.Ptr, &view) == 1)
+            pose = view.Grip;
+        else if (self._readGrip(side, &pose) != 1) return false;
+        if (self._readFingers(side, &fingers) != 1 || pose.CameraAnchored == 0 ||
+            !float.IsFinite(pose.UnitsPerMeter) || pose.UnitsPerMeter <= 1) return false;
+        relative = (pose.Position - pose.CameraCenter) / pose.UnitsPerMeter;
+        grip = fingers.Grip; index = fingers.Index; generation = pose.Generation;
+        return Finite(relative) && float.IsFinite(grip) && float.IsFinite(index);
+    }
+
     private bool ReadHand(uint side, RPawnPlayer pawn, out Vector3 world, out Vector3 eye, out float units)
     {
         world = eye = default;

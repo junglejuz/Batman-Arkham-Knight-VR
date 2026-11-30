@@ -224,11 +224,20 @@ public:
                 float steer = lx;
                 if (std::fabs(rx) >= 0.08f) {
                     const float mag = std::clamp((std::fabs(rx) - 0.08f) / 0.92f, 0.f, 1.f);
-                    steer = std::copysign(0.38f + 0.62f * std::sqrt(mag), rx);
+                    steer = std::copysign(0.42f + 0.58f * std::sqrt(mag), rx);
+                } else if (headingValid && std::isfinite(rightRadians)) {
+                    // +-35 deg HMD deadzone while gliding: looking past 35 deg smoothly
+                    // banks Batman toward your gaze so his body never faces the camera.
+                    constexpr float deadzoneRad = 0.61086524f; // 35 deg
+                    const float headYaw = std::remainder(rightRadians, 6.28318530718f);
+                    if (std::fabs(headYaw) > deadzoneRad) {
+                        const float excess = std::clamp((std::fabs(headYaw) - deadzoneRad) / 0.85f, 0.f, 1.f);
+                        steer = std::copysign(0.38f + 0.62f * excess, headYaw);
+                    }
                 }
                 pad.sThumbLX = axis(steer);
                 pad.sThumbLY = axis(ly);
-                pad.sThumbRX = axis(std::fabs(rx) >= 0.08f ? rx : 0.f);
+                pad.sThumbRX = 0;
                 pad.sThumbRY = 0;
             }
             {   // GADGETFIRE

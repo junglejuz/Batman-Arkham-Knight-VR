@@ -276,15 +276,15 @@ void test_cape_glide() {
         auto state = flight.step(10);
         CHECK(state.wButtons == glide && state.bLeftTrigger == 0 && state.bRightTrigger == 0);
         flight.frame.mode = CapePawnMode::Gliding;
-        // Turning head 90 degrees keeps the pose valid; right stick X boosts sThumbLX past deadzone and turns camera immediately.
+        // Turning head 90 degrees keeps the pose valid; right stick X boosts sThumbLX past deadzone and keeps sThumbRX/RY zeroed.
         flight.frame.head.pose.orientation = {0, .7071068f, 0, .7071068f};
         state = flight.step(15);
         CHECK(state.wButtons == glide && state.bLeftTrigger == 0 && state.bRightTrigger == 0);
         CHECK(state.sThumbLX > 25000 && state.sThumbLY == -19661);
-        CHECK(state.sThumbRX == 16384 && state.sThumbRY == 0);
+        CHECK(state.sThumbRX == 0 && state.sThumbRY == 0);
         flight.input.hands[1].stick = {{-.75f, 0.f}, true};
         state = flight.step(15);
-        CHECK(state.wButtons == glide && state.sThumbLX < -28000 && state.sThumbRX == -24576);
+        CHECK(state.wButtons == glide && state.sThumbLX < -28000 && state.sThumbRX == 0);
         switch (interruption) {
         case 0: flight.triggers(false, true); break;
         case 1: flight.input.hands[0].grip.value.position.y = -.60f; break; // lowered left arm

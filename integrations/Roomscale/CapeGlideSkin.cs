@@ -49,6 +49,8 @@ public sealed unsafe class CapeGlideSkin : Script
     private bool _active;
     private long _startedAt, _lastTick;
     private Quaternion _smoothLeft = Quaternion.Identity, _smoothRight = Quaternion.Identity;
+    private readonly Vector3[] _refChainLocal = new Vector3[Chains];
+    private bool _haveRef;
     private Pose _pose;
     private readonly FName[] _rootNames = new FName[Chains];
     private readonly FName[] _midNames = new FName[Chains];
@@ -132,6 +134,7 @@ public sealed unsafe class CapeGlideSkin : Script
         _lastTick = now;
         _smoothLeft = Quaternion.Identity;
         _smoothRight = Quaternion.Identity;
+        _haveRef = false;
 
         source.bIgnoreHiddenActorsMembership = true;
         if (_ownerHidden) source.SetOwnerNoSee(false);
@@ -194,7 +197,7 @@ public sealed unsafe class CapeGlideSkin : Script
     private static Quaternion FromToClamped(Vector3 from, Vector3 to, float maxAngleRad)
     {
         float fLen = from.Length(), tLen = to.Length();
-        if (fLen < 1f || tLen < 1f) return Quaternion.Identity;
+        if (fLen < 1e-4f || tLen < 1e-4f) return Quaternion.Identity;
         from /= fLen;
         to /= tLen;
         float dot = Math.Clamp(Vector3.Dot(from, to), -1f, 1f);
@@ -220,8 +223,7 @@ public sealed unsafe class CapeGlideSkin : Script
             if (controller is not { IsValid: true, bCinematicMode: false } ||
                 controller.Pawn is not RPawnPlayerBm { IsValid: true, Health: > 0 } pawn ||
                 !pawn.bGliding ||
-                pawn.Physics is not (Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying) ||
-                pawn.IsGrappling || pawn.IsLineLaunching || controller.bInGlideKickPose ||
+                pawn.IsLineLaunching || controller.bInGlideKickPose ||
                 pawn.Mesh is not { IsValid: true } body ||
                 pawn.CapeComponent is not { IsValid: true } cape ||
                 cape.ClothSkeletalMesh is not { IsValid: true } capeMesh)
@@ -262,22 +264,37 @@ public sealed unsafe class CapeGlideSkin : Script
             int leftChain = chain0IsLeft ? 0 : Chains - 1;
             int rightChain = chain0IsLeft ? Chains - 1 : 0;
 
-            // Compute pure rigid shoulder-pivoted rotations from each wing's native
-            // direction to the player's live IK arm direction. Smooth the wing
-            // quaternions and publish component-space directions so high-speed flight
-            // never introduces world-space frame-phase jitter.
+            // Compute pure rigid shoulder-pivoted rotations in capeMesh component space.
+            // Low-pass filter the native wing reference (200 ms) to ignore cloth wind
+            // flutter and smooth the wing rotations (50 ms) for jitter-free flight.
             var capeAtom = capeMesh.LocalToWorldBoneAtom;
             Quaternion capeRot = new Quaternion(capeAtom.Rotation.X, capeAtom.Rotation.Y, capeAtom.Rotation.Z, capeAtom.Rotation.W);
             float rotLenSq = capeRot.LengthSquared();
             if (!float.IsFinite(rotLenSq) || rotLenSq < 0.9f || rotLenSq > 1.1f) return;
             Quaternion invCapeRot = Quaternion.Conjugate(Quaternion.Normalize(capeRot));
 
-            const float maxWingAngle = 55f * MathF.PI / 180f;
-            Quaternion rawLeft = FromToClamped(nativeMid[leftChain] - roots[leftChain], lHand - lShoulder, maxWingAngle);
-            Quaternion rawRight = FromToClamped(nativeMid[rightChain] - roots[rightChain], rHand - rShoulder, maxWingAngle);
+            Vector3 armLeftLocal = Vector3.Transform(lHand - lShoulder, invCapeRot);
+            Vector3 armRightLocal = Vector3.Transform(rHand - rShoulder, invCapeRot);
+            if (armLeftLocal.LengthSquared() < 1f || armRightLocal.LengthSquared() < 1f) return;
+
             float dtMs = Math.Clamp(now - _lastTick, 1f, 50f);
             _lastTick = now;
-            float smooth = 1f - MathF.Exp(-dtMs / 28f);
+            float refAlpha = 1f - MathF.Exp(-dtMs / 250f);
+            for (int i = 0; i < Chains; ++i)
+            {
+                Vector3 rawLocal = Vector3.Transform(nativeMid[i] - roots[i], invCapeRot);
+                if (rawLocal.LengthSquared() < 1e-4f) return;
+                rawLocal = Vector3.Normalize(rawLocal);
+                _refChainLocal[i] = _haveRef
+                    ? Vector3.Normalize(Vector3.Lerp(_refChainLocal[i], rawLocal, refAlpha))
+                    : rawLocal;
+            }
+            _haveRef = true;
+
+            const float maxWingAngle = 55f * MathF.PI / 180f;
+            Quaternion rawLeft = FromToClamped(_refChainLocal[leftChain], armLeftLocal, maxWingAngle);
+            Quaternion rawRight = FromToClamped(_refChainLocal[rightChain], armRightLocal, maxWingAngle);
+            float smooth = 1f - MathF.Exp(-dtMs / 50f);
             _smoothLeft = Quaternion.Slerp(_smoothLeft, rawLeft, smooth);
             _smoothRight = Quaternion.Slerp(_smoothRight, rawRight, smooth);
             Quaternion qLeft = _smoothLeft;
@@ -295,10 +312,7 @@ public sealed unsafe class CapeGlideSkin : Script
                         ? Quaternion.Slerp(qLeft, qCenter, u * 2f)
                         : Quaternion.Slerp(qCenter, qRight, (u - 0.5f) * 2f);
 
-                    Vector3 worldDir = Vector3.Transform(nativeMid[i] - roots[i], q);
-                    Vector3 localDir = Vector3.Transform(worldDir, invCapeRot);
-                    if (localDir.LengthSquared() < 1e-4f) continue;
-                    localDir = Vector3.Normalize(localDir);
+                    Vector3 localDir = Vector3.Normalize(Vector3.Transform(_refChainLocal[i], q));
 
                     float* guide = (float*)(sample->chain + i * WordsPerChain + Links + 1);
                     guide[0] = localDir.X; guide[1] = localDir.Y; guide[2] = localDir.Z;

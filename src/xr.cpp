@@ -2865,6 +2865,36 @@ static bool batarang_inside(const std::vector<BatarangPoint> &outline, float x, 
   return inside;
 }
 
+static ID3D11ShaderResourceView *counter_cue_srv() {
+  static ID3D11ShaderResourceView *view = nullptr;
+  if (view || !g_device) return view;
+  constexpr unsigned edge = 48;
+  uint32_t pixels[edge * edge]{};
+  for (unsigned y = 0; y < edge; ++y) {
+    for (unsigned x = 0; x < edge; ++x) {
+      const float side = fabsf(static_cast<float>(x) - 23.5f);
+      const float row = static_cast<float>(y) - side * .65f;
+      const float distance = fminf(fabsf(row - 12.f), fabsf(row - 24.f));
+      if (side < 19.f && distance < 2.75f)
+        pixels[y * edge + x] = distance < 1.5f ? 0xfffff38cu : 0xffb36b16u;
+    }
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = desc.Height = edge;
+  desc.MipLevels = desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA data{pixels, edge * sizeof(uint32_t), 0};
+  ID3D11Texture2D *texture = nullptr;
+  if (SUCCEEDED(g_device->CreateTexture2D(&desc, &data, &texture))) {
+    g_device->CreateShaderResourceView(texture, nullptr, &view);
+    texture->Release();
+  }
+  return view;
+}
+
 static ID3D11ShaderResourceView *batarang_edge_srv() {
   static ID3D11ShaderResourceView *view = nullptr;
   if (view || !g_device) return view;
@@ -3653,6 +3683,8 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     }
   }
   ID3D11ShaderResourceView *chestSRV = nullptr;
+  float counterQuads[2][4][3]{};
+  const unsigned counterCount = !trFull && !keyNow ? akvr_counter_cue_quads(counterQuads) : 0;
   XrVector3f chestCorner[4]{};
   float chestQuad[4][3], chestRear[3]{};
   if (!cut && !trFull && !keyNow && akvr_batarang_chest_quad(chestQuad, chestRear)) {
@@ -3843,6 +3875,18 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
       return front;
     };
     if (drawCue(stowSRV, stowCorner)) InterlockedIncrement(&g_gadgetStowDraws);
+    for (unsigned i = 0; i < counterCount; ++i) {
+      XrVector3f corners[4];
+      for (int j = 0; j < 4; ++j)
+        corners[j] = {counterQuads[i][j][0], counterQuads[i][j][1], counterQuads[i][j][2]};
+      if (drawCue(counter_cue_srv(), corners)) {
+        static bool logged[2]{};
+        if (!logged[e]) {
+          logged[e] = true;
+          mode_log(e == 0 ? "counter cue drawn left eye" : "counter cue drawn right eye");
+        }
+      }
+    }
     if (chestSRV) {
       const auto &origin = chestCorner[0];
       const XrVector3f across{chestCorner[1].x-origin.x, chestCorner[1].y-origin.y, chestCorner[1].z-origin.z};

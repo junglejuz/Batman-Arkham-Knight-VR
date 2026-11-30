@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../integrations/Roomscale/CounterCueGeometry.cs" Link="CounterCueGeometry.cs" />
+    <Compile Include="../../integrations/Roomscale/CombatHandMotion.cs" Link="CombatHandMotion.cs" />
+  </ItemGroup>
+</Project>

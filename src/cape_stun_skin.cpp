@@ -62,8 +62,27 @@ Vec3 rotate_vec(Quat q, Vec3 v) {
     return v + t * q.w + cross(qv, t);
 }
 
+struct RigidRest {
+    bool valid = false;
+    int count = 0;
+    Vec3 offset[links]{};
+    Quat rotation[links]{};
+};
+RigidRest rigidRest[chainCount]{};
+uintptr_t rigidRestMesh = 0;
+uint64_t rigidRestStarted = 0, rigidRestLast = 0;
+
+Quat nlerp_quat(Quat a, Quat b, float t) {
+    const float d = a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+    if (d < 0.f) b = {-b.x, -b.y, -b.z, -b.w};
+    Quat r{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t};
+    Quat out{};
+    return unit(r, out) ? out : b;
+}
+
 bool shape_chain(const SkinChain& chain, const Basis& basis, float det, Bone* bones, int count,
-                 Bone (&saved)[links], Trace* sample, Vec3 (*worldPoints)[3]=nullptr, bool rigid=false) {
+                 Bone (&saved)[links], Trace* sample, Vec3 (*worldPoints)[3]=nullptr,
+                 bool rigid=false, RigidRest* rest=nullptr, float restAlpha=0.02f) {
     if (chain.count < 5 || chain.count > links || !std::isfinite(chain.weight) ||
         chain.weight < 0 || chain.weight > 1) return false;
     const int tip=chain.count-1, mid=(tip+1)/2;
@@ -82,8 +101,28 @@ bool shape_chain(const SkinChain& chain, const Basis& basis, float det, Bone* bo
     if (distance[mid] < 1.f || distance[tip]-distance[mid] < 1.f) return false;
     const auto root=saved[0].translation;
     if (rigid) {
+        // Low-pass filter the native PhysX bone offsets & rotations relative to
+        // root so high-frequency wind flutter is completely removed from the rigid
+        // wing while preserving Batman's stretched glider silhouette.
+        if (rest) {
+            if (!rest->valid || rest->count != chain.count) {
+                rest->valid = true;
+                rest->count = chain.count;
+                for (int i = 1; i <= tip; ++i) {
+                    rest->offset[i] = saved[i].translation - root;
+                    rest->rotation[i] = saved[i].rotation;
+                }
+            } else {
+                for (int i = 1; i <= tip; ++i) {
+                    const auto cur = saved[i].translation - root;
+                    rest->offset[i] = rest->offset[i] + (cur - rest->offset[i]) * restAlpha;
+                    rest->rotation[i] = nlerp_quat(rest->rotation[i], saved[i].rotation, restAlpha);
+                }
+            }
+        }
+        const auto baseMidOffset = rest ? rest->offset[mid] : (saved[mid].translation - root);
         Vec3 from{}, to{};
-        if (!finite(chain.middle) || !unit(saved[mid].translation - root, from) ||
+        if (!finite(chain.middle) || !unit(baseMidOffset, from) ||
             !unit(chain.middle, to))
             return false;
         const float cosA = std::clamp(dot(from, to), -1.f, 1.f);
@@ -97,11 +136,13 @@ bool shape_chain(const SkinChain& chain, const Basis& basis, float det, Bone* bo
         }
         guided[0] = root;
         for (int i = 1; i <= tip; ++i) {
-            guided[i] = root + rotate_vec(q, saved[i].translation - root);
+            const auto off = rest ? rest->offset[i] : (saved[i].translation - root);
+            const auto baseRot = rest ? rest->rotation[i] : saved[i].rotation;
+            guided[i] = root + rotate_vec(q, off);
             auto& bone = bones[chain.indices[i]];
             bone.translation = guided[i];
             Quat rot{};
-            if (unit(multiply(q, saved[i].rotation), rot)) bone.rotation = rot;
+            if (unit(multiply(q, baseRot), rot)) bone.rotation = rot;
         }
         if (sample) {
             const int marks[3]{0, mid, tip};
@@ -191,11 +232,22 @@ void __fastcall upload(void* object, int lod, void* component, void* weights) {
     ContactPose contact{};
     const bool rigid = (state.pose.traceChain & 0x80000000u) != 0;
     const unsigned traceIndex = state.pose.traceChain & 0x7fffffffu;
+    const uint64_t uploadNow = GetTickCount64();
+    if (!rigid || rigidRestMesh != mesh || uploadNow < rigidRestLast || uploadNow - rigidRestLast > 150) {
+        for (auto& r : rigidRest) r.valid = false;
+        rigidRestMesh = rigid ? mesh : 0;
+        rigidRestStarted = uploadNow;
+    }
+    rigidRestLast = rigid ? uploadNow : 0;
+    // Settle quickly during the first 350 ms as the glider unfolds, then filter heavily
+    // to eliminate high-frequency PhysX wind flutter.
+    const float restAlpha = (uploadNow - rigidRestStarted < 350) ? 0.14f : 0.015f;
     bool allChanged=state.pose.count==chainCount;
     for (unsigned i=0;i<state.pose.count;++i)
     {
         changed[i]=shape_chain(state.pose.chains[i],basis,det,bones,array.count,saved[i],
-                               i==traceIndex ? &sample : nullptr,&contact.points[i],rigid);
+                               i==traceIndex ? &sample : nullptr,&contact.points[i],rigid,
+                               rigid ? &rigidRest[i] : nullptr, restAlpha);
         allChanged=allChanged && changed[i];
     }
     original(object,lod,component,weights);

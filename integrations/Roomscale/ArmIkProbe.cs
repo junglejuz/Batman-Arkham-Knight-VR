@@ -210,6 +210,7 @@ public sealed class ArmIkProbe : Script
         public uint Generation;
         public bool CameraAnchored;
         public bool ComponentTargets;
+        public bool GlideMode;
         public bool OriginalStretch;
         public GameObject.EAxis OriginalBoneAxis;
         public bool OriginalInvertBoneAxis;
@@ -1591,8 +1592,7 @@ public sealed class ArmIkProbe : Script
             !pawn.ClimbingBackToVantagePoint && !pawn.bClimbingToShimmy && !pawn.IsHangingFromGarg() &&
             (pawn.CurrentSpecialMove is not { } km || GadgetPoseOverride.IsGadgetSpecialMove(km));
         bool glideIk = !seated && pawn is { IsValid: true } && pawn.bGliding &&
-            pawn.Physics is Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying &&
-            !pawn.IsGrappling && !pawn.IsLineLaunching && !controller.bInGlideKickPose;
+            !pawn.IsLineLaunching && !controller.bInGlideKickPose;
         if (pawn == null || !pawn.IsValid || pawn.Health <= 0 || controller.bCinematicMode ||
             // GADGETKEEPIK: per-gadget choice between keeping tracked IK arms (even during PHYS_Custom special moves)
             // or handing off to the native trigger animation.
@@ -1655,7 +1655,8 @@ public sealed class ArmIkProbe : Script
                 Vector3 carry = pawnLocation - viewGrip.PawnLocation;
                 grips[side] = viewGrip.Grip;
                 grips[side].Position += carry;
-                gripValid[(int)side] = IsFinite(carry) && carry.LengthSquared() <= 150f * 150f;
+                float maxCarry = glideIk ? 450f : 150f;
+                gripValid[(int)side] = IsFinite(carry) && carry.LengthSquared() <= maxCarry * maxCarry;
                 if (logViewSync)
                 {
                     BmSDK.Framework.Debug.Log($"AKVR arm view sync: side={side} pawnDelta={carry} accepted={gripValid[(int)side]}");
@@ -1761,7 +1762,7 @@ public sealed class ArmIkProbe : Script
 
             Vector3 clavicle = WorldPosition(poses[upper - 1], component, rotation);
             UpdateArm(side, mesh, tree, poses, component, rotation, head, clavicle, shoulder, elbow, wrist,
-                wristRotation, in grip, componentTargets[side], now, handPhysicsAllowed ? pawn : null);
+                wristRotation, in grip, componentTargets[side], now, handPhysicsAllowed ? pawn : null, glideIk);
         }
         if (handPhysicsAllowed)
         {
@@ -1879,7 +1880,7 @@ public sealed class ArmIkProbe : Script
     private void UpdateArm(int side, SkeletalMeshComponent mesh, AnimTree tree, TArray<GameObject.FBoneAtom> poses,
         GameObject.FBoneAtom component, Quaternion rotation, Vector3 head,
         Vector3 clavicle, Vector3 shoulder, Vector3 elbow, Vector3 wrist, Quaternion wristRotation, in GripPose grip,
-        bool componentTargets, long now, BmSDK.BmScript.RPawnPlayerBm? contactPawn = null)
+        bool componentTargets, long now, BmSDK.BmScript.RPawnPlayerBm? contactPawn = null, bool glideIk = false)
     {
         Quaternion inverse = Quaternion.Conjugate(rotation);
         Quaternion localGripRotation = Quaternion.Normalize(inverse * grip.Rotation);
@@ -1900,9 +1901,9 @@ public sealed class ArmIkProbe : Script
                 return;
             Vector3 axis = Vector3.Normalize(arm);
             Vector3 bend = upper - Vector3.Dot(upper, axis) * axis;
-            if (bend.LengthSquared() < 1f)
-                return;
-            Vector3 pole = elbow + Vector3.Normalize(bend) * 15f;
+            Vector3 pole = bend.LengthSquared() >= 1f
+                ? elbow + Vector3.Normalize(bend) * 15f
+                : shoulder + Vector3.Transform(new Vector3(-10f, side == 0 ? -12f : 12f, -24f) * component.Scale, rotation);
             float upperLength = upper.Length();
             float lowerLength = Vector3.Distance(elbow, wrist);
             var boneAxis = limb.BoneAxis;
@@ -1926,7 +1927,7 @@ public sealed class ArmIkProbe : Script
             binding = new ArmBinding
             {
                 Tree = tree, Limb = limb, Generation = grip.Generation, CameraAnchored = cameraAnchored,
-                ComponentTargets = componentTargets,
+                ComponentTargets = componentTargets, GlideMode = glideIk,
                 GripOrigin = localGrip, LocalGrip = localGrip, WristOrigin = Vector3.Transform(wrist - head, inverse),
                 GripToWristPosition = rotationCalibrated
                     ? Vector3.Transform((grip.HasNeutralGrip == 2 ? -Vector3.UnitX :
@@ -1992,6 +1993,7 @@ public sealed class ArmIkProbe : Script
             return;
         }
         binding.PositionChangedAt = 0;
+        if (binding.GlideMode != glideIk) { binding.GlideMode = glideIk; active.EffectorLocation = binding.LastTarget; }
 
         Vector3 gripStep = localGrip - binding.LocalGrip;
         float stepLength = gripStep.Length();
@@ -2048,7 +2050,7 @@ public sealed class ArmIkProbe : Script
             // zone, move with the hand until the clavicle travel limit.
             // Keep clavicle shift tight during glide so the shoulder socket stays
             // sealed and does not pull into the first-person near plane.
-            float maxClavicle = (contactPawn == null && _armVehicle == 0 && binding.ComponentTargets && _locomotionUpperBodyWeight <= 0f ? 3f : 18f) * component.Scale;
+            float maxClavicle = (glideIk ? 3f : 18f) * component.Scale;
             float lead = 6f * component.Scale;
             float excess = requestedReach - binding.MaxReach;
             float onset = Math.Clamp((excess + lead) / lead, 0f, 1f);
@@ -2085,8 +2087,8 @@ public sealed class ArmIkProbe : Script
                 $"shoulderLocal={shoulderInBody} shoulder={shoulder} elbow={elbow} wrist={wrist}");
             binding.NextLog = now + 500;
         }
-        bool smoothGlide = contactPawn == null && _armVehicle == 0 && binding.ComponentTargets && _locomotionUpperBodyWeight <= 0f;
-        float glideSmooth = smoothGlide ? 1f - MathF.Exp(-Math.Clamp(now - binding.LastTick, 1f, 50f) / 24f) : 1f;
+        bool smoothGlide = glideIk && binding.ComponentTargets;
+        float glideSmooth = smoothGlide ? 1f - MathF.Exp(-Math.Clamp(now - binding.LastTick, 1f, 50f) / 45f) : 1f;
         Vector3 nextTargetWorld = shoulder + displacement * (Math.Clamp(distance, binding.MinReach, binding.MaxReach) / distance);
         Quaternion nextWrist = Quaternion.Slerp(binding.StartWrist, desiredWrist,
             Math.Clamp((now - binding.StartTick) / 250f, 0f, 1f));
@@ -2202,7 +2204,7 @@ public sealed class ArmIkProbe : Script
     }
 
     private bool UsesStepRebase(ArmBinding binding) =>
-        _publishLimbPoseV2 != null && _armVehicle == 0 && binding.ComponentTargets && binding.CameraAnchored;
+        _publishLimbPoseV2 != null && _armVehicle == 0 && !binding.GlideMode && binding.ComponentTargets && binding.CameraAnchored;
 
     private bool EffectorMatches(ArmBinding binding) =>
         UsesStepRebase(binding) && _matchEffector != null

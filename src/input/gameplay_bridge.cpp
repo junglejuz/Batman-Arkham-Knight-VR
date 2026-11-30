@@ -169,7 +169,7 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
     const XrSpaceLocation& head,float referenceYaw,bool onFoot,bool gameplayView) {
     const bool orient=direction.load()==1 && onFoot;
     float heading=0;
-    const bool valid=orient && (head.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+    const bool valid=(head.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
         akvr::input::horizontal_heading(head.pose.orientation,referenceYaw,heading);
     const auto now = GetTickCount64();
     movementIntent.publish(snapshot,now,pad.interruption(),onFoot && gameplayView,orient,valid,heading,deadzone.load());
@@ -201,7 +201,7 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
     int ejectButton = 0;
     if (capture && eject && snapshot.focused && now - eject < 220) {
         const auto ms = now - eject;
-        ejectButton = (ms >= 30 && ms < 75) || (ms >= 120 && ms < 165) ? 1 : 2;
+        ejectButton = (ms >= 30 && ms < 75) || (ms >= 120 && ms < 220) ? 1 : 2;
     }
     WheelInput wheel{};
     const bool calibrating = capture && calibration.load();

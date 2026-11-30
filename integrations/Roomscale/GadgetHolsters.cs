@@ -478,6 +478,7 @@ public sealed unsafe class GadgetHolsters : Script
     // (GadgetPoseOverride.HolsterHold). Send a holster gadget home first, so this script never keeps a stale
     // "out" state and later releases the Batarang as if it were its own.
     private static GadgetHolsters? s_instance;
+    internal static bool HasDrawnGadget => s_instance is { _outHolster: >= 0 };
     internal static void StowForOther(string why)
     {
         if (s_instance is not { } holsters || holsters._outHolster < 0) return;

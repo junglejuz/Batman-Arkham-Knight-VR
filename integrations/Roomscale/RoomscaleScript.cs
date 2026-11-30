@@ -274,13 +274,16 @@ public sealed unsafe class RoomscaleScript : Script
             var now = Environment.TickCount64;
             if (phase is not (CapePhase.Ready or CapePhase.Starting))
                 _capeLaunchPawn = IntPtr.Zero;
-            if (!pawn.IsGrappling && !pawn.IsLineLaunching && !controller.bInGlideKickPose) {
-                if (pawn.bGliding && physics is Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying)
+            if (!pawn.IsLineLaunching && !controller.bInGlideKickPose) {
+                bool launchMove = pawn.CurrentSpecialMove is { } move &&
+                    (move.GetType().Name.Contains("Eject", StringComparison.OrdinalIgnoreCase) ||
+                     move.GetType().Name.Contains("Glide", StringComparison.OrdinalIgnoreCase) ||
+                     move.GetType().Name.Contains("Grapple", StringComparison.OrdinalIgnoreCase));
+                if (pawn.bGliding)
                     mode = CapePawnMode.Gliding;
-                else if (physics is Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying &&
-                         (!controller.bCapeGlideDisabled || phase is CapePhase.Starting or CapePhase.Gliding))
+                else if (physics is Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying || launchMove)
                     mode = CapePawnMode.CanGlide;
-                else if (!controller.bCapeGlideDisabled) {
+                else if (!pawn.IsGrappling && !controller.bCapeGlideDisabled) {
                     var perch = controller.CurrentHidePoint;
                     if (controller.IsRailingMode() ||
                         (perch is RHidePoint_GargoyleBase or RHidePointLedgePerch &&
