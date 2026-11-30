@@ -236,6 +236,7 @@ float       akvr_xr_hud_half_ipd();
 void        akvr_xr_eye_image_size(uint32_t& w, uint32_t& h);   // ONE eye's image (half the width in geo-11 SBS)
 void        akvr_xr_submitted_fov_deg(float& h, float& v);      // FULL angles we actually submitted last frame
 ID3D11Texture2D* akvr_xr_eyes_texture();
+ID3D11Texture2D* akvr_xr_capture_pair(); // caller releases the returned texture
 const char*      akvr_xr_card_diag();                           // EYESHOT: the first marker card's numbers                        // EYESHOT: both eyes as sent to the headset, HUD drawn in (engine stereo)
 ID3D11Texture2D* akvr_xr_katanga_texture();                     // geo-11's shared surface (F2 grab), may be null
 // What the OpenXR runtime asks for per eye, and its hard ceiling. The recommended

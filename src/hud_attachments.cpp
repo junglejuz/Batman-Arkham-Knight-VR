@@ -626,6 +626,8 @@ bool route(int slot, Route& output) {
     output.placement = active_selection && preview ? draft : entry.saved;
     output.highlight = (active_selection && !preview) || active_hover;
     output.solo = active_selection && solo;
+    constexpr std::string_view wheel_key = "mod/RadialGadgetSelect";
+    output.gadget_wheel = entry.key.size() >= wheel_key.size() && overlaps(entry.key, wheel_key);
     output.identity = entry.identity;
     // PIECES: only a resolved piece with measured bounds can mask; otherwise the whole part is used.
     const bool masked = entry.piece >= 0 && entry.piece_bounds.right > entry.piece_bounds.left &&

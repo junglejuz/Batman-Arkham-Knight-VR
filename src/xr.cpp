@@ -26,6 +26,7 @@
 #include "xr.h"
 #include "input/openxr_input.h"
 #include "input/gameplay_bridge.h"
+#include "hud_projection.h"
 #include "input/roomscale_bridge.h"
 #include "input/body_follow.h"
 #include "input/gadget_aim.h"   // GADGETAIM
@@ -48,6 +49,7 @@
 // default keys on this and not on who owns d3d11.dll (see akvr_xr_set_device).
 bool akvr_early_geo11();
 float akvr_head_pos_scale();   // camera.cpp: game units per metre (world scale)
+float akvr_hud_aspect_factor();
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1139,19 +1141,28 @@ bool flat_stretch(ID3D11Texture2D *bb, const D3D11_TEXTURE2D_DESC &d, UINT halfW
 // DLSS the window holds the game's own small picture WITHOUT anti-aliasing (SMAA is replaced). Show the DLSS left eye
 // there instead (scaled down to the window), after the headset took its copy.
 void mirror_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT& viewport);
+void mirror_menu_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT& viewport);
+void draw_mirror_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv,
+                     D3D11_VIEWPORT viewport, bool menu, float output_pixel_aspect = 1.0f);
+extern int g_mirrorHud;
 // MIRRORLATE 2026-10-09 (JJ in SteamVR: "a 2D flat copy of all 3D elements overlaid ... moves in the opposite direction"
 // - his capture c184453: the HUD sheet held the whole left-eye picture): AKN takes every window-buffer bind outside the
 // eye renders as HUD until akn_present, so this mirror draw landed on the HUD sheet (since STRBLEND opaque; before, the
 // leftover HUD blend hid it). It now runs after akn_send_present, when the frame's HUD is complete.
 bool g_mirrorPending = false;
-bool g_mirrorHasHud = false;   // MIRRORHUD2: the eye picture being mirrored already holds the HUD
-void dlss_mirror(ID3D11Texture2D *bb, const D3D11_TEXTURE2D_DESC &d) {
+void dlss_mirror(ID3D11Texture2D *bb, const D3D11_TEXTURE2D_DESC &d,
+                 ID3D11Texture2D *source, akvr::desktop::HudDraw hud, float output_pixel_aspect) {
   if (!g_strPSL || !stretch_build()) return;
-  if (!g_sbsSRV && FAILED(g_device->CreateShaderResourceView(g_aknSbs, nullptr, &g_sbsSRV))) return;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> rawEyeView;
+  if (source != g_aknSbs && FAILED(g_device->CreateShaderResourceView(source, nullptr, rawEyeView.GetAddressOf()))) return;
+  if (source == g_aknSbs && !g_sbsSRV && FAILED(g_device->CreateShaderResourceView(source, nullptr, &g_sbsSRV))) return;
+  ID3D11ShaderResourceView *eyeView = rawEyeView ? rawEyeView.Get() : g_sbsSRV;
   // the window's buffer is borrowed for this one draw only (a kept view would block the game's ResizeBuffers)
   if (FAILED(g_device->CreateRenderTargetView(bb, nullptr, &g_bbRTV)) || !g_bbRTV) { g_bbRTV = nullptr; return; }
   ID3D11DeviceContext1 *c1 = nullptr; ID3DDeviceContextState *prev = nullptr;
-  if (FAILED(g_ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&c1)) || !c1) return;
+  if (FAILED(g_ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&c1))) {
+    g_bbRTV->Release(); g_bbRTV = nullptr; return;
+  }
   c1->SwapDeviceContextState(g_strState, &prev);
   // STRBLEND 2026-10-09: g_strState is shared and KEEPS what was set in it - MIRRORHUD leaves the HUD blend
   // (ONE / INV_SRC_ALPHA) set, so every later draw in this state blended onto the old picture: the SVRSTRAIGHT output
@@ -1160,13 +1171,15 @@ void dlss_mirror(ID3D11Texture2D *bb, const D3D11_TEXTURE2D_DESC &d) {
   c1->OMSetRenderTargets(1, &g_bbRTV, nullptr);
   c1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   c1->VSSetShader(g_strVS, nullptr, 0); c1->PSSetShader(g_strPSL, nullptr, 0);
-  c1->PSSetShaderResources(0, 1, &g_sbsSRV); c1->PSSetSamplers(0, 1, &g_strSamp);
+  c1->PSSetShaderResources(0, 1, &eyeView); c1->PSSetSamplers(0, 1, &g_strSamp);
   D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)d.Width, (float)d.Height, 0.0f, 1.0f };
   c1->RSSetViewports(1, &vp);
   c1->Draw(3, 0);
   // MIRRORHUD2 2026-10-09 (JJ: "doubled-up HUD elements ... on the desktop mirror"): since MIRRORLATE the left eye is copied
   // AFTER HUDINEYE drew the HUD into it - draw the sheet again only when the eyes went without it this frame
-  if (!g_mirrorHasHud) mirror_hud(c1, g_bbRTV, vp);   // MIRRORHUD: the HUD on the desktop window too
+  if (hud == mirror_menu_hud) {
+    if (g_mirrorHud) draw_mirror_hud(c1, g_bbRTV, vp, true, output_pixel_aspect);
+  } else if (hud) hud(c1, g_bbRTV, vp);
   ID3D11ShaderResourceView *none = nullptr; c1->PSSetShaderResources(0, 1, &none);
   ID3D11RenderTargetView *nrt = nullptr; c1->OMSetRenderTargets(1, &nrt, nullptr);
   if (prev) { c1->SwapDeviceContextState(prev, nullptr); prev->Release(); }
@@ -1648,6 +1661,7 @@ int g_hudSpace = 2;          // 0 LOCAL (re-placed per frame), 1 VIEW (attached 
 bool g_hudMenuNow = false;   // MENUSIZE: the layer carries the live main menu (xr.cpp's menuLive)
 bool g_pauseLook = true;     // PAUSELOOK setting: the pause in full view (off: the old floating window)
 bool g_pauseLive = false;    // PAUSELOOK: live now
+bool g_firstPersonWheelHud = false;
 bool g_pauseCand = false;    // PAUSEEDGE: a pause could start now (the pause look fits, gameplay within 1 s)
 bool g_pauseWaiting = false;   // MAPFLY: the pause test holds but has not held 250 ms yet
 int  g_stillPresents = 0;    // PAUSEEDGE: Presents in a row without a camera finalize
@@ -2166,6 +2180,8 @@ bool hud_layer_build(XrCompositionLayerQuad &q, const XrFovf &fov) {
     q.subImage.imageRect.extent = {cw, ch};
   }
   q.size = {ms * D * (tr - tl), ms * D * (tu - td)};
+  if (g_firstPersonWheelHud)
+    akvr_fit_hud_aspect(q.size.width, q.size.height, float(w) * akvr_hud_aspect_factor() / float(h));
   if (g_hudOnScreen && !g_hudMenuNow) {
     // MAPFLAT: on a floating screen the HUD hangs ON that screen (the screen's own room pose), not at the gameplay HUD's
     // room anchor - opened while looking elsewhere, the map's icons sat off to one side of the map
@@ -2574,9 +2590,10 @@ XrQuaternionf hie_conj(const XrQuaternionf &q) { return XrQuaternionf{-q.x, -q.y
 int g_mirrorHud = 1; long g_mhCalls = 0, g_mhDraws = 0, g_mhNoHud = 0, g_mhNoSrv = 0, g_mhNoBuild = 0;
 extern "C" __declspec(dllexport) const char* akvr_mirror_diag() {   // MIRRORHUD diag (AKN command "akvrdiag")
   static char b[160]; snprintf(b, sizeof(b), "mirror HUD: calls %ld draws %ld | no sheet %ld no view %ld not built %ld", g_mhCalls, g_mhDraws, g_mhNoHud, g_mhNoSrv, g_mhNoBuild); return b; }
-void mirror_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT& vp) {
+void draw_mirror_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, D3D11_VIEWPORT vp,
+                     bool menu, float output_pixel_aspect) {
   ++g_mhCalls;
-  if (!g_mirrorHud || !c || !rtv) return;
+  if (!c || !rtv) return;
   if (!hie_build()) { ++g_mhNoBuild; return; }
   long seq = 0;
   ID3D11Texture2D *hud = akn_get_hud(&seq);
@@ -2590,6 +2607,17 @@ void mirror_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, const D3D11
     if (FAILED(g_device->CreateShaderResourceView(hud, &vd, &g_hieSRV))) g_hieSRV = nullptr;
   }
   if (!g_hieSRV) { ++g_mhNoSrv; return; }
+  if (menu) {
+    D3D11_TEXTURE2D_DESC desc{}; hud->GetDesc(&desc);
+    const float width = vp.Width, height = vp.Height;
+    // The headset has already fitted the wheel onto its correctly proportioned menu plane.
+    const float aspect = g_firstPersonWheelHud && g_hudLastQOk && g_hudLastQ.size.height > 0.0f
+        ? g_hudLastQ.size.width / g_hudLastQ.size.height
+        : float(desc.Width) * akvr_hud_aspect_factor() / float(desc.Height);
+    akvr_fit_hud_aspect(vp.Width, vp.Height, aspect, output_pixel_aspect);
+    vp.TopLeftX += (width - vp.Width) * 0.5f;
+    vp.TopLeftY += (height - vp.Height) * 0.5f;
+  }
   ++g_mhDraws;
   const float full[16] = {-1, 1, 0.5f, 1,  1, 1, 0.5f, 1,  -1, -1, 0.5f, 1,  1, -1, 0.5f, 1};
   c->UpdateSubresource(g_hieCB, 0, nullptr, full, 0, 0);
@@ -2601,6 +2629,12 @@ void mirror_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, const D3D11
   c->OMSetDepthStencilState(g_hieDS, 0); c->RSSetState(g_hieRS);
   c->RSSetViewports(1, &vp);
   c->Draw(4, 0);
+}
+void mirror_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT& vp) {
+  if (g_mirrorHud) draw_mirror_hud(c, rtv, vp, false);
+}
+void mirror_menu_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT& vp) {
+  if (g_mirrorHud) draw_mirror_hud(c, rtv, vp, true);
 }
 // TURNEDEYE (lens mode 2): the centred lens AKN drew for this eye and the turn of its camera from the head (toward the
 // centre of the eye's field). (Mode 3 "same way" removed in CLEANTESTS 2026-10-09: the suit gloss is fixed by SUITGLOSS3.)
@@ -3216,6 +3250,10 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     qp.orientation = hud_qmul(headPose.orientation, qp.orientation);
   }
   float hw = 0.5f * g_hudLastQ.size.width, hh = 0.5f * g_hudLastQ.size.height;
+  if (g_firstPersonWheelHud) {
+    D3D11_TEXTURE2D_DESC hd{}; hud->GetDesc(&hd);
+    akvr_fit_hud_aspect(hw, hh, float(hd.Width) * akvr_hud_aspect_factor() / float(hd.Height));
+  }
   const bool trFull = g_trFullNow;   // TRANSFULL: a plane in front of the head, past the edges of the view
   if (trFull) {
     const XrVector3f f = quat_rotate(headPose.orientation, XrVector3f{0.0f, 0.0f, -g_trDist});
@@ -3506,6 +3544,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   g_ctx->OMSetRenderTargets(1, &g_hieRTV, nullptr);
   { ID3D11ShaderResourceView *c1 = cutGpu ? g_cutSRV : nullptr; g_ctx->PSSetShaderResources(1, 1, &c1); }
   const bool keyNow = g_blackKey && g_pauseLive && g_hieKeyPS && !trFull;   // BLACKKEY (TRANSFULL: the black is the transition)
+  ID3D11PixelShader* const sheetShader = keyNow && !g_firstPersonWheelHud ? g_hieKeyPS : g_hiePS;
   const bool cut = nCuts > 0 && !keyNow;
   if (cut) {   // MARKERCUT: the sheet without the marker areas (MARKSHEET: the whole sheet - the markers are not in it)
     circ[32] = msheet ? 0.0f : (float)nCuts; circ[33] = 0.0f;
@@ -3513,7 +3552,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     g_ctx->VSSetShader(g_mcVS, nullptr, 0); g_ctx->PSSetShader(g_mcPS, nullptr, 0);
     g_ctx->VSSetConstantBuffers(0, 1, &g_mcVCB); g_ctx->PSSetConstantBuffers(0, 1, &g_mcPCB);
   } else {
-    g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->PSSetShader(keyNow ? g_hieKeyPS : g_hiePS, nullptr, 0);
+    g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->PSSetShader(sheetShader, nullptr, 0);
     g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB);
   }
   g_ctx->PSSetShaderResources(0, 1, &g_hieSRV); g_ctx->PSSetSamplers(0, 1, &g_hieSS);
@@ -3534,7 +3573,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     if (cut) {   // back to the sheet shaders
       g_ctx->VSSetShader(g_mcVS, nullptr, 0); g_ctx->PSSetShader(g_mcPS, nullptr, 0);
       g_ctx->VSSetConstantBuffers(0, 1, &g_mcVCB); g_ctx->PSSetConstantBuffers(0, 1, &g_mcPCB);
-    } else { g_ctx->PSSetShader(keyNow ? g_hieKeyPS : g_hiePS, nullptr, 0); }
+    } else { g_ctx->PSSetShader(sheetShader, nullptr, 0); }
   }
   ID3D11ShaderResourceView *eyeSRV[2] = {};   // MKEYE: AKN's per-eye marker layers
   if (g_hieEyeMode && !cardMode && !keyNow) {
@@ -3891,7 +3930,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         g_ctx->UpdateSubresource(g_mcVCB, 0, nullptr, q, 0, 0);
         g_ctx->Draw(4, 0);
         if (cut) { g_ctx->PSSetShader(g_mcPS, nullptr, 0); g_ctx->PSSetConstantBuffers(0, 1, &g_mcPCB); }
-        else { g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(keyNow ? g_hieKeyPS : g_hiePS, nullptr, 0); }
+        else { g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(sheetShader, nullptr, 0); }
         break;
       }
     }
@@ -5291,6 +5330,12 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
   const ULONGLONG nowMf = GetTickCount64();
   const bool camTicking = s_mfTicks[2] && nowMf - s_mfTicks[0] < 150 && s_mfTicks[0] - s_mfTicks[2] < 500;
   const bool fpWheel = akvr_camera_fp_wheel_held();
+  extern bool akvr_radial_wheel_open();
+  const bool wheelOpen = fpWheel || akvr_radial_wheel_open() || akvr_gameplay_gadget_wheel_input();
+  const bool wheelHud = akvr_fp() && wheelOpen && !akvr_xr_screen_mode() &&
+                       !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected();
+  if (wheelHud != g_firstPersonWheelHud) mode_log(wheelHud ? "gadget wheel on menu layer" : "gadget wheel menu layer off");
+  g_firstPersonWheelHud = wheelHud;
   {
     // It may start within 1 s of gameplay ending (the FOV check can lag the pause by a few frames), never later:
     // once a screen has settled as a window, it stays one.
@@ -5330,12 +5375,20 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
     // still counted the LAST ticks before the pause (newest < 150 ms), so the pause ended on its next frame and could
     // not restart. It ends only on a NEW tick (s_pStill == 0) with the camera clearly running.
     if (g_pauseLive) {
-      if (!fits || (s_pStill == 0 && camTicking)) { g_pauseLive = false; mode_log("pause look off"); hud_pause_anchor(false); s_lastGame = 0; if (akvr_engine_stereo()) akn_command("hudskipon 0"); }
+      if (!fits || (s_pStill == 0 && camTicking)) { g_pauseLive = false; mode_log("pause look off"); hud_pause_anchor(false); s_lastGame = 0; }
     } else if (fits && camStopped && (fpWheel || (s_lastGame && nowMs - s_lastGame < 1000 && nowMs - s_fitsSince >= 250))) {
-      g_pauseLive = true; mode_log(fpWheel ? "pause look on (first-person gadget wheel)" : "pause look on"); hud_pause_anchor(true); if (akvr_engine_stereo()) akn_command("hudskipon 1");   // HUDSKIP: pause / wheel backdrops off
+      g_pauseLive = true; mode_log(fpWheel ? "pause look on (first-person gadget wheel)" : "pause look on"); hud_pause_anchor(true);
     }
     if (gameplay && !camStopped && !akvr_xr_screen_mode()) s_lastGame = nowMs;
     g_pauseCand = g_pauseLive || (fits && (fpWheel || (s_lastGame && nowMs - s_lastGame < 1000)));
+  }
+  if (akvr_engine_stereo()) {
+    static bool backdropSkip = false;
+    const bool skip = g_pauseLive && !g_firstPersonWheelHud;
+    if (skip != backdropSkip) {
+      akn_command(skip ? "hudskipon 1" : "hudskipon 0");
+      backdropSkip = skip;
+    }
   }
   // MENUFIRST 2026-10-01 — JJ: "when exiting out of the title screens and coming into the main menu, for a second or two,
   // before the three D camera calibrates, it shows Batman at the very bottom of the screen". His F2: the menu camera ran
@@ -5438,17 +5491,15 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
       // the game camera, so the pause look goes live (captures 19:44 / 19:59: "pause look LIVE now", camera 3.5 s without
       // a finalize) and the HUD fell back to the linear-blended quad layer. The pause look's HUD is drawn into the eyes too.
       g_trFullNow = tr_decide();   // TRANSFULL
-      extern bool akvr_radial_wheel_open();
-      const bool wheel_open = fpWheel || akvr_radial_wheel_open();
       const bool hieNormal = g_hudInEye && g_aknFresh && effGameplay && (!g_hudMenuNow || g_pauseLive) && g_hudColour != 0;
       const bool attachment_gameplay = g_hudInEye && effGameplay && g_hudColour != 0 &&
-          g_hudLastQOk && g_rawFovOk && g_attachmentHeadTracked && (!g_hudMenuNow || wheel_open) &&
-          (!g_pauseLive || wheel_open) && !g_trFullNow && !akvr_xr_main_menu_detected();
+          g_hudLastQOk && g_rawFovOk && g_attachmentHeadTracked && (!g_hudMenuNow || wheelOpen) &&
+          (!g_pauseLive || wheelOpen) && !g_trFullNow && !akvr_xr_main_menu_detected();
       const bool can_attach = attachment_gameplay && g_aknFresh;
       const auto attachment_now = GetTickCount64();
       held_attachment_pair = attachment_gameplay && !g_aknFresh && g_sbsHasHud &&
           last_attachment_pair && attachment_now - last_attachment_pair <= 250;
-      if (!held_attachment_pair) attachment_render::prepare(can_attach, submitPose);
+      if (!held_attachment_pair) attachment_render::prepare(can_attach, submitPose, g_firstPersonWheelHud);
       attachment_prepared = true;
       g_hieThisFrame = (hieNormal || (g_trFullNow && g_aknFresh)) && hud_in_eyes(g_aknSbs, submitPose);
       if (can_attach && !g_hieThisFrame) attachment_render::prepare(false, submitPose);
@@ -6054,16 +6105,39 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
   fei.layers = nLayers ? layers : nullptr;
   xrEndFrame(g_session, &fei);
   if (akvr_engine_stereo()) akn_send_present();   // AKN M5: this frame's HUD is complete
-  if (submitted && effGameplay && !g_hudMenuNow && !akvr_xr_main_menu_detected() && mirrorEyeReady) {
+  long mirrorSequence = 0;
+  ID3D11Texture2D *menuPair = submitted && effGameplay && g_hudMenuNow && akvr_engine_stereo()
+      ? akn_get_pair(&mirrorSequence) : nullptr;
+  if (menuPair) {
+    akvr::desktop::render(menuPair, swap_eff() ? 1 : 0, mirror_menu_hud, akvr_xr_desktop_panel());
+  } else if (submitted && effGameplay && !g_hudMenuNow && !akvr_xr_main_menu_detected() && mirrorEyeReady) {
     akvr::desktop::render(g_straightNow ? g_aknStraight : g_aknSbs, swap_eff() ? 1 : 0,
         g_sbsHasHud ? nullptr : mirror_hud, akvr_xr_desktop_panel());
   }
-  if (akvr_engine_stereo() && hasHud) akvr::desktop::flat_hud(mirror_hud);
-  if (g_mirrorPending) {   // MIRRORLATE: the desktop mirror only now, outside AKN's HUD collection
+  if (akvr_engine_stereo() && (hasHud || (g_hudMenuNow && !menuPair)))
+    akvr::desktop::flat_hud(g_hudMenuNow ? mirror_menu_hud : mirror_hud);
+  if (g_mirrorPending || menuPair) {   // MIRRORLATE: outside AKN's HUD collection
     g_mirrorPending = false;
     ID3D11Texture2D *mb = nullptr;
     if (!akvr::desktop::handed_off() && swapChain && SUCCEEDED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&mb)) && mb) {
-      D3D11_TEXTURE2D_DESC md{}; mb->GetDesc(&md); g_mirrorHasHud = hieNow; dlss_mirror(mb, md); g_mirrorHasHud = false; mb->Release();
+      D3D11_TEXTURE2D_DESC md{}; mb->GetDesc(&md);
+      float outputPixelAspect = 1.0f;
+      if (menuPair) {
+        // The native swapchain can keep its VR dimensions when Windows clamps or resizes its window.
+        // Fit in client pixels, compensating for the final stretch from backbuffer to client.
+        DXGI_SWAP_CHAIN_DESC window{};
+        RECT client{};
+        Microsoft::WRL::ComPtr<IDXGISwapChain1> swap1;
+        DXGI_SWAP_CHAIN_DESC1 desc1{};
+        const bool stretches = FAILED(swapChain->QueryInterface(IID_PPV_ARGS(swap1.GetAddressOf()))) ||
+            FAILED(swap1->GetDesc1(&desc1)) || desc1.Scaling == DXGI_SCALING_STRETCH;
+        if (stretches && SUCCEEDED(swapChain->GetDesc(&window)) && GetClientRect(window.OutputWindow, &client) &&
+            client.right > 0 && client.bottom > 0 && md.Width && md.Height)
+          outputPixelAspect = float(client.right) * md.Height / (float(client.bottom) * md.Width);
+      }
+      dlss_mirror(mb, md, menuPair ? menuPair : g_aknSbs,
+                  menuPair ? mirror_menu_hud : (hieNow ? nullptr : mirror_hud), outputPixelAspect);
+      mb->Release();
     }
   }
   // FPSLOCK: keep what was just shown, to show again while the next frame is early.
@@ -6354,6 +6428,37 @@ void akvr_xr_backbuffer_size(uint32_t &w, uint32_t &h) {
 // shape of what was rendered.
 ID3D11Texture2D *akvr_xr_katanga_texture() { return g_katTex; }
 ID3D11Texture2D *akvr_xr_eyes_texture() { return g_hieDst; }   // EYESHOT
+ID3D11Texture2D *akvr_xr_capture_pair() {
+  long sequence = 0;
+  ID3D11Texture2D* raw = akn_get_pair(&sequence);
+  if (!raw) return nullptr;
+  if (!g_hudMenuNow && g_sbsHasHud && g_aknSbs) {
+    g_aknSbs->AddRef();
+    return g_aknSbs;
+  }
+  if (g_hudMenuNow && g_device && g_ctx && stretch_build()) {
+    D3D11_TEXTURE2D_DESC desc{}; raw->GetDesc(&desc);
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> image;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context;
+    if (SUCCEEDED(g_device->CreateTexture2D(&desc, nullptr, image.GetAddressOf())) &&
+        SUCCEEDED(g_device->CreateRenderTargetView(image.Get(), nullptr, target.GetAddressOf())) &&
+        SUCCEEDED(g_ctx->QueryInterface(IID_PPV_ARGS(context.GetAddressOf())))) {
+      context->CopyResource(image.Get(), raw);
+      Microsoft::WRL::ComPtr<ID3DDeviceContextState> previous;
+      context->SwapDeviceContextState(g_strState, previous.GetAddressOf());
+      const float eyeWidth = float(desc.Width / 2);
+      for (int eye = 0; eye < 2; ++eye)
+        draw_mirror_hud(context.Get(), target.Get(), {eye * eyeWidth, 0, eyeWidth, float(desc.Height), 0, 1}, true);
+      context->SwapDeviceContextState(previous.Get(), nullptr);
+      return image.Detach();
+    }
+  }
+  raw->AddRef();
+  return raw;
+}
 const char *akvr_xr_card_diag() { return g_mkCardDiag; }
 void akvr_xr_submitted_fov_deg(float &h, float &v) {
   h = g_subHalfH * 2.0f * 57.29578f;

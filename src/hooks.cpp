@@ -41,6 +41,7 @@ extern "C" __declspec(dllexport) int akvr_batmobile_cockpit_markers()
 #include <cstdarg>     // note() forwards a formatted line into the startup transcript
 #include <cstring>     // strstr (probe-status parsing)
 #include <cstdint>
+#include <climits>
 #include <cmath>      // tanf â€” engine-render shape from the headset frusta
 
 #include "kiero/kiero.h"
@@ -1124,6 +1125,8 @@ namespace
         fprintf(f, "rendersize=%d\n",   akvr_early_height());
         fprintf(f, "engineres=%d\n",    akvr_engine_res());
         fprintf(f, "dlss=%d\n",         akvr_dlss_mode());   // DLSSPANEL: read by earlyres.cpp at load
+        if (!akvr_early_dxgi11_auto())
+            fprintf(f, "dxgi11=%d\n",   akvr_early_dxgi11_mode());   // preserve explicit override across saves
         fprintf(f, "afw=%d\n",          g_afwSet);           // AFW: read by AKN (afw.cpp) at start
         fprintf(f, "first_person=%d\n", akvr_fp() ? 1 : 0);   // FIRSTPERSON
         fprintf(f, "fp_forward_cm=%.1f\n", akvr_fp_fwd());
@@ -1763,6 +1766,8 @@ namespace
     // working copies of the traces into akvr_captures\. The game folder keeps only akvr_settings.ini and
     // akvr_startup_log.txt.
     std::wstring g_capDir;   // relative to the game folder, with a trailing backslash; the latest F2's folder
+    wchar_t g_pairShotPath[80]{};
+    ULONGLONG g_pairShotUntil = 0;
     void capture_all()
     {
         g_grabWanted = true;
@@ -1880,10 +1885,9 @@ namespace
         if (f6Down && !f6Held && akvr_engine_stereo()) {
             SYSTEMTIME stamp{};
             GetLocalTime(&stamp);
-            char command[40];
-            snprintf(command, sizeof(command), "pairshot %02u%02u%02u_%02u%02u%02u",
-                     stamp.wMonth, stamp.wDay, stamp.wHour, stamp.wMinute, stamp.wSecond, stamp.wMilliseconds / 10);
-            akn_command(command);
+            swprintf_s(g_pairShotPath, L"akn\\pair_%02u%02u%02u_%02u%02u%02u.bmp",
+                       stamp.wMonth, stamp.wDay, stamp.wHour, stamp.wMinute, stamp.wSecond, stamp.wMilliseconds / 10);
+            g_pairShotUntil = GetTickCount64() + 1000;
         }
         f6Held = f6Down;
 
@@ -3909,8 +3913,8 @@ namespace
                 akvr_early_width(), akvr_early_height());
         fprintf(f, "early-res imports patched: %d, intercepted calls: %ld\n",
                 akvr_early_patched(), akvr_early_calls());
-        fprintf(f, "DXGI 1.1 factory upgrade (SteamVR frame sharing): %s, %ld game call(s) answered\n",
-                akvr_early_dxgi11() ? (akvr_early_dxgi11_mode() == 2 ? "on, every call" : (akvr_early_dxgi11_auto() ? "on (auto: SteamVR), game calls only" : "on, game calls only")) : (akvr_early_dxgi11_auto() ? "off (auto: not SteamVR)" : "off (dxgi11=0)"), g_dxgi11Calls);
+        fprintf(f, "DXGI 1.1 factory upgrade (frame sharing): %s, %ld game call(s) answered\n",
+                akvr_early_dxgi11() ? (akvr_early_dxgi11_mode() == 2 ? "on, every call" : (akvr_early_dxgi11_auto() ? "on (auto: engine stereo), game calls only" : "on, game calls only")) : (akvr_early_dxgi11_auto() ? "off (auto: not engine stereo)" : "off (dxgi11=0)"), g_dxgi11Calls);
         fprintf(f, "   callers: %s\n", g_dxgi11Who[0] ? g_dxgi11Who : "none");
         fprintf(f, "SteamVR share probe: %s\n", akvr_xr_share_probe());   // SHAREPROBE
         fprintf(f, "\nviewports set last frame (%d calls):\n", g_rCalls);
@@ -4840,6 +4844,13 @@ namespace
             submitMs = akvr_probe_clock_ms() - start;
         }
         akvr::desktop::render_flat(akvr_xr_desktop_panel());
+        if (g_pairShotPath[0]) {
+            if (ID3D11Texture2D* image = akvr_xr_capture_pair()) {
+                grab_texture(image, g_pairShotPath, INT_MAX);
+                image->Release();
+                g_pairShotPath[0] = 0;
+            } else if (GetTickCount64() >= g_pairShotUntil) g_pairShotPath[0] = 0;
+        }
         akvr::desktop::finish(result, akvr_xr_displaying());
         akvr_present_probe_after(g_context, probeSource, presentMs, submitMs);
         return result;

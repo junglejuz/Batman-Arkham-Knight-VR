@@ -303,6 +303,13 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
     capeDiagnostic.publish(diagnostic);
 }
 DWORD akvr_gameplay_read(DWORD slot,XINPUT_STATE* state) { return pad.read(slot,state,GetTickCount64()); }
+bool akvr_gameplay_gadget_wheel_input() {
+    if (!pad.enabled()) return false;
+    XINPUT_STATE state{};
+    return akvr_gameplay_read(0, &state) == ERROR_SUCCESS &&
+        ((state.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) ||
+         (pad.wheel_state() == 3 && (state.Gamepad.wButtons & XINPUT_GAMEPAD_A)));
+}
 // GADGETWHEEL: the holster script asks for the gadget wheel held by one hand (0 left, 1 right); state 0 idle,
 // 1 holding, 2 released (read the chosen gadget, then call akvr_gadget_wheel_clear).
 extern "C" __declspec(dllexport) void akvr_gadget_wheel_request(int hand) { pad.request_wheel(hand); }

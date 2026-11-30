@@ -944,7 +944,7 @@ namespace
             if (g_heldFpWheelView.camera == camera) view = g_heldFpWheelView;
             else if (!g_lastFpWheelView.read(view) || view.camera != camera || !view.tick ||
                 now < view.tick || now - view.tick > 250) view = {};
-            if (view.camera && !fp_gadget_wheel_open(view)) view = {};
+            if (view.camera && !akvr_gameplay_gadget_wheel_input() && !fp_gadget_wheel_open(view)) view = {};
         }
         g_heldFpWheelView = view;
         g_fpWheelHeld.store(view.camera != 0);

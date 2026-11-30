@@ -60,6 +60,7 @@ struct Route {
     Placement placement{};
     bool highlight = false;
     bool solo = false;      // SOLO: draw only the captured copy, in place, while the wizard is open
+    bool gadget_wheel = false;
     uint64_t identity = 0;
     // PIECES: when this entry owns only one piece of its part, that piece's grid cells. The renderer
     // keeps its pixels in the capture and returns every other captured pixel to the flat sheet.

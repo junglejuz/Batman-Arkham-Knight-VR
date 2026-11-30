@@ -234,5 +234,17 @@ int main() {
     check(ro.right_deg == 1.5f && ro.up_deg == -2.25f && ro.depth_m == -0.5f && ro.scale == 1.2f,
         "hudraycast settings load group angular offset and scale");
     set_batmobile_raycast_offset({});
+    load_line("hudattach=mod/RadialGadgetSelect:9:9:7:-4:9.5:180:-71:-112:0.25");
+    bool wheel_found = false;
+    for (int i = 0, count = route_keys(keys); i < count; ++i) {
+        Route entry;
+        if (!route(keys[i].slot, entry)) continue;
+        const bool wheel = std::string_view(keys[i].key) == "mod/RadialGadgetSelect";
+        check(entry.gadget_wheel == wheel, "only the gadget wheel uses the menu-layer fallback");
+        wheel_found |= wheel;
+        if (wheel) check(entry.placement.anchor == Anchor::EquippedGadgetHand,
+            "the saved gadget wheel attachment is retained");
+    }
+    check(wheel_found, "gadget wheel route loaded from saved settings");
     return failures ? 1 : 0;
 }

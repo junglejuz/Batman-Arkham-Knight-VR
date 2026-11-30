@@ -2741,7 +2741,7 @@ namespace {
     {
         if (str_ends(p, L"ResolutionX")) { g_resSelf = self; g_resX = v; g_resAt = GetTickCount64(); InterlockedIncrement(&g_resSeen); return v; }
         if (g_menuFit && str_ends(p, L"ResolutionY") && self == g_resSelf && GetTickCount64() - g_resAt < 2000
-            && g_resX > 0.0f && v > 0.0f && g_resX / v < 1.76f)
+            && g_resX > 0.0f && v > 0.0f && g_resX * 9.0f < v * 16.0f)
         {
             InterlockedIncrement(&g_resFixes);
             // WHEELROUND 2026-10-09 (JJ: the gadget wheel still an oval): rounded UP, 1528 x 9/16 = 859.5 -> 860 gave
@@ -3276,31 +3276,21 @@ bool        akvr_early_enabled()    { return g_enabled; }
 int         akvr_early_width()      { return render_w(); }
 int         akvr_early_height()     { return render_h(); }
 bool        akvr_early_geo11()      { return g_geo11; }
-// SVRAUTO 2026-10-09 - JJ: get the NATIVE mod (engine stereo, -akn) working in SteamVR. SteamVR needs the game's device
-// from a DXGI 1.1 factory (DXGI11 notes in hooks.cpp); only geo-11 objected to that, and engine stereo never loads it.
-// So with no dxgi11 key: on (game calls) in engine stereo when this process is headed for SteamVR, off otherwise, which
-// leaves the Virtual Desktop route exactly as it was. First asked from install_dxgi11_hook, after xrhkcu has set
-// XR_RUNTIME_JSON; the OpenXR loader takes that variable first, then HKLM's ActiveRuntime.
-static bool runtime_is_steamvr()
-{
-    wchar_t p[MAX_PATH] = {};
-    DWORD n = GetEnvironmentVariableW(L"XR_RUNTIME_JSON", p, MAX_PATH);
-    if (!n || n >= MAX_PATH)
-    {
-        p[0] = 0; DWORD cb = sizeof(p);
-        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenXR\\1", L"ActiveRuntime", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, p, &cb) != ERROR_SUCCESS) p[0] = 0;
-    }
-    _wcslwr_s(p);
-    return wcsstr(p, L"steamxr") || wcsstr(p, L"steamvr");
-}
+// SVRAUTO 2026-10-09 / DXGI11-CAPTURE 2026-11-29: enable the game-only DXGI 1.1
+// factory upgrade automatically in engine stereo (-akn) regardless of OpenXR
+// runtime. Both SteamVR and external OpenXR capture/mirror layers (such as
+// VRCapture) allocate keyed-mutex / NT-handle shared textures on the game's
+// D3D11 device, which fail with E_INVALIDARG (0x80070057) on a DXGI 1.0 device.
+// Only geo-11 objected to the upgrade, and engine stereo never loads geo-11.
+// An explicit dxgi11=0/1/2 key in akvr_settings.ini still overrides auto mode.
 int         akvr_early_dxgi11_mode()
 {
     if (g_dxgi11 >= 0) return g_dxgi11;
     static int s_auto = -1;
     if (s_auto < 0)
     {
-        s_auto = (akvr_engine_stereo() && runtime_is_steamvr()) ? 1 : 0;
-        log_add("dxgi11 auto: %s", s_auto ? "on (engine stereo headed for SteamVR)" : "off (not engine stereo + SteamVR)");
+        s_auto = akvr_engine_stereo() ? 1 : 0;
+        log_add("dxgi11 auto: %s", s_auto ? "on (engine stereo)" : "off (not engine stereo)");
     }
     return s_auto;
 }

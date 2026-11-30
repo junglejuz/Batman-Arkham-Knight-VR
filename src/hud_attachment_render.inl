@@ -503,7 +503,7 @@ bool has_detached_card() {
     return false;
 }
 
-void prepare(bool stereo_gameplay, const XrPosef& head) {
+void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet = false) {
     for (auto& card : cards) { card.view = nullptr; card.masked = false; }
     const bool requested_routes = any_routes();
     if (!requested_routes && !had_routes) { set_frame_available(false); return; }
@@ -576,9 +576,10 @@ void prepare(bool stereo_gameplay, const XrPosef& head) {
         Route active;
         Image image;
         const bool requested = route(slot, active);
+        const bool attach_slot = can_attach && requested && !(keep_wheel_on_sheet && active.gadget_wheel);
         const bool captured = read(slot, sequence, &image) != 0;
         report(slot, captured ? image.draws : 0, captured && image.incomplete);
-        if (!can_attach || !requested) {
+        if (!attach_slot) {
             allow_detach(slot, false);
             if (!captured || !image.texture || !image.draws) {
                 report_layout(slot, no_cells, 0, 0, false);
@@ -614,7 +615,7 @@ void prepare(bool stereo_gameplay, const XrPosef& head) {
         const int bone_idx = active.placement.anchor == Anchor::EquippedGadgetHand
             ? (equipped_gadget_hand() == 0 ? 2 : 5)
             : (static_cast<int>(active.placement.anchor) - static_cast<int>(Anchor::LeftUpperArm));
-        const bool anchor_ready = can_attach && requested && !image.incomplete &&
+        const bool anchor_ready = attach_slot && !image.incomplete &&
             active.placement.anchor != Anchor::Flat && view.layout.ready() &&
             (is_hmd || (is_raycast ? (raycast.valid && vp_ok)
                 : (bones && bone_idx >= 0 && bone_idx < rig_bone_count && (rig.mask & (1u << bone_idx)))));
@@ -633,7 +634,7 @@ void prepare(bool stereo_gameplay, const XrPosef& head) {
             }
         }
         // SOLO: a flat selection can leave the sheet too, once its layout is measured.
-        const bool flat_solo = can_attach && requested && active.solo &&
+        const bool flat_solo = attach_slot && active.solo &&
             active.placement.anchor == Anchor::Flat && view.layout.ready() && !image.incomplete;
         // Keep the widget detached whenever its anchor is live — even if the arm moves out of
         // the camera frustum — so it never snaps back onto the flat HUD when you lower your arm.
