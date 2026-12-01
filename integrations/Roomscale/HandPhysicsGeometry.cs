@@ -121,22 +121,37 @@ internal static class HandPhysicsGeometry
     // Penetration of capsule `moving` into a bounded local surface plane patch.
     internal static ContactResult CapsuleVsPlane(in Capsule moving, in SurfacePlane plane, float extraMargin = 0f)
     {
-        // Check endpoints A and B against the bounded plane patch.
-        float dA = Vector3.Dot(moving.A - plane.Point, plane.Normal);
-        float dB = Vector3.Dot(moving.B - plane.Point, plane.Normal);
-        Vector3 testPt = dA <= dB ? moving.A : moving.B;
-        float signedDist = MathF.Min(dA, dB);
-
-        // Ignore points far behind the plane (backface) or beyond contact radius.
         float limit = moving.Radius + extraMargin;
+        float range = plane.HalfExtent + limit;
+        Vector3 offset = moving.A - plane.Point;
+        Vector3 segment = moving.B - moving.A;
+        float startDepth = Vector3.Dot(offset, plane.Normal);
+        float depthDelta = Vector3.Dot(segment, plane.Normal);
+        Vector3 tangent = offset - plane.Normal * startDepth;
+        Vector3 direction = segment - plane.Normal * depthDelta;
+        float tangentLengthSq = direction.LengthSquared();
+        float enter = 0f, exit = 1f;
+
+        // Clip the segment to the footprint of the patch, including interior crossings.
+        if (tangentLengthSq > 1e-6f)
+        {
+            float center = -Vector3.Dot(tangent, direction) / tangentLengthSq;
+            float remaining = range * range - (tangent + direction * center).LengthSquared();
+            if (remaining < 0f) return default;
+            float half = MathF.Sqrt(remaining / tangentLengthSq);
+            enter = MathF.Max(0f, center - half);
+            exit = MathF.Min(1f, center + half);
+            if (enter > exit) return default;
+        }
+        else if (tangent.LengthSquared() > range * range)
+        {
+            return default;
+        }
+
+        float at = depthDelta < 0f ? exit : enter;
+        float signedDist = startDepth + depthDelta * at;
         if (signedDist >= limit || signedDist < -(limit + 12f)) return default;
-
-        // Project onto plane and verify within patch extent.
-        Vector3 projected = testPt - plane.Normal * signedDist;
-        Vector3 tangential = projected - plane.Point;
-        float maxRange = plane.HalfExtent + moving.Radius + extraMargin;
-        if (tangential.LengthSquared() > maxRange * maxRange) return default;
-
+        Vector3 projected = moving.A + segment * at - plane.Normal * signedDist;
         float depth = limit - signedDist;
         return depth > 0f ? new ContactResult(true, plane.Normal, depth, projected) : default;
     }

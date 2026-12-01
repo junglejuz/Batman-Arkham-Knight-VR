@@ -23,6 +23,8 @@ public sealed class ArmIkProbe : Script
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] private static extern IntPtr GetModuleHandleW(string name);
     [DllImport("kernel32.dll",CharSet=CharSet.Ansi,ExactSpelling=true)] private static extern IntPtr GetProcAddress(IntPtr module,string name);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Active();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate float ReadWristSideBend(uint side);
+    private ReadWristSideBend? _readWristSideBend;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void Report(uint mask);
     [StructLayout(LayoutKind.Sequential,Pack=4)] private struct Rig { public Vector3 shoulder,elbow,hand,head,pole; }
     [StructLayout(LayoutKind.Sequential,Pack=4)] private struct Evaluation { public Vector3 shoulder,elbow,hand; public Quaternion orientation; public uint clamped; }
@@ -446,6 +448,9 @@ public sealed class ArmIkProbe : Script
             _active=Marshal.GetDelegateForFunctionPointer<Active>(active);
             _report=Marshal.GetDelegateForFunctionPointer<Report>(report);
             _evaluate=Marshal.GetDelegateForFunctionPointer<Evaluate>(evaluate);
+            var wristSideBend = GetProcAddress(module, "akvr_wrist_side_bend_deg");
+            if (wristSideBend != IntPtr.Zero)
+                _readWristSideBend = Marshal.GetDelegateForFunctionPointer<ReadWristSideBend>(wristSideBend);
             _fingerRig.Resolve(module);
             ResolveHudRig(module);
             var torsoAnchor = GetProcAddress(module, "akvr_fp_torso_pose");
@@ -2010,6 +2015,18 @@ public sealed class ArmIkProbe : Script
         Vector3 start = head + Vector3.Transform(binding.WristOrigin, rotation);
         desired = Vector3.Lerp(start, desired, Math.Clamp((now - binding.StartTick) / 250f, 0f, 1f));
         Quaternion desiredWrist = Quaternion.Normalize(localGripRotation * binding.GripToWrist);
+        float sideBend = _armVehicle == 0 ? _readWristSideBend?.Invoke((uint)side) ?? 0f : 0f;
+        if (sideBend != 0f)
+        {
+            // A wrist-local palm normal keeps the bend in the plane of the hand as it rolls.
+            Vector3 dorsalAxis = binding.WristDorsalAxis;
+            if (dorsalAxis == Vector3.Zero)
+                dorsalAxis = -_fingerRig.PalmFacingLocal(side);
+            if (dorsalAxis.LengthSquared() <= .25f)
+                dorsalAxis = side == 0 ? Vector3.UnitZ : -Vector3.UnitZ;
+            desiredWrist = Quaternion.Normalize(desiredWrist * Quaternion.CreateFromAxisAngle(
+                Vector3.Normalize(dorsalAxis), sideBend * (MathF.PI / 180f)));
+        }
         float capeArmWeight = CapeStunSkin.FollowCape(mesh.Ptr, side, inverse, now, ref desired, ref desiredWrist);
         if (contactPawn != null && capeArmWeight <= 0.01f)
         {

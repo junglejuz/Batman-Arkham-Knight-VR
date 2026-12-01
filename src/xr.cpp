@@ -30,6 +30,7 @@
 #include "input/roomscale_bridge.h"
 #include "input/body_follow.h"
 #include "input/gadget_aim.h"   // GADGETAIM
+#include "input/forearm_hologram.h"
 #include "ik/arm_input.h"
 #include "ik/hand_pose_tuner.h"
 #include "gamepad.h"
@@ -48,6 +49,7 @@
 // DllMain. True in BOTH of geo-11's install modes, which is why the native-stereo
 // default keys on this and not on who owns d3d11.dll (see akvr_xr_set_device).
 bool akvr_early_geo11();
+bool akvr_hiddenmask_setting();   // HIDDENMASK: akvr_settings.ini hiddenmask= (hooks.cpp)
 float akvr_head_pos_scale();   // camera.cpp: game units per metre (world scale)
 float akvr_hud_aspect_factor();
 #include <cmath>
@@ -82,6 +84,22 @@ akvr::input::Dispatch input_dispatch() {
 }
 akvr::input::OpenXRInput g_input(input_dispatch());
 bool g_inputEnabled = true;
+
+namespace {
+struct CombatHapticReq { uint64_t seq; float amplitude, durationSec, freqHz; };
+akvr::AtomicSnapshot<CombatHapticReq> g_combatHaptic[2];
+std::atomic<uint64_t> g_combatHapticSeq{0};
+uint64_t g_combatHapticApplied[2]{};
+}
+extern "C" __declspec(dllexport) void akvr_combat_haptic(uint32_t handMask, float amplitude, float durationSeconds, float frequencyHz) {
+  if (!(amplitude > 0.f) || !(durationSeconds > 0.f)) return;
+  const float amp = amplitude > 1.f ? 1.f : amplitude;
+  const float dur = durationSeconds > 2.f ? 2.f : durationSeconds;
+  const float freq = frequencyHz > 0.f ? frequencyHz : 0.f;
+  const uint64_t seq = ++g_combatHapticSeq;
+  if (handMask & 1u) g_combatHaptic[0].publish({seq, amp, dur, freq});
+  if (handMask & 2u) g_combatHaptic[1].publish({seq, amp, dur, freq});
+}
 XrInstance g_inst = XR_NULL_HANDLE;
 XrSystemId g_sys = XR_NULL_SYSTEM_ID;
 bool g_ok = false;
@@ -705,6 +723,7 @@ static void share_probe(ID3D11Device *d) {
   (void)m2;
 }
 
+void vis_mask_fetch();   // HIDDENMASK (defined beside hie_eye_view)
 bool create_session() {
   // Graphics requirements MUST be queried before session creation.
   PFN_xrGetD3D11GraphicsRequirementsKHR pfn = nullptr;
@@ -751,6 +770,7 @@ bool create_session() {
   }
 
   g_input.initialize(g_inst, g_session); // optional: failure never blocks VR
+  vis_mask_fetch();                      // HIDDENMASK: no-op unless hiddenmask=1 enabled the extension
   XrReferenceSpaceCreateInfo rci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
   rci.poseInReferenceSpace.orientation.w = 1.0f; // identity
   rci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
@@ -1197,6 +1217,26 @@ bool hie_build();
 extern ID3D11VertexShader *g_mcVS; extern ID3D11Buffer *g_mcVCB; extern ID3D11RasterizerState *g_hieRS; extern ID3D11DepthStencilState *g_hieDS;
 extern XrFovf g_rawFov[2]; extern bool g_rawFovOk;
 long g_roomScrFrames = 0;
+bool screen_decode_ready() {
+  if (!g_scrSrgb || g_scrPSdec) return true;
+  static bool attempted = false;
+  if (attempted) return false;
+  attempted = true;
+  HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+  auto compile = compiler ? (StrCompileFn)GetProcAddress(compiler, "D3DCompile") : nullptr;
+  static const char source[] =
+      "Texture2D t : register(t0); SamplerState s : register(s0);"
+      "float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {"
+      " float3 c = t.Sample(s, uv).rgb;"
+      " c = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); return float4(c, 1); }";
+  Microsoft::WRL::ComPtr<ID3DBlob> shader;
+  if (compile && SUCCEEDED(compile(source, sizeof(source) - 1, "screen_decode", nullptr, nullptr,
+                                    "main", "ps_5_0", 0, 0, shader.GetAddressOf(), nullptr)) && shader)
+    g_device->CreatePixelShader(shader->GetBufferPointer(), shader->GetBufferSize(), nullptr, &g_scrPSdec);
+  if (compiler) FreeLibrary(compiler);
+  return g_scrPSdec != nullptr;
+}
+
 bool room_screen_draw(ID3D11Texture2D *bb, const D3D11_TEXTURE2D_DESC &d, UINT halfW, UINT h) {
   if (!g_roomScrTOk || !g_rawFovOk || !stretch_build() || !hie_build() || !g_mcVS || !g_mcVCB) return false;
   if (g_flatIn) { D3D11_TEXTURE2D_DESC fd{}; g_flatIn->GetDesc(&fd); if (fd.Width != d.Width || fd.Height != d.Height || fd.Format != d.Format) { if (g_flatSRV) g_flatSRV->Release(); g_flatSRV = nullptr; g_flatIn->Release(); g_flatIn = nullptr; } }
@@ -1235,23 +1275,7 @@ bool room_screen_draw(ID3D11Texture2D *bb, const D3D11_TEXTURE2D_DESC &d, UINT h
     q[e][16] = 0.5f * (1.0f - cw); q[e][17] = 0.5f * (1.0f - vf); q[e][18] = cw; q[e][19] = vf;
   }
   // SCREENQUAD: the picture into the screen panel's own headset image (sRGB image: decoded first, the view encodes back)
-  static int s_decOk = 0;
-  if (!s_decOk) {
-    s_decOk = -1;
-    HMODULE m = LoadLibraryW(L"d3dcompiler_47.dll");
-    StrCompileFn compile = m ? (StrCompileFn)GetProcAddress(m, "D3DCompile") : nullptr;
-    static const char ps[] =
-        "Texture2D t : register(t0); SamplerState s : register(s0);"
-        "float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { float3 c = t.Sample(s, uv).rgb;"
-        " c = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); return float4(c, 1); }";
-    ID3DBlob *pb = nullptr, *err = nullptr;
-    if (compile && SUCCEEDED(compile(ps, sizeof(ps) - 1, "scrdec", nullptr, nullptr, "main", "ps_5_0", 0, 0, &pb, &err)) && pb &&
-        SUCCEEDED(g_device->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &g_scrPSdec)))
-      s_decOk = 1;
-    if (pb) pb->Release();
-    if (err) err->Release();
-  }
-  const bool quadPath = g_scrSwap != XR_NULL_HANDLE && (!g_scrSrgb || s_decOk == 1);
+  const bool quadPath = g_scrSwap != XR_NULL_HANDLE && screen_decode_ready();
   uint32_t sidx = 0; bool sAcq = false;
   if (quadPath) {
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -1516,6 +1540,7 @@ void pump_events() {
   XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
   while (xrPollEvent(g_inst, &ev) == XR_SUCCESS) {
     g_input.handle_event(ev);
+    if (ev.type == XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR) vis_mask_fetch();   // HIDDENMASK
     if (!g_input.snapshot().focused) {
       akvr_gameplay_suspend();
       akvr_arm_ik_recenter();
@@ -2244,6 +2269,9 @@ extern "C" __declspec(dllexport) void akvr_set_marksheet(int v) { g_markSheetOn 
 using AknMarkersFn = int (*)(float *, int); using AknPairVpFn = int (*)(float *);
 AknMarkersFn p_aknMarkers = nullptr; AknPairVpFn p_aknPairVp = nullptr;
 ID3D11Buffer *g_hieCB = nullptr; ID3D11BlendState *g_hieBS = nullptr; ID3D11SamplerState *g_hieSS = nullptr;
+ID3D11VertexShader *g_cueVS = nullptr; ID3D11PixelShader *g_cuePS = nullptr;
+ID3D11Buffer *g_cuePCB = nullptr;
+ID3D11Texture2D *g_eyeDepthTex[2] = {}; ID3D11ShaderResourceView *g_eyeDepthSRV[2] = {};
 ID3D11RasterizerState *g_hieRS = nullptr; ID3D11DepthStencilState *g_hieDS = nullptr;
 ID3D11ShaderResourceView *g_hieSRV = nullptr; ID3D11Texture2D *g_hieSrc = nullptr;
 ID3D11RenderTargetView *g_hieRTV = nullptr; ID3D11Texture2D *g_hieDst = nullptr;
@@ -2578,6 +2606,37 @@ bool hie_build() {
   ok = ok && SUCCEEDED(g_device->CreateRasterizerState(&rd, &g_hieRS));
   D3D11_DEPTH_STENCIL_DESC dd{}; dd.DepthEnable = FALSE; dd.StencilEnable = FALSE;
   ok = ok && SUCCEEDED(g_device->CreateDepthStencilState(&dd, &g_hieDS));
+  {   // Pixel-perfect hardware scene Z-buffer depth occlusion shader for world-space combat cues & VFX
+    static const char cueVs[] =
+        "cbuffer C : register(b0) { float4 c[4]; };"
+        "struct O { float4 p : SV_Position; float2 u : TEXCOORD0; float z : TEXCOORD1; };"
+        "O main(uint id : SV_VertexID) { O o; o.p = c[id]; o.u = float2(id & 1, id >> 1); o.z = c[id].w; return o; }";
+    static const char cuePs[] =
+        "Texture2D t : register(t0); Texture2D<float> sceneDepth : register(t2); SamplerState s : register(s0);"
+        "cbuffer DepthCB : register(b0) { float4 dpar; float4 vpar; };"
+        "float4 main(float4 p : SV_Position, float2 u : TEXCOORD0, float linZ : TEXCOORD1) : SV_Target {"
+        " float4 col = t.Sample(s, u); if (col.a < 0.004) discard;"
+        " uint dw, dh; sceneDepth.GetDimensions(dw, dh);"
+        " if (dw > 0 && dh > 0) {"
+        "  float2 uv = float2((p.x - vpar.x) * vpar.y, p.y * vpar.z);"
+        "  int2 px = clamp(int2(uv * float2(dw, dh)), int2(0, 0), int2(dw - 1, dh - 1));"
+        "  float sceneZ = sceneDepth.Load(int3(px, 0));"
+        "  float cueZ = dpar.x + dpar.y / max(linZ * dpar.w, 1.0);"
+        "  if (dpar.z * (cueZ - sceneZ) > 0.0) discard;"
+        " }"
+        " return col; }";
+    ID3DBlob *cv = nullptr, *cp = nullptr, *ce = nullptr;
+    bool ck = SUCCEEDED(compile(cueVs, sizeof(cueVs) - 1, "cuevs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &cv, &ce));
+    if (ce) { ce->Release(); ce = nullptr; }
+    ck = ck && SUCCEEDED(compile(cuePs, sizeof(cuePs) - 1, "cueps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &cp, &ce));
+    if (ce) { ce->Release(); ce = nullptr; }
+    ck = ck && SUCCEEDED(g_device->CreateVertexShader(cv->GetBufferPointer(), cv->GetBufferSize(), nullptr, &g_cueVS));
+    ck = ck && SUCCEEDED(g_device->CreatePixelShader(cp->GetBufferPointer(), cp->GetBufferSize(), nullptr, &g_cuePS));
+    if (cv) cv->Release(); if (cp) cp->Release();
+    D3D11_BUFFER_DESC cb{}; cb.Usage = D3D11_USAGE_DEFAULT; cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cb.ByteWidth = 32;
+    ck = ck && SUCCEEDED(g_device->CreateBuffer(&cb, nullptr, &g_cuePCB));
+    if (!ck) { g_cueVS = nullptr; g_cuePS = nullptr; }
+  }
   if (!ok) { snprintf(g_hieDiag, sizeof(g_hieDiag), "HUD in the eyes: set-up FAILED"); return false; }
   g_hieState = 1;
   return true;
@@ -2658,6 +2717,142 @@ void hie_eye_view(int e, const XrPosef &headPose, XrPosef &pose, XrFovf &fov) {
   pose = headPose;
   pose.position.x += r.x; pose.position.y += r.y; pose.position.z += r.z;
   pose.orientation = hud_qmul(headPose.orientation, turn);
+}
+// HIDDENMASK 2026-12-01: the lens corners the headset never shows (XR_KHR_visibility_mask, hidden triangle mesh). AKN
+// draws them into each eye's scene depth at depth 0 right after the depth clear, so the GPU skips shading pixels nobody
+// can see. akvr_settings.ini hiddenmask=1 asks the runtime for the extension (default 0 = never requested, nothing drawn).
+// The runtime gives the mesh in its own straight eye space (tangents at z = -1); vis_mask_ndc maps it into the engine
+// eye AKN renders (fovscale, and the turned lens of TURNEDEYE) with the same maths as akn_eye_lens.
+bool g_visMaskExt = false;                       // extension enabled on our instance
+std::vector<XrVector2f> g_visTri[2];             // per eye: triangle list, runtime tangent space
+float g_visKey[8] = {};                          // the eye frusta the grid masks were built for
+SRWLOCK g_visLock = SRWLOCK_INIT;
+volatile LONG g_visFetches = 0;
+char g_visStatus[128] = "hidden-area mask: off (hiddenmask=0)";
+void vis_mask_fetch() {
+  if (!g_visMaskExt || g_session == XR_NULL_HANDLE) return;
+  PFN_xrGetVisibilityMaskKHR fn = nullptr;
+  if (XR_FAILED(xrGetInstanceProcAddr(g_inst, "xrGetVisibilityMaskKHR", (PFN_xrVoidFunction *)&fn)) || !fn) {
+    snprintf(g_visStatus, sizeof(g_visStatus), "hidden-area mask: runtime has no xrGetVisibilityMaskKHR");
+    return;
+  }
+  std::vector<XrVector2f> tri[2];
+  for (uint32_t e = 0; e < 2; ++e) {
+    XrVisibilityMaskKHR m{XR_TYPE_VISIBILITY_MASK_KHR};
+    if (XR_FAILED(fn(g_session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, e,
+                     XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR, &m)) || !m.vertexCountOutput || !m.indexCountOutput)
+      continue;
+    std::vector<XrVector2f> v(m.vertexCountOutput);
+    std::vector<uint32_t> idx(m.indexCountOutput);
+    m.vertexCapacityInput = (uint32_t)v.size(); m.vertices = v.data();
+    m.indexCapacityInput = (uint32_t)idx.size(); m.indices = idx.data();
+    if (XR_FAILED(fn(g_session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, e,
+                     XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR, &m)))
+      continue;
+    for (uint32_t i = 0; i + 2 < m.indexCountOutput; i += 3)
+      for (uint32_t k = 0; k < 3; ++k)
+        if (idx[i + k] < v.size()) tri[e].push_back(v[idx[i + k]]);
+    if (tri[e].size() % 3) tri[e].resize(tri[e].size() / 3 * 3);
+  }
+  AcquireSRWLockExclusive(&g_visLock);
+  g_visTri[0].swap(tri[0]); g_visTri[1].swap(tri[1]);
+  g_visKey[0] = 1.0e9f;   // force the grid masks to be rebuilt from the new mesh
+  ReleaseSRWLockExclusive(&g_visLock);
+  InterlockedIncrement(&g_visFetches);
+  snprintf(g_visStatus, sizeof(g_visStatus), "hidden-area mask: on, %u + %u triangles (fetch %ld)",
+           (unsigned)(g_visTri[0].size() / 3), (unsigned)(g_visTri[1].size() / 3), (long)g_visFetches);
+}
+// The runtime's triangles for eye e, mapped into the NDC of the engine eye AKN renders (x right, y up, -1..1).
+void vis_tris_ndc(int e, std::vector<float> &out) {
+  out.clear();
+  const XrFovf rf = g_rawFov[e];
+  XrFovf fov = rf;
+  XrQuaternionf turn{0.0f, 0.0f, 0.0f, 1.0f};
+  const bool turned = akn_eye_lens(rf, fov, turn);
+  const XrQuaternionf inv{-turn.x, -turn.y, -turn.z, turn.w};
+  const float tl = tanf(fov.angleLeft), tr = tanf(fov.angleRight), tu = tanf(fov.angleUp), td = tanf(fov.angleDown);
+  if (!(tr - tl > 1e-4f) || !(tu - td > 1e-4f)) return;
+  const std::vector<XrVector2f> &src = g_visTri[e];
+  for (size_t i = 0; i + 2 < src.size(); i += 3) {
+    float t[6]; bool ok = true;
+    for (int k = 0; k < 3 && ok; ++k) {
+      XrVector3f d{src[i + k].x, src[i + k].y, -1.0f};
+      if (turned) d = quat_rotate(inv, d);
+      if (!(d.z < -1e-4f)) { ok = false; break; }
+      t[k * 2]     = (2.0f * (d.x / -d.z) - (tr + tl)) / (tr - tl);
+      t[k * 2 + 1] = (2.0f * (d.y / -d.z) - (tu + td)) / (tu - td);
+    }
+    if (ok) out.insert(out.end(), t, t + 6);
+  }
+}
+bool vis_inside(const std::vector<float> &t, float x, float y) {
+  for (size_t i = 0; i + 5 < t.size(); i += 6) {
+    const float d1 = (x - t[i + 2]) * (t[i + 1] - t[i + 3]) - (t[i] - t[i + 2]) * (y - t[i + 3]);
+    const float d2 = (x - t[i + 4]) * (t[i + 3] - t[i + 5]) - (t[i + 2] - t[i + 4]) * (y - t[i + 5]);
+    const float d3 = (x - t[i]) * (t[i + 5] - t[i + 1]) - (t[i + 4] - t[i]) * (y - t[i + 1]);
+    const bool neg = d1 < 0 || d2 < 0 || d3 < 0, pos = d1 > 0 || d2 > 0 || d3 > 0;
+    if (!(neg && pos)) return true;
+  }
+  return false;
+}
+// Conservative grid mask: a cell counts only if its four corners and centre are all inside the hidden mesh, so a
+// visible pixel is never covered. m = 0 left eye, 1 right eye, 2 = hidden in BOTH eyes at the same spot (for draws whose
+// eye is only a guess). Rebuilt when the eye frusta change. Triangle list, NDC.
+constexpr int kVisGrid = 96;
+std::vector<float> g_visGrid[3];
+volatile LONG g_visVersion = 0;
+void vis_grid_build() {
+  float key[8];
+  for (int e = 0; e < 2; ++e) {
+    key[e * 4] = g_rawFov[e].angleLeft; key[e * 4 + 1] = g_rawFov[e].angleRight;
+    key[e * 4 + 2] = g_rawFov[e].angleUp; key[e * 4 + 3] = g_rawFov[e].angleDown;
+  }
+  bool same = g_visVersion > 0;
+  for (int i = 0; i < 8 && same; ++i) same = fabsf(key[i] - g_visKey[i]) < 1e-4f;
+  if (same) return;
+  std::vector<float> tri[2];
+  vis_tris_ndc(0, tri[0]); vis_tris_ndc(1, tri[1]);
+  std::vector<uint8_t> hid[2];
+  for (int e = 0; e < 2; ++e) {
+    hid[e].assign(kVisGrid * kVisGrid, 0);
+    if (tri[e].empty()) continue;
+    for (int j = 0; j < kVisGrid; ++j)
+      for (int i = 0; i < kVisGrid; ++i) {
+        const float x0 = -1.0f + 2.0f * i / kVisGrid, x1 = -1.0f + 2.0f * (i + 1) / kVisGrid;
+        const float y0 = -1.0f + 2.0f * j / kVisGrid, y1 = -1.0f + 2.0f * (j + 1) / kVisGrid;
+        hid[e][j * kVisGrid + i] = vis_inside(tri[e], x0, y0) && vis_inside(tri[e], x1, y0) && vis_inside(tri[e], x0, y1) &&
+                                   vis_inside(tri[e], x1, y1) && vis_inside(tri[e], 0.5f * (x0 + x1), 0.5f * (y0 + y1));
+      }
+  }
+  for (int m = 0; m < 3; ++m) {
+    std::vector<float> &out = g_visGrid[m];
+    out.clear();
+    for (int j = 0; j < kVisGrid; ++j)
+      for (int i = 0; i < kVisGrid;) {
+        auto cell = [&](int k) { return m < 2 ? hid[m][j * kVisGrid + k] != 0 : (hid[0][j * kVisGrid + k] && hid[1][j * kVisGrid + k]); };
+        if (!cell(i)) { ++i; continue; }
+        int k = i; while (k < kVisGrid && cell(k)) ++k;   // one quad per horizontal run
+        const float x0 = -1.0f + 2.0f * i / kVisGrid, x1 = -1.0f + 2.0f * k / kVisGrid;
+        const float y0 = -1.0f + 2.0f * j / kVisGrid, y1 = -1.0f + 2.0f * (j + 1) / kVisGrid;
+        const float q[12] = {x0, y0, x1, y0, x0, y1, x0, y1, x1, y0, x1, y1};
+        out.insert(out.end(), q, q + 12);
+        i = k;
+      }
+  }
+  memcpy(g_visKey, key, sizeof(key));
+  InterlockedIncrement(&g_visVersion);
+}
+// Triangle list (x, y pairs, NDC) for mask m (0 left, 1 right, 2 both). Returns vertices written (0 = none / off).
+int vis_mask_ndc(int m, float *xy, int maxVerts) {
+  if (m < 0 || m > 2 || !xy || maxVerts <= 0 || !g_rawFovOk || !g_visMaskExt) return 0;
+  AcquireSRWLockExclusive(&g_visLock);
+  if (!g_visTri[0].empty() || !g_visTri[1].empty()) vis_grid_build();
+  const std::vector<float> &g = g_visGrid[m];
+  int n = (int)(g.size() / 2);
+  if (n > maxVerts) n = maxVerts / 3 * 3;
+  memcpy(xy, g.data(), sizeof(float) * 2 * (size_t)n);
+  ReleaseSRWLockExclusive(&g_visLock);
+  return n;
 }
 // SVRSTRAIGHT 2026-10-09 - JJ in SteamVR: with turned eye cameras (TURNEDEYE, lens mode 2) the eyes were "too far apart"
 // to fuse; "same way" (mode 3) fused. SteamVR's OpenXR mishandles projection views turned DIFFERENT ways per eye. JJ
@@ -4017,9 +4212,36 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         InterlockedIncrement(&g_gadgetReticleDraws);
       }
     }
-    auto drawCue = [&](ID3D11ShaderResourceView *cueSRV, const XrVector3f *cueCorner) {
+    float projZ2[2] = {};
+    ID3D11Texture2D *eyeDepthTex = (g_cueVS && g_cuePS && g_cuePCB) ? akn_get_eye_depth(e, projZ2) : nullptr;
+    if (eyeDepthTex && eyeDepthTex != g_eyeDepthTex[e]) {
+      if (g_eyeDepthSRV[e]) { g_eyeDepthSRV[e]->Release(); g_eyeDepthSRV[e] = nullptr; }
+      g_eyeDepthTex[e] = eyeDepthTex;
+      D3D11_TEXTURE2D_DESC dd2{}; eyeDepthTex->GetDesc(&dd2);
+      DXGI_FORMAT sf = DXGI_FORMAT_UNKNOWN;
+      switch (dd2.Format) {
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: sf = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
+        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: sf = DXGI_FORMAT_R32_FLOAT; break;
+        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: sf = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
+        case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_D16_UNORM: sf = DXGI_FORMAT_R16_UNORM; break;
+        default: sf = dd2.Format; break;
+      }
+      D3D11_SHADER_RESOURCE_VIEW_DESC svd{}; svd.Format = sf;
+      svd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; svd.Texture2D.MipLevels = 1;
+      if (FAILED(g_device->CreateShaderResourceView(eyeDepthTex, &svd, &g_eyeDepthSRV[e])))
+        g_eyeDepthSRV[e] = nullptr;
+    }
+    const bool hasSceneDepth = eyeDepthTex && g_eyeDepthSRV[e] && g_cueVS && g_cuePS && g_cuePCB;
+    if (hasSceneDepth) {
+      const float depthCB[8] = {
+          projZ2[0], projZ2[1], (projZ2[1] > 0.0f ? -1.0f : 1.0f), akvr_combat_units_per_meter(),
+          (e == 1 ? halfW : 0.0f), 1.0f / halfW, 1.0f / (float)sd.Height, 0.0f
+      };
+      g_ctx->UpdateSubresource(g_cuePCB, 0, nullptr, depthCB, 0, 0);
+    }
+    auto drawCue = [&](ID3D11ShaderResourceView *cueSRV, const XrVector3f *cueCorner, bool useHardwareDepth = false) {
       if (!cueSRV) return false;
-      float cs4[16]; bool front = true;
+      float cs4[16]{}; bool front = true;
       for (int k = 0; k < 4; ++k) {
         const XrVector3f v = quat_rotate(inv, XrVector3f{cueCorner[k].x - ep.position.x, cueCorner[k].y - ep.position.y, cueCorner[k].z - ep.position.z});
         const float w = -v.z;
@@ -4030,10 +4252,20 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         cs4[k * 4 + 3] = w;
       }
       if (front) {
-        g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(g_hiePS, nullptr, 0);
         g_ctx->UpdateSubresource(g_hieCB, 0, nullptr, cs4, 0, 0);
+        if (useHardwareDepth && hasSceneDepth) {
+          g_ctx->VSSetShader(g_cueVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB);
+          g_ctx->PSSetShader(g_cuePS, nullptr, 0); g_ctx->PSSetConstantBuffers(0, 1, &g_cuePCB);
+          g_ctx->PSSetShaderResources(2, 1, &g_eyeDepthSRV[e]);
+        } else {
+          g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(g_hiePS, nullptr, 0);
+        }
         g_ctx->PSSetShaderResources(0, 1, &cueSRV);
         g_ctx->Draw(4, 0);
+        if (useHardwareDepth && hasSceneDepth) {
+          ID3D11ShaderResourceView *noDepth = nullptr;
+          g_ctx->PSSetShaderResources(2, 1, &noDepth);
+        }
         g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
         if (cut) {   // the marker-card path draws the next eye with its own shaders
           g_ctx->VSSetShader(g_mcVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_mcVCB);
@@ -4047,7 +4279,11 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
       XrVector3f corners[4];
       for (int j = 0; j < 4; ++j)
         corners[j] = {combatQuads[i][j][0], combatQuads[i][j][1], combatQuads[i][j][2]};
-      if (drawCue(combat_cue_srv(combatKinds[i]), corners)) {
+      // Off-screen peripheral HUD warnings (kinds 0,4,9,11 = 4-frame animated cyan parry; kind 10 = red unblockable) stay unoccluded;
+      // all world-space hit markers, arrows, reticles, and smoke/impact VFX use the game's REAL hardware Z-buffer!
+      const unsigned k = combatKinds[i];
+      const bool worldDepthOcclude = !(k == 0 || k == 4 || k == 9 || k == 10 || k == 11);
+      if (drawCue(combat_cue_srv(combatKinds[i]), corners, worldDepthOcclude)) {
         static bool logged[2]{};
         if (!logged[e]) {
           logged[e] = true;
@@ -4381,6 +4617,20 @@ XrCompositionLayerQuad g_dimQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
 bool g_dimHas = false;
 } // namespace
 
+// HIDDENMASK: AKN asks for the lens-corner triangles of an eye, already in that engine eye's NDC (0 = none / off).
+extern "C" __declspec(dllexport) int akvr_hidden_mask_ndc(int mask, float *xy, int maxVerts) { return vis_mask_ndc(mask, xy, maxVerts); }
+// Changes when the masks are rebuilt. HIDDENMASK2: builds them on demand too - AKN asks for the version before the
+// masks, and the first build used to happen only inside akvr_hidden_mask_ndc (so the version stayed 0 for good).
+extern "C" __declspec(dllexport) long akvr_hidden_mask_version() {
+  if (g_visMaskExt && g_rawFovOk) {
+    AcquireSRWLockExclusive(&g_visLock);
+    if (!g_visTri[0].empty() || !g_visTri[1].empty()) vis_grid_build();
+    ReleaseSRWLockExclusive(&g_visLock);
+  }
+  return g_visVersion;
+}
+extern "C" __declspec(dllexport) const char *akvr_hidden_mask_status() { return g_visStatus; }
+
 
 void  akvr_xr_set_projvr(bool on) { g_projvrOn = on; }
 bool  akvr_xr_yawfold_on() { return g_yawFoldOn; }
@@ -4459,7 +4709,7 @@ void akvr_xr_try_init() {
     // the headset for 72 Hz through it; without it the panel tells the player to set VD).
     g_fbRefresh = runtime_has_ext(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     const auto& profileExts = akvr::input::ControllerProfileExtensions;
-    const char *exts[2 + std::size(profileExts)] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME,
+    const char *exts[3 + std::size(profileExts)] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME,
                                                   XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strcpy(ci.applicationInfo.applicationName, "AKVR");
@@ -4467,6 +4717,14 @@ void akvr_xr_try_init() {
         XR_MAKE_VERSION(1, 0, 0); // 1.0 = universally supported
     ci.enabledExtensionCount = g_fbRefresh ? 2 : 1;
     ci.enabledExtensionNames = exts;
+    // HIDDENMASK: only when hiddenmask=1 and the runtime lists it. The fallbacks below can drop it; g_visMaskExt is set
+    // from the list that actually created the instance.
+    if (akvr_hiddenmask_setting()) {
+      if (runtime_has_ext(XR_KHR_VISIBILITY_MASK_EXTENSION_NAME))
+        exts[ci.enabledExtensionCount++] = XR_KHR_VISIBILITY_MASK_EXTENSION_NAME;
+      else
+        snprintf(g_visStatus, sizeof(g_visStatus), "hidden-area mask: the runtime does not offer it");
+    }
     const uint32_t baseExtensions = ci.enabledExtensionCount;
     unsigned controllerExtensions = 0;
     for (unsigned i = 0; i < std::size(profileExts); ++i) {
@@ -4488,6 +4746,14 @@ void akvr_xr_try_init() {
       r = xrCreateInstance(&ci, &g_inst);
     }
     g_input.set_controller_extensions(controllerExtensions);
+    g_visMaskExt = false;   // HIDDENMASK: was it in the list that worked?
+    if (XR_SUCCEEDED(r))
+      for (uint32_t i = 0; i < ci.enabledExtensionCount; ++i)
+        if (std::strcmp(exts[i], XR_KHR_VISIBILITY_MASK_EXTENSION_NAME) == 0) g_visMaskExt = true;
+    if (g_visMaskExt)
+      snprintf(g_visStatus, sizeof(g_visStatus), "hidden-area mask: extension enabled, waiting for the headset session");
+    else if (akvr_hiddenmask_setting() && XR_SUCCEEDED(r) && runtime_has_ext(XR_KHR_VISIBILITY_MASK_EXTENSION_NAME))
+      snprintf(g_visStatus, sizeof(g_visStatus), "hidden-area mask: requested, but OpenXR started without it (fallback)");
     if (XR_FAILED(r)) {
       snprintf(g_status, sizeof(g_status),
                "OpenXR: xrCreateInstance failed (%d)", (int)r);
@@ -4587,6 +4853,7 @@ long   g_lockFrames = 0;       // new frames while the lock was on
 XrTime g_lastEndDisplay = 0;   // display time of the last NEW frame submitted
 XrCompositionLayerProjectionView g_rpViews[2]{};
 XrCompositionLayerProjection g_rpLayer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+
 XrCompositionLayerQuad g_rpQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
 bool   g_rpHasProj = false, g_rpHasQuad = false;
 // FPSLOCK-SSW 2026-09-26 — JJ: choose between repeating the frame and letting Virtual
@@ -4870,8 +5137,16 @@ void akvr_xr_frame_begin() {
     return;
   }
   g_frameBegun = true;
-  if (g_inputEnabled)
+  if (g_inputEnabled) {
     g_input.sample(g_predicted, g_localSpace, g_state == XR_SESSION_STATE_FOCUSED);
+    for (unsigned h = 0; h < 2; ++h) {
+      CombatHapticReq req{};
+      if (g_combatHaptic[h].read(req) && req.seq && req.seq != g_combatHapticApplied[h]) {
+        g_combatHapticApplied[h] = req.seq;
+        g_input.apply_haptic(h, req.amplitude, req.durationSec, req.freqHz);
+      }
+    }
+  }
 
   // Sample the ONE predicted head pose for this frame. The pose that drew the
   // backbuffer we're about to submit is last Present's pose (g_curPose) — shift

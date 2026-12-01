@@ -1,8 +1,10 @@
 #include "gadget_aim.h"
+#include "forearm_hologram.h"
 #include "roomscale_solver.h"
 #include "../core/atomic_snapshot.h"
 #include "../ik/arm_input.h"
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -166,6 +168,45 @@ static bool world_to_tracking(const float world[3], float out[3])
     return fresh_aim(aim) && akvr_arm_ik_latest_view(view) && world_to_tracking(world, out, aim, view);
 }
 
+namespace {
+akvr::AtomicSnapshot<akvr::forearm::Settings> forearmOptions;
+std::atomic<bool> forearmOptionsReady{false};
+std::atomic<bool> forearmBeamEnabled{true};
+}
+
+akvr::forearm::Settings akvr::forearm::settings()
+{
+    Settings value;
+    if (forearmOptionsReady.load(std::memory_order_acquire)) forearmOptions.read(value);
+    return value;
+}
+
+void akvr::forearm::set_settings(Settings value)
+{
+    forearmOptions.publish(sanitize(value));
+    forearmOptionsReady.store(true, std::memory_order_release);
+}
+
+extern "C" __declspec(dllexport) void akvr_forearm_settings(akvr::forearm::Settings* value)
+{
+    if (value) *value = akvr::forearm::settings();
+}
+
+bool akvr::forearm::beam_enabled()
+{
+    return forearmBeamEnabled.load(std::memory_order_relaxed);
+}
+
+void akvr::forearm::set_beam_enabled(bool enabled)
+{
+    forearmBeamEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" __declspec(dllexport) int akvr_forearm_beam_enabled()
+{
+    return akvr::forearm::beam_enabled() ? 1 : 0;
+}
+
 // GADGETSTOW (docs/GADGET_HOLSTERS.md step 7): the holster where the held gadget can be put back, published by the
 // holster script while the holding hand is over it; drawn by xr.cpp as a blue ring at that depth.
 namespace { struct StowMark { float point[3]; uint64_t tick; }; akvr::AtomicSnapshot<StowMark> stowMark; }
@@ -222,6 +263,13 @@ unsigned akvr_combat_cue_quads(float (&corners)[8][4][3], unsigned (&kinds)[8])
         if (valid) kinds[written++] = cues.kinds[i];
     }
     return written;
+}
+
+float akvr_combat_units_per_meter()
+{
+    XrAim aim{};
+    if (fresh_aim(aim) && aim.units > 1.0f) return aim.units;
+    return 100.0f;
 }
 
 extern "C" __declspec(dllexport) void akvr_batarang_chest_cue(

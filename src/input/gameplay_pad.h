@@ -187,7 +187,7 @@ public:
                 capeAllowed && triggerHeld_[0], capeAllowed && triggerHeld_[1], tick);
             if (cape.consumeTriggers) {
                 pad.bLeftTrigger = 0;
-                pad.bRightTrigger = 0;
+                pad.bRightTrigger = cape.diveBomb ? 255 : 0;
             }
             // With holsters enabled on foot, physical LT must not activate/aim gadgets directly (only a drawn holster
             // gadget or throw pulse drives LT/RT), and R3 is reserved for crouch so it cannot trigger gadget zoom/fire.
@@ -202,7 +202,7 @@ public:
                 if (r.stickClick.active) promptButtons |= OnFootControls::crouchButton;
                 if (capeFrame.grounded && !aiming && !cape.consumeTriggers)
                     pad.bRightTrigger = onFootControls_.crouched() ? 255 : 0;
-                else if (blockStockGadgetTrigger && !aiming)
+                else if (blockStockGadgetTrigger && !aiming && !cape.diveBomb)
                     pad.bRightTrigger = 0;
                 if (l.squeeze.active || r.squeeze.active) promptButtons |= XINPUT_GAMEPAD_DPAD_UP;
                 if (onFootControls_.detective_pulse(tick)) pad.wButtons |= XINPUT_GAMEPAD_DPAD_UP;
@@ -237,7 +237,7 @@ public:
                     }
                 }
                 pad.sThumbLX = axis(steer);
-                pad.sThumbLY = axis(ly);
+                pad.sThumbLY = axis(std::fabs(ly) >= 0.12f ? ly : cape.glidePitch);
                 pad.sThumbRX = 0;
                 pad.sThumbRY = 0;
             }

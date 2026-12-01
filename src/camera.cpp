@@ -16,6 +16,7 @@
 #include "hud_attachments.h"
 bool akvr_radial_wheel_open();
 bool akvr_camera_sample_arm_bones(hud_attachments::RigPose& out);
+bool akvr_early_thread_lag();   // THREADLAG3: earlyres.cpp, akvr_settings.ini threadlag=
 #include "xr.h"           // akvr_xr_head_deg / akvr_xr_session_running (M4a-3)
 #include "gamepad.h"      // SWINGEASE: right stick in use
 #include "input/gameplay_bridge.h"
@@ -726,13 +727,60 @@ namespace
         const char* sp = strchr(full, ' '); const size_t n = sp ? (size_t)(sp - full) : strlen(full), m = strlen(cls);
         return n >= m && _strnicmp(full + n - m, cls, m) == 0;
     }
+    // FPCLASSES 2026-12-01: the skeleton / pawn searches name raw pointers through the engine (GetFullName). Some of those
+    // pointers are the render thread's own objects; with threadlag=1 the render thread changes them at the same moment and
+    // the engine faulted (crash recorder 12:07:37, 12:11:08). So the answers are remembered: normal sessions (threadlag=0)
+    // note which classes (vtable offsets in the exe) were skeletons / pawns in akvr_captures\fp_classes.txt, and with
+    // threadlag=1 objects are recognised from that list only - no engine naming of unknown pointers. threadlag=0 searches
+    // exactly as before (it only also writes the list).
+    constexpr int kFpCls = 32;
+    uint32_t g_fpSkelVt[kFpCls] = {}, g_fpPawnVt[kFpCls] = {};
+    int g_fpSkelN = 0, g_fpPawnN = 0;
+    bool g_fpClsLoaded = false;
+    void fp_cls_path(wchar_t* p)
+    {
+        GetModuleFileNameW(nullptr, p, MAX_PATH);
+        if (wchar_t* sl = wcsrchr(p, L'\\')) { sl[1] = 0; wcscat_s(p, MAX_PATH, L"akvr_captures\\fp_classes.txt"); } else p[0] = 0;
+    }
+    void fp_cls_load()
+    {
+        if (g_fpClsLoaded) return;
+        g_fpClsLoaded = true;
+        wchar_t p[MAX_PATH]; fp_cls_path(p);
+        FILE* f = nullptr; if (!p[0] || _wfopen_s(&f, p, L"r") != 0 || !f) return;
+        char line[64]; unsigned v = 0;
+        while (fgets(line, sizeof(line), f))
+        {
+            if (sscanf_s(line, "skel %x", &v) == 1 && g_fpSkelN < kFpCls) g_fpSkelVt[g_fpSkelN++] = v;
+            else if (sscanf_s(line, "pawn %x", &v) == 1 && g_fpPawnN < kFpCls) g_fpPawnVt[g_fpPawnN++] = v;
+        }
+        fclose(f);
+    }
+    bool fp_cls_has(const uint32_t* list, int n, uint32_t v) { for (int i = 0; i < n; ++i) if (list[i] == v) return true; return false; }
+    void fp_cls_learn(bool skel, uint32_t v)   // remember a class confirmed by name (normal sessions only)
+    {
+        uint32_t* list = skel ? g_fpSkelVt : g_fpPawnVt; int& n = skel ? g_fpSkelN : g_fpPawnN;
+        if (fp_cls_has(list, n, v) || n >= kFpCls) return;
+        list[n++] = v;
+        wchar_t p[MAX_PATH]; fp_cls_path(p);
+        FILE* f = nullptr; if (!p[0] || _wfopen_s(&f, p, L"a") != 0 || !f) return;
+        fprintf(f, "%s %x\n", skel ? "skel" : "pawn", v);
+        fclose(f);
+    }
     bool fp_is_skel(uintptr_t q)
     {
         uintptr_t vt = 0;
         if (q < 0x10000 || q > 0x7FFFFFFFFFFFULL || (q & 3) || !fp_rd(q, vt)) return false;
         if (vt == g_fpExe + 0x1BDCBA0 || vt == g_fpExe + 0x1BDD310) return true;
+        if (!fp_in_exe(vt)) return false;
+        fp_cls_load();
+        const uint32_t off = (uint32_t)(vt - g_fpExe);
+        if (fp_cls_has(g_fpSkelVt, g_fpSkelN, off)) return true;   // FPCLASSES
+        if (akvr_early_thread_lag()) return false;                   // FPCLASSES: never name unknown pointers with the lag
         char nm[160];   // FPFIX2: any class named ...SkeletalMeshComponent (Rocksteady's own native subclasses too)
-        return fp_in_exe(vt) && fp_fullname(q, nm, sizeof(nm)) && fp_class_is(nm, "SkeletalMeshComponent");
+        const bool skel = fp_fullname(q, nm, sizeof(nm)) && fp_class_is(nm, "SkeletalMeshComponent");
+        if (skel) fp_cls_learn(true, off);
+        return skel;
     }
     bool fp_bone_named(uintptr_t mesh, uint64_t name, float out[3])
     {
@@ -796,9 +844,16 @@ namespace
             uintptr_t p = 0, vt = 0;
             if (!fp_rd(pc + off, p) || p < 0x10000 || p > 0x7FFFFFFFFFFFULL || (p & 3) || p == pc) continue;
             if (!fp_rd(p, vt) || !fp_in_exe(vt)) continue;
-            char nm[160];
-            if (!fp_fullname(p, nm, sizeof(nm)) || !strstr(nm, "Pawn")) continue;   // only pawns (by class name)
-            for (int o2 = 0x40; o2 < 0x1000; o2 += 4) { uintptr_t b = 0; if (fp_rd(p + o2, b) && b == pc) { g_fpPawnOff = off; return p; } }
+            fp_cls_load();
+            const uint32_t voff = (uint32_t)(vt - g_fpExe);
+            const bool known = fp_cls_has(g_fpPawnVt, g_fpPawnN, voff);   // FPCLASSES
+            if (!known)
+            {
+                if (akvr_early_thread_lag()) continue;   // FPCLASSES: never name unknown pointers with the lag
+                char nm[160];
+                if (!fp_fullname(p, nm, sizeof(nm)) || !strstr(nm, "Pawn")) continue;   // only pawns (by class name)
+            }
+            for (int o2 = 0x40; o2 < 0x1000; o2 += 4) { uintptr_t b = 0; if (fp_rd(p + o2, b) && b == pc) { g_fpPawnOff = off; if (!known) fp_cls_learn(false, voff); return p; } }
         }
         return 0;
     }
@@ -806,6 +861,11 @@ namespace
     // FPFIX: one report per new actor - what it holds (pointer fields with the game's vtables, skeleton candidates, bones)
     void fp_report(uintptr_t actor, const char* what)
     {
+        // THREADLAG3 2026-12-01: this diagnostic asks the engine to name every object any field of the actor points at.
+        // Some are the render thread's own objects. With threadlag=1 the render thread works on them at the same moment,
+        // and the probe crashed the game at the start of gameplay (crash recorder 12:07:37: fp_report -> GetFullName ->
+        // engine fault). Diagnostics only, so it is skipped with the lag; threadlag=0 = as before.
+        if (akvr_early_thread_lag()) return;
         static uintptr_t s_done[8] = {}; static int s_n = 0;
         for (int i = 0; i < s_n; ++i) if (s_done[i] == actor) return;
         if (s_n < 8) s_done[s_n++] = actor; else return;
@@ -870,7 +930,12 @@ namespace
         const ULONGLONG now = GetTickCount64();
         head[0] = head[1] = head[2] = 0.0f; org[0] = org[1] = org[2] = 0.0f;
         bool have = false;
-        if (t == g_fpTarget && g_fpMeshOff >= 0 && g_fpActor)
+        uintptr_t curPawn = 0;
+        if (g_fpPc && g_fpPawnOff >= 0) fp_rd(g_fpPc + g_fpPawnOff, curPawn);
+        // Stay locked to Batman's possessed pawn even when an action/shockwave move
+        // (e.g. Dive Bomb blast) temporarily switches GetViewTarget to a camera actor.
+        const bool sameActor = (t == g_fpTarget) || (curPawn && curPawn == g_fpActor);
+        if (sameActor && g_fpMeshOff >= 0 && g_fpActor)
         {
             uintptr_t q = 0;
             uintptr_t qv = 0;
@@ -878,10 +943,11 @@ namespace
             // FPTRAIN 2026-10-11 (JJ: "as soon as I went into a training module, Batman just left the camera behind"; akn_log
             // 17:20: active the whole time on BatEntry.RPawnPlayerBm_0, no new search - the view target is the controller
             // itself, unchanged): the controller must still drive the skeleton's pawn
-            if (have && g_fpActor != t && g_fpPawnOff >= 0) { uintptr_t cur = 0; if (!fp_rd(g_fpPc + g_fpPawnOff, cur) || cur != g_fpActor) { have = false; g_fpScanAt = 0; } }
+            if (have && g_fpActor != t && g_fpPawnOff >= 0 && curPawn != g_fpActor) { have = false; g_fpScanAt = 0; }
         }
-        // FPTRAIN: and the head must be near the game's own camera (Batman City's FPGATE: 12 m) - a parked body is not followed
-        const float kFar = 1500.0f * g_posScale / 100.0f;   // 15 m in world units
+        // Keep first-person active through wide action/shockwave camera pull-backs (35 m),
+        // while still rejecting a parked/distant body.
+        const float kFar = 3500.0f * g_posScale / 100.0f;   // 35 m in world units
         auto nearCam = [&](const float h[3]) { const float dx = h[0] - cam[0], dy = h[1] - cam[1], dz = h[2] - cam[2]; return dx * dx + dy * dy + dz * dz < kFar * kFar; };
         if (have && !nearCam(head)) { have = false; g_fpMeshOff = -1; if (now - g_fpScanAt > 1500) g_fpScanAt = now - 1500; }
         if (!have && (t != g_fpTarget || now - g_fpScanAt > 2000))   // FPFIX2: naming objects costs a little: every 2 s while missing
@@ -3751,6 +3817,15 @@ extern "C" __declspec(dllexport) int akvr_fp_view_base_yaw(float* degrees)
     if (!degrees || !akvr_fp_level_view() || !read_fp_view_yaw(yaw)) return 0;
     *degrees = yaw * ROT2DEG;
     return 1;
+}
+
+extern "C" __declspec(dllexport) void akvr_combat_turn_yaw_deg(float deltaDegrees)
+{
+    if (!std::isfinite(deltaDegrees) || std::fabs(deltaDegrees) < 0.5f) return;
+    while (deltaDegrees > 180.0f) deltaDegrees -= 360.0f;
+    while (deltaDegrees < -180.0f) deltaDegrees += 360.0f;
+    const int32_t deltaRuu = static_cast<int32_t>(std::lround(deltaDegrees * (65536.0f / 360.0f)));
+    if (deltaRuu != 0) g_roomSyncTotal.fetch_add(deltaRuu, std::memory_order_acq_rel);
 }
 
 bool akvr_radial_wheel_open();

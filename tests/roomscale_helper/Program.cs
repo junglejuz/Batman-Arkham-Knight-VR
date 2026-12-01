@@ -158,6 +158,7 @@ namespace BmSDK.BmGame {
     public class RPlayerController {
         public enum JumpSpaceResult { JSR_OK, Blocked }
         public bool IsValid=true,bCinematicMode,bForceCrouch,bInGlideKickPose,bCapeGlideDisabled;
+        public bool bDisableUseCover,InSoftCover,bAimGadgetPressed,bAimingWithBatarang;
         public IntPtr Ptr = new(456);
         public BmSDK.Engine.Actor? Pawn,CurrentHidePoint;
         public RPlayerInput? PlayerInput;
@@ -174,6 +175,8 @@ namespace BmSDK.BmGame {
         public void AllowPlayerToFallOffEdges() { }
         public void UpdateControllerRotation(float dt, Vector3 movement) { }
         public void WalkingPlayerMovement(float dt) { }
+        public void DisableCover(float duration) => bDisableUseCover = true;
+        public void EnableCover() => bDisableUseCover = false;
     }
     public class RPlayerControllerCombat:RPlayerController { }
     public class RPlayerInput { public bool IsValid=true; public float aRawRHJoyRight; }
@@ -191,7 +194,10 @@ namespace BmSDK.BmGame {
         public bool IsInAnyAutomaticTransition(RAnimUtil.EFuzziness fuzz,out int id) { id=1; return Transition; }
         public bool IsInAnyTransition(RAnimUtil.EFuzziness fuzz) => Transition;
     }
-    public class RPawnPlayer:BmSDK.Engine.Actor {
+    public class RPawnPlayerCombat : BmSDK.Engine.Actor {
+        public object? CombatMove,RemovingCombatMove;
+    }
+    public class RPawnPlayer:RPawnPlayerCombat {
         public int Health=100,FaceCalls,StopCalls; public object? CurrentSpecialMove;
         public bool GoingToHangFromVantagePoint,ClimbingBackToVantagePoint,bIsCrouched,
             IsGrappling,IsLineLaunching,bGliding,bDoingAutonmousMovement;
@@ -203,6 +209,7 @@ namespace BmSDK.BmGame {
         public bool IsHangingFromGarg() => false;
         public Vector3 AdjustMovementDirection(Vector3 direction) => direction;
     }
+    public class RCombatMove_BatmanHit { }
     public class FakeAnimation { public string GetPathName()=>"fake"; }
 }
 namespace BmSDK.BmScript {

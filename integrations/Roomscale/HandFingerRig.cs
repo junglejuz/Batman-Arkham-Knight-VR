@@ -51,6 +51,7 @@ internal sealed class HandFingerRig
     private readonly Vector3[] _palmFacingLocal = new Vector3[2];
     private readonly Vector3[] _palmForwardLocal = new Vector3[2];
     private readonly AKVRRoomscale.FingerSurfaceSolver _surfaceSolver = new();
+    private readonly int[] _fingerContactEpoch = new int[2];
     private readonly long[] _freeSince = new long[2];
     private readonly long[] _lastPose = new long[2];
     private readonly Pose[] _poses = new Pose[2];
@@ -184,7 +185,7 @@ internal sealed class HandFingerRig
         _mesh = mesh;
         _tree = tree;
         Active = this;
-        BmSDK.Framework.Debug.Log("AKVR hand gestures: both finger chains verified and worker evaluation bound");
+        BmSDK.Framework.Debug.Log("AKVR hand gestures: both finger chains verified; worker evaluation and per-finger surface probes ready");
     }
 
     internal void Release(int side)
@@ -232,9 +233,18 @@ internal sealed class HandFingerRig
         RVehicleBatmobileBase? vehicle, BatmobileHandles cockpit, uint tracked, uint free, long now,
         AKVRRoomscale.HandContactSolver? contactSolver = null)
     {
-        if (_mesh != mesh || _read == null || _publish == null) return;
+        if (_mesh != mesh || _read == null || _publish == null)
+        {
+            contactSolver?.ResetFingerProbes(0);
+            contactSolver?.ResetFingerProbes(1);
+            _surfaceSolver.ResetAll();
+            return;
+        }
+
         if (HandPoseTuning.NativeAnimation)
         {
+            contactSolver?.ResetFingerProbes(0);
+            contactSolver?.ResetFingerProbes(1);
             Release(0);
             Release(1);
             return;
@@ -269,6 +279,14 @@ internal sealed class HandFingerRig
         Span<Quaternion> baseRots = stackalloc Quaternion[Joints];
         Span<float> contactBends = stackalloc float[Joints];
         Span<AKVRRoomscale.HandPhysicsGeometry.Capsule> fingerCaps = stackalloc AKVRRoomscale.HandPhysicsGeometry.Capsule[14];
+        int preview = HandPoseTuning.PreviewGesture;
+        if (contactSolver != null)
+        {
+            for (int side = 0; side < 2; ++side)
+                if (!_calibrated || (candidates & (1u << side)) == 0 || preview >= 0 ||
+                    (side == 0 ? HoldLeft : HoldRight))
+                    contactSolver.ResetFingerProbes(side);
+        }
         for (int side = 0; side < 2; ++side)
         {
             uint bit = 1u << side;
@@ -276,7 +294,6 @@ internal sealed class HandFingerRig
             if (_freeSince[side] == 0) _freeSince[side] = now;
             long previous = _lastPose[side];
             _lastPose[side] = now;
-            int preview = HandPoseTuning.PreviewGesture;
             var target = preview >= 0 ? Corner(preview) : (side == 1 && HoldRight) || (side == 0 && HoldLeft) ? Corner(7) : targets[side];
             float t = previous == 0 ? 1 : 1 - MathF.Exp(-Math.Clamp(now - previous, 0, 100) / 45f);
             ref var pose = ref _poses[side];
@@ -303,12 +320,17 @@ internal sealed class HandFingerRig
                 var hState = contactSolver.GetHandState(side);
                 if (hState.Active)
                 {
+                    if (_fingerContactEpoch[side] != hState.FingerContactEpoch)
+                    {
+                        _surfaceSolver.Reset(side);
+                        _fingerContactEpoch[side] = hState.FingerContactEpoch;
+                    }
                     var fingerInput = BuildFingerInput(side, pose, baseRots, hState, mesh.LocalToWorldBoneAtom.Scale);
+                    contactSolver.ProbeFingerSurfaces(pawn, side, in fingerInput, now);
                     hasContactBends = _surfaceSolver.SolveHand(side, in fingerInput,
                         hState.Planes, contactSolver.SelfCapsules, contactSolver.CharacterCapsules,
                         contactSolver.GetHandState(1 - side).HandCapsules, now, contactBends, fingerCaps, out int capCount);
-                    if (capCount > 0)
-                        contactSolver.SetHandFingerCapsules(side, fingerCaps[..capCount]);
+                    contactSolver.SetHandFingerCapsules(side, fingerCaps[..capCount]);
                 }
                 else
                 {
@@ -752,12 +774,10 @@ internal sealed class HandFingerRig
         {
             WristPos = handState.ConstrainedPos,
             WristRot = handState.ConstrainedRot,
-            DesiredWristPos = handState.DesiredPos,
             PalmFacingWorld = palmFacingWorld,
             PalmForwardWorld = palmForwardWorld,
             Scale = scale > 0.01f ? scale : 1f,
             Touching = handState.IsTouching(handState.LastTick),
-            OnWorld = handState.IsOnWorld(handState.LastTick),
             Gripping = pose.Grip > 0.55f,
             HoldingEdge = false,
             F0 = MakeFingerChain(side, 0, pose, baseRots),

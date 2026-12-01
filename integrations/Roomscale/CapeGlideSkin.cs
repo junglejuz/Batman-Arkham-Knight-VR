@@ -37,6 +37,7 @@ public sealed unsafe class CapeGlideSkin : Script
 
     private delegate* unmanaged<nint, int> _bind;
     private delegate* unmanaged<nint, Pose*, void> _publish;
+    private delegate* unmanaged<int> _gesturePhase;
     private long _nextResolve;
     private bool _resolved;
 
@@ -48,6 +49,7 @@ public sealed unsafe class CapeGlideSkin : Script
     private bool _hidden, _ownerHidden, _ignoreOwner, _ignoreList, _alwaysUpdate, _forceUpdate, _colorDisabled, _depthDisabled;
     private bool _active;
     private long _startedAt, _lastTick;
+    private float _glideBlend;
     private Quaternion _smoothLeft = Quaternion.Identity, _smoothRight = Quaternion.Identity;
     private readonly Vector3[] _refChainLocal = new Vector3[Chains];
     private bool _haveRef;
@@ -75,6 +77,8 @@ public sealed unsafe class CapeGlideSkin : Script
             if (bind == IntPtr.Zero || publish == IntPtr.Zero) continue;
             _bind = (delegate* unmanaged<nint, int>)bind;
             _publish = (delegate* unmanaged<nint, Pose*, void>)publish;
+            var phase = GetProcAddress(module, "akvr_cape_gesture_phase");
+            if (phase != IntPtr.Zero) _gesturePhase = (delegate* unmanaged<int>)phase;
             _resolved = true;
             Debug.Log("AKVR glide cape skin bridge ready.");
             break;
@@ -132,6 +136,7 @@ public sealed unsafe class CapeGlideSkin : Script
         _active = true;
         _startedAt = now;
         _lastTick = now;
+        _glideBlend = 0.15f;
         _smoothLeft = Quaternion.Identity;
         _smoothRight = Quaternion.Identity;
         _haveRef = false;
@@ -301,7 +306,16 @@ public sealed unsafe class CapeGlideSkin : Script
             Quaternion qRight = _smoothRight;
             Quaternion qCenter = Quaternion.Slerp(Quaternion.Identity, Quaternion.Slerp(qLeft, qRight, 0.5f), 0.65f);
 
-            float ramp = Math.Clamp((now - _startedAt) / 140f, 0.15f, 1f);
+            bool diving = _gesturePhase != null && _gesturePhase() == 8;
+            float blendTau = diving ? 90f : 110f;
+            float blendAlpha = 1f - MathF.Exp(-dtMs / blendTau);
+            _glideBlend += ((diving ? 0f : 1f) - _glideBlend) * blendAlpha;
+            if (diving && _glideBlend < 0.02f)
+            {
+                _publish(0, null);
+                return;
+            }
+            float ramp = Math.Clamp(_glideBlend, 0f, 1f);
 
             fixed (Pose* sample = &_pose)
             {

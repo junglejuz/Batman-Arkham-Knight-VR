@@ -25,6 +25,7 @@ std::atomic<bool> enabled{false};
 std::atomic<bool> drive{false};
 std::atomic<bool> handGestures{false};
 std::atomic<uint32_t> fingerEpoch{0};
+std::atomic<float> wristSideBend[2]{};
 std::atomic<float> forearmTwist[2]{};
 std::atomic<float> upperRoll[2]{};
 std::atomic<uint32_t> generation{0};
@@ -81,6 +82,14 @@ void akvr_hand_gestures_enable(bool value) {
         akvr_hand_gestures_invalidate();
         handGestures.store(value);
     }
+}
+float akvr_wrist_side_bend(unsigned side) { return side < 2 ? wristSideBend[side].load() : 0.f; }
+void akvr_wrist_side_bend_set(unsigned side, float degrees) {
+    if (side < 2 && std::isfinite(degrees))
+        wristSideBend[side].store(std::clamp(degrees, -akvr_wrist_side_bend_limit, akvr_wrist_side_bend_limit));
+}
+extern "C" __declspec(dllexport) float akvr_wrist_side_bend_deg(unsigned side) {
+    return akvr_wrist_side_bend(side);
 }
 float akvr_arm_forearm_twist(unsigned side) { return side < 2 ? forearmTwist[side].load() : 0.f; }
 void akvr_arm_forearm_twist_set(unsigned side, float degrees) {

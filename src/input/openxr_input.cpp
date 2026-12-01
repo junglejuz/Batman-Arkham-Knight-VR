@@ -103,6 +103,7 @@ void OpenXRInput::release_instance() {
     set_ = XR_NULL_HANDLE;
     instance_ = XR_NULL_HANDLE;
     for (auto& action : actions_) action = XR_NULL_HANDLE;
+    haptic_ = XR_NULL_HANDLE;
     for (auto& hand : hands_) hand = XR_NULL_PATH;
 }
 bool OpenXRInput::prepare_instance(XrInstance instance) {
@@ -132,34 +133,52 @@ bool OpenXRInput::prepare_instance(XrInstance instance) {
             info.actionType = Types[a]; info.countSubactionPaths = 2; info.subactionPaths = hands_;
             if (!check(api_.CreateAction(set_, &info, &actions_[a]), "create action")) return fail();
         }
+        {
+            XrActionCreateInfo hinfo{XR_TYPE_ACTION_CREATE_INFO};
+            strcpy_s(hinfo.actionName, "combat_haptic");
+            strcpy_s(hinfo.localizedActionName, "Combat haptic feedback");
+            hinfo.actionType = XR_ACTION_TYPE_VIBRATION_OUTPUT;
+            hinfo.countSubactionPaths = 2;
+            hinfo.subactionPaths = hands_;
+            if (!check(api_.CreateAction(set_, &hinfo, &haptic_), "create haptic action")) return fail();
+        }
         auto suggest = [&](const ControllerProfile& profile, bool includeMenu) {
             XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
             char profilePath[128];
             snprintf(profilePath, sizeof(profilePath), "/interaction_profiles/%s", profile.name);
             const auto profileResult = api_.StringToPath(instance, profilePath, &suggestion.interactionProfile);
             if (XR_FAILED(profileResult)) return profileResult;
-            XrActionSuggestedBinding bindings[2 * ActionCount]{};
+            XrActionSuggestedBinding bindings[2 * (ActionCount + 1)]{};
             unsigned count = 0;
-            for (unsigned h = 0; h < 2; ++h) for (unsigned a = 0; a < ActionCount; ++a) {
-                if (!(profile.actions & (1u << a))) continue;
-                if (a == Menu && (h != 0 || !includeMenu)) continue;
-                const bool ab = h || profile.indexFaceButtons;
-                const char* component = Components[a];
-                switch (a) {
-                    case Trigger: component = profile.trigger; break;
-                    case Squeeze: component = profile.squeeze; break;
-                    case StickTouch: component = profile.stickTouch; break;
-                    case Primary: component = ab ? "a/click" : "x/click"; break;
-                    case Secondary: component = ab ? "b/click" : "y/click"; break;
-                    case PrimaryTouch: component = ab ? "a/touch" : "x/touch"; break;
-                    case SecondaryTouch: component = ab ? "b/touch" : "y/touch"; break;
+            for (unsigned h = 0; h < 2; ++h) {
+                for (unsigned a = 0; a < ActionCount; ++a) {
+                    if (!(profile.actions & (1u << a))) continue;
+                    if (a == Menu && (h != 0 || !includeMenu)) continue;
+                    const bool ab = h || profile.indexFaceButtons;
+                    const char* component = Components[a];
+                    switch (a) {
+                        case Trigger: component = profile.trigger; break;
+                        case Squeeze: component = profile.squeeze; break;
+                        case StickTouch: component = profile.stickTouch; break;
+                        case Primary: component = ab ? "a/click" : "x/click"; break;
+                        case Secondary: component = ab ? "b/click" : "y/click"; break;
+                        case PrimaryTouch: component = ab ? "a/touch" : "x/touch"; break;
+                        case SecondaryTouch: component = ab ? "b/touch" : "y/touch"; break;
+                    }
+                    char path[128];
+                    snprintf(path, sizeof(path), "/user/hand/%s/input/%s", h ? "right" : "left", component);
+                    XrPath binding{};
+                    const auto result = api_.StringToPath(instance, path, &binding);
+                    if (XR_FAILED(result)) return result;
+                    bindings[count++] = {actions_[a], binding};
                 }
-                char path[128];
-                snprintf(path, sizeof(path), "/user/hand/%s/input/%s", h ? "right" : "left", component);
-                XrPath binding{};
-                const auto result = api_.StringToPath(instance, path, &binding);
-                if (XR_FAILED(result)) return result;
-                bindings[count++] = {actions_[a], binding};
+                if (haptic_) {
+                    char hpath[64];
+                    snprintf(hpath, sizeof(hpath), "/user/hand/%s/output/haptic", h ? "right" : "left");
+                    XrPath hbinding{};
+                    if (XR_SUCCEEDED(api_.StringToPath(instance, hpath, &hbinding)))
+                        bindings[count++] = {haptic_, hbinding};
+                }
             }
             suggestion.countSuggestedBindings = count;
             suggestion.suggestedBindings = bindings;
@@ -299,5 +318,17 @@ void OpenXRInput::sample(XrTime time, XrSpace base, bool focused) {
         }
     }
     finish();
+}
+void OpenXRInput::apply_haptic(unsigned hand, float amplitude, float durationSeconds, float frequencyHz) {
+    if (!ready_ || !session_ || !haptic_ || !api_.ApplyHapticFeedback || hand > 1) return;
+    if (!(amplitude > 0.f) || !(durationSeconds > 0.f)) return;
+    XrHapticVibration vib{XR_TYPE_HAPTIC_VIBRATION};
+    vib.duration = static_cast<XrDuration>(durationSeconds * 1e9);
+    vib.frequency = frequencyHz > 0.f ? frequencyHz : XR_FREQUENCY_UNSPECIFIED;
+    vib.amplitude = amplitude > 1.f ? 1.f : amplitude;
+    XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO};
+    info.action = haptic_;
+    info.subactionPath = hands_[hand];
+    api_.ApplyHapticFeedback(session_, &info, reinterpret_cast<const XrHapticBaseHeader*>(&vib));
 }
 }

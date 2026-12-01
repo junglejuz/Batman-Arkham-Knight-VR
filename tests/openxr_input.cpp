@@ -18,7 +18,7 @@ template<class T> T handle(uintptr_t value) { return reinterpret_cast<T>(value);
 struct Fake {
     unsigned calls = 0, failAt = 0, sets = 0, spaces = 0, syncs = 0, locates = 0,
         profiles = 0, paths = 0, actionCount = 0, attachCount = 0;
-    bool suggested = false, active = true, optionalProfiles = false;
+    bool suggested = false, active = true, optionalProfiles = false, failedHapticPath = false;
     unsigned optionalSuggestions = 0;
     XrResult syncResult = XR_SUCCESS, queryResult = XR_SUCCESS;
     unsigned inactive[2]{}, failed[2]{}, failedLocateMask = 0, failedProfileMask = 0;
@@ -42,7 +42,10 @@ XrResult query(const XrActionStateGetInfo* info) {
 XrResult XRAPI_CALL stringToPath(XrInstance, const char* name, XrPath* out) {
     if (!fake.optionalProfiles && strstr(name, "/interaction_profiles/") && !strstr(name, "/oculus/"))
         return XR_ERROR_PATH_UNSUPPORTED;
-    if (!fake.succeeds()) return XR_ERROR_RUNTIME_FAILURE;
+    if (!fake.succeeds()) {
+        fake.failedHapticPath = strstr(name, "/output/haptic") != nullptr;
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
     for (unsigned i = 0; i < fake.paths; ++i) if (!strcmp(name, fake.pathNames[i])) { *out = i + 1; return XR_SUCCESS; }
     REQUIRE(fake.paths < 128); strcpy_s(fake.pathNames[fake.paths], name); *out = ++fake.paths; return XR_SUCCESS;
 }
@@ -64,7 +67,7 @@ XrResult XRAPI_CALL suggest(XrInstance, const XrInteractionProfileSuggestedBindi
     const auto profile = fake.pathNames[info->interactionProfile - 1];
     if (strcmp(profile, "/interaction_profiles/oculus/touch_controller")) {
         ++fake.optionalSuggestions;
-        REQUIRE(info->countSuggestedBindings >= 6 && info->countSuggestedBindings <= 2 * ActionCount);
+        REQUIRE(info->countSuggestedBindings >= 6 && info->countSuggestedBindings <= 2 * (ActionCount + 1));
         if (strstr(profile, "valve/index")) {
             bool grip = false, leftA = false;
             for (unsigned i = 0; i < info->countSuggestedBindings; ++i) {
@@ -77,16 +80,30 @@ XrResult XRAPI_CALL suggest(XrInstance, const XrInteractionProfileSuggestedBindi
         }
         return XR_SUCCESS;
     }
-    REQUIRE(fake.attachCount == 0); REQUIRE(info->countSuggestedBindings == 2 * ActionCount - 1);
+    REQUIRE(fake.attachCount == 0);
     REQUIRE(!strcmp(fake.pathNames[info->interactionProfile - 1], "/interaction_profiles/oculus/touch_controller"));
+    bool leftHaptic = false, rightHaptic = false, pause = false, leftPrimary = false, rightPrimary = false;
     for (unsigned i = 0; i < info->countSuggestedBindings; ++i) {
-        const char* path = fake.pathNames[info->suggestedBindings[i].binding - 1];
+        const auto& binding = info->suggestedBindings[i];
+        const char* path = fake.pathNames[binding.binding - 1];
         REQUIRE(!strstr(path, "system"));
-        if (i == Menu) REQUIRE(!strcmp(path, "/user/hand/left/input/menu/click"));
-        else REQUIRE(!strstr(path, "menu"));
-        if (i == Primary) REQUIRE(strstr(path, "left/input/x/click"));
-        if (i == ActionCount + Primary) REQUIRE(strstr(path, "right/input/a/click"));
+        if (strstr(path, "/output/haptic")) {
+            REQUIRE(binding.action == handle<XrAction>(ActionCount + 1));
+            leftHaptic |= !strcmp(path, "/user/hand/left/output/haptic");
+            rightHaptic |= !strcmp(path, "/user/hand/right/output/haptic");
+        }
+        if (strstr(path, "menu")) {
+            REQUIRE(binding.action == handle<XrAction>(Menu + 1));
+            REQUIRE(!strcmp(path, "/user/hand/left/input/menu/click"));
+            pause = true;
+        }
+        if (binding.action == handle<XrAction>(Primary + 1)) {
+            leftPrimary |= !strcmp(path, "/user/hand/left/input/x/click");
+            rightPrimary |= !strcmp(path, "/user/hand/right/input/a/click");
+        }
     }
+    REQUIRE(info->countSuggestedBindings == 2 * ActionCount - 1 + unsigned(leftHaptic) + unsigned(rightHaptic));
+    REQUIRE((fake.failedHapticPath || (leftHaptic && rightHaptic)) && pause && leftPrimary && rightPrimary);
     fake.suggested = true; return XR_SUCCESS;
 }
 XrResult XRAPI_CALL attach(XrSession, const XrSessionActionSetsAttachInfo* info) {
@@ -247,10 +264,14 @@ int main() {
     for (unsigned fail = 1; fail <= setupCalls; ++fail) {
         fake = {}; fake.failAt = fail;
         OpenXRInput failing(dispatch());
-        REQUIRE(!failing.initialize(handle<XrInstance>(1), handle<XrSession>(2)));
-        REQUIRE(!failing.snapshot().ready); REQUIRE(fake.sets == 0 && fake.spaces == 0);
-        sample(failing); neutral(failing); REQUIRE(failing.snapshot().result == XR_ERROR_RUNTIME_FAILURE);
+        const bool initialized = failing.initialize(handle<XrInstance>(1), handle<XrSession>(2));
+        REQUIRE(initialized == fake.failedHapticPath);
+        if (!initialized) {
+            REQUIRE(!failing.snapshot().ready); REQUIRE(fake.sets == 0 && fake.spaces == 0);
+            sample(failing); neutral(failing); REQUIRE(failing.snapshot().result == XR_ERROR_RUNTIME_FAILURE);
+        }
         failing.release_instance();
+        REQUIRE(fake.sets == 0 && fake.spaces == 0);
     }
     printf("Controller lifecycle/state tests passed; %u failure points; zero sample allocations.\n", setupCalls);
     fake = {};

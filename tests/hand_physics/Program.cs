@@ -41,7 +41,7 @@ static void Expect(bool condition, string message)
 }
 
 // Helper to build a straight-ish relaxed hand pointing along +X, palm facing -Z.
-static FingerSurfaceSolver.HandInput MakeTestHand(Vector3 wristPos, float initialCurlRad, bool touching, bool onWorld)
+static FingerSurfaceSolver.HandInput MakeTestHand(Vector3 wristPos, float initialCurlRad, bool touching)
 {
     static FingerSurfaceSolver.FingerChainInput MakeFinger(float yOff, float curl, bool isThumb)
     {
@@ -66,11 +66,10 @@ static FingerSurfaceSolver.HandInput MakeTestHand(Vector3 wristPos, float initia
     {
         WristPos = wristPos,
         WristRot = Quaternion.Identity,
-        DesiredWristPos = wristPos - Vector3.UnitZ * 2.0f,
         PalmFacingWorld = -Vector3.UnitZ,
+        PalmForwardWorld = Vector3.UnitX,
         Scale = 1f,
         Touching = touching,
-        OnWorld = onWorld,
         Gripping = false,
         HoldingEdge = false,
         F0 = MakeFinger(4.0f, initialCurlRad * 0.5f, true),
@@ -84,7 +83,7 @@ static FingerSurfaceSolver.HandInput MakeTestHand(Vector3 wristPos, float initia
 // 4. FingerSurfaceSolver: free air produces zero bends and emits 14 finger capsules.
 {
     var solver = new FingerSurfaceSolver();
-    var hand = MakeTestHand(new Vector3(0, 0, 50), 0.35f, false, false);
+    var hand = MakeTestHand(new Vector3(0, 0, 50), 0.35f, false);
     var emptyPlanes = new List<HandPhysicsGeometry.SurfacePlane>();
     var emptyCaps = new List<HandPhysicsGeometry.Capsule>();
     Span<float> bends = stackalloc float[15];
@@ -104,7 +103,7 @@ static FingerSurfaceSolver.HandInput MakeTestHand(Vector3 wristPos, float initia
     var emptyCaps = new List<HandPhysicsGeometry.Capsule>();
     Span<float> bends = stackalloc float[15];
     Span<HandPhysicsGeometry.Capsule> caps = stackalloc HandPhysicsGeometry.Capsule[14];
-    var hand = MakeTestHand(new Vector3(0, 0, 2.2f), 0.65f, true, true);
+    var hand = MakeTestHand(new Vector3(0, 0, 2.2f), 0.65f, true);
     for (int step = 0; step < 25; ++step)
         solver.SolveHand(0, in hand, planes, emptyCaps, emptyCaps, emptyCaps, 1000 + step * 11, bends, caps, out _);
 
@@ -134,11 +133,92 @@ static FingerSurfaceSolver.HandInput MakeTestHand(Vector3 wristPos, float initia
     };
     Span<float> bends = stackalloc float[15];
     Span<HandPhysicsGeometry.Capsule> caps = stackalloc HandPhysicsGeometry.Capsule[14];
-    var hand = MakeTestHand(new Vector3(0, 0, 3.0f), 0.70f, true, false);
+    var hand = MakeTestHand(new Vector3(0, 0, 3.0f), 0.70f, true);
     bool bent = false;
     for (int step = 0; step < 20; ++step)
         bent = solver.SolveHand(0, in hand, emptyPlanes, emptyCaps, emptyCaps, otherHand, 2000 + step * 11, bends, caps, out _);
     Expect(bent, "Fingers touching opposite hand capsule must adapt");
 }
 
-Console.WriteLine("hand_physics tests passed (6/6)");
+// A short surface patch clips a segment even when both endpoints lie outside it.
+{
+    var patch = new HandPhysicsGeometry.SurfacePlane(Vector3.Zero, Vector3.UnitZ, 0.5f, 0);
+    var crossing = new HandPhysicsGeometry.Capsule(new(-3f, 0f, 0.2f), new(3f, 0f, 0.2f), 0.5f);
+    var offset = crossing with { A = crossing.A + 2f * Vector3.UnitY, B = crossing.B + 2f * Vector3.UnitY };
+    Expect(HandPhysicsGeometry.CapsuleVsPlane(crossing, patch).Hit, "A segment can meet a patch between its endpoints");
+    Expect(!HandPhysicsGeometry.CapsuleVsPlane(offset, patch).Hit, "A finite patch must leave adjacent space free");
+}
+
+// An index pad yields at its distal joint first, with the same response for a mirrored hand.
+{
+    var solver = new FingerSurfaceSolver();
+    var emptyCaps = Array.Empty<HandPhysicsGeometry.Capsule>();
+    Span<float> bends = stackalloc float[15];
+    Span<HandPhysicsGeometry.Capsule> caps = stackalloc HandPhysicsGeometry.Capsule[14];
+    float firstBend = 0f;
+    for (int side = 0; side < 2; ++side)
+    {
+        float mirror = side == 0 ? 1f : -1f;
+        var hand = MakeTestHand(new Vector3(0f, 0f, 1.25f), 0f, false);
+        hand.F0.BasePos.Y *= mirror;
+        hand.F1.BasePos.Y *= mirror;
+        hand.F2.BasePos.Y *= mirror;
+        hand.F3.BasePos.Y *= mirror;
+        hand.F4.BasePos.Y *= mirror;
+        HandPhysicsGeometry.SurfacePlane[] patches =
+        [
+            new(new Vector3(15.32f, 2.5f * mirror, 0.80f), Vector3.UnitZ, 0.2f, 0)
+        ];
+        solver.SolveHand(side, in hand, patches, emptyCaps, emptyCaps, emptyCaps, 1000, bends, caps, out _);
+        Expect(bends[5] < -0.05f && bends[3] == 0f && bends[4] == 0f, $"Index pad contact should yield at the distal hinge alone, got {bends[3]:F3}/{bends[4]:F3}/{bends[5]:F3}");
+        for (int joint = 0; joint < bends.Length; ++joint)
+            if (joint != 5) Expect(bends[joint] == 0f, $"Untouched joint {joint} should keep its gesture");
+        Expect(HandPhysicsGeometry.CapsuleVsPlane(caps[4], patches[0]).Depth < 0.18f, "Index pad should clear the hard surface");
+        if (side == 0) firstBend = bends[5];
+        else Expect(MathF.Abs(bends[5] - firstBend) < 1e-4f, "Mirrored fingers should yield equally");
+    }
+}
+
+// A table supports most fingers while the little finger overhangs the end of a rail or ledge.
+{
+    var solver = new FingerSurfaceSolver();
+    var emptyCaps = Array.Empty<HandPhysicsGeometry.Capsule>();
+    var hand = MakeTestHand(new Vector3(0f, 0f, 2f), 0f, true);
+    HandPhysicsGeometry.SurfacePlane[] ledge =
+    [
+        new(new Vector3(4.5f, 0f, 0f), Vector3.UnitZ, 2.5f, 0),
+        new(new Vector3(14.8f, 1.7f, 0f), Vector3.UnitZ, 2.7f, 0),
+        new(new Vector3(12f, -1.5f, -1f), -Vector3.UnitY, 2.2f, 0)
+    ];
+    Span<float> bends = stackalloc float[15];
+    Span<HandPhysicsGeometry.Capsule> caps = stackalloc HandPhysicsGeometry.Capsule[14];
+    Span<HandPhysicsGeometry.Capsule> passiveCaps = stackalloc HandPhysicsGeometry.Capsule[14];
+    for (int step = 0; step < 30; ++step)
+        solver.SolveHand(0, in hand, ledge, emptyCaps, emptyCaps, emptyCaps, 1000 + step * 11, bends, caps, out _);
+
+    float drape = bends[13];
+    Expect(drape > 0.15f && bends[4] == 0f && bends[7] == 0f, "Only the overhang should drape over the ledge");
+    Expect(MathF.Abs(caps[13].B.Z - hand.WristPos.Z) < 0.001f, "The overhang should have an undraped collision capsule");
+    caps.CopyTo(passiveCaps);
+
+    hand.Gripping = true;
+    for (int step = 0; step < 30; ++step)
+        solver.SolveHand(0, in hand, ledge, emptyCaps, emptyCaps, emptyCaps, 1330 + step * 11, bends, caps, out _);
+    Expect(bends[13] > drape + 0.1f, "Grip should deepen the drape where clearance permits");
+    for (int i = 0; i < caps.Length; ++i)
+        Expect(caps[i] == passiveCaps[i], $"Visual grip wrap should leave collision capsule {i} unchanged");
+
+    var emptyPlanes = Array.Empty<HandPhysicsGeometry.SurfacePlane>();
+    hand.Gripping = false;
+    solver.SolveHand(0, in hand, emptyPlanes, emptyCaps, emptyCaps, emptyCaps, 1660, bends, caps, out _);
+    Expect(bends[13] > 0.1f, "Lifting off should ease out of a drape");
+    for (int step = 1; step <= 60; ++step)
+        solver.SolveHand(0, in hand, emptyPlanes, emptyCaps, emptyCaps, emptyCaps, 1660 + step * 11, bends, caps, out _);
+    Expect(MathF.Abs(bends[13]) < 0.005f, "Fingers should recover the base gesture after release");
+
+    solver.Reset(0);
+    solver.SolveHand(0, in hand, emptyPlanes, emptyCaps, emptyCaps, emptyCaps, 2400, bends, caps, out _);
+    Expect(bends[13] == 0f, "Contact reset should clear render bend and velocity");
+}
+
+Console.WriteLine("hand_physics tests passed (9/9)");

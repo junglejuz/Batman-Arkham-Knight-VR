@@ -80,19 +80,53 @@ Check(float.IsFinite(centerScore) && centerScore < offCenterScore, "Center gaze 
 Check(float.IsPositiveInfinity(outOfConeScore), "Outside gaze cone rejected");
 Check(float.IsPositiveInfinity(outOfRangeScore), "Outside leap range rejected");
 
-// Pattern 0: Hook -> Chest -> Hook -> HammerDown
-Check(FreeflowContact.NextComboStep(1, 0, false, 0).Prompt == StrikePrompt.SwingLeft, "Pattern 0 step 1 left hook");
-Check(FreeflowContact.NextComboStep(2, 0, false, 0).Prompt == StrikePrompt.Straight, "Pattern 0 step 2 chest circle");
+// Pattern 0: Chest -> Head -> Right Hook -> HammerDown
+Check(FreeflowContact.NextComboStep(1, 0, false, 0) is { Prompt: StrikePrompt.Straight, RequireZoneHand: false }, "Pattern 0 step 1 single circle (either hand)");
+Check(FreeflowContact.NextComboStep(2, 0, false, 0) is { Prompt: StrikePrompt.Straight, Zone: StrikeZone.Head, RequireZoneHand: false }, "Pattern 0 step 2 head circle (either hand)");
 Check(FreeflowContact.NextComboStep(3, 1, false, 0).Prompt == StrikePrompt.SwingRight, "Pattern 0 step 3 right hook");
 Check(FreeflowContact.NextComboStep(4, 1, false, 0).Prompt == StrikePrompt.HammerDown, "Pattern 0 step 4 hammer down");
-// Pattern 2: 3-Hit Rapid Flurry (3 -> 2 -> 1 -> HammerDown)
-Check(FreeflowContact.NextComboStep(1, 0, false, 2) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 3 }, "Pattern 2 flurry 3");
-Check(FreeflowContact.NextComboStep(2, 1, false, 2) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 2 }, "Pattern 2 flurry 2");
-Check(FreeflowContact.NextComboStep(3, 0, false, 2) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 1 }, "Pattern 2 flurry 1");
-// Pattern 3: Multi-Zone Sequential Chain with preview ring
-Check(FreeflowContact.NextComboStep(1, 0, false, 3) is { Zone: StrikeZone.LeftChest, HasPreviewNext: true, NextZone: StrikeZone.Head }, "Pattern 3 preview ring");
+// Pattern 1: Head Circle -> Left Hook >> -> Chest -> Uppercut
+Check(FreeflowContact.NextComboStep(1, 0, false, 1) is { Prompt: StrikePrompt.Straight, Zone: StrikeZone.Head, RequireZoneHand: false }, "Pattern 1 step 1 head circle");
+Check(FreeflowContact.NextComboStep(2, 0, false, 1).Prompt == StrikePrompt.SwingLeft, "Pattern 1 step 2 left hook");
+// Pattern 2: Chest -> Left Hook >> -> Right Hook << -> Uppercut (numbered Beatdown is exclusive to Cape-Stunned enemies!)
+Check(FreeflowContact.NextComboStep(1, 0, false, 2).Prompt == StrikePrompt.Straight, "Pattern 2 step 1 chest");
+Check(FreeflowContact.NextComboStep(2, 1, false, 2).Prompt == StrikePrompt.SwingLeft, "Pattern 2 step 2 left hook");
+Check(FreeflowContact.NextComboStep(3, 0, false, 2).Prompt == StrikePrompt.SwingRight, "Pattern 2 step 3 right hook");
+// Cape Stun Beatdown: exclusive 5 -> 4 -> 3 -> 2 -> 1 countdown + 0.10s hit-pulse bounce
+Check(FreeflowContact.BeatdownHitPulse(50) > 1.15f, "Beatdown 0.10s hit-pulse bounces outward");
+// Pattern 3: Multi-Zone Sequential Chain with dual preview rings
+Check(FreeflowContact.NextComboStep(1, 0, false, 3) is { Zone: StrikeZone.LeftChest, HasPreviewNext: true, NextZone: StrikeZone.RightChest, HasPreviewSecond: true, SecondZone: StrikeZone.Head }, "Pattern 3 dual preview ring");
 // Cape Stun Beatdown: 5 -> 4 -> 3 -> 2 -> 1
 Check(FreeflowContact.NextComboStep(1, 0, true) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 5 }, "Stun beatdown starts at 5");
 Check(FreeflowContact.NextComboStep(5, 0, true) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 1 }, "Stun beatdown ends at 1");
 Check(FreeflowContact.PromptScale(0) < FreeflowContact.PromptScale(150), "Prompt pops in over 150ms");
-Console.WriteLine("Passed gaze lock-on and Arkham Shadow rhythm sequence checks");
+
+// 5. 1-to-1 Arkham Shadow RE Handoff checks (placement.md & gesture-spec.md)
+var proj = FreeflowContact.ProjectWidgetToReach(Vector3.Zero, new(200f, 0f, 0f));
+Check(MathF.Abs(proj.X - 76f) < 0.01f, "Widget capped at 0.76m from HMD eye");
+var projClose = FreeflowContact.ProjectWidgetToReach(Vector3.Zero, new(60f, 0f, 0f));
+Check(MathF.Abs(projClose.X - 50f) < 0.01f, "Widget pulled 0.10m toward head when closer than 0.86m");
+
+Check(CombatHandMotion.MatchesShadowCounter(new(0.05f, -0.45f, -0.10f), 0.25f, Vector3.UnitX, new(-20f, -180f, 0f), isOnscreen: false), "Offscreen left reach <= -0.41m");
+Check(!CombatHandMotion.MatchesShadowCounter(new(0.05f, 0.45f, -0.10f), 0.25f, Vector3.UnitX, new(-20f, -180f, 0f), isOnscreen: false), "Wrong side offscreen rejected");
+Check(!CombatHandMotion.MatchesShadowCounter(new(0.05f, -0.45f, -0.50f), 0.25f, Vector3.UnitX, new(-20f, -180f, 0f), isOnscreen: false), "Below -0.45m rejected");
+Check(CombatHandMotion.MatchesShadowCounter(new(0.35f, 0f, -0.10f), 0.24f, Vector3.UnitX, new(150f, 0f, 0f), isOnscreen: true), "Onscreen forward >= 0.30m");
+Check(CombatHandMotion.PassesLocationCheck(Vector3.Zero, new(76f, 0f, 0f), new(70f, 10f, 0f), StrikePrompt.Straight), "Straight punch within 0.25m lateral error");
+Check(!CombatHandMotion.PassesLocationCheck(Vector3.Zero, new(76f, 0f, 0f), new(70f, 40f, 0f), StrikePrompt.Straight), "Wide straight miss > 0.25m rejected");
+for (int prev = 0; prev < 6; ++prev)
+    Check(FreeflowContact.PickNextPattern(prev, 6) != prev, "Combo pattern never repeats previous index");
+
+// 6. Wind-up-proof directional arrow swing checks (wind-up right must NOT trigger <<, swing left MUST trigger <<!)
+{
+    CombatHandMotion hookHand = default;
+    // Wind-up RIGHT (+Y in UE3 when facing +X) with clenched fist
+    hookHand.Sample(10, 1, new(0.30f, 0.00f, 0f), 0.95f, 0.8f, swing: true);
+    hookHand.Sample(40, 1, new(0.30f, 0.06f, 0f), 0.95f, 0.8f, swing: true);
+    hookHand.Sample(70, 1, new(0.30f, 0.14f, 0f), 0.95f, 0.8f, swing: true);
+    Check(!hookHand.TryMatchDirectionalArrow(70, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _), "Rightward wind-up must NOT trigger << (SwingRight)");
+    // Now reverse and swing LEFT (-Y) across the enemy's face
+    hookHand.Sample(100, 1, new(0.31f, 0.08f, 0f), 0.95f, 0.8f, swing: true);
+    hookHand.Sample(130, 1, new(0.32f, 0.00f, 0f), 0.95f, 0.8f, swing: true);
+    Check(hookHand.TryMatchDirectionalArrow(130, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _), "Leftward swing MUST trigger << (SwingRight) immediately after wind-up");
+}
+Console.WriteLine("Passed gaze lock-on and Arkham Shadow RE 1-to-1 checks");

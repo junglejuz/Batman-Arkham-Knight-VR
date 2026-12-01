@@ -161,9 +161,16 @@ BOOL WINAPI clip_cursor(const RECT* rect)
         const POINT rb = to_mirror_screen({rect->right, rect->bottom});
         mapped = {lt.x, lt.y, rb.x, rb.y};
     }
+    // CLIPONCE 2026-12-01 (CPU trace: the game clips the cursor every frame = one kernel call per frame): the same
+    // rectangle is re-applied only every 250 ms (in case Windows or another program released the clip meanwhile).
+    static thread_local RECT lastClip{};
+    static thread_local ULONGLONG lastClipAt = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (clipped && EqualRect(&mapped, &lastClip) && now - lastClipAt < 250) return TRUE;
     const BOOL result = realClip(&mapped);
     if (result) {
         clipped = true;
+        lastClip = mapped; lastClipAt = now;
         if (!desktop_focused()) release_desktop();
     }
     return result;

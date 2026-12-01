@@ -49,24 +49,30 @@ public sealed unsafe class CounterIndicators : Script
     private RPlayerController? _controller;
     private bool _fault, _hadCue;
     private delegate* unmanaged<float*, uint, void> _publish;
+    private readonly nint[] _threatIds = new nint[8];
+    private readonly long[] _threatStart = new long[8];
+    private readonly long[] _threatSeen = new long[8];
 
     private static RPawnVillain? reticleTarget;
     private static RPawnVillain? strikeTarget;
     private static ComboPromptStep activeStep;
     private static long strikePromptShownAt;
     private static Vector3 hitPoint;
+    private static Vector3 hitDirection;
     private static long hitStartedAt;
     private static long hitDurationMs;
     private static int hitStyle;
 
     internal static void SetCombatCues(RPawnVillain? lockOnTarget, RPawnVillain? comboTarget,
-        ComboPromptStep step, long promptShownAt, Vector3 contact, long flashStartedAt, long flashDurationMs, int style)
+        ComboPromptStep step, long promptShownAt, Vector3 contact, Vector3 swingDir,
+        long flashStartedAt, long flashDurationMs, int style)
     {
         reticleTarget = lockOnTarget;
         strikeTarget = comboTarget;
         activeStep = step;
         strikePromptShownAt = promptShownAt;
         hitPoint = contact;
+        hitDirection = swingDir;
         hitStartedAt = flashStartedAt;
         hitDurationMs = flashDurationMs;
         hitStyle = style;
@@ -129,8 +135,21 @@ public sealed unsafe class CounterIndicators : Script
             float* corners = stackalloc float[MaxCues * 13];
             uint count = 0;
 
-            // 1. Enemy counter / blade / unblockable warning arcs (up to 3 simultaneous threats).
-            for (int i = 0; i < combatants.Count && count < 3; ++i)
+            // 1. 1-to-1 Arkham Shadow Off-Screen Peripheral Threat Cues ONLY (on-screen icons are rendered natively by Arkham Knight!):
+            // - ALWAYS horizontal LEFT or RIGHT (never rotating upside down!), bigger, with animated arm extension
+            //   and a live timing-fill bar growing from 0% -> 100% over the parry window!
+            // - Unblockable / charging off-screen enemy: fast-pulsing RED warning on left/right (no parry arm -> Left Stick vault!).
+            Vector3 fwdNorm = Vector3.Normalize(forward);
+            Vector3 viewRight = Vector3.Cross(Vector3.UnitZ, fwdNorm);
+            if (viewRight.LengthSquared() < 0.001f) viewRight = Vector3.UnitY;
+            else viewRight = Vector3.Normalize(viewRight);
+            Vector3 viewUp = Vector3.Cross(fwdNorm, viewRight);
+            const float inViewCos = 0.8290376f; // cos(34 deg)
+            const float edgeAngle = 18f * MathF.PI / 180f;
+            float cosEdge = MathF.Cos(edgeAngle), sinEdge = MathF.Sin(edgeAngle);
+
+            bool shownLeft = false, shownRight = false;
+            for (int i = 0; i < combatants.Count && count < 4; ++i)
             {
                 var enemy = combatants[i].Pawn;
                 if (enemy is not { IsValid: true } || enemy.Health <= 0) continue;
@@ -138,27 +157,59 @@ public sealed unsafe class CounterIndicators : Script
                 if (cueKind < 0) continue;
 
                 Vector3 aboveHead = enemy.Location + Vector3.UnitZ * (enemy.BaseEyeHeight + 28f);
-                if (CounterCueGeometry.TryPlace(eye, forward, aboveHead, out var center,
-                    out var across, out var axis, out var size))
+                Vector3 delta = aboveHead - eye;
+                float range = delta.Length();
+                if (range < 1f) continue;
+                float depth = Vector3.Dot(delta, fwdNorm);
+                if (depth >= range * inViewCos) continue; // On-screen -> Arkham Knight renders its native icon!
+
+                float side = Vector3.Dot(delta, viewRight);
+                bool isRight = side > 0f;
+                if (isRight ? shownRight : shownLeft) continue;
+                if (isRight) shownRight = true; else shownLeft = true;
+
+                long startAt = TrackThreatStart(enemy.Ptr, now);
+                float fill = Math.Clamp((now - startAt) / 750f, 0.08f, 1.0f);
+                bool isUnblockable = cueKind == CueCounterOnscreenRed;
+
+                // Fixed horizontal LEFT or RIGHT placement (never upside down!), animated outward reach as timing fills
+                Vector3 dirOut = isRight ? viewRight : -viewRight;
+                Vector3 center = eye + 82f * (cosEdge * fwdNorm + sinEdge * dirOut) - viewUp * 2.5f + dirOut * (fill * 3.8f);
+
+                if (isUnblockable)
                 {
-                    bool peripheral = Vector3.DistanceSquared(center, aboveHead) > 1f;
-                    int finalKind = peripheral ? CueCounterOffscreenCyan : cueKind;
-                    float throb = 1.0f + 0.10f * MathF.Sin(now * 0.018f);
-                    float finalSize = (peripheral ? size * 1.40f : size * 1.35f) * throb;
-                    WriteQuad(corners + count * 13, center, across, axis, finalSize, finalKind);
+                    float throb = 1.0f + 0.18f * MathF.Sin(now * 0.028f);
+                    float redSize = (10.5f + 2.0f * fill) * throb;
+                    WriteQuad(corners + count * 13, center, viewRight, viewUp, redSize, CueCounterOnscreenRed);
+                    ++count;
+                }
+                else
+                {
+                    // 1-to-1 Arkham Shadow 4-frame animated off-screen parry (contracted -> extended arm,
+                    // 5 jagged lightning bolts filling from base outward as timing approaches 100%!).
+                    // Sprites are authored upright pointing LEFT; flip `across` for RIGHT side — never rotated upside-down!
+                    int frameKind = fill < 0.28f ? CueCounterOnscreenCyan
+                        : (fill < 0.56f ? CueCounterOnscreenYellow
+                        : (fill < 0.82f ? CueCounterOffscreenCyan : CueReticleCapeStun));
+                    float throb = 1.0f + 0.08f * MathF.Sin(now * 0.022f);
+                    float parrySize = (13.0f + 2.4f * fill) * throb;
+                    Vector3 across = isRight ? -viewRight : viewRight;
+                    WriteQuad(corners + count * 13, center, across, viewUp, parrySize, frameKind);
                     ++count;
                 }
             }
 
-            // 2. Crisp white Arkham Shadow Punch-To Reticle (placed slightly in front of enemy chest, gently rotating!).
+            // 2. 1-to-1 Arkham Shadow Punch-To Reticle: rotating 3-arc hollow tech ring + STATIC upright center fist!
             if (count < MaxCues && IsStandingTarget(reticleTarget) &&
                 (strikeTarget == null || activeStep.Prompt == StrikePrompt.None || reticleTarget!.Ptr != strikeTarget.Ptr))
             {
-                float pulse = 1.0f + 0.05f * MathF.Sin(now * 0.007f);
-                float rot = (now % 100000L) * 0.0009f;
+                float pulse = 1.0f + 0.04f * MathF.Sin(now * 0.007f);
+                float rot = (now % 100000L) * 0.0014f;
                 Vector3 towardEye = TowardEyeHorizontal(eye, reticleTarget!.Location);
                 Vector3 chest = reticleTarget.Location + Vector3.UnitZ * 18f + towardEye * 24f;
-                AddWorldQuad(corners, ref count, eye, forward, chest, CueReticlePunchTo, 0.95f * pulse, rot);
+                AddWorldQuad(corners, ref count, eye, forward, chest, CueReticlePunchTo, 1.08f * pulse, rot);
+                if (count < MaxCues)
+                    AddWorldQuad(corners, ref count, eye, forward, chest, CueHitFlash, 1.02f * pulse, 0f);
             }
 
             // 3. Active Arkham Shadow multi-layer animated rhythm prompt placed IN FRONT of the enemy at punching reach!
@@ -173,49 +224,62 @@ public sealed unsafe class CounterIndicators : Script
                 // Pull all combo indicators 32 uu (~32 cm) in front of the enemy's center so you can physically punch them!
                 Vector3 frontOffset = towardEye * 32f;
 
+                if (activeStep.HasPreviewSecond && count + 2 < MaxCues)
+                {
+                    Vector3 secondPos = FreeflowContact.ProjectWidgetToReach(eye, ZonePosition(target, targetRight, activeStep.SecondZone), 64f);
+                    AddWorldQuad(corners, ref count, eye, forward, secondPos, CuePunchRingNext, 0.72f);
+                }
                 if (activeStep.HasPreviewNext && count + 1 < MaxCues)
                 {
-                    Vector3 nextPos = ZonePosition(target, targetRight, activeStep.NextZone) + frontOffset;
-                    AddWorldQuad(corners, ref count, eye, forward, nextPos, CuePunchRingNext, 0.85f);
+                    Vector3 nextPos = FreeflowContact.ProjectWidgetToReach(eye, ZonePosition(target, targetRight, activeStep.NextZone), 64f);
+                    AddWorldQuad(corners, ref count, eye, forward, nextPos, CuePunchRingNext, 0.80f);
                 }
 
-                float wave = MathF.Sin(now * 0.012f);
-                Vector3 promptPos = PromptWorldPosition(target, eye, targetRight, activeStep, wave);
+                // Smooth continuous directional sweep (0..1 sawtooth over 520ms) so arrows visibly glide in the swing direction!
+                float sweepPhase = ((now - strikePromptShownAt) % 520L) / 520f;
+                if (sweepPhase < 0f) sweepPhase += 1f;
+                float sweep = sweepPhase - 0.5f;
+                float arrowPulse = 1.0f + 0.09f * MathF.Sin(sweepPhase * MathF.PI);
+                Vector3 promptPos = PromptWorldPosition(target, eye, targetRight, activeStep, sweep);
                 MotionCombat.ActivePromptWorldPos = promptPos;
                 MotionCombat.HasActivePromptPos = true;
 
                 int promptKind;
                 float sizeMult;
                 bool addAnimOverlay = false;
-                float overlaySpinSpeed = 0.0022f;
+                float overlaySpinSpeed = 0.0024f;
                 switch (activeStep.Prompt)
                 {
                     case StrikePrompt.SwingLeft:
+                        // swing_left.png IS the >> chevron (left-hand inward hook swinging RIGHTWARD across enemy's jaw!)
                         promptKind = CueSwingLeft;
-                        sizeMult = 1.25f * scale;
+                        sizeMult = 1.38f * scale * arrowPulse;
                         break;
                     case StrikePrompt.SwingRight:
+                        // swing_right.png IS the << chevron (right-hand inward hook swinging LEFTWARD across enemy's jaw!)
                         promptKind = CueSwingRight;
-                        sizeMult = 1.25f * scale;
+                        sizeMult = 1.38f * scale * arrowPulse;
                         break;
                     case StrikePrompt.Uppercut:
                         promptKind = CueSwingUppercut;
-                        sizeMult = 1.25f * scale;
+                        sizeMult = 1.42f * scale * arrowPulse;
                         break;
                     case StrikePrompt.HammerDown:
                         promptKind = CueSwingDown;
-                        sizeMult = 1.35f * scale;
+                        sizeMult = 1.44f * scale * arrowPulse;
                         break;
                     case StrikePrompt.Flurry:
                         int rem = Math.Clamp(activeStep.FlurryRemaining, 1, 5);
                         promptKind = CueFlurry5 + (5 - rem);
-                        sizeMult = 1.45f * scale;
+                        // 1-to-1 Arkham Shadow Beatdown: 1.5x scale + 0.10s elastic hit-pulse bounce on every punch!
+                        float hitBounce = FreeflowContact.BeatdownHitPulse(now - hitStartedAt);
+                        sizeMult = 1.55f * scale * hitBounce;
                         addAnimOverlay = true;
-                        overlaySpinSpeed = 0.0055f;
+                        overlaySpinSpeed = 0.0068f;
                         break;
                     default:
                         promptKind = CuePunchRing;
-                        sizeMult = 1.30f * scale;
+                        sizeMult = 1.28f * scale;
                         addAnimOverlay = true;
                         break;
                 }
@@ -232,27 +296,50 @@ public sealed unsafe class CounterIndicators : Script
                 MotionCombat.HasActivePromptPos = false;
             }
 
-            // 4. Animated Arkham Shadow hit impact flipbooks (3x3 burst + 4x4 expanding shockwave ring!).
+            // 4. Volumetric 3-layer spreading Arkham Shadow smoke & impact flash VFX right at the fist contact point!
             long hitAge = now - hitStartedAt;
             if (hitDurationMs > 0 && hitAge >= 0 && hitAge < hitDurationMs && count < MaxCues)
             {
                 float progress = Math.Clamp(hitAge / (float)hitDurationMs, 0f, 0.999f);
-                int burstFrame = (int)(progress * 9f);
-                int ringFrame = (int)(progress * 8f);
+                float easeOut = 1f - (1f - progress) * (1f - progress);
+                int burstFrame = Math.Min(8, (int)(progress * 9f));
+                int ringFrame = Math.Min(7, (int)(progress * 8f));
                 bool isCrit = hitStyle == HitStyleCritical;
                 bool isCounter = hitStyle == HitStyleCounter;
+
+                Vector3 driftDir = hitDirection.LengthSquared() > 0.01f
+                    ? Vector3.Normalize(hitDirection)
+                    : Vector3.Normalize(forward);
+                Vector3 towardEye = TowardEyeHorizontal(eye, hitPoint);
+                float baseAngle = (hitStartedAt % 628L) * 0.01f;
 
                 int ringKind = isCounter
                     ? CueCounterRingBase + ringFrame
                     : (isCrit ? CueCritRingBase + ringFrame : CueHitRingBase + ringFrame);
-                float ringScale = isCrit ? 2.55f : 2.15f;
-                AddWorldQuad(corners, ref count, eye, forward, hitPoint, ringKind, ringScale);
+                int burstKind = (isCrit ? CueCritBurstBase : CueHitBurstBase) + burstFrame;
 
-                if (count < MaxCues)
+                // Layer 1 (Primary expanding volumetric smoke/shockwave puff — spreads wide along swing direction!)
+                Vector3 smokePos1 = hitPoint + driftDir * (easeOut * 24f) + Vector3.UnitZ * (easeOut * 8f);
+                float smokeScale1 = (isCrit ? 1.85f : 1.55f) + easeOut * (isCrit ? 2.85f : 2.55f);
+                AddWorldQuad(corners, ref count, eye, forward, smokePos1, ringKind, smokeScale1, baseAngle + progress * 0.55f);
+
+                // Layer 2 (3D stereo depth secondary billowing smoke cloud — offset in depth & counter-rotated!)
+                if (progress > 0.05f && count < MaxCues)
                 {
-                    int burstKind = (isCrit ? CueCritBurstBase : CueHitBurstBase) + burstFrame;
-                    float burstScale = isCrit ? 2.35f : 1.90f;
-                    AddWorldQuad(corners, ref count, eye, forward, hitPoint, burstKind, burstScale);
+                    int ringFrame2 = Math.Max(0, ringFrame - 1);
+                    int ringKind2 = isCounter
+                        ? CueCounterRingBase + ringFrame2
+                        : (isCrit ? CueCritRingBase + ringFrame2 : CueHitRingBase + ringFrame2);
+                    Vector3 smokePos2 = hitPoint + driftDir * (easeOut * 14f) - towardEye * (8f + easeOut * 8f) + Vector3.UnitZ * (easeOut * 14f);
+                    float smokeScale2 = (isCrit ? 1.50f : 1.30f) + easeOut * (isCrit ? 2.45f : 2.15f);
+                    AddWorldQuad(corners, ref count, eye, forward, smokePos2, ringKind2, smokeScale2, -baseAngle - progress * 0.45f);
+                }
+
+                // Layer 3 (Snappy impact flash core right at the fist contact point during the first 70% of the impact)
+                if (progress < 0.72f && count < MaxCues)
+                {
+                    float coreExpand = 1.45f + easeOut * (isCrit ? 1.45f : 1.15f);
+                    AddWorldQuad(corners, ref count, eye, forward, hitPoint + towardEye * 4f, burstKind, coreExpand, baseAngle * 0.5f);
                 }
             }
 
@@ -282,27 +369,38 @@ public sealed unsafe class CounterIndicators : Script
     private static Vector3 PromptWorldPosition(RPawnVillain target, Vector3 eye, Vector3 targetRight,
         ComboPromptStep step, float wave)
     {
-        Vector3 front = TowardEyeHorizontal(eye, target.Location) * 32f;
-        return step.Prompt switch
+        // Exact Arkham Shadow skeletal projection (placement.md):
+        // head + normalize(point - head) * min(dist - 10uu, 76uu)
+        // Guarantees every circle & swing chevron sits <= 76cm from your eyes, right at punching reach!
+        Vector3 rawAnchor = step.Prompt switch
         {
-            StrikePrompt.SwingLeft => target.Location + front + Vector3.UnitZ * 26f - targetRight * (24f - wave * 4.5f),
-            StrikePrompt.SwingRight => target.Location + front + Vector3.UnitZ * 26f + targetRight * (24f - wave * 4.5f),
-            StrikePrompt.Uppercut => target.Location + front + Vector3.UnitZ * (38f + wave * 4.0f),
-            StrikePrompt.HammerDown => target.Location + front + Vector3.UnitZ * (44f - MathF.Abs(wave) * 5.0f),
-            _ => ZonePosition(target, targetRight, step.Zone) + front,
+            // SwingLeft (>>): sits left of enemy's face and sweeps continuously rightward across jaw!
+            StrikePrompt.SwingLeft => target.Location + Vector3.UnitZ * 36f - targetRight * (20f - wave * 14f),
+            // SwingRight (<<): sits right of enemy's face and sweeps continuously leftward across jaw!
+            StrikePrompt.SwingRight => target.Location + Vector3.UnitZ * 36f + targetRight * (20f - wave * 14f),
+            // Uppercut (^^): sweeps continuously upward!
+            StrikePrompt.Uppercut => target.Location + Vector3.UnitZ * (32f + wave * 12f),
+            // HammerDown (vv): sweeps continuously downward!
+            StrikePrompt.HammerDown => target.Location + Vector3.UnitZ * (44f - wave * 12f),
+            _ => ZonePosition(target, targetRight, step.Zone),
         };
+        return FreeflowContact.ProjectWidgetToReach(eye, rawAnchor, 64f);
     }
 
     private static bool IsStandingTarget(RPawnVillain? enemy) =>
         enemy is { IsValid: true, bDeleteMe: false, Health: > 0, Physics: Actor.EPhysics.PHYS_Walking } &&
         !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable();
 
+    // Wide, non-overlapping Arkham Shadow triangular body-zone spacing (matches reference screenshot 1-to-1):
+    // - LeftChest:  lower-left ribs (-34uu, Z+10uu)
+    // - RightChest: mid-right chest (+32uu, Z+26uu)
+    // - Head:       upper-left head (-12uu, Z+52uu)
     private static Vector3 ZonePosition(RPawnVillain target, Vector3 targetRight, StrikeZone zone) => zone switch
     {
-        StrikeZone.Head => target.Location + Vector3.UnitZ * 44f,
-        StrikeZone.LeftChest => target.Location + Vector3.UnitZ * 22f - targetRight * 18f,
-        StrikeZone.RightChest => target.Location + Vector3.UnitZ * 22f + targetRight * 18f,
-        _ => target.Location + Vector3.UnitZ * 22f,
+        StrikeZone.Head => target.Location + Vector3.UnitZ * 52f - targetRight * 12f,
+        StrikeZone.LeftChest => target.Location + Vector3.UnitZ * 10f - targetRight * 34f,
+        StrikeZone.RightChest => target.Location + Vector3.UnitZ * 26f + targetRight * 32f,
+        _ => target.Location + Vector3.UnitZ * 24f,
     };
 
     internal static bool Eligible(RPawnVillain enemy, RPawnPlayerBm player)
@@ -374,6 +472,43 @@ public sealed unsafe class CounterIndicators : Script
             }
             WriteQuad(corners + count++ * 13, center, across, axis, size * sizeMultiplier, kind);
         }
+    }
+
+    private long TrackThreatStart(nint enemyPtr, long now)
+    {
+        int freeSlot = 0;
+        long oldestSeen = long.MaxValue;
+        for (int i = 0; i < _threatIds.Length; ++i)
+        {
+            if (_threatIds[i] == enemyPtr && now - _threatSeen[i] < 400)
+            {
+                _threatSeen[i] = now;
+                return _threatStart[i];
+            }
+            if (_threatSeen[i] < oldestSeen)
+            {
+                oldestSeen = _threatSeen[i];
+                freeSlot = i;
+            }
+        }
+        _threatIds[freeSlot] = enemyPtr;
+        _threatStart[freeSlot] = now;
+        _threatSeen[freeSlot] = now;
+        return now;
+    }
+
+    private static void WriteRectQuad(float* vertices, Vector3 center, Vector3 across, Vector3 axis,
+        float halfWidth, float halfHeight, int kind)
+    {
+        for (int corner = 0; corner < 4; ++corner)
+        {
+            Vector3 point = center + across * ((corner & 1) == 0 ? -halfWidth : halfWidth) +
+                axis * (corner < 2 ? halfHeight : -halfHeight);
+            vertices[corner * 3] = point.X;
+            vertices[corner * 3 + 1] = point.Y;
+            vertices[corner * 3 + 2] = point.Z;
+        }
+        vertices[12] = kind;
     }
 
     private static void WriteQuad(float* vertices, Vector3 center, Vector3 across, Vector3 axis, float size, int kind)

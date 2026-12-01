@@ -20,6 +20,8 @@ using StampFn = unsigned long long(*)();
 StampFn p_stamp = nullptr;
 using PoseRepFn = void(*)(LONG, LONG, LONG);
 PoseRepFn p_poserep = nullptr;
+using EyeDepthFn = ID3D11Texture2D*(*)(int, float*);
+EyeDepthFn p_eyedepth = nullptr;
 VerFn p_ver = nullptr; TexFn p_pair = nullptr, p_hud = nullptr; EyesFn p_eyes = nullptr; VoidFn p_present = nullptr; HudFn p_sethud = nullptr;
 bool g_linked = false;
 char g_diag[160] = "engine stereo: off";
@@ -49,12 +51,14 @@ bool akn_link()
     p_setdev = (DevFn)GetProcAddress(m, "akn_set_game_device");
     p_stamp = (StampFn)GetProcAddress(m, "akn_pair_stamp");
     p_poserep = (PoseRepFn)GetProcAddress(m, "akn_report_pose");
+    p_eyedepth = (EyeDepthFn)GetProcAddress(m, "akn_eye_depth");
     g_linked = p_pair && p_hud && p_eyes && p_present && p_sethud;
     snprintf(g_diag, sizeof(g_diag), g_linked ? "engine stereo: AKN linked (api %d)" : "engine stereo: AKN exports incomplete (api %d)", p_ver());
     if (g_linked) p_sethud(1);
     return g_linked;
 }
 ID3D11Texture2D* akn_get_pair(long* seq) { LONG s = 0; ID3D11Texture2D* t = akn_link() ? p_pair(&s) : nullptr; if (seq) *seq = s; return t; }
+ID3D11Texture2D* akn_get_eye_depth(int eye, float projZ2[2]) { return (akn_link() && p_eyedepth) ? p_eyedepth(eye, projZ2) : nullptr; }
 ID3D11Texture2D* akn_get_hud(long* seq) { LONG s = 0; ID3D11Texture2D* t = akn_link() ? p_hud(&s) : nullptr; if (seq) *seq = s; return t; }
 void akn_send_eyes(const float tan8[8], const float off2[2], int asym) { if (akn_link()) p_eyes(tan8, off2, asym); }
 void akn_send_present() { if (akn_link()) p_present(); }

@@ -1,0 +1,145 @@
+using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using BmSDK;
+using BmSDK.BmGame;
+using BmSDK.Framework;
+using BmSDK.GFxUI;
+using Debug = BmSDK.Framework.Debug;
+
+namespace AKVRNativeSettings;
+
+// Quarantined after a pause crash during the live movie rebuild trial.
+
+internal sealed class PauseMenuLayout
+{
+    internal const int BrOptionsId = 31001;
+    private const string StockBuilder = "BmGame.RGFxMovieUI:UC_AddButton";
+    private bool _inspected;
+    private bool _inserted;
+    private bool _builderCached;
+    private int _previousButtonId;
+    private OpenPanel? _openPanel;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint GetModuleHandleW(string name);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void OpenPanel(int open);
+
+    internal void Reset()
+    {
+        _inspected = false;
+        _inserted = false;
+    }
+
+    internal void Update(RGFxMovieUI_Pause pause)
+    {
+        if (_inserted)
+        {
+            if (pause.SavedButtonId == BrOptionsId)
+            {
+                pause.SavedButtonId = _previousButtonId;
+                _openPanel!.Invoke(1);
+                Debug.Log("AKVR BR Options: opened the current BR settings panel");
+            }
+            return;
+        }
+
+        if (_inspected || pause.MovieInfo is not { IsValid: true } asset ||
+            !string.Equals(asset.GetPathName(), "PauseMenu.PauseMenu", StringComparison.OrdinalIgnoreCase) ||
+            pause.MenuPath.ToString() is not { Length: > 0 } path)
+            return;
+        _inspected = true;
+
+        if (!ResolvePanel() || !PrepareLocalBuilder())
+            return;
+
+        using var args = new TArray<GFxMoviePlayer.FASValue>();
+        using var focusMethod = new FString(path + ".GetFocusIndex");
+        var focus = pause.Invoke(focusMethod, args);
+        if (focus.Type is not (GFxMoviePlayer.ASType.AS_Int or GFxMoviePlayer.ASType.AS_Number))
+        {
+            Debug.Log($"AKVR BR Options: stock focus method unavailable at {path}; layout retained");
+            return;
+        }
+
+        using var destroy = new FString(path + ".Destroy");
+        using var initialize = new FString(path + ".Init");
+        _previousButtonId = pause.SavedButtonId;
+        var builder = new PauseButtonBuilder();
+        pause.AttachScriptComponent(builder);
+        try
+        {
+            // The shipped Menu.Destroy removes its own children and listeners.
+            // Menu.Init calls the native setup synchronously and restores stock focus.
+            pause.Invoke(destroy, args);
+            pause.Invoke(initialize, args);
+            _inserted = builder.Inserted;
+            Debug.Log(_inserted ? "AKVR BR Options: inserted below Graphics Options" :
+                $"AKVR BR Options: Graphics Options not encountered ({builder.StockRows} native rows); layout retained");
+        }
+        finally
+        {
+            pause.DetachScriptComponent(builder);
+        }
+    }
+
+    private bool PrepareLocalBuilder()
+    {
+        if (_builderCached) return true;
+        var function = Game.FindObject<Function>(StockBuilder);
+        const Function.EFunctionFlags flags = Function.EFunctionFlags.FUNC_Defined | Function.EFunctionFlags.FUNC_Native;
+        if (function is not { IsValid: true } || (function.FunctionFlags & flags) != Function.EFunctionFlags.FUNC_Defined)
+        {
+            Debug.Log("AKVR BR Options: native button builder is not a defined script; layout retained");
+            return false;
+        }
+
+        // Register after reaching this live pause movie. Never configure or change the
+        // function flags: the existing BmSDK dispatcher can already see scripted calls.
+        var redirectManager = typeof(Script).Assembly.GetType("BmSDK.Framework.Redirection.RedirectManager");
+        var local = redirectManager?.GetField("Local", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+        var cache = local?.GetType().GetMethod("CacheRedirectors", new[] { typeof(Type), typeof(Type) });
+        if (cache == null)
+        {
+            Debug.Log("AKVR BR Options: local BmSDK registration unavailable; layout retained");
+            return false;
+        }
+        cache.Invoke(local, new object[] { typeof(PauseButtonBuilder), typeof(RGFxMovieUI_Pause) });
+        _builderCached = true;
+        return true;
+    }
+
+    private bool ResolvePanel()
+    {
+        if (_openPanel != null) return true;
+        nint module = GetModuleHandleW("dinput8Hooked.dll");
+        if (module == 0 || !NativeLibrary.TryGetExport(module, "akvr_panel_set", out var panel))
+        {
+            Debug.Log("AKVR BR Options: BR panel export unavailable; layout retained");
+            return false;
+        }
+        _openPanel = Marshal.GetDelegateForFunctionPointer<OpenPanel>(panel);
+        return true;
+    }
+}
+
+// No ScriptComponent attribute: BmSDK must not discover and configure this during startup.
+public sealed class PauseButtonBuilder : ScriptComponent<RGFxMovieUI_Pause>
+{
+    public bool Inserted { get; private set; }
+    public int StockRows { get; private set; }
+
+    [ComponentRedirect(nameof(RGFxMovieUI.UC_AddButton))]
+    private void AddButton(int id, FString label, bool rollOver, bool showNew, bool disabled, FString localization)
+    {
+        Owner.UC_AddButton(id, label, rollOver, showNew, disabled, localization);
+        ++StockRows;
+        if (Inserted || id != 9 || !string.Equals(label.ToString(), "OptionsGraphics", StringComparison.OrdinalIgnoreCase))
+            return;
+        using var brLabel = new FString("BR OPTIONS");
+        using var literalPrefix = new FString(" ");
+        Owner.UC_AddButton(PauseMenuLayout.BrOptionsId, brLabel, true, false, false, literalPrefix);
+        Inserted = true;
+    }
+}

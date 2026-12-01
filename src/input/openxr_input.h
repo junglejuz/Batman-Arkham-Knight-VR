@@ -36,7 +36,7 @@ struct InputSnapshot {
     X(CreateAction) X(SuggestInteractionProfileBindings) X(AttachSessionActionSets) \
     X(CreateActionSpace) X(DestroySpace) X(SyncActions) X(GetActionStatePose) \
     X(GetActionStateFloat) X(GetActionStateVector2f) X(GetActionStateBoolean) \
-    X(LocateSpace) X(GetCurrentInteractionProfile)
+    X(LocateSpace) X(GetCurrentInteractionProfile) X(ApplyHapticFeedback)
 struct Dispatch {
 #define AKVR_INPUT_MEMBER(name) PFN_xr##name name = nullptr;
     AKVR_INPUT_FUNCTIONS(AKVR_INPUT_MEMBER)
@@ -63,6 +63,7 @@ public:
     void invalidate();
     void profiles_changed() { profilesDirty_ = true; invalidate(); }
     void sample(XrTime time, XrSpace base, bool focused);
+    void apply_haptic(unsigned hand, float amplitude, float durationSeconds, float frequencyHz);
     const InputSnapshot& snapshot() const { return snapshot_; }
 private:
     bool check(XrResult result, const char* operation, unsigned slot = 0);
@@ -72,6 +73,7 @@ private:
     XrSession session_ = XR_NULL_HANDLE;
     XrActionSet set_ = XR_NULL_HANDLE;
     XrAction actions_[ActionCount]{};
+    XrAction haptic_ = XR_NULL_HANDLE;
     XrPath hands_[2]{};
     unsigned controllerExtensions_ = 0;
     XrSpace spaces_[2][2]{};

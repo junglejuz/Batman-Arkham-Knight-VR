@@ -4,6 +4,8 @@ set(CMAKE_CXX_STANDARD 17)
 enable_testing()
 add_executable(two_bone two_bone.cpp)
 add_test(NAME two_bone_arm_ik_math COMMAND two_bone)
+add_executable(native_settings_ini native_settings_ini.cpp)
+add_test(NAME native_vr_settings_ini_preserves_other_keys COMMAND native_settings_ini)
 
 # Configure the runtime once first: its pinned SDK generates these headers.
 set(AKVR_OPENXR_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../builds/current/runtime/_deps/openxr/include"

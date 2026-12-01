@@ -53,7 +53,7 @@ public sealed unsafe class CapeStunTrace : Script
         var controller = Game.GetPlayerController(0) as RPlayerControllerCombat;
         var pawn = controller is { IsValid: true } ? controller.Pawn as RPawnPlayerBm : null;
         bool eligible = Eligible(controller, pawn);
-        offer(eligible && !MotionCombat.IsMidCombo ? pawn!.Ptr : 0);
+        offer(eligible ? pawn!.Ptr : 0);
         if (vrContext() != 0) lastVrContext = now;
         bool gameplay = controller is { IsValid: true, bCinematicMode: false } && now - lastVrContext <= 170 &&
                         pawn?.WorldInfo is { IsValid: true, Pauser: null };

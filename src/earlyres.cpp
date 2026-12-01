@@ -832,6 +832,11 @@ namespace {
 
     int  g_dxgi11 = -1;     // DXGI11: 0 off, 1 game calls only, 2 every call: see hooks.cpp install_creation_hooks. -1 (default) = SVRAUTO
     int g_comfortChanged = -1;      // -1 = not attempted, else lines flipped
+    // THREADLAG 2026-12-01: akvr_settings.ini threadlag=1 writes OneFrameThreadLag=True (the game thread may run one
+    // frame ahead of the render thread = the two overlap instead of taking turns). Default 0 = False, as THREADSYNC
+    // chose for marker / rain alignment. Under engine stereo both eyes come from one frame and are submitted with
+    // their stamped pose, so this is an A/B switch to test in the headset, not a default.
+    bool g_threadLag = false;
 
     // Is geo-11 installed alongside us? `d3dxdm.ini` is its stereo config and
     // nothing else ships that name, so its presence in Binaries\Win64 is a
@@ -934,6 +939,9 @@ namespace {
             // targets". It crashed twice with the test tools on, not since they are off (FIX_CHANGES 6).
             if (force && g_geo11 && windowKey && !g_engH)
                 force = nullptr;
+            static const ConfigForce kLagOn = { "OneFrameThreadLag=", "True", false };   // THREADLAG
+            if (force && g_threadLag && strcmp(force->key, "OneFrameThreadLag=") == 0)
+                force = &kLagOn;
             // DOFON 2026-10-06 - JJ: choosing "on" again changed nothing: dofoff=0 only stopped forcing False, so the file
             // kept the False an earlier start had written (his "on" comparison runs were really off). On = the game's own
             // values back: True in [SystemSettings] and the quality buckets 2-5 (stock; bucket 1, Mobile and Flash are
@@ -1717,21 +1725,27 @@ namespace {
     // 1.50 ms in a minute): one remembered region per thread meant a VirtualQuery system call on nearly every HUD node
     // read (the walk crosses many allocations). 64 regions per thread now, each trusted for 1 s (the reads stay inside
     // __try, so a region freed within that second costs a caught exception, nothing more).
-    struct PgC { uintptr_t lo, hi; DWORD t; };
+    // PAGECACHE 2026-12-01 (CPU trace: VirtualQuery from here was still ~0.8% of the game's CPU, in the kernel): 256 slots
+    // instead of 64 (fewer collisions between the allocations one walk crosses), and an unusable region is remembered too
+    // (bad pointers were queried again on every read). A "no" is trusted for 250 ms only, a "yes" for 1 s as before.
+    struct PgC { uintptr_t lo, hi; DWORD t; bool ok; };
     bool page_ok(uintptr_t p, size_t n)
     {
-        static thread_local PgC tl_pg[64];
+        static thread_local PgC tl_pg[256];
         const DWORD now = GetTickCount();
-        PgC& e = tl_pg[(p >> 16) & 63];
-        if (p >= e.lo && p + n <= e.hi && now - e.t < 1000) return true;
+        PgC& e = tl_pg[(p >> 16) & 255];
+        if (p >= e.lo && p < e.hi && now - e.t < (e.ok ? 1000u : 250u))
+        {
+            if (!e.ok) return false;
+            if (p + n <= e.hi) return true;
+        }
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery((const void*)p, &mbi, sizeof(mbi))) return false;
         const DWORD pr = mbi.Protect;
-        if (mbi.State != MEM_COMMIT || (pr & (PAGE_GUARD | PAGE_NOACCESS)) ||
-            !(pr & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
-            return false;
         e.lo = (uintptr_t)mbi.BaseAddress; e.hi = e.lo + mbi.RegionSize; e.t = now;
-        return p + n <= e.hi;
+        e.ok = !(mbi.State != MEM_COMMIT || (pr & (PAGE_GUARD | PAGE_NOACCESS)) ||
+            !(pr & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)));
+        return e.ok && p + n <= e.hi;
     }
     volatile LONG g_scanBusy = 0;          // the live push can call in from another thread
     bool deep_scan(uintptr_t root, char* out)
@@ -3025,7 +3039,7 @@ namespace {
         char buf[4096]; DWORD got = 0;
         {
             static char all[65536]; DWORD n = 0;
-            if (ReadFile(h, all, sizeof(all) - 1, &n, nullptr) && n) { all[n] = 0; g_dxgi11 = read_int(all, "dxgi11", -1); g_dlssMode = read_int(all, "dlss", 0); }   // DLSS D1: the whole file (buf below is only 4 KB)
+            if (ReadFile(h, all, sizeof(all) - 1, &n, nullptr) && n) { all[n] = 0; g_dxgi11 = read_int(all, "dxgi11", -1); g_dlssMode = read_int(all, "dlss", 0); g_threadLag = read_int(all, "threadlag", 0) != 0; }   // DLSS D1: the whole file (buf below is only 4 KB); THREADLAG
             SetFilePointer(h, 0, nullptr, FILE_BEGIN);
         }
         if (ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr) && got)
@@ -3276,6 +3290,7 @@ bool        akvr_early_enabled()    { return g_enabled; }
 int         akvr_early_width()      { return render_w(); }
 int         akvr_early_height()     { return render_h(); }
 bool        akvr_early_geo11()      { return g_geo11; }
+bool        akvr_early_thread_lag() { return g_threadLag; }   // THREADLAG: hooks.cpp writes it back on save
 // SVRAUTO 2026-10-09 / DXGI11-CAPTURE 2026-11-29: enable the game-only DXGI 1.1
 // factory upgrade automatically in engine stereo (-akn) regardless of OpenXR
 // runtime. Both SteamVR and external OpenXR capture/mirror layers (such as

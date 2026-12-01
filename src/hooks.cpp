@@ -50,6 +50,7 @@ extern "C" __declspec(dllexport) int akvr_batmobile_cockpit_markers()
 #include "input/openxr_input.h"
 #include "core/input_log.h"
 #include "core/input_trace.h"
+#include "core/native_settings_ini.h"
 #include "present_probe.h"
 #include "frameid.h"
 #include "geo11conv.h"
@@ -62,6 +63,7 @@ extern "C" __declspec(dllexport) int akvr_batmobile_cockpit_markers()
 #include "input/roomscale_bridge.h"
 #include "input/body_follow.h"
 #include "input/gadget_aim.h"   // GADGETPOSE / GADGETAIM
+#include "input/forearm_hologram.h"
 #include "input/gadget_holsters.h"   // GADGETHOLSTERS
 #include "ik/arm_input.h"
 #include "ik/hand_pose_tuner.h"
@@ -70,6 +72,7 @@ extern "C" __declspec(dllexport) int akvr_batmobile_cockpit_markers()
 #include "mouse_input_policy.h"
 #include "desktop_mirror.h"
 #include <mutex>
+#include <algorithm>
 #include <string>
 #include <vector>   // PARTOPEN
 #include "imgui.h"
@@ -88,6 +91,7 @@ bool        akvr_early_enabled();
 int         akvr_early_width();     // derived â€” no setter, it can't drift from the size
 int         akvr_early_height();
 bool        akvr_early_geo11();   // geo-11 is installed next to us (d3dxdm.ini present)
+bool        akvr_early_thread_lag();   // THREADLAG: read at start-up by earlyres.cpp (applies at the next launch)
 const wchar_t* akvr_gamepad_hook_diag();   // gamepad.cpp: which XInput the panel chord reads (AKN)
 const char* akvr_xr_share_probe();   // xr.cpp: SHAREPROBE
 bool        akvr_early_dxgi11();
@@ -454,6 +458,14 @@ namespace
     bool     g_keepFocus    = true;
     bool     g_desktopMirror = true;
     int      g_desktopMirrorRate = 30;
+    // GAMEPRESENT 2026-12-01: once the desktop mirror owns the screen the game's own window is hidden, but the game
+    // still presented it every frame. game_present_rate= 0 (every frame, as before) | 60 | 30 | 15 presents per second
+    // while the mirror has the screen; the headset, input and the mirror window are not affected (they run in hkPresent).
+    int      g_gamePresentRate = 0;
+    volatile LONG c_gamePresentSkipped = 0;
+    // HIDDENMASK 2026-12-01: hiddenmask=1 asks the headset runtime for its lens-corner mask at start-up (xr.cpp); AKN then
+    // marks those pixels as already drawn in each eye's depth. 0 (default) = never requested. Applies at the next launch.
+    bool     g_hiddenMask = false;
     // Declared this high because BOTH the window-proc size-ceiling override and
     // the per-frame client resync below need it.
     bool g_showAdvanced = false;    // TIDY3: advancedpanel=1 in the settings file shows Advanced
@@ -995,8 +1007,162 @@ namespace
     }
 
     bool g_toneTest = false;   // TONETEST: settings tonetest=1 (one-off diagnosis, not saved)
+    std::mutex g_settingsWriteMutex;
+
+    // BmSDK calls from the game thread. Present owns the setters and normal settings saves.
+    enum NativeVrSetting : int {
+        VrRendering, VrWorldScale, VrPictureSize, VrFov, VrWidth, VrHeight,
+        VrDlss, VrDlssModel, VrSharpness, VrPerspective, VrSettingCount
+    };
+    constexpr int PictureReferenceHeight = 2860;
+    constexpr int DlssPresets[] = {0, 11, 10, 13, 12};
+    volatile LONG g_nativeSettingsRequests[VrSettingCount]{};
+    volatile LONG g_nativeSettingsValues[VrSettingCount]{};
+    volatile LONG g_nativeSliderReadouts[3]{};
+    volatile LONG g_nativeSettingsAvailable = 0;
+    int g_dlssModelSetting = 0;
+    int g_textureSharpnessSetting = 1;
+    bool g_monoRendering = false;
+
+    void settings_save();
+
+    int native_slider(float value, float minimum, float maximum)
+    {
+        return int(std::clamp(lroundf((value - minimum) * 100.0f / (maximum - minimum)), 0L, 100L));
+    }
+
+    float native_world_scale(float position) { return 0.5f + 1.5f * position; }
+    float native_fov_scale(float position) { return 0.65f + 0.35f * position; }
+
+    int native_picture_height(float position, int maxHeight)
+    {
+        return std::min<int>(maxHeight, (int(lroundf(PictureReferenceHeight * 0.5f +
+            (maxHeight - PictureReferenceHeight * 0.5f) * position)) + 2) & ~3);
+    }
+
+    void select_rendering(int value)
+    {
+        g_monoRendering = value == 2;
+        g_afwSet = value == 1;
+        akn_command(g_afwSet ? "afw 1" : "afw 0");
+        akn_command(g_monoRendering ? "stereo 0" : "stereo 1");
+    }
+
+    void select_dlss_model(int value)
+    {
+        g_dlssModelSetting = value;
+        char command[32];
+        snprintf(command, sizeof(command), "dlsspreset %d", DlssPresets[value]);
+        akn_command(command);
+    }
+
+    void select_texture_sharpness(int value)
+    {
+        g_textureSharpnessSetting = value;
+        char command[32];
+        snprintf(command, sizeof(command), "mipbias %d", value);
+        akn_command(command);
+    }
+
+    bool save_native_setting(const char* key, int value)
+    {
+        const std::lock_guard lock(g_settingsWriteMutex);
+        const std::wstring path = settings_path();
+        if (path.empty()) return false;
+
+        FILE* input = _wfopen(path.c_str(), L"rb");
+        if (!input) return false;
+        std::string source;
+        char chunk[4096];
+        size_t count;
+        while ((count = fread(chunk, 1, sizeof(chunk), input)) != 0) {
+            source.append(chunk, count);
+            if (source.size() > 1024 * 1024) break;
+        }
+        const bool readable = feof(input) && !ferror(input);
+        fclose(input);
+        if (!readable) return false;
+
+        const std::string updated = akvr::native_settings::update_ini(source, key, value);
+
+        wchar_t temporary[MAX_PATH];
+        const std::wstring directory = path.substr(0, path.find_last_of(L"\\/"));
+        if (!GetTempFileNameW(directory.c_str(), L"akv", 0, temporary)) return false;
+        FILE* output = _wfopen(temporary, L"wb");
+        bool written = false;
+        if (output) {
+            written = fwrite(updated.data(), 1, updated.size(), output) == updated.size();
+            written = fclose(output) == 0 && written;
+        }
+        if (written && MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+        DeleteFileW(temporary);
+        return false;
+    }
+
+    void apply_native_settings_request()
+    {
+        if (!akvr_engine_stereo() || !akn_link()) return;
+        static bool renderingRestored = false;
+        if (!renderingRestored) {
+            renderingRestored = true;
+            if (g_monoRendering) select_rendering(2);
+        }
+
+        const int maxHeight = akvr_early_max_height();
+        static ULONGLONG pendingSaveAt = 0;
+        bool persist = false;
+        for (int setting = 0; setting < VrSettingCount; ++setting) {
+            const int value = int(InterlockedExchange(&g_nativeSettingsRequests[setting], 0)) - 1;
+            if (value < 0) continue;
+            const float t = value / 100.0f;
+            switch (setting) {
+            case VrRendering: select_rendering(value); persist = true; break;
+            case VrWorldScale: akvr_head_pos_scale_set(native_world_scale(t) * kLeanAt1); persist = true; break;
+            case VrPictureSize: {
+                akvr_engine_res_set(native_picture_height(t, maxHeight));
+                akvr_early_size_set(akvr_engine_res());
+                persist = true;
+                break;
+            }
+            case VrFov: akvr_xr_fov_scale_set(native_fov_scale(t)); persist = true; break;
+            case VrDlss: if (save_native_setting("dlss", value)) akvr_dlss_mode_set(value); break;
+            case VrDlssModel: select_dlss_model(value); break;
+            case VrSharpness: select_texture_sharpness(value); break;
+            case VrPerspective: if (save_native_setting("first_person", value)) akvr_fp_set(value != 0); break;
+            }
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (persist) pendingSaveAt = now + 400;
+        if (pendingSaveAt && now >= pendingSaveAt) {
+            settings_save();
+            pendingSaveAt = 0;
+        }
+
+        uint32_t width = 0, height = 0;
+        akvr_xr_backbuffer_size(width, height);
+        const int currentHeight = akvr_engine_res() > 0 ? akvr_engine_res() : PictureReferenceHeight;
+        const float world = akvr_head_pos_scale() / kLeanAt1;
+        const float fov = akvr_xr_fov_scale();
+        InterlockedExchange(&g_nativeSliderReadouts[0], lroundf(world * 100.0f));
+        InterlockedExchange(&g_nativeSliderReadouts[1], lroundf(100.0f * currentHeight / PictureReferenceHeight));
+        InterlockedExchange(&g_nativeSliderReadouts[2], lroundf(fov * 100.0f));
+        const int afw = akn_query("akn_afw_state");
+        const LONG values[VrSettingCount] = {
+            g_monoRendering ? 2 : (afw >= 0 ? afw & 1 : g_afwSet),
+            native_slider(world, 0.5f, 2.0f),
+            native_slider(float(currentHeight), PictureReferenceHeight * 0.5f, float(maxHeight)),
+            native_slider(fov, 0.65f, 1.0f),
+            LONG(width), LONG(height), LONG(akvr_dlss_mode()), LONG(g_dlssModelSetting),
+            LONG(g_textureSharpnessSetting), akvr_fp() ? 1L : 0L
+        };
+        for (int i = 0; i < VrSettingCount; ++i) InterlockedExchange(&g_nativeSettingsValues[i], values[i]);
+        InterlockedExchange(&g_nativeSettingsAvailable, 1);
+    }
+
     void settings_save()
     {
+        const std::lock_guard lock(g_settingsWriteMutex);
         std::wstring path = settings_path();
         if (path.empty()) return;
         FILE* f = _wfopen(path.c_str(), L"wb");
@@ -1011,6 +1177,7 @@ namespace
         fprintf(f, "armik_preview=%d\n",akvr_arm_ik_enabled()?1:0);
         fprintf(f, "armik_drive=%d\n",akvr_arm_ik_drive_enabled()?1:0);
         fprintf(f, "hand_gestures=%d\n",akvr_hand_gestures_enabled()?1:0);
+        fprintf(f, "wrist_side_bend_deg=%.1f,%.1f\n", akvr_wrist_side_bend(0), akvr_wrist_side_bend(1));
         fprintf(f, "arm_forearm_twist_deg=%.1f,%.1f\n", akvr_arm_forearm_twist(0), akvr_arm_forearm_twist(1));
         fprintf(f, "arm_upper_roll_deg=%.1f,%.1f\n", akvr_arm_upper_roll(0), akvr_arm_upper_roll(1));
         akvr::ik::ArmCalibration armCalibration{};
@@ -1117,6 +1284,9 @@ namespace
         fprintf(f, "vpfill=%d\n",   g_vpFill ? 1 : 0);
         fprintf(f, "windowed=%d\n", g_forceWindowed ? 1 : 0);
         fprintf(f, "desktop_mirror=%d\ndesktop_mirror_rate=%d\n", g_desktopMirror ? 1 : 0, g_desktopMirrorRate);
+        fprintf(f, "game_present_rate=%d\n", g_gamePresentRate);   // GAMEPRESENT
+        fprintf(f, "threadlag=%d\n", akvr_early_thread_lag() ? 1 : 0);   // THREADLAG (earlyres.cpp reads it at start-up)
+        fprintf(f, "hiddenmask=%d\n", g_hiddenMask ? 1 : 0);   // HIDDENMASK
         fprintf(f, "squareview=%d\n", akvr_xr_square_present() ? 1 : 0);
         // bigres â€” read by earlyres.cpp at DLL load, long before this file's loader
         // runs, so it has its own tiny parser. Written here so the panel's slider
@@ -1128,6 +1298,7 @@ namespace
         if (!akvr_early_dxgi11_auto())
             fprintf(f, "dxgi11=%d\n",   akvr_early_dxgi11_mode());   // preserve explicit override across saves
         fprintf(f, "afw=%d\n",          g_afwSet);           // AFW: read by AKN (afw.cpp) at start
+        fprintf(f, "monorender=%d\n",   g_monoRendering ? 1 : 0);
         fprintf(f, "first_person=%d\n", akvr_fp() ? 1 : 0);   // FIRSTPERSON
         fprintf(f, "fp_forward_cm=%.1f\n", akvr_fp_fwd());
         fprintf(f, "fp_up_cm=%.1f\n", akvr_fp_up());
@@ -1191,6 +1362,9 @@ namespace
         fprintf(f, "xrspace=%d\n",      akvr_xr_space_mode());   // SVRSPACE
         fprintf(f, "svrstraight=%d\n",  akvr_xr_svr_straight());   // SVRSTRAIGHT
         hud_attachments::save(f);
+        const auto forearm = akvr::forearm::settings();
+        fprintf(f, "forearm_hologram=%.4f,%.3f,%.3f,%d\n", forearm.along, forearm.lift, forearm.side, forearm.map);
+        fprintf(f, "forearm_beam=%d\n", akvr::forearm::beam_enabled() ? 1 : 0);
         fclose(f);
     }
 
@@ -1204,6 +1378,11 @@ namespace
         while (fgets(line, sizeof(line), f))
         {
             float v; int iv;
+            akvr::forearm::Settings forearm;
+            if (sscanf(line, "forearm_hologram=%f,%f,%f,%d", &forearm.along, &forearm.lift, &forearm.side, &forearm.map) == 4)
+                akvr::forearm::set_settings(forearm);
+            if (sscanf(line, "forearm_beam=%d", &iv) == 1)
+                akvr::forearm::set_beam_enabled(iv != 0);
             // 2026-10-06: newer keys as separate checks (the else-if chain below hit MSVC's nesting limit, C1061)
             if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0) hud_attachments::load_line(line);
             if (sscanf_s(line, "headset_gaze=%d", &iv) == 1 && iv >= 0 &&
@@ -1217,8 +1396,12 @@ namespace
             if (sscanf(line, "desktop_mirror=%d", &iv) == 1) g_desktopMirror = (iv != 0);
             if (sscanf(line, "desktop_mirror_rate=%d", &iv) == 1)
                 g_desktopMirrorRate = (iv == 0 || iv == 60) ? iv : 30;
+            if (sscanf(line, "game_present_rate=%d", &iv) == 1)   // GAMEPRESENT
+                g_gamePresentRate = (iv == 60 || iv == 30 || iv == 15) ? iv : 0;
+            if (sscanf(line, "hiddenmask=%d", &iv) == 1) g_hiddenMask = iv != 0;   // HIDDENMASK
             if (sscanf(line, "afwmode=%d", &iv) == 1) g_afwModeSet = iv >= 1 && iv <= 3 ? iv : 3;   // AFW
             if (sscanf(line, "afw=%d", &iv) == 1) g_afwSet = iv ? 1 : 0;
+            if (sscanf(line, "monorender=%d", &iv) == 1) g_monoRendering = iv != 0;
             if (sscanf(line, "first_person=%d", &iv) == 1) akvr_fp_set(iv != 0);   // FIRSTPERSON
             if (sscanf(line, "fp_forward_cm=%f", &v) == 1) akvr_fp_fwd_set(v);
             if (sscanf(line, "fp_up_cm=%f", &v) == 1) akvr_fp_up_set(v);
@@ -1258,6 +1441,11 @@ namespace
             if (sscanf(line, "armik_preview=%d", &iv) == 1) akvr_arm_ik_enable(iv!=0);
             if (sscanf(line, "armik_drive=%d", &iv) == 1) akvr_arm_ik_drive_enable(iv!=0);
             if (sscanf(line, "hand_gestures=%d", &iv) == 1) akvr_hand_gestures_enable(iv!=0);
+            float leftBend, rightBend;
+            if (sscanf(line, "wrist_side_bend_deg=%f,%f", &leftBend, &rightBend) == 2) {
+                akvr_wrist_side_bend_set(0, leftBend);
+                akvr_wrist_side_bend_set(1, rightBend);
+            }
             float leftTwist, rightTwist;
             if (sscanf(line, "arm_forearm_twist_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
                 akvr_arm_forearm_twist_set(0, leftTwist);
@@ -2546,24 +2734,22 @@ namespace
                 if (dm > 0)
                 {   // DLSSMODEL 2026-10-08 (JJ: "adjust the DLSS preset on the fly?"): the transformer model, live (DLSS
                     // rebuilds its history for a moment). 310.9: K = recommended, J = a little less ghosting, more flicker.
-                    static int s_model = 0;
-                    static const struct { const char* name; int preset; } kModels[] = { {"default (K)", 0}, {"K", 11}, {"J", 10}, {"M", 13}, {"L", 12} };
+                    static const char* kModels[] = {"default (K)", "K", "J", "M", "L"};
                     ImGui::TextUnformatted("DLSS model (live):");
                     for (int i = 0; i < 5; ++i)
                     {
                         ImGui::SameLine();
-                        char lbl[48]; snprintf(lbl, sizeof(lbl), "%s##dlm%d", kModels[i].name, i);
-                        if (ImGui::RadioButton(lbl, s_model == i)) { s_model = i; char c[32]; snprintf(c, sizeof(c), "dlsspreset %d", kModels[i].preset); akn_command(c); }
+                        char lbl[48]; snprintf(lbl, sizeof(lbl), "%s##dlm%d", kModels[i], i);
+                        if (ImGui::RadioButton(lbl, g_dlssModelSetting == i)) select_dlss_model(i);
                     }
                     // MIPBIAS 2026-10-08: texture detail picked for the headset size, not the small render (Luma's method), live
-                    static int s_mip = 1;
                     static const char* kMip[] = { "off", "full (recommended)", "mild" };
                     ImGui::TextUnformatted("texture sharpness (live):");
                     for (int i = 0; i < 3; ++i)
                     {
                         ImGui::SameLine();
                         char lbl[48]; snprintf(lbl, sizeof(lbl), "%s##mip%d", kMip[i], i);
-                        if (ImGui::RadioButton(lbl, s_mip == i)) { s_mip = i; char c[24]; snprintf(c, sizeof(c), "mipbias %d", i); akn_command(c); }
+                        if (ImGui::RadioButton(lbl, g_textureSharpnessSetting == i)) select_texture_sharpness(i);
                     }
                 }
             }
@@ -2579,8 +2765,9 @@ namespace
                 const int st = akn_query("akn_afw_state");
                 if (st >= 0) { g_afwSet = st & 1; g_afwModeSet = (st >> 4) & 15; }   // AKN's live state (command.txt tests change it too)
                 ImGui::TextUnformatted("3D rendering");   // AFWNAMES 2026-10-11 (JJ): named as in the Arkham City mod
-                if (ImGui::RadioButton("Native (both eyes drawn every frame)##afw0", g_afwSet == 0)) { g_afwSet = 0; akn_command("afw 0"); settings_save(); }
-                if (ImGui::RadioButton("AFW (one eye drawn per frame, the other warped)##afw1", g_afwSet == 1)) { g_afwSet = 1; akn_command("afw 1"); settings_save(); }
+                if (ImGui::RadioButton("Native (both eyes drawn every frame)##afw0", !g_monoRendering && g_afwSet == 0)) { select_rendering(0); settings_save(); }
+                if (ImGui::RadioButton("AFW (one eye drawn per frame, the other warped)##afw1", !g_monoRendering && g_afwSet == 1)) { select_rendering(1); settings_save(); }
+                if (ImGui::RadioButton("Mono##rendering", g_monoRendering)) { select_rendering(2); settings_save(); }
                 if (g_afwSet)
                 {
                     static const char* kM[] = { "this frame", "previous frame", "both (best)" };
@@ -3188,6 +3375,64 @@ namespace
         // ---- MENUS AND SCREENS ------------------------------------------------------
         ImGui::SetNextItemOpen(false, ImGuiCond_Once); if (ImGui::CollapsingHeader("MENUS AND SCREENS"))
         {
+            {
+                // WristHologram.cs polls this marker during gameplay.
+                static const std::wstring marker = [] {
+                    const auto path = settings_path();
+                    if (path.empty()) return std::wstring{};
+                    return path.substr(0, path.find_last_of(L"\\/")) + L"\\akn\\wrist_hologram.enable";
+                }();
+                static DWORD markerError = ERROR_SUCCESS;
+                const DWORD attributes = marker.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(marker.c_str());
+                bool enabled = attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+                ImGui::BeginDisabled(marker.empty());
+                if (ImGui::Checkbox("Wrist hologram test card", &enabled))
+                {
+                    markerError = ERROR_SUCCESS;
+                    if (enabled)
+                    {
+                        HANDLE file = CreateFileW(marker.c_str(), GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (file == INVALID_HANDLE_VALUE) markerError = GetLastError();
+                        else CloseHandle(file);
+                    }
+                    else if (!DeleteFileW(marker.c_str()))
+                    {
+                        const DWORD error = GetLastError();
+                        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) markerError = error;
+                    }
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Close the VR menu and raise Batman's right wrist on foot.");
+                if (markerError != ERROR_SUCCESS)
+                    ImGui::TextDisabled("Could not change the wrist test (Windows error %lu).", markerError);
+                auto forearm = akvr::forearm::settings();
+                bool beam = akvr::forearm::beam_enabled();
+                if (ImGui::Checkbox("Projection beam", &beam)) {
+                    akvr::forearm::set_beam_enabled(beam);
+                    settings_save();
+                }
+                if (ImGui::TreeNode("Forearm hologram placement")) {
+                    const bool along = ImGui::SliderFloat("Along forearm", &forearm.along, 0.f, 1.f, "%.2f");
+                    bool save = ImGui::IsItemDeactivatedAfterEdit();
+                    const bool lift = ImGui::SliderFloat("Lift", &forearm.lift, 4.f, 28.f, "%.1f");
+                    save |= ImGui::IsItemDeactivatedAfterEdit();
+                    const bool side = ImGui::SliderFloat("Side offset", &forearm.side, -18.f, 18.f, "%.1f");
+                    save |= ImGui::IsItemDeactivatedAfterEdit();
+                    if (along || lift || side) akvr::forearm::set_settings(forearm);
+                    if (ImGui::Button("Save placement")) save = true;
+                    ImGui::SameLine();
+                    if (ImGui::Button("Reset placement")) {
+                        akvr::forearm::Settings defaults;
+                        defaults.map = forearm.map;
+                        akvr::forearm::set_settings(defaults);
+                        save = true;
+                    }
+                    if (save) settings_save();
+                    ImGui::TreePop();
+                }
+            }
             {   // MENUFIT 2026-10-06 - JJ: the gadget wheel stretched, the AR challenges screen clipped
                 bool mf = akvr_menu_fit();
                 if (ImGui::Checkbox("keep pop-up menus in their own shape  (gadget wheel, challenges)", &mf)) { akvr_menu_fit_set(mf); settings_save(); }
@@ -3460,6 +3705,15 @@ namespace
                 if (drive) akvr_xr_input_enable(true);
                 akvr_arm_ik_drive_enable(drive);
                 settings_save();
+            }
+            constexpr float wristBendLimit = akvr_wrist_side_bend_limit;
+            for (unsigned side = 0; side < 2; ++side) {
+                float bend = akvr_wrist_side_bend(side);
+                if (SliderStep(side == 0 ? "Left wrist side bend (deg)" : "Right wrist side bend (deg)",
+                        &bend, -wristBendLimit, wristBendLimit, "%+.0f")) {
+                    akvr_wrist_side_bend_set(side, bend);
+                    settings_save();
+                }
             }
             bool gestures = akvr_hand_gestures_enabled();
             if (ImGui::Checkbox("Hand Gestures", &gestures)) {
@@ -3942,6 +4196,8 @@ namespace
             fprintf(f, "   %s\n", akvr_far_rain_diag());    // FARRAIN
             // PANELTIDY5 2026-10-11: the rain probe, near rain, rain writer and draw-kind lines removed.
             fprintf(f, "   native capture timing: %s Present (comparison test)\n", g_nativeAfterPresent ? "AFTER" : "BEFORE");
+            fprintf(f, "   game window presents: rate %d/s while the mirror has the screen (0 = every frame), skipped so far %ld\n",
+                    g_gamePresentRate, (long)c_gamePresentSkipped);   // GAMEPRESENT
             {
                 int div = 1; double hz = 0.0; long late = 0, frames = 0;
                 akvr_xr_fps_lock_info(div, hz, late, frames);
@@ -4512,6 +4768,7 @@ namespace
         // }
 
         process_hotkeys();   // F-keys work every frame, even while the panel is hidden
+        apply_native_settings_request();
 
         // --- one OpenXR frame per Present (M4b) ---
         // begin: sample the single predicted head pose; then the camera injection
@@ -4835,7 +5092,19 @@ namespace
             akvr_camera_finalize_count(), submitGameplay, deferNativeSubmit, xrBeginMs, akvr_xr_wait_ms(),
             akvr_xr_pose_delay_used());
         const double presentStart = akvr_probe_clock_ms();
-        const HRESULT result = oPresent(swapChain, 0, flags);
+        // GAMEPRESENT: while the mirror has the screen the game window is hidden; present it only on a fixed time grid
+        // (due times on the clock, not every Nth frame; restart the grid after falling a period behind). Never a test call.
+        bool presentNow = true;
+        if (g_gamePresentRate > 0 && !(flags & DXGI_PRESENT_TEST) && !deferNativeSubmit && akvr::desktop::handed_off())
+        {
+            static double s_due = 0.0;
+            const double period = 1000.0 / g_gamePresentRate;
+            if (presentStart < s_due) presentNow = false;
+            else s_due = (presentStart - s_due > period) ? presentStart + period : s_due + period;
+        }
+        HRESULT result = S_OK;
+        if (presentNow) result = oPresent(swapChain, 0, flags);
+        else InterlockedIncrement(&c_gamePresentSkipped);
         const double presentMs = akvr_probe_clock_ms() - presentStart;
         if (deferNativeSubmit)
         {
@@ -5632,6 +5901,39 @@ void akvr_stop()
     akvr_audiosync_shutdown();   // AUDIOSYNC: never leave the sound held
     akvr_camera_shutdown();
     if (!akvr_early_geo11()) kiero::shutdown();   // never initialised on the geo-11 path
+}
+
+bool akvr_hiddenmask_setting() { return g_hiddenMask; }   // HIDDENMASK: read by xr.cpp before the OpenXR instance
+
+extern "C" __declspec(dllexport) int akvr_native_settings_get(int setting)
+{
+    if (setting < 0 || setting >= VrSettingCount || !InterlockedCompareExchange(&g_nativeSettingsAvailable, 0, 0))
+        return -1;
+    return InterlockedCompareExchange(&g_nativeSettingsValues[setting], 0, 0);
+}
+
+extern "C" __declspec(dllexport) int akvr_native_settings_version() { return 2; }
+
+// Return the displayed multiplier in hundredths. A negative position reads the live snapshot.
+extern "C" __declspec(dllexport) int akvr_native_settings_slider_readout(int setting, int position)
+{
+    if (setting < VrWorldScale || setting > VrFov || position > 100 ||
+        !InterlockedCompareExchange(&g_nativeSettingsAvailable, 0, 0)) return -1;
+    if (position < 0) return InterlockedCompareExchange(&g_nativeSliderReadouts[setting - VrWorldScale], 0, 0);
+
+    const float t = position / 100.0f;
+    if (setting == VrWorldScale) return lroundf(native_world_scale(t) * 100.0f);
+    if (setting == VrFov) return lroundf(native_fov_scale(t) * 100.0f);
+    return lroundf(100.0f * native_picture_height(t, akvr_early_max_height()) / PictureReferenceHeight);
+}
+
+extern "C" __declspec(dllexport) int akvr_native_settings_request(int setting, int value)
+{
+    constexpr int maximums[VrSettingCount] = {2, 100, 100, 100, -1, -1, 5, 4, 2, 1};
+    if (setting < 0 || setting >= VrSettingCount || value < 0 || value > maximums[setting] ||
+        !InterlockedCompareExchange(&g_nativeSettingsAvailable, 0, 0)) return 0;
+    InterlockedExchange(&g_nativeSettingsRequests[setting], value + 1);
+    return 1;
 }
 
 // PANELTEST 2026-10-07: AKN's test switch "panel 1|0" + its telemetry (engine stereo: JJ could not open the panel)

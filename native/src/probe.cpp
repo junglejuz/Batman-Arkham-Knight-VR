@@ -678,10 +678,15 @@ void log_vs(const char* n, void* vsp)
 }
 // command file <game>kn\command.txt, read every 100 ms and deleted: "stereo 0|1", "vs 0|1|2", "ipd <units>"
 extern volatile LONG g_capDetBusy; DWORD WINAPI capdet_seq(LPVOID);   // CAPDET (below)
+extern volatile LONG g_hmOn, g_shStat, g_shDetail;   // HIDDENMASK, SHADOWSTAT, SHADOWDETAIL (below)
 void do_command(char* line)
 {
         int v = 0; float x = 0;
         if (akn_afw_cmd(line)) return;   // AFW: afw / afwmode / afwwin / afwlum / afwdbg / afwlog (afw.cpp)
+        // (outside the else-if chain below: it is at MSVC's nesting limit)
+        if (sscanf_s(line, "hiddenmask %d", &v) == 1) { g_hmOn = v ? 1 : 0; logf("command: hidden lens-corner mask %d (also needs hiddenmask=1 in akvr_settings.ini at launch)", v); return; }   // HIDDENMASK
+        if (sscanf_s(line, "shadowstat %d", &v) == 1) { g_shStat = v ? 1 : 0; logf("command: depth-only pass statistics %d", v); return; }   // SHADOWSTAT
+        if (sscanf_s(line, "shadowdetail %d", &v) == 1) { g_shDetail = v ? 1 : 0; logf("command: shaders per small depth target %d", v); return; }   // SHADOWDETAIL
         if (strncmp(line, "headprimitives", 14) == 0 && line[14 + strspn(line + 14, " \t\r\n")] == '\0') {
             InterlockedExchange(&g_headPrimitivePending, 1);
             logf("command: head triangle ID capture armed");
@@ -748,8 +753,7 @@ void do_command(char* line)
         else if (sscanf_s(line, "histswap %d", &v) == 1) { g_histSwap = v; g_histLog = 1; logf("command: own history per eye %d", v); }
         else if (strncmp(line, "eyeshift", 8) == 0) { int e = 0; float u = 0; if (sscanf_s(line + 8, "%d %f", &e, &u) == 2 && e >= 0 && e < 2) { g_eyeShift[e] = u; logf("command: eye %d shifted %.0f units", e, u); } }
         else if (sscanf_s(line, "framesync %d", &v) == 1) { g_frameSync = v; logf("command: frame number sync %d", v); }
-        else if (sscanf_s(line, "rainonce %d", &v) == 1) { g_rainOnce = v; logf("command: rain step once per frame %d (1 = simulation, 2 = splashes, 3 = both: skipped in the second eye)", v); }
-        else if (sscanf_s(line, "rtwait %d", &v) == 1) { g_rtWait = v; logf("command: game thread waits for both eye renders %d", v); }
+        else if (sscanf_s(line, "rainonce %d", &v) == 1) { g_rainOnce = v; logf("command: rain step once per frame %d (1 = simulation, 2 = splashes, 3 = both: skipped in the second eye)", v); }        else if (sscanf_s(line, "rtwait %d", &v) == 1) { g_rtWait = v; logf("command: game thread waits for both eye renders %d", v); }
         else if (sscanf_s(line, "deltazero %d", &v) == 1) { g_deltaZero = v; logf("command: second render with zero elapsed time %d", v); }
         else if (sscanf_s(line, "famdump %d", &v) == 1) { g_famDump = v; logf("command: dump both view families for %d frames", v); }
         else if (sscanf_s(line, "randsync %d", &v) == 1) { g_randSync = v; logf("command: same random numbers for both eyes %d (1 = UE3 seed, 2 = C runtime, 3 = both)", v); }
@@ -2551,14 +2555,17 @@ void d0_mv_scan_cs(ID3D11DeviceContext* c, int w)
     ID3D11UnorderedAccessView* uv[4] = {}; c->CSGetUnorderedAccessViews(0, 4, uv);
     for (int i = 0; i < 4; ++i) if (uv[i]) { ID3D11Resource* r = nullptr; uv[i]->GetResource(&r); d0_mv_note("CS output", nm, i, r, w); if (r) r->Release(); uv[i]->Release(); }
 }
+ID3D11Texture2D* g_eyeDepthCopy[2] = {}; ID3D11Resource* g_eyeDepthSrc[2] = {};
+float g_eyeDepthProj[2][2] = {}; volatile LONG g_eyeDepthProjOk[2] = {};
 void scan_copy_depth(ID3D11DeviceContext* c, bool deferred, ID3D11Resource* r);   // DETCALLOUT (end of file)
+void copy_eye_depth(ID3D11DeviceContext* c, bool deferred, int eye, ID3D11Resource* r);   // Per-eye hardware depth for world-space VR cues
 void probe_copy_smaa(ID3D11DeviceContext* c, bool deferred, ID3D11Resource* r);   // DEPTHPROBE (end of file)
 void depth_probe_after(ID3D11DeviceContext* c);
 // DLSS D1: the game's SMAA is replaced - its edge pass hands us the depth (input 1) and is skipped with the weights
 // pass; the neighbourhood pass becomes a plain copy (input -> output)
 bool dlss_draw_skip(ID3D11DeviceContext* c, bool deferred)
 {
-    if (akn_dlss_mode() <= 0) return false;
+    const bool dlssOn = akn_dlss_mode() > 0;
     const int w = d0_where(deferred);
     if (w > 1) return false;
     ID3D11PixelShader* ps = nullptr; c->PSGetShader(&ps, nullptr, nullptr);
@@ -2566,10 +2573,10 @@ bool dlss_draw_skip(ID3D11DeviceContext* c, bool deferred)
     if (crc == 0x067FF80Fu)
     {
         ID3D11ShaderResourceView* sv = nullptr; c->PSGetShaderResources(1, 1, &sv);
-        if (sv) { ID3D11Resource* r = nullptr; sv->GetResource(&r); if (r) { akn_dlss_note_depth(w, r); if (w == 0) { scan_copy_depth(c, deferred, r); if (g_depthProbe > 0) probe_copy_smaa(c, deferred, r); } r->Release(); } sv->Release(); }   // DETCALLOUT: the depth is only whole here
-        return true;
+        if (sv) { ID3D11Resource* r = nullptr; sv->GetResource(&r); if (r) { copy_eye_depth(c, deferred, w, r); if (dlssOn) akn_dlss_note_depth(w, r); if (w == 0) { scan_copy_depth(c, deferred, r); if (g_depthProbe > 0) probe_copy_smaa(c, deferred, r); } r->Release(); } sv->Release(); }   // DETCALLOUT: the depth is only whole here
+        return dlssOn;
     }
-    return crc == 0x2F55F98Eu;
+    return dlssOn && crc == 0x2F55F98Eu;
 }
 bool dlss_dispatch_replace(ID3D11DeviceContext* c, bool deferred)
 {
@@ -2805,8 +2812,130 @@ void STDMETHODCALLTYPE hk_Blend(ID3D11DeviceContext* c, ID3D11BlendState* bs, co
     }
     o_Blend(c, bs, f, m);
 }
+// SHADOWSTAT 2026-12-01: measurement only (nothing drawn changes). Each eye renders its whole view family, shadows
+// included. Before sharing anything between the eyes, count the depth-only passes (a depth target bound with no colour
+// target = shadow / depth-prepass work) per eye: which depth targets, their size and format, how often bound and how many
+// draws go into each. Logged every second as SHADOWSTAT. "shadowstat 0|1" (default 1).
+volatile LONG g_shStat = 1;
+// SHADOWSTAT2 2026-12-01: the first run logged nothing - this engine binds a colour target even for its shadow passes.
+// Now every depth target bound is counted (the scene depth shows up as one entry), with how often a colour target came along.
+struct ShSlot { void* res; UINT w, h, fmt; volatile LONG binds[3], draws[3], color; UINT rtw, rth, rtfmt; };
+// SHADOWDETAIL 2026-12-01: which shaders draw into each depth target other than the scene depth (to name the quarter-size
+// pass), counted per vertex + pixel shader pair since start, logged every 10 s. "shadowdetail 0|1" (default 1).
+volatile LONG g_shDetail = 1;
+struct ShDet { unsigned long long vs, ps; volatile LONG n; };
+constexpr int kShDet = 16;
+ShDet g_shDet[24][kShDet] = {};
+volatile LONG g_shDetN[24] = {};
+SRWLOCK g_shDetLock = SRWLOCK_INIT;
+constexpr int kShSlots = 24;
+ShSlot g_shSlot[kShSlots] = {};
+volatile LONG g_shSlotN = 0, c_shSlotFull = 0;
+SRWLOCK g_shLock = SRWLOCK_INIT;
+thread_local int tl_shSlot = -1, tl_shEye = 2;   // the depth-only target bound on this thread's context, and its eye
+int sh_eye(bool deferred) { if (deferred) { const LONG e = g_eyeNow; return e == 0 || e == 1 ? (int)e : 2; } return tl_inEyeRender && (tl_eye_render == 0 || tl_eye_render == 1) ? tl_eye_render : 2; }
+void sh_rt_note(UINT n, ID3D11RenderTargetView* const* v, ID3D11DepthStencilView* d, bool deferred)
+{
+    tl_shSlot = -1;
+    if (!g_shStat || !d) return;
+    bool color = false;
+    for (UINT i = 0; i < n; ++i) if (v && v[i]) { color = true; break; }
+    ID3D11Resource* r = nullptr; d->GetResource(&r);
+    if (!r) return;
+    int slot = -1;
+    AcquireSRWLockShared(&g_shLock);
+    for (LONG i = 0; i < g_shSlotN; ++i) if (g_shSlot[i].res == r) { slot = (int)i; break; }
+    ReleaseSRWLockShared(&g_shLock);
+    if (slot < 0)
+    {
+        D3D11_RESOURCE_DIMENSION dim{}; r->GetType(&dim);
+        UINT w = 0, h = 0, fmt = 0;
+        if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) { D3D11_TEXTURE2D_DESC td{}; ((ID3D11Texture2D*)r)->GetDesc(&td); w = td.Width; h = td.Height; fmt = td.Format; }
+        AcquireSRWLockExclusive(&g_shLock);
+        for (LONG i = 0; i < g_shSlotN; ++i) if (g_shSlot[i].res == r) { slot = (int)i; break; }
+        if (slot < 0 && g_shSlotN < kShSlots) { slot = (int)g_shSlotN; g_shSlot[slot] = ShSlot{ r, w, h, fmt, {}, {}, 0, 0, 0, 0 }; g_shSlotN = slot + 1; }
+        else if (slot < 0) InterlockedIncrement(&c_shSlotFull);
+        ReleaseSRWLockExclusive(&g_shLock);
+    }
+    r->Release();   // the address is only a key; a freed and reused target just shares the slot
+    if (slot < 0) return;
+    tl_shSlot = slot; tl_shEye = sh_eye(deferred);
+    InterlockedIncrement(&g_shSlot[slot].binds[tl_shEye]);
+    if (color)
+    {
+        InterlockedIncrement(&g_shSlot[slot].color);
+        if (g_shDetail && g_shSlot[slot].w < 1400)   // SHADOWDETAIL: the colour target that comes with a small depth target
+            for (UINT i = 0; i < n; ++i) if (v[i]) {
+                ID3D11Resource* cr = nullptr; v[i]->GetResource(&cr);
+                if (cr) { D3D11_RESOURCE_DIMENSION cd{}; cr->GetType(&cd);
+                          if (cd == D3D11_RESOURCE_DIMENSION_TEXTURE2D) { D3D11_TEXTURE2D_DESC t{}; ((ID3D11Texture2D*)cr)->GetDesc(&t); g_shSlot[slot].rtw = t.Width; g_shSlot[slot].rth = t.Height; g_shSlot[slot].rtfmt = t.Format; }
+                          cr->Release(); }
+                break;
+            }
+    }
+}
+void sh_detail_note(ID3D11DeviceContext* c, int s)   // SHADOWDETAIL: count this draw's shader pair for depth target s
+{
+    ID3D11VertexShader* vs = nullptr; c->VSGetShader(&vs, nullptr, nullptr);
+    ID3D11PixelShader* ps = nullptr; c->PSGetShader(&ps, nullptr, nullptr);
+    unsigned long long hv = vs ? sh_hash_c(vs) : 0, hp = ps ? sh_hash_c(ps) : 0;
+    if (!hv && vs) hv = 1; if (!hp && ps) hp = 1;   // 1 = a shader AKVR has no name for
+    if (vs) vs->Release(); if (ps) ps->Release();
+    const LONG n = g_shDetN[s];
+    for (LONG i = 0; i < n; ++i) if (g_shDet[s][i].vs == hv && g_shDet[s][i].ps == hp) { InterlockedIncrement(&g_shDet[s][i].n); return; }
+    AcquireSRWLockExclusive(&g_shDetLock);
+    LONG i = 0; for (; i < g_shDetN[s]; ++i) if (g_shDet[s][i].vs == hv && g_shDet[s][i].ps == hp) break;
+    if (i == g_shDetN[s] && i < kShDet) { g_shDet[s][i].vs = hv; g_shDet[s][i].ps = hp; g_shDet[s][i].n = 0; g_shDetN[s] = i + 1; }
+    if (i < kShDet) InterlockedIncrement(&g_shDet[s][i].n);
+    ReleaseSRWLockExclusive(&g_shDetLock);
+}
+inline void sh_draw_note(ID3D11DeviceContext* c)
+{
+    const int s = tl_shSlot;
+    if (s < 0) return;
+    InterlockedIncrement(&g_shSlot[s].draws[tl_shEye]);
+    if (g_shDetail && g_shSlot[s].w < 1400) sh_detail_note(c, s);
+}
+void sh_log()
+{
+    if (!g_shStat) return;
+    char b[2400]; int k = snprintf(b, sizeof(b), "  SHADOWSTAT: depth targets (binds R/L/other, draws R/L/other, binds with a colour target, per second):");
+    static LONG lastB[kShSlots][3] = {}, lastD[kShSlots][3] = {}, lastC[kShSlots] = {};
+    const LONG n = g_shSlotN;
+    for (LONG i = 0; i < n && k < (int)sizeof(b) - 140; ++i)
+    {
+        LONG db[3], dd[3];
+        for (int e = 0; e < 3; ++e) { const LONG bb = g_shSlot[i].binds[e], dw = g_shSlot[i].draws[e]; db[e] = bb - lastB[i][e]; dd[e] = dw - lastD[i][e]; lastB[i][e] = bb; lastD[i][e] = dw; }
+        const LONG cc = g_shSlot[i].color, dcol = cc - lastC[i]; lastC[i] = cc;
+        if (!db[0] && !db[1] && !db[2]) continue;
+        // eye index 1 = right (rendered first), 0 = left
+        k += snprintf(b + k, sizeof(b) - k, " | %ux%u f%u: binds %ld/%ld/%ld draws %ld/%ld/%ld colour %ld", g_shSlot[i].w, g_shSlot[i].h, g_shSlot[i].fmt,
+                      db[1], db[0], db[2], dd[1], dd[0], dd[2], dcol);
+    }
+    if (c_shSlotFull) k += snprintf(b + k, sizeof(b) - k, " | (+%ld binds to targets past the %d tracked)", (long)c_shSlotFull, kShSlots);
+    logf("%s", b);
+    // SHADOWDETAIL: every 10 s, the shader pairs drawing into each small depth target since start (most first)
+    static int tick = 0;
+    if (!g_shDetail || ++tick % 10) return;
+    for (LONG i = 0; i < n; ++i)
+    {
+        if (g_shSlot[i].w >= 1400 || !g_shDetN[i]) continue;
+        ShDet top[kShDet]; const LONG m = g_shDetN[i] < kShDet ? g_shDetN[i] : kShDet;
+        for (LONG j = 0; j < m; ++j) { top[j].vs = g_shDet[i][j].vs; top[j].ps = g_shDet[i][j].ps; top[j].n = g_shDet[i][j].n; }
+        std::sort(top, top + m, [](const ShDet& a, const ShDet& b2) { return a.n > b2.n; });
+        char d[1400]; int q = snprintf(d, sizeof(d), "  SHADOWDETAIL %ux%u f%u (colour target %ux%u f%u): draws by vertex/pixel shader since start:",
+                                       g_shSlot[i].w, g_shSlot[i].h, g_shSlot[i].fmt, g_shSlot[i].rtw, g_shSlot[i].rth, g_shSlot[i].rtfmt);
+        for (LONG j = 0; j < m && j < 8 && q < (int)sizeof(d) - 90; ++j)
+            q += snprintf(d + q, sizeof(d) - q, " | vs %016llx%s ps %016llx: %ld", top[j].vs, top[j].vs == 0xf50d1365e929b3a0ull ? " (RAIN)" : "",   /* = kRainVs, declared further down */
+                          top[j].ps, (long)top[j].n);
+        if (m > 8) q += snprintf(d + q, sizeof(d) - q, " | +%ld more pairs", (long)(m - 8));
+        logf("%s", d);
+    }
+}
 void STDMETHODCALLTYPE hk_OMSetRT(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* v, ID3D11DepthStencilView* d)
 {
+    if (c == g_gameCtx) sh_rt_note(n, v, d, false);   // SHADOWSTAT
+    else if (g_shStat && c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) sh_rt_note(n, v, d, true);   // worker contexts sharing this hook
     if (g_vwRes) vw_rtvs(c, v, n, false);   // VOLWATCH
     xe_rtvs(v, n, d, false);
     if (tl_inEyeRender && !g_dev) { c->GetDevice(&g_dev); g_gameCtx = c; logf("game device %p (from the render thread's context %p)", (void*)g_dev, (void*)c); }
@@ -3128,10 +3257,12 @@ void STDMETHODCALLTYPE hk_CSUAV(ID3D11DeviceContext* c, UINT s0, UINT n, ID3D11U
 void STDMETHODCALLTYPE hk_ClrUAVu(ID3D11DeviceContext* c, ID3D11UnorderedAccessView* u, const UINT v[4]) { if (tl_inEyeRender && u && h_on()) { ID3D11Resource* r = nullptr; u->GetResource(&r); if (r) { h_write(r); r->Release(); } } o_ClrUAVu(c, u, v); }
 void STDMETHODCALLTYPE hk_ClrUAVf(ID3D11DeviceContext* c, ID3D11UnorderedAccessView* u, const FLOAT v[4]) { if (tl_inEyeRender && u && h_on()) { ID3D11Resource* r = nullptr; u->GetResource(&r); if (r) { h_write(r); r->Release(); } } o_ClrUAVf(c, u, v); }
 void scan_clear_copy(ID3D11DeviceContext* c, bool deferred, ID3D11DepthStencilView* d, UINT f);   // DETCALLOUT (end of file)
+void hm_after_clear(ID3D11DeviceContext* c, ID3D11DepthStencilView* d, UINT f, FLOAT z);   // HIDDENMASK (below)
 void STDMETHODCALLTYPE hk_ClrDSV(ID3D11DeviceContext* c, ID3D11DepthStencilView* d, UINT f, FLOAT z, UINT8 st) {
     if (tl_inEyeRender && tl_eye_render == 0 && d) scan_clear_copy(c, false, d, f);   // DETCALLOUT: the world's depth before a mid-render clear
     if (g_hudDsvOn && g_hudDSV && d && d == g_hudGameDsv && !tl_inEyeRender && c == g_gameCtx && (g_hudPhase || g_hudAll)) { o_ClrDSV(c, g_hudDSV, f, z, st); return; }   // HUDDSV
-    if (tl_inEyeRender && d && h_on()) { ID3D11Resource* r = nullptr; d->GetResource(&r); if (r) { h_write(r); r->Release(); } } o_ClrDSV(c, d, f, z, st); }
+    if (tl_inEyeRender && d && h_on()) { ID3D11Resource* r = nullptr; d->GetResource(&r); if (r) { h_write(r); r->Release(); } } o_ClrDSV(c, d, f, z, st);
+    hm_after_clear(c, d, f, z); }   // HIDDENMASK
 void hist_end_render(int eye)
 {
     int n = 0;
@@ -3774,7 +3905,7 @@ using ExecFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11CommandList*
 using ClrFnD = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11RenderTargetView*, const FLOAT*);
 ClrFnD od_Clr = nullptr;
 ClearDSVFn od_ClrDSV = nullptr;   // DETCALLOUT: deferred depth clears
-void STDMETHODCALLTYPE hkd_ClrDSV(ID3D11DeviceContext* c, ID3D11DepthStencilView* d, UINT f, FLOAT z, UINT8 st) { if (g_eyeNow == 0 && d) scan_clear_copy(c, true, d, f); od_ClrDSV(c, d, f, z, st); }
+void STDMETHODCALLTYPE hkd_ClrDSV(ID3D11DeviceContext* c, ID3D11DepthStencilView* d, UINT f, FLOAT z, UINT8 st) { if (g_eyeNow == 0 && d) scan_clear_copy(c, true, d, f); od_ClrDSV(c, d, f, z, st); hm_after_clear(c, d, f, z); }   // HIDDENMASK
 void d0_clear(ID3D11DeviceContext* c, ID3D11RenderTargetView* v, bool deferred);   // DLSS D0, below
 void STDMETHODCALLTYPE hkd_Clr(ID3D11DeviceContext* c, ID3D11RenderTargetView* v, const FLOAT* col) { d0_clear(c, v, true); od_Clr(c, v, col); }
 using SrvFnD = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11ShaderResourceView* const*);
@@ -3788,6 +3919,7 @@ void STDMETHODCALLTYPE hkd_CSSRV(ID3D11DeviceContext* c, UINT s0, UINT n, ID3D11
 extern ID3D11RenderTargetView* g_hudRTV;
 void STDMETHODCALLTYPE hkd_RT(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* v, ID3D11DepthStencilView* d)
 {
+    sh_rt_note(n, v, d, true);   // SHADOWSTAT
     if (g_vwRes) vw_rtvs(c, v, n, true);   // VOLWATCH
     xe_rtvs(v, n, d, true);
     if (g_eyeNow < 0 && n && n <= 8 && v && v[0] && g_bb && (g_hudStat > 0 || g_hudDef))
@@ -3806,6 +3938,174 @@ void STDMETHODCALLTYPE hkd_RT(ID3D11DeviceContext* c, UINT n, ID3D11RenderTarget
 }
 void STDMETHODCALLTYPE hkd_CSUAV(ID3D11DeviceContext* c, UINT s0, UINT n, ID3D11UnorderedAccessView* const* u, const UINT* ic) { xe_uavs(u, n, true); if (g_vwRes) vw_uavs(c, u, n, true); od_CSUAV(c, s0, n, u, ic); }
 DispFnD od_Disp = nullptr; DispIndFnD od_DispInd = nullptr; DrawFnD od_Draw = nullptr; DrawIdxFnD od_DrawIdx = nullptr; DrawIIFnD od_DrawII = nullptr; DrawIFnD od_DrawI = nullptr; ExecFn o_Exec = nullptr;
+// HIDDENMASK 2026-12-01: the lens corners the headset never shows, marked as "already drawn" in each eye's scene depth.
+// Right after an eye's scene depth (D32+stencil at eye size) is cleared to far, triangles covering those corners are
+// drawn at depth 0 (near; this game uses normal depth), depth only, no colour. Every later scene draw there fails the
+// depth test, so the GPU skips shading pixels nobody can see. The triangles come from AKVR (akvr_hidden_mask_ndc), which
+// only has them when akvr_settings.ini hiddenmask=1 (default 0 = nothing is drawn). Render thread: the eye's own mask.
+// Worker threads (eye only guessed): the mask of cells hidden in BOTH eyes, so a wrong guess never covers a visible pixel.
+// "hiddenmask 0|1" switches it live (default 1 = follow AKVR's setting).
+volatile LONG g_hmOn = 1, c_hmImm = 0, c_hmDef = 0, c_hmNoMask = 0, c_hmNotScene = 0, c_hmOutside = 0, c_hmNotFar = 0, c_hmUav = 0, c_hmClears = 0;
+char g_hmLastSkip[128] = "";   // HIDDENMASK2: the last depth clear inside an eye render that was not masked, and why
+using HmMaskFn = int(*)(int, float*, int); using HmVerFn = long(*)();
+HmMaskFn p_hmMask = nullptr; HmVerFn p_hmVer = nullptr; bool p_hmTried = false;
+ID3D11VertexShader* g_hmVs = nullptr; ID3D11InputLayout* g_hmIl = nullptr;
+ID3D11DepthStencilState* g_hmDss = nullptr; ID3D11RasterizerState* g_hmRs = nullptr;
+ID3D11Buffer* g_hmVb[3] = {}; UINT g_hmVerts[3] = {}; long g_hmVer = -1; bool g_hmFailed = false;
+SRWLOCK g_hmLock = SRWLOCK_INIT;
+char g_hmSeen[96] = "";
+bool hm_setup_locked(ID3D11Device* dev)   // g_hmLock held exclusive
+{
+    if (g_hmVs) return true; if (g_hmFailed) return false;
+    static const char vs[] = "float4 main(float2 p : POSITION) : SV_Position { return float4(p, 0.0, 1.0); }\n";
+    using CompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+    HMODULE m = LoadLibraryW(L"d3dcompiler_47.dll");
+    CompileFn compile = m ? (CompileFn)GetProcAddress(m, "D3DCompile") : nullptr;
+    ID3DBlob* b = nullptr; ID3DBlob* err = nullptr;
+    bool ok = compile && SUCCEEDED(compile(vs, sizeof(vs) - 1, "akn_hiddenmask", nullptr, nullptr, "main", "vs_5_0", 0, 0, &b, &err)) && b &&
+              SUCCEEDED(dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_hmVs));
+    if (ok) { const D3D11_INPUT_ELEMENT_DESC ie{ "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+              ok = SUCCEEDED(dev->CreateInputLayout(&ie, 1, b->GetBufferPointer(), b->GetBufferSize(), &g_hmIl)); }
+    if (b) b->Release();
+    if (err) { logf("HIDDENMASK: shader: %s", (const char*)err->GetBufferPointer()); err->Release(); }
+    if (ok) { D3D11_DEPTH_STENCIL_DESC dd{}; dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_ALWAYS; dd.StencilEnable = FALSE;
+              ok = SUCCEEDED(dev->CreateDepthStencilState(&dd, &g_hmDss)); }
+    if (ok) { D3D11_RASTERIZER_DESC rd{}; rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+              ok = SUCCEEDED(dev->CreateRasterizerState(&rd, &g_hmRs)); }
+    if (!ok) { g_hmFailed = true; logf("HIDDENMASK: setup FAILED - the mask stays off"); return false; }
+    logf("HIDDENMASK: ready");
+    return true;
+}
+void hm_buffers_locked(ID3D11Device* dev)   // g_hmLock held exclusive: (re)build the three masks when AKVR's change
+{
+    const long ver = p_hmVer();
+    if (ver == g_hmVer) return;
+    static float xy[2 * 65536];
+    for (int m = 0; m < 3; ++m)
+    {
+        if (g_hmVb[m]) { g_hmVb[m]->Release(); g_hmVb[m] = nullptr; }
+        g_hmVerts[m] = 0;
+        const int n = p_hmMask(m, xy, 65536);
+        if (n < 3) continue;
+        D3D11_BUFFER_DESC bd{ (UINT)(n * 8), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+        D3D11_SUBRESOURCE_DATA sd{ xy, 0, 0 };
+        if (SUCCEEDED(dev->CreateBuffer(&bd, &sd, &g_hmVb[m]))) g_hmVerts[m] = (UINT)n;
+    }
+    g_hmVer = ver;
+    logf("HIDDENMASK: masks rebuilt (version %ld): left %u, right %u, both-eyes %u triangles", ver, g_hmVerts[0] / 3, g_hmVerts[1] / 3, g_hmVerts[2] / 3);
+}
+// After a depth clear: draw the mask into d if d is an eye's scene depth cleared to far.
+void hm_after_clear(ID3D11DeviceContext* c, ID3D11DepthStencilView* d, UINT f, FLOAT z)
+{
+    if (!g_hmOn || !d) return;
+    InterlockedIncrement(&c_hmClears);
+    const bool deferred = c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
+    int mask;
+    if (!deferred) { if (!tl_inEyeRender || (tl_eye_render != 0 && tl_eye_render != 1)) { InterlockedIncrement(&c_hmOutside); return; } mask = tl_eye_render; }
+    else { const LONG e = g_eyeNow; if (e != 0 && e != 1) { InterlockedIncrement(&c_hmOutside); return; } mask = 2; }
+    if (!(f & D3D11_CLEAR_DEPTH) || z < 0.999f)   // HIDDENMASK2: say which eye clears were refused and why
+    {
+        InterlockedIncrement(&c_hmNotFar);
+        snprintf(g_hmLastSkip, sizeof(g_hmLastSkip), "not a clear to far: flags %u depth %.3f (%s)", f, z, deferred ? "worker thread" : "render thread");
+        return;
+    }
+    if (!p_hmTried) { HMODULE am = akvr_module(); p_hmMask = am ? (HmMaskFn)GetProcAddress(am, "akvr_hidden_mask_ndc") : nullptr; p_hmVer = am ? (HmVerFn)GetProcAddress(am, "akvr_hidden_mask_version") : nullptr; p_hmTried = am != nullptr; }
+    if (!p_hmMask || !p_hmVer || p_hmVer() <= 0) { InterlockedIncrement(&c_hmNoMask); return; }
+    ID3D11Resource* r = nullptr; d->GetResource(&r);
+    if (!r) return;
+    D3D11_RESOURCE_DIMENSION dim{}; r->GetType(&dim);
+    D3D11_TEXTURE2D_DESC td{};
+    if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) ((ID3D11Texture2D*)r)->GetDesc(&td);
+    r->Release();
+    // the eye's scene depth: D32 + stencil (R32G8X24 family), eye size, not multisampled
+    const bool scene = dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D && td.SampleDesc.Count == 1 && td.Width >= 640 && td.Height >= 640 &&
+                       (td.Format == DXGI_FORMAT_R32G8X24_TYPELESS || td.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+    if (!scene)
+    {
+        InterlockedIncrement(&c_hmNotScene);
+        snprintf(g_hmLastSkip, sizeof(g_hmLastSkip), "not the scene depth: %ux%u format %u samples %u (%s)", td.Width, td.Height,
+                 (unsigned)td.Format, td.SampleDesc.Count, deferred ? "worker thread" : "render thread");
+        return;
+    }
+    if (!g_hmSeen[0]) snprintf(g_hmSeen, sizeof(g_hmSeen), "%ux%u format %u (%s)", td.Width, td.Height, (unsigned)td.Format, deferred ? "worker thread" : "render thread");
+    ID3D11Device* dev = nullptr; c->GetDevice(&dev);
+    if (!dev) return;
+    AcquireSRWLockExclusive(&g_hmLock);
+    const bool ready = hm_setup_locked(dev);
+    if (ready) hm_buffers_locked(dev);
+    ReleaseSRWLockExclusive(&g_hmLock);
+    dev->Release();
+    if (!ready) return;
+    {   // rebinding the depth target would drop unordered-access views bound to the output stage: leave those clears alone
+        ID3D11UnorderedAccessView* ou[8] = {}; bool any = false;
+        c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 8, ou);
+        for (auto* u : ou) if (u) { any = true; u->Release(); }
+        if (any) { InterlockedIncrement(&c_hmUav); return; }
+    }
+    AcquireSRWLockShared(&g_hmLock);   // keeps the vertex buffer alive while it is recorded
+    ID3D11Buffer* vb = g_hmVb[mask]; const UINT verts = g_hmVerts[mask];
+    if (vb && verts >= 3)
+    {
+        // save what we change
+        ID3D11InputLayout* oIl = nullptr; c->IAGetInputLayout(&oIl);
+        D3D11_PRIMITIVE_TOPOLOGY oTop{}; c->IAGetPrimitiveTopology(&oTop);
+        ID3D11Buffer* oVb = nullptr; UINT oStride = 0, oOff = 0; c->IAGetVertexBuffers(0, 1, &oVb, &oStride, &oOff);
+        ID3D11VertexShader* oVs = nullptr; ID3D11ClassInstance* oVsCi[8] = {}; UINT oVsN = 8; c->VSGetShader(&oVs, oVsCi, &oVsN);
+        ID3D11PixelShader* oPs = nullptr; ID3D11ClassInstance* oPsCi[8] = {}; UINT oPsN = 8; c->PSGetShader(&oPs, oPsCi, &oPsN);
+        ID3D11GeometryShader* oGs = nullptr; c->GSGetShader(&oGs, nullptr, nullptr);
+        ID3D11HullShader* oHs = nullptr; c->HSGetShader(&oHs, nullptr, nullptr);
+        ID3D11DomainShader* oDs = nullptr; c->DSGetShader(&oDs, nullptr, nullptr);
+        ID3D11RasterizerState* oRs = nullptr; c->RSGetState(&oRs);
+        D3D11_VIEWPORT oVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]; UINT oVpN = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; c->RSGetViewports(&oVpN, oVp);
+        ID3D11RenderTargetView* oRtv[8] = {}; ID3D11DepthStencilView* oDsv = nullptr; c->OMGetRenderTargets(8, oRtv, &oDsv);
+        ID3D11DepthStencilState* oDss = nullptr; UINT oRef = 0; c->OMGetDepthStencilState(&oDss, &oRef);
+        const auto setRT = deferred && od_RT ? od_RT : o_OMSetRT;
+        const auto draw = deferred && od_Draw ? od_Draw : o_Draw11;
+        // the mask: depth only into d
+        const UINT stride = 8, off = 0;
+        c->IASetInputLayout(g_hmIl); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->IASetVertexBuffers(0, 1, &vb, &stride, &off);
+        c->VSSetShader(g_hmVs, nullptr, 0); c->PSSetShader(nullptr, nullptr, 0);
+        c->GSSetShader(nullptr, nullptr, 0); c->HSSetShader(nullptr, nullptr, 0); c->DSSetShader(nullptr, nullptr, 0);
+        c->RSSetState(g_hmRs);
+        const D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)td.Width, (float)td.Height, 0.0f, 1.0f };
+        if (!deferred && o_RSVP) o_RSVP(c, 1, &vp); else c->RSSetViewports(1, &vp);
+        if (setRT) setRT(c, 0, nullptr, d); else c->OMSetRenderTargets(0, nullptr, d);
+        c->OMSetDepthStencilState(g_hmDss, 0);
+        if (draw) draw(c, verts, 0); else c->Draw(verts, 0);
+        // put it all back
+        c->IASetInputLayout(oIl); c->IASetPrimitiveTopology(oTop); c->IASetVertexBuffers(0, 1, &oVb, &oStride, &oOff);
+        c->VSSetShader(oVs, oVsCi, oVsN); c->PSSetShader(oPs, oPsCi, oPsN);
+        c->GSSetShader(oGs, nullptr, 0); c->HSSetShader(oHs, nullptr, 0); c->DSSetShader(oDs, nullptr, 0);
+        c->RSSetState(oRs);
+        if (!deferred && o_RSVP) o_RSVP(c, oVpN, oVp); else c->RSSetViewports(oVpN, oVp);
+        if (setRT) setRT(c, 8, oRtv, oDsv); else c->OMSetRenderTargets(8, oRtv, oDsv);
+        c->OMSetDepthStencilState(oDss, oRef);
+        if (oIl) oIl->Release(); if (oVb) oVb->Release(); if (oVs) oVs->Release(); if (oPs) oPs->Release();
+        for (UINT i = 0; i < oVsN && i < 8; ++i) if (oVsCi[i]) oVsCi[i]->Release();
+        for (UINT i = 0; i < oPsN && i < 8; ++i) if (oPsCi[i]) oPsCi[i]->Release();
+        if (oGs) oGs->Release(); if (oHs) oHs->Release(); if (oDs) oDs->Release(); if (oRs) oRs->Release();
+        for (auto* x : oRtv) if (x) x->Release(); if (oDsv) oDsv->Release(); if (oDss) oDss->Release();
+        InterlockedIncrement(deferred ? &c_hmDef : &c_hmImm);
+    }
+    ReleaseSRWLockShared(&g_hmLock);
+}
+void hm_log()
+{
+    // HIDDENMASK2: always one line while the mask is switched on here, with every reason a clear was not masked
+    static LONG li = 0, ld = 0, ln = 0, ls = 0, lo = 0, lf = 0, lu = 0, lc = 0;
+    const LONG di = c_hmImm - li, dd = c_hmDef - ld, dn = c_hmNoMask - ln, ds = c_hmNotScene - ls, dout = c_hmOutside - lo,
+               df = c_hmNotFar - lf, du = c_hmUav - lu, dc = c_hmClears - lc;
+    li = c_hmImm; ld = c_hmDef; ln = c_hmNoMask; ls = c_hmNotScene; lo = c_hmOutside; lf = c_hmNotFar; lu = c_hmUav; lc = c_hmClears;
+    if (!g_hmOn) return;
+    using StFn = const char*(*)(); static StFn st = nullptr; static bool tried = false;
+    if (!tried) { HMODULE am = akvr_module(); st = am ? (StFn)GetProcAddress(am, "akvr_hidden_mask_status") : nullptr; tried = am != nullptr; }
+    const char* status = st ? st() : "AKVR has no hidden-area mask export";
+    if (strstr(status, "(hiddenmask=0)")) return;   // not requested in akvr_settings.ini: stay quiet
+    static char lastStatus[128] = "";
+    if (strcmp(lastStatus, status) != 0) { strncpy_s(lastStatus, status, _TRUNCATE); logf("HIDDENMASK: AKVR says: %s", status); }
+    logf("  HIDDENMASK: depth clears/s %ld | masked: render thread %ld, worker threads %ld (both-eyes mask) | not masked: outside an eye render %ld, not a clear to far %ld, not the scene depth %ld, output UAVs bound %ld, no mask from AKVR %ld | scene depth %s | last refused: %s",
+         dc, di, dd, dout, df, ds, du, dn, g_hmSeen[0] ? g_hmSeen : "not seen yet", g_hmLastSkip[0] ? g_hmLastSkip : "-");
+}
 bool skip_vs_d(ID3D11DeviceContext* c);   // below
 void rain_depth_post(ID3D11DeviceContext* c);   // RAINDEPTH, below
 void STDMETHODCALLTYPE hkd_Disp(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
@@ -3884,8 +4184,8 @@ template <class F> void rain_mask_draw(ID3D11DeviceContext* c, F draw)
     }
     for (auto* x : rt) if (x) x->Release(); if (ds) ds->Release();
 }
-void STDMETHODCALLTYPE hkd_Draw(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, true, 0, "Draw", false); ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_Draw(c, n, s0); rain_depth_post(c); }
-void STDMETHODCALLTYPE hkd_DrawIdx(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, true); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, true)) return; ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_DrawIdx(c, n, s0, b0); rain_depth_post(c); }
+void STDMETHODCALLTYPE hkd_Draw(ID3D11DeviceContext* c, UINT n, UINT s0) { sh_draw_note(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, true, 0, "Draw", false); ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_Draw(c, n, s0); rain_depth_post(c); }
+void STDMETHODCALLTYPE hkd_DrawIdx(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { sh_draw_note(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, true); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, true)) return; ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_DrawIdx(c, n, s0, b0); rain_depth_post(c); }
 bool mk2_wheel_color_draw(ID3D11DeviceContext* context, UINT count, UINT instances, UINT start, INT base, int eye)
 {
     if (eye < 0 || eye >= 2 || base || instances != 1) return false;
@@ -3987,7 +4287,7 @@ void capture_head_primitive_ids(ID3D11DeviceContext* c, UINT count, UINT startIn
 
 void STDMETHODCALLTYPE hkd_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, INT d, UINT e)
 {
-    if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, true, n);
+sh_draw_note(c);     if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, true, n);
     if (g_cowlTestEye >= 0 && cowl_test_skip(c, a, n, b, d, true)) return;
     ++c_defDraw;
     if (skip_vs_d(c)) return;
@@ -4287,6 +4587,11 @@ volatile LONG g_rainDepth = 1, c_rainDepth = 0, g_rainDepthLog = 2;
 constexpr int kCbRing = 32;
 struct CbRing { ID3D11Buffer* b[kCbRing] = {}; ID3D11Buffer* rows[kCbRing] = {}; UINT size = 0, rowsSize = 0; volatile LONG next = 0; };
 ID3D11Buffer* make_buf(ID3D11DeviceContext* c, UINT size, UINT bind);
+// RINGTHREAD 2026-12-01 (crashes 11-29 18:16, 11-29 20:48, 11-30 13:49, 11-30 19:39: render thread, d3d11 UpdateSubresource
+// <- hk_UpdSub <- sprite_pre <- skip_vs_any <- hk_DrawIdx11): the patched draws run on the render thread AND on AK's deferred-
+// context worker threads, and they all shared these rings. A size change on one thread released buffers another thread was
+// still using (or two threads released the same buffer twice) = d3d11 later touching a freed buffer. Every CbRing is now
+// thread_local: each thread has its own ring, so this function only ever runs single-threaded per ring (as designed).
 bool ring_next(ID3D11DeviceContext* c, CbRing& r, UINT size, UINT rowsSize, ID3D11Buffer*& copy, ID3D11Buffer*& rows)
 {
     if (r.size != size) { for (auto& x : r.b) { if (x) x->Release(); x = nullptr; } r.size = size; }
@@ -4297,7 +4602,7 @@ bool ring_next(ID3D11DeviceContext* c, CbRing& r, UINT size, UINT rowsSize, ID3D
     copy = r.b[i]; rows = r.rows[i];
     return copy && rows;
 }
-CbRing g_rdRing[2], g_glRing[2]; using LdFn = int(*)(const void*);
+thread_local CbRing g_rdRing[2], g_glRing[2]; using LdFn = int(*)(const void*);
 thread_local ID3D11Buffer* tl_rdOrig = nullptr;
 // SUITGLOSS3 2026-10-09 (JJ chose it in the panel): AK's character pixel shaders take gloss / rim from the camera's AIM:
 // they read the view buffer's direction rows cb1[11..13] but never its position row cb1[14] (AKVR flags them at creation,
@@ -4313,7 +4618,7 @@ ID3D11Buffer* make_buf(ID3D11DeviceContext* c, UINT size, UINT bind);
 // (3D, ~84x92x64, R8G8B8A8) is built per eye with that eye's own view x lens - no camera mix-up; its view buffer also carries the camera's
 // forward axis (cb1[24].xyz, w = view depth offset), a typical shortcut for light scattering = follows the HEAD in VR). Test switch, like
 // SUITGLOSS3: the grid pass gets a cb1 copy whose row 24.xyz is the head-free game camera's forward. "smokelight 0|1" (default 0, panel A/B).
-volatile LONG g_smokeLight = 1, c_smokeLight = 0; CbRing g_slRing; ID3D11Buffer* tl_slOrig = nullptr;   // 1 = LIGHTDIR (head-free light rows for flagged pixel shaders, default), 2 = + the forward-row experiment, 0 = off
+volatile LONG g_smokeLight = 1, c_smokeLight = 0; thread_local CbRing g_slRing; ID3D11Buffer* tl_slOrig = nullptr;   // 1 = LIGHTDIR (head-free light rows for flagged pixel shaders, default), 2 = + the forward-row experiment, 0 = off
 bool smoke_grid_pass(ID3D11DeviceContext* c)
 {
     ID3D11UnorderedAccessView* uu[8] = {}; c->CSGetUnorderedAccessViews(0, 8, uu);
@@ -4461,8 +4766,8 @@ void rain_depth_pre(ID3D11DeviceContext* c, int eye)
 // sprite vertex shaders spread each card along camera right / up from two cb0 rows (AKVR finds the rows per shader, akvr_vs_sprite_rows).
 // Per draw those two rows are turned from this eye's camera frame into the head-free game camera's frame (Q = eye view x head-free
 // view^T, 3x3, on the graphics card from the game's own values) in a copy of cb0: both eyes get the same card, no head roll. "spriteaxes 0|1".
-volatile LONG c_charFace = 0; volatile LONG g_spriteAxes = 2, c_spriteAxes = 0; CbRing g_sp1Ring[2]; thread_local ID3D11Buffer* tl_sp1Orig = nullptr;   // SPRITEFACE: 5 (default) = each card upright, facing the head-free camera POSITION   // SPRITESTEEP: 4 (default) = upright, tilting in past 40 deg of camera pitch   // SPRITEPITCH: 3 (default) = tilt to where the eye looks, no roll   // SPRITEUP 2026-10-14 (JJ: "still tilting ... when you look up at it. It should just be completely facing outwards, perfectly vertical"): 2 = upright cards (world vertical + the camera's heading), 1 = the head-free camera's own axes   // JJ 2026-10-14: "I want always upright" (default 2)
-CbRing g_spRing[2]; thread_local ID3D11Buffer* tl_spOrig = nullptr;
+volatile LONG c_charFace = 0; volatile LONG g_spriteAxes = 2, c_spriteAxes = 0; thread_local CbRing g_sp1Ring[2]; thread_local ID3D11Buffer* tl_sp1Orig = nullptr;   // SPRITEFACE: 5 (default) = each card upright, facing the head-free camera POSITION   // SPRITESTEEP: 4 (default) = upright, tilting in past 40 deg of camera pitch   // SPRITEPITCH: 3 (default) = tilt to where the eye looks, no roll   // SPRITEUP 2026-10-14 (JJ: "still tilting ... when you look up at it. It should just be completely facing outwards, perfectly vertical"): 2 = upright cards (world vertical + the camera's heading), 1 = the head-free camera's own axes   // JJ 2026-10-14: "I want always upright" (default 2)
+thread_local CbRing g_spRing[2]; thread_local ID3D11Buffer* tl_spOrig = nullptr;
 ID3D11ComputeShader* g_spCs = nullptr; ID3D11Buffer* g_spCb = nullptr; ID3D11Buffer* g_spOut = nullptr; ID3D11UnorderedAccessView* g_spUav = nullptr; bool g_spFailed = false;
 using SpRowsFn = int(*)(const void*, int*); SpRowsFn p_spRows = nullptr; bool p_spRowsTried = false;
 bool sprite_setup(ID3D11DeviceContext* c)
@@ -4586,7 +4891,7 @@ void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred)
         // the shader's own mode W = upright cards that face the camera POSITION (cross with world up); weights (0, 0, 0, 1), and the view
         // buffer's camera point cb1[8] (translated world, the eye at 0) moved to the head-free camera: C_hf - C_eye -> both eyes alike
         ID3D11Buffer* wb = nullptr; ID3D11Buffer* wrow = nullptr;
-        static CbRing s_wRing[2];
+        static thread_local CbRing s_wRing[2];
         if (ring_next(c, s_wRing[eye], 16, 16, wb, wrow))
         {
             const float wts[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -4760,7 +5065,7 @@ bool skip_vs_any(ID3D11DeviceContext* c, bool deferred)
     if (g_rainView == 2 && h != kRainVs) return true;
     return h && (h == g_skipVs || (g_skipHi && h >= g_skipLo && h <= g_skipHi));
 }
-void STDMETHODCALLTYPE hk_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, INT d, UINT e) { if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, false, n); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 3); o_DrawII(c, a, n, b, d, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawII(c, a, n, b, d, e); }); rain_depth_post(c); }
+void STDMETHODCALLTYPE hk_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, INT d, UINT e) { sh_draw_note(c); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, false, n); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 3); o_DrawII(c, a, n, b, d, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawII(c, a, n, b, d, e); }); rain_depth_post(c); }
 void STDMETHODCALLTYPE hk_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, 0, false, n, "DrawInstanced", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 2); o_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
 void STDMETHODCALLTYPE hk_DrawIIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, 0, o, 0, false, 0, "DrawIndexedInstancedIndirect"); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 1); o_DrawIIInd(c, b, o); }
 void STDMETHODCALLTYPE hk_DrawIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, 0, o, 0, false, 0, "DrawInstancedIndirect", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 2); o_DrawIInd(c, b, o); }
@@ -6050,8 +6355,8 @@ void flat_rec(ID3D11DeviceContext* c)
     }
     logf("FLATREC flat vs %016llx (%u B) markers %d (first %.3f %.3f) | r6.w %.3f r7.w %.3f | marks:%s%s", vh, e.bytes, g_mkCN, g_mkCN ? g_mkC[0][0] : 0.0f, g_mkCN ? g_mkC[0][1] : 0.0f, nf > 27 ? e.m[27] : 0.0f, nf > 31 ? e.m[31] : 0.0f, nm ? marks : " none", pcs);
 }
-void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, false, 0, "Draw", false); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_Draw11(c, n, s0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
-void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_DrawIdx11(c, n, s0, b0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
+void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { sh_draw_note(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, false, 0, "Draw", false); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_Draw11(c, n, s0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
+void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { sh_draw_note(c); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_DrawIdx11(c, n, s0, b0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
 // JJ's 2nd Quest test 2026-10-07: "the latest device" was Virtual Desktop's (created last, in-process) and its context
 // function table is NOT the game's (D3D11 keeps different tables, e.g. single-threaded vs thread-safe devices) -> the
 // hooks never saw the game (pairs 0, mono). Now: the device AKVR hands over (the one behind the game's swap chain); with
@@ -6386,6 +6691,7 @@ void after_eye_render(int eye, unsigned long long headCaptureId, bool sectionSwe
                 ctx->CopySubresourceRegion(g_headPrimitiveBaseline.Get(), 0, 0, 0, 0, bb, 0, nullptr);
             // DLSS D1: the eye picture is the small render; DLSS writes the full-size eye (headset size) instead
             if (eye == 0 && g_depthProbe > 0) depth_probe_after(ctx);   // DEPTHPROBE
+            if (eye >= 0 && eye <= 1 && g_rendVPok) { g_eyeDepthProj[eye][0] = g_rendP.m[2][2]; g_eyeDepthProj[eye][1] = g_rendP.m[3][2]; g_eyeDepthProjOk[eye] = 1; }
             if (eye == 0 && g_rendVPok && g_scanOn && g_scanRay.ok) scan_pass(ctx, mul44(g_rendV, g_rendP));   // DETCALLOUT: the left eye's depth, still there
             ID3D11Texture2D* up = akn_dlss_mode() > 0 ? akn_dlss_eval(ctx, eye, bb, g_rendJit[0], g_rendJit[1], &g_rendV.m[0][0], &g_rendP.m[0][0], g_rendVPok != 0) : nullptr;
             if (up) { D3D11_TEXTURE2D_DESC ud; up->GetDesc(&ud); d.Width = ud.Width; d.Height = ud.Height; }
@@ -7178,6 +7484,7 @@ DWORD WINAPI worker(LPVOID)
                 }
                 logf("  dice shared: game thread %ld, render thread %ld (mode %ld) | once-time: left renders with zero elapsed time %ld (mode %ld, offset %ld) | render wait %ld (timeouts %ld) | recorded draws %ld dispatches %ld, playbacks %ld | far rain patched %ld (no axes %ld, near %ld) | rain depth draws %ld", c_randGame, c_randRender, g_randSync, c_deltaZeroed, g_deltaZero, g_deltaOff, c_rtWaits, c_rtWaitTimeouts, c_defDraw, c_defDisp, c_execCL, c_farPatched, c_farNoAxes, c_nearPatched, c_rainDepth);
                 { static LONG lr = 0; const LONG dr = c_rainLight - lr; lr = c_rainLight; static LONG lrr = 0, lrs = 0; const LONG drr = c_rainRelit - lrr, drs = c_rainRelightSkip - lrs; lrr = c_rainRelit; lrs = c_rainRelightSkip; static LONG lsl = 0; const LONG dsl = c_smokeLight - lsl; lsl = c_smokeLight; static LONG lld = 0; const LONG dld = c_lightDir - lld; lld = c_lightDir; logf("  LIGHTDIR: sprite / lit draws given the head-free light rows/s %ld (smokelight %ld; grid forward/s %ld)", dld, (long)g_smokeLight, dsl); static LONG lsp = 0; const LONG dsp = c_spriteAxes - lsp; lsp = c_spriteAxes; static LONG lcf = 0; const LONG dcf = c_charFace - lcf; lcf = c_charFace; logf("  SPRITEAXES: particle sprite draws turned to the head-free camera/s %ld (spriteaxes %ld), facing Batman/s %ld", dsp, (long)g_spriteAxes, dcf); static LONG lm = 0; const LONG dm2 = c_rainMask - lm; lm = c_rainMask; logf("  RAINMASK: rain draws marked for DLSS/s %ld (rainmask %ld)", dm2, (long)g_rainMask); static LONG l2 = 0; const LONG d2 = c_rainLight2 - l2; l2 = c_rainLight2; logf("  RAINLIGHT2: rain lit from the left eye's view/s %ld (rainlight2 %ld)", d2, (long)g_rainLight2); logf("  RAINLIGHT: rain lighting spots corrected/s %ld (rainlight %ld) | RAINRELIGHT: second-eye relights/s %ld, skipped %ld", dr, (long)g_rainLight, drr, drs); }
+                hm_log(); sh_log();   // HIDDENMASK, SHADOWSTAT
                 logf("  rain steps/s: simulation left %ld right %ld outside %ld, splashes left %ld right %ld outside %ld (once %ld, skipped %ld) | VR panel state %llx (shown %d, ImGui %d, drew %d, to headset %d, pad %d, chord down %d, buttons %04llx, chord fires %llu)",
                      d[0][0], d[0][1], d[0][2], d[1][0], d[1][1], d[1][2], g_rainOnce, c_rainSkip, ps & 0xff, (int)(ps & 1), (int)((ps >> 2) & 1), (int)((ps >> 3) & 1), (int)((ps >> 4) & 1), (int)((ps >> 5) & 1), (int)((ps >> 6) & 1), (ps >> 16) & 0xffff, ps >> 32);
             }
@@ -7263,6 +7570,13 @@ extern "C" __declspec(dllexport) const char* akn_afw_status() { return akn_afw_d
 extern "C" __declspec(dllexport) int akn_active() { return g_base && g_stereo && g_armed ? 1 : 0; }
 // the eye pair (2W x H, left half = left eye) and its counter (+1 per complete frame); null until the first 3D frame
 extern "C" __declspec(dllexport) ID3D11Texture2D* akn_pair(LONG* seq) { if (seq) *seq = g_pairSeq; return g_pair; }
+extern "C" __declspec(dllexport) ID3D11Texture2D* akn_eye_depth(int eye, float* projZ2)
+{
+    if (eye != 0 && eye != 1) return nullptr;
+    if (!g_eyeDepthCopy[eye] || !g_eyeDepthProjOk[eye]) return nullptr;
+    if (projZ2) { projZ2[0] = g_eyeDepthProj[eye][0]; projZ2[1] = g_eyeDepthProj[eye][1]; }
+    return g_eyeDepthCopy[eye];
+}
 // the HUD texture (window size, transparent where there is no HUD) and its counter (+1 per frame it was used)
 extern "C" __declspec(dllexport) ID3D11Texture2D* akn_hud(LONG* seq) { if (seq) *seq = g_hudSeq; return g_hudOn ? g_hudTex : nullptr; }
 // SCANLINE 2026-10-12: the detective scan box's world point of the newest HUD frame (AKVR draws the line from it to the label)
@@ -7345,9 +7659,24 @@ extern "C" __declspec(dllexport) void akn_set_game_device(ID3D11Device* d)
 
 namespace {
 volatile LONG g_vehLogs = 0;
+// VEHSITES 2026-12-01: the recorder used to stop after the first 5 access violations of a session - and AKVR's guarded
+// HUD-name scan uses all 5 at every start, so a real crash later was never recorded. Now: up to 3 records per fault
+// address, 48 addresses, 120 records in all.
+void* volatile g_vehSite[48] = {}; volatile LONG g_vehSiteN[48] = {};
+bool veh_budget(void* addr)
+{
+    if (InterlockedIncrement(&g_vehLogs) > 120) return false;
+    for (int i = 0; i < 48; ++i)
+    {
+        void* cur = g_vehSite[i];
+        if (!cur) cur = InterlockedCompareExchangePointer(&g_vehSite[i], addr, nullptr);
+        if (!cur || cur == addr) return InterlockedIncrement(&g_vehSiteN[i]) <= 3;
+    }
+    return false;
+}
 LONG CALLBACK akn_veh(EXCEPTION_POINTERS* e)
 {
-    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || InterlockedIncrement(&g_vehLogs) > 5) return EXCEPTION_CONTINUE_SEARCH;
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !veh_budget(e->ExceptionRecord->ExceptionAddress)) return EXCEPTION_CONTINUE_SEARCH;
     const uintptr_t a = (uintptr_t)e->ExceptionRecord->ExceptionAddress;
     HMODULE me = nullptr; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&akn_veh, &me);
     HMODULE m = nullptr; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)a, &m);
@@ -7385,15 +7714,21 @@ void akn_start(HMODULE self)
     wchar_t ini[MAX_PATH];
     wcscpy_s(ini, g_dir);
     wcscat_s(ini, L"akvr_settings.ini");
+    bool threadLag = false;   // THREADLAG2: AKVR's threadlag=1 (the game thread may run one frame ahead of the render thread)
     if (FILE* settings = _wfopen(ini, L"rb")) {
         char line[256];
         while (fgets(line, sizeof(line), settings)) {
-            int hideHead = 0;
+            int hideHead = 0, lag = 0;
             if (sscanf_s(line, "fp_hide_head=%d", &hideHead) == 1)
                 g_cowlTestEnabled = hideHead != 0;
+            if (sscanf_s(line, "threadlag=%d", &lag) == 1) threadLag = lag != 0;
         }
         fclose(settings);
     }
+    // THREADLAG2 2026-12-01: FRAMESYNC rewinds two engine frame counters after the right eye's render. With the thread lag
+    // on, that deadlocked the game thread against the render thread at the start of gameplay (hang dump 12:00:35: game
+    // thread waiting, render thread idle; gone with framesync 0). So the lag switches FRAMESYNC off; threadlag=0 = as before.
+    if (threadLag) g_frameSync = 0;
     wcscat_s(g_dir, L"akn\\");
     CreateDirectoryW(g_dir, nullptr);
     wchar_t lp[MAX_PATH]; wcscpy_s(lp, g_dir); wcscat_s(lp, L"akn_log.txt");
@@ -7403,6 +7738,7 @@ void akn_start(HMODULE self)
     }
     InitializeCriticalSection(&g_cs);
     g_log = _wfopen(lp, L"w");
+    if (threadLag) logf("THREADLAG2: threadlag=1 in akvr_settings.ini - frame counter sync (FRAMESYNC) off, it deadlocks with the lag");
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpf = (double)f.QuadPart;
     logf("AKN probe M1 build " __DATE__ " " __TIME__ ", exe base %llX", (unsigned long long)g_base);
     logf("Hide head at startup: %s", g_cowlTestEnabled ? "on" : "off");
@@ -7459,6 +7795,24 @@ void scan_clear_copy(ID3D11DeviceContext* c, bool deferred, ID3D11DepthStencilVi
     if (g_scanClearLog < 40) { ++g_scanClearLog; logf("DETCALLOUT: left-eye depth clear #%ld %ux%u format %d (%s)%s", k, td.Width, td.Height, (int)td.Format, deferred ? "deferred" : "immediate", k >= 2 ? " - copied" : ""); }
     if (k >= 2 && (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) && scan_copy_into(c, deferred, r)) g_scanFromClear = 1;
     r->Release();
+}
+void copy_eye_depth(ID3D11DeviceContext* c, bool deferred, int eye, ID3D11Resource* r)
+{
+    if ((eye != 0 && eye != 1) || !r || !g_dev || !c) return;
+    if (r != g_eyeDepthSrc[eye] || !g_eyeDepthCopy[eye])
+    {
+        ID3D11Texture2D* t = nullptr; D3D11_TEXTURE2D_DESC d{};
+        if (FAILED(r->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t)) || !t) return;
+        t->GetDesc(&d); t->Release();
+        if (d.SampleDesc.Count != 1) return;
+        d.Usage = D3D11_USAGE_DEFAULT; d.CPUAccessFlags = 0; d.MiscFlags = 0; d.MipLevels = 1; d.ArraySize = 1;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (g_eyeDepthCopy[eye]) { g_eyeDepthCopy[eye]->Release(); g_eyeDepthCopy[eye] = nullptr; }
+        if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &g_eyeDepthCopy[eye]))) { g_eyeDepthCopy[eye] = nullptr; return; }
+        g_eyeDepthSrc[eye] = r;
+        logf("COMBATDEPTH: eye %d hardware depth %ux%u format %d ready", eye, d.Width, d.Height, (int)d.Format);
+    }
+    if (deferred) c->CopyResource(g_eyeDepthCopy[eye], r); else if (o_CopyRes) o_CopyRes(c, g_eyeDepthCopy[eye], r);
 }
 void scan_copy_depth(ID3D11DeviceContext* c, bool deferred, ID3D11Resource* r)
 {

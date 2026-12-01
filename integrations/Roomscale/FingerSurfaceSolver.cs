@@ -14,8 +14,6 @@ internal sealed class FingerSurfaceSolver
     private const float SkinMarginCm = 0.22f;
     private const float ContactTolCm = 0.15f;
     private const float MaxAngularSpeedRad = 6.0f;
-    private const long TouchMemoryMs = 100;
-    private const long WrapHoldMs = 150;
 
     // Anatomical ROM limits (radians from straight finger; positive = flexion toward palm).
     // Finger order matches HandFingerRig: 0=Thumb, 1=Index, 2=Middle, 3=Ring, 4=Little.
@@ -47,13 +45,6 @@ internal sealed class FingerSurfaceSolver
         { 0.92f, 0.78f, 0.68f },
     };
 
-    // Full wrap angles (radians): knuckle, middle, distal.
-    private static readonly float[] WrapAngles = [1.10f, 1.50f, 0.90f];
-    // Max passive hyperextension back-bend past straight (radians).
-    private static readonly float[] BackAngles = [0.35f, 0.10f, 0.30f];
-    // Fingertip squeeze adjustment when gripping a surface (radians).
-    private static readonly float[] SqueezeAngles = [-0.20f, 0.60f, 0.35f];
-
     // Per-finger kinematics in wrist-local space.
     internal struct FingerChainInput
     {
@@ -70,12 +61,10 @@ internal sealed class FingerSurfaceSolver
     {
         public Vector3 WristPos;
         public Quaternion WristRot;
-        public Vector3 DesiredWristPos;
         public Vector3 PalmFacingWorld; // Unit vector pointing out of the palm face (flexion side)
         public Vector3 PalmForwardWorld; // Unit vector from wrist toward middle knuckle
         public float Scale;
         public bool Touching;
-        public bool OnWorld;
         public bool Gripping;
         public bool HoldingEdge;
         public FingerChainInput F0, F1, F2, F3, F4;
@@ -90,8 +79,6 @@ internal sealed class FingerSurfaceSolver
     private readonly float[,,] _shownVel = new float[2, 5, 3];
     private readonly float[,,] _lastFlex = new float[2, 5, 3];
     private readonly bool[] _hasLastFlex = new bool[2];
-    private readonly long[] _touchedAt = new long[2];
-    private readonly long[] _wrapUntil = new long[2];
     private readonly long[] _lastTick = new long[2];
 
     // Reusable scratch buffer for combined obstacles during a solve pass.
@@ -107,8 +94,6 @@ internal sealed class FingerSurfaceSolver
             _lastFlex[side, f, j] = 0f;
         }
         _hasLastFlex[side] = false;
-        _touchedAt[side] = 0;
-        _wrapUntil[side] = 0;
         _lastTick[side] = 0;
     }
 
@@ -130,200 +115,111 @@ internal sealed class FingerSurfaceSolver
     {
         outBends.Clear();
         outCapsuleCount = 0;
+        if (!HandPhysicsGeometry.IsFinite(input.WristPos))
+        {
+            Reset(side);
+            return false;
+        }
 
         float dt = _lastTick[side] > 0 ? Math.Clamp((now - _lastTick[side]) / 1000f, 0.004f, 0.05f) : 0.011f;
         _lastTick[side] = now;
-
-        // Gather all active capsules for this side.
         _capsules.Clear();
         byte sideBit = (byte)(1 << side);
         for (int i = 0; i < selfCapsules.Count; ++i)
-            if ((selfCapsules[i].SideMask & sideBit) != 0)
-                _capsules.Add(selfCapsules[i]);
+            if ((selfCapsules[i].SideMask & sideBit) != 0) AddNearby(selfCapsules[i], input.WristPos, input.Scale);
         for (int i = 0; i < characterCapsules.Count; ++i)
-            _capsules.Add(characterCapsules[i]);
+            AddNearby(characterCapsules[i], input.WristPos, input.Scale);
         for (int i = 0; i < otherHandCapsules.Count; ++i)
-            _capsules.Add(otherHandCapsules[i]);
+            AddNearby(otherHandCapsules[i], input.WristPos, input.Scale);
 
         bool hasObstacles = planes.Count > 0 || _capsules.Count > 0;
-        Span<float> want = stackalloc float[15];
-        Span<float> wantOpen = stackalloc float[15];
-        want.Clear();
-        wantOpen.Clear();
+        bool palmOn = hasObstacles && HandPhysicsGeometry.Unit(input.PalmFacingWorld, out var facing) &&
+            IsPalmOn(in input, facing, planes, _capsules);
 
-        if (hasObstacles && HandPhysicsGeometry.IsFinite(input.WristPos))
-        {
-            Vector3 solveWristPos = input.WristPos;
-
-            // 1. Palm-projection: advance test palm along tracking error (up to 5 cm) until palm box meets obstacle.
-            Vector3 toDesired = input.DesiredWristPos - solveWristPos;
-            float distToDesired = toDesired.Length();
-            if (distToDesired > 0.2f)
-            {
-                float maxAdv = MathF.Min(distToDesired, 5.0f);
-                Vector3 advVec = toDesired * (maxAdv / distToDesired);
-                if (PalmDepth(solveWristPos, input.WristRot, input.PalmForwardWorld, side, planes, _capsules) <= ContactTolCm)
-                {
-                    const int steps = 6;
-                    int hitStep = 0;
-                    for (int s = 1; s <= steps; ++s)
-                    {
-                        if (PalmDepth(solveWristPos + advVec * (s / (float)steps), input.WristRot, input.PalmForwardWorld, side, planes, _capsules) > ContactTolCm)
-                        {
-                            hitStep = s;
-                            break;
-                        }
-                    }
-                    if (hitStep == 0)
-                    {
-                        solveWristPos += advVec;
-                    }
-                    else
-                    {
-                        float lo = (hitStep - 1) / (float)steps;
-                        float hi = hitStep / (float)steps;
-                        for (int it = 0; it < 4; ++it)
-                        {
-                            float mid = 0.5f * (lo + hi);
-                            if (PalmDepth(solveWristPos + advVec * mid, input.WristRot, input.PalmForwardWorld, side, planes, _capsules) > ContactTolCm)
-                                hi = mid;
-                            else
-                                lo = mid;
-                        }
-                        solveWristPos += advVec * lo;
-                    }
-                }
-            }
-
-            // 2. Palm-On detection with touch memory (100 ms) and wrap hysteresis (150 ms).
-            if (input.Touching) _touchedAt[side] = now;
-            bool recentlyTouched = now - _touchedAt[side] < TouchMemoryMs;
-            bool palmOn = false;
-            if (HandPhysicsGeometry.Unit(input.PalmFacingWorld, out var palmFacing))
-            {
-                palmOn = IsPalmOn(solveWristPos, input.WristRot, input.PalmForwardWorld, palmFacing, side, planes, _capsules, recentlyTouched);
-                if (palmOn) _wrapUntil[side] = now + WrapHoldMs;
-                else palmOn = now < _wrapUntil[side];
-            }
-
-            // 3. Solve each of the 5 fingers.
-            for (int f = 0; f < 5; ++f)
-            {
-                var chain = input.GetFinger(f);
-                bool thumbWrap = f == 0 && input.HoldingEdge;
-                bool wrap = palmOn && (f != 0 || thumbWrap);
-                float squeeze = input.Gripping && wrap && f != 0 ? 1f : 0f;
-                SolveFinger(f, chain, solveWristPos, input.WristRot, input.Scale, planes, _capsules, wrap, squeeze,
-                    want.Slice(f * 3, 3), wantOpen.Slice(f * 3, 3));
-            }
-
-            // 4. Back-of-hand press: knuckles/dorsum pressed on a surface gently straightens relaxed fingers up to 35%.
-            if (!palmOn && input.OnWorld && HandPhysicsGeometry.Unit(input.PalmFacingWorld, out var facing))
-            {
-                Vector3 refused = input.WristPos - input.DesiredWristPos;
-                float refusedLen = refused.Length();
-                float backDot = refusedLen > 0.1f ? Vector3.Dot(refused, facing) / refusedLen : 0f;
-                if (backDot > 0.5f && refusedLen > 0.4f)
-                {
-                    float k = 0.35f * Math.Clamp((refusedLen - 0.4f) / 4.0f, 0f, 1f) * Math.Clamp((backDot - 0.5f) / 0.3f, 0f, 1f);
-                    for (int idx = 0; idx < 15; ++idx)
-                        if (wantOpen[idx] < 0f)
-                            want[idx] = MathF.Min(want[idx], wantOpen[idx] * k);
-                }
-            }
-        }
-
-        // 5. Animation-open compensation, critically damped easing, and immediate anti-penetration clamp.
         bool anyBend = false;
         int ownerId = side == 0 ? HandPhysicsGeometry.LeftHandOwnerId : HandPhysicsGeometry.RightHandOwnerId;
         byte otherMask = (byte)(side == 0 ? 2 : 1);
-        Span<float> testF = stackalloc float[3];
+        Span<float> yield = stackalloc float[3];
+        Span<float> target = stackalloc float[3];
+        Span<float> shown = stackalloc float[3];
+        Span<float> lo = stackalloc float[3];
+        Span<float> hi = stackalloc float[3];
+        Span<float> flex = stackalloc float[3];
         Span<Vector3> joints = stackalloc Vector3[4];
-
         for (int f = 0; f < 5; ++f)
         {
             var chain = input.GetFinger(f);
-            Span<float> curFlex = [chain.Flex0, chain.Flex1, chain.Flex2];
-            for (int j = 0; j < 3; ++j)
+            flex[0] = chain.Flex0;
+            flex[1] = chain.Flex1;
+            flex[2] = chain.Flex2;
+            // Presets can start outside the contact range. Preserve that pose and only allow correction toward the range.
+            lo[0] = chain.Moves0 ? MathF.Min(0f, LoRad[f, 0] - flex[0]) : 0f;
+            lo[1] = chain.Moves1 ? MathF.Min(0f, LoRad[f, 1] - flex[1]) : 0f;
+            lo[2] = chain.Moves2 ? MathF.Min(0f, LoRad[f, 2] - flex[2]) : 0f;
+            hi[0] = chain.Moves0 ? MathF.Max(0f, HiRad[f, 0] - flex[0]) : 0f;
+            hi[1] = chain.Moves1 ? MathF.Max(0f, HiRad[f, 1] - flex[1]) : 0f;
+            hi[2] = chain.Moves2 ? MathF.Max(0f, HiRad[f, 2] - flex[2]) : 0f;
+            yield.Clear();
+            if (hasObstacles)
+                YieldFinger(f, in chain, in input, planes, _capsules, lo, hi, yield);
+
+            yield.CopyTo(target);
+            if (palmOn && (f != 0 || input.HoldingEdge))
             {
-                ref float v = ref _shown[side, f, j];
-                ref float vel = ref _shownVel[side, f, j];
-
-                // Open compensation: if controller/animation opened while we held a negative counter-bend,
-                // reduce the negative bend immediately so fingers don't pop hyper-extended.
-                if (_hasLastFlex[side] && v < 0f)
+                PoseFingerWorld(chain, input.WristPos, input.WristRot, input.Scale, yield, joints);
+                float padRadius = SegmentRadiusCm[f, 2] * input.Scale;
+                Vector3 pad = joints[3] + input.PalmFacingWorld * (1.5f * input.Scale);
+                if (!PadSupported(pad, padRadius, input.PalmFacingWorld, planes, _capsules))
                 {
-                    float opened = _lastFlex[side, f, j] - curFlex[j];
-                    if (opened > 0f)
-                    {
-                        v = MathF.Min(0f, v + opened);
-                        vel = v == 0f ? 0f : MathF.Max(vel, 0f);
-                    }
-                }
-                _lastFlex[side, f, j] = curFlex[j];
-
-                float target = want[f * 3 + j];
-                float tau = MathF.Abs(target) > MathF.Abs(v) ? 0.035f : 0.070f;
-                HandPhysicsGeometry.DampedStep(ref v, ref vel, target, 1f / tau, dt, MaxAngularSpeedRad);
-                if (MathF.Abs(v) < 1e-4f && MathF.Abs(target) < 1e-4f)
-                {
-                    v = 0f;
-                    vel = 0f;
-                }
-            }
-
-            // Immediate depenetration clamp if the smoothed finger is still inside an obstacle.
-            if (hasObstacles && HandPhysicsGeometry.IsFinite(input.WristPos))
-            {
-                Span<float> shownF = [_shown[side, f, 0], _shown[side, f, 1], _shown[side, f, 2]];
-                float inLimit = SkinMarginCm + 0.08f;
-                float depthNow = FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, shownF, planes, _capsules);
-                if (depthNow > inLimit)
-                {
-                    Span<float> targetF = want.Slice(f * 3, 3);
-                    float depthTarget = FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, targetF, planes, _capsules);
-                    if (depthTarget < depthNow)
-                    {
-                        float lo = 0f, hi = 1f;
-                        for (int it = 0; it < 5; ++it)
-                        {
-                            float mid = 0.5f * (lo + hi);
-                            for (int j = 0; j < 3; ++j) testF[j] = shownF[j] + (targetF[j] - shownF[j]) * mid;
-                            if (FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, testF, planes, _capsules) > inLimit)
-                                lo = mid;
-                            else
-                                hi = mid;
-                        }
-                        for (int j = 0; j < 3; ++j)
-                        {
-                            _shown[side, f, j] = shownF[j] + (targetF[j] - shownF[j]) * hi;
-                            _shownVel[side, f, j] = 0f;
-                        }
-                    }
+                    ReadOnlySpan<float> drape = input.Gripping ? [0.28f, 0.68f, 0.48f] : [0.10f, 0.36f, 0.28f];
+                    for (int j = 0; j < 3; ++j)
+                        target[j] = Math.Clamp(yield[j] + drape[j], lo[j], hi[j]);
+                    LimitWrap(f, in chain, in input, planes, _capsules, yield, target);
                 }
             }
 
             for (int j = 0; j < 3; ++j)
             {
-                float bend = _shown[side, f, j];
-                outBends[f * 3 + j] = bend;
-                if (MathF.Abs(bend) > 1e-4f) anyBend = true;
+                ref float value = ref _shown[side, f, j];
+                ref float velocity = ref _shownVel[side, f, j];
+                if (_hasLastFlex[side] && value < 0f && flex[j] < _lastFlex[side, f, j])
+                {
+                    value = MathF.Min(0f, value + _lastFlex[side, f, j] - flex[j]);
+                    velocity = value == 0f ? 0f : MathF.Max(velocity, 0f);
+                }
+                _lastFlex[side, f, j] = flex[j];
+                float tau = MathF.Abs(target[j]) > MathF.Abs(value) ? 0.035f : 0.070f;
+                HandPhysicsGeometry.DampedStep(ref value, ref velocity, target[j], 1f / tau, dt, MaxAngularSpeedRad);
+                shown[j] = Math.Clamp(value, lo[j], hi[j]);
+                if (MathF.Abs(shown[j]) < 1e-4f && MathF.Abs(target[j]) < 1e-4f)
+                    shown[j] = 0f;
             }
 
-            // Emit final world-space finger capsules so the opposite hand can collide/wrap on them.
-            if (outFingerCapsules.Length > 0 && HandPhysicsGeometry.IsFinite(input.WristPos))
+            // A newly pressed surface can overtake the damped pose. Use the collision solution immediately.
+            if (hasObstacles && FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, shown, planes, _capsules) >
+                MathF.Max(SkinMarginCm + ContactTolCm,
+                    FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, yield, planes, _capsules) + 0.02f))
             {
-                Span<float> finalBends = [_shown[side, f, 0], _shown[side, f, 1], _shown[side, f, 2]];
-                PoseFingerWorld(chain, input.WristPos, input.WristRot, input.Scale, finalBends, joints);
+                yield.CopyTo(shown);
                 for (int j = 0; j < 3; ++j)
-                {
-                    if (f == 0 && j == 0) continue; // Thumb metacarpal sits inside the palm.
-                    if (outCapsuleCount < outFingerCapsules.Length)
-                    {
-                        outFingerCapsules[outCapsuleCount++] = new HandPhysicsGeometry.Capsule(
-                            joints[j], joints[j + 1], SegmentRadiusCm[f, j], ownerId, otherMask);
-                    }
-                }
+                    _shownVel[side, f, j] = 0f;
+            }
+
+            for (int j = 0; j < 3; ++j)
+            {
+                _shown[side, f, j] = shown[j];
+                if (shown[j] == 0f && target[j] == 0f) _shownVel[side, f, j] = 0f;
+                outBends[f * 3 + j] = shown[j];
+                anyBend |= shown[j] != 0f;
+            }
+
+            // Cosmetic drape and its easing do not enter either hand's collision geometry.
+            if (outCapsuleCount < outFingerCapsules.Length)
+            {
+                PoseFingerWorld(chain, input.WristPos, input.WristRot, input.Scale, yield, joints);
+                for (int j = f == 0 ? 1 : 0; j < 3 && outCapsuleCount < outFingerCapsules.Length; ++j)
+                    outFingerCapsules[outCapsuleCount++] = new HandPhysicsGeometry.Capsule(
+                        joints[j], joints[j + 1], SegmentRadiusCm[f, j] * input.Scale, ownerId, otherMask);
             }
         }
 
@@ -331,240 +227,113 @@ internal sealed class FingerSurfaceSolver
         return anyBend;
     }
 
-    private static void SolveFinger(int f, in FingerChainInput c, Vector3 wristPos, Quaternion wristRot, float scale,
-        IReadOnlyList<HandPhysicsGeometry.SurfacePlane> planes, IReadOnlyList<HandPhysicsGeometry.Capsule> capsules,
-        bool wrap, float squeeze, Span<float> outBend, Span<float> outOpen)
+    private void AddNearby(in HandPhysicsGeometry.Capsule capsule, Vector3 wrist, float scale)
     {
-        Span<float> lo = [LoRad[f, 0] - c.Flex0, LoRad[f, 1] - c.Flex1, LoRad[f, 2] - c.Flex2];
-        Span<float> hi = [HiRad[f, 0] - c.Flex0, HiRad[f, 1] - c.Flex1, HiRad[f, 2] - c.Flex2];
-        Span<bool> moves = [c.Moves0, c.Moves1, c.Moves2];
-        Span<float> open = stackalloc float[3];
-        Span<float> curFlex = [c.Flex0, c.Flex1, c.Flex2];
-        for (int j = 0; j < 3; ++j)
-            open[j] = moves[j] ? Math.Clamp(MathF.Min(0f, -curFlex[j]), lo[j], hi[j]) : 0f;
-        open.CopyTo(outOpen);
-
-        float inMost = SkinMarginCm + ContactTolCm;
-        Span<float> a = stackalloc float[3];
-        Span<float> zero = stackalloc float[3];
-        zero.Clear();
-
-        static void BackAt(float v, ReadOnlySpan<bool> mv, ReadOnlySpan<float> loS, ReadOnlySpan<float> openS, Span<float> dst)
-        {
-            for (int j = 0; j < 3; ++j)
-                dst[j] = mv[j] ? MathF.Max(loS[j], openS[j] - BackAngles[j] * v) : 0f;
-        }
-
-        static void PressedOut(int fi, in FingerChainInput ch, Vector3 wPos, Quaternion wRot, float sc,
-            IReadOnlyList<HandPhysicsGeometry.SurfacePlane> pl, IReadOnlyList<HandPhysicsGeometry.Capsule> cap,
-            ReadOnlySpan<bool> mv, ReadOnlySpan<float> loS, ReadOnlySpan<float> openS, float lim, Span<float> dst)
-        {
-            Span<float> t = stackalloc float[3];
-            BackAt(1f, mv, loS, openS, t);
-            if (FingerDepth(fi, ch, wPos, wRot, sc, t, pl, cap) > lim)
-            {
-                t.CopyTo(dst);
-                return;
-            }
-            float loV = 0f, hiV = 1f;
-            for (int it = 0; it < 5; ++it)
-            {
-                float mid = 0.5f * (loV + hiV);
-                BackAt(mid, mv, loS, openS, t);
-                if (FingerDepth(fi, ch, wPos, wRot, sc, t, pl, cap) > lim) loV = mid;
-                else hiV = mid;
-            }
-            BackAt(hiV, mv, loS, openS, dst);
-        }
-
-        static bool CurledOut(int fi, in FingerChainInput ch, Vector3 wPos, Quaternion wRot, float sc,
-            IReadOnlyList<HandPhysicsGeometry.SurfacePlane> pl, IReadOnlyList<HandPhysicsGeometry.Capsule> cap,
-            ReadOnlySpan<bool> mv, ReadOnlySpan<float> loS, ReadOnlySpan<float> hiS, float lim, Span<float> dst)
-        {
-            Span<float> t = stackalloc float[3];
-            float loV = 0f, hiV = -1f;
-            for (float v = 0.1f; v < 1.25f; v += 0.1f)
-            {
-                for (int j = 0; j < 3; ++j) t[j] = mv[j] ? Math.Clamp(WrapAngles[j] * v, loS[j], hiS[j]) : 0f;
-                if (FingerDepth(fi, ch, wPos, wRot, sc, t, pl, cap) <= lim)
-                {
-                    hiV = v;
-                    break;
-                }
-                loV = v;
-            }
-            if (hiV < 0f) return false;
-            for (int it = 0; it < 4; ++it)
-            {
-                float mid = 0.5f * (loV + hiV);
-                for (int j = 0; j < 3; ++j) t[j] = mv[j] ? Math.Clamp(WrapAngles[j] * mid, loS[j], hiS[j]) : 0f;
-                if (FingerDepth(fi, ch, wPos, wRot, sc, t, pl, cap) > lim) loV = mid;
-                else hiV = mid;
-            }
-            for (int j = 0; j < 3; ++j) dst[j] = mv[j] ? Math.Clamp(WrapAngles[j] * hiV, loS[j], hiS[j]) : 0f;
-            return true;
-        }
-
-        static void BendAt(float tVal, ReadOnlySpan<float> baseA, ReadOnlySpan<bool> mv, ReadOnlySpan<float> loS, ReadOnlySpan<float> hiS, Span<float> dst)
-        {
-            float w0 = MathF.Min(tVal, 1f);
-            float w12 = MathF.Max(0f, tVal - 1f);
-            Span<float> w = [w0, w12, w12];
-            for (int j = 0; j < 3; ++j)
-                dst[j] = mv[j] ? Math.Clamp(baseA[j] + w[j] * WrapAngles[j], loS[j], hiS[j]) : baseA[j];
-        }
-
-        if (wrap)
-        {
-            open.CopyTo(a);
-            if (FingerDepth(f, c, wristPos, wristRot, scale, open, planes, capsules) > inMost)
-                PressedOut(f, c, wristPos, wristRot, scale, planes, capsules, moves, lo, open, inMost, a);
-        }
-        else
-        {
-            a.Clear();
-            if (FingerDepth(f, c, wristPos, wristRot, scale, zero, planes, capsules) > inMost)
-            {
-                if (FingerDepth(f, c, wristPos, wristRot, scale, open, planes, capsules) > inMost)
-                {
-                    // Both current pose and open pose penetrate: compare palm-side back-bend vs nail-side curl.
-                    Span<float> backB = stackalloc float[3];
-                    Span<float> curlB = stackalloc float[3];
-                    PressedOut(f, c, wristPos, wristRot, scale, planes, capsules, moves, lo, open, inMost, backB);
-                    bool curlOk = CurledOut(f, c, wristPos, wristRot, scale, planes, capsules, moves, lo, hi, inMost, curlB);
-                    bool backOk = FingerDepth(f, c, wristPos, wristRot, scale, backB, planes, capsules) <= inMost;
-                    float backCost = MathF.Abs(backB[0]) + MathF.Abs(backB[1]) + MathF.Abs(backB[2]);
-                    float curlCost = MathF.Abs(curlB[0]) + MathF.Abs(curlB[1]) + MathF.Abs(curlB[2]);
-                    if (curlOk && (!backOk || curlCost < backCost)) curlB.CopyTo(a);
-                    else backB.CopyTo(a);
-                }
-                else
-                {
-                    // Bisect from open toward controller pose.
-                    float loV = 0f, hiV = 1f;
-                    Span<float> t = stackalloc float[3];
-                    for (int it = 0; it < 6; ++it)
-                    {
-                        float mid = 0.5f * (loV + hiV);
-                        for (int j = 0; j < 3; ++j) t[j] = open[j] * (1f - mid);
-                        if (FingerDepth(f, c, wristPos, wristRot, scale, t, planes, capsules) > inMost) hiV = mid;
-                        else loV = mid;
-                    }
-                    for (int j = 0; j < 3; ++j) a[j] = open[j] * (1f - loV);
-                }
-            }
-        }
-
-        if (wrap)
-        {
-            // Knuckle-first wrap: t in [0..1] flexes MCP so straight fingers lay flat on walls/tables;
-            // t in [1..2] flexes PIP+DIP so fingers extending past an edge curl around it.
-            Span<float> testB = stackalloc float[3];
-            BendAt(0.06f, a, moves, lo, hi, testB);
-            if (FingerDepth(f, c, wristPos, wristRot, scale, testB, planes, capsules) <= ContactTolCm)
-            {
-                const float kDrape = 0.35f;
-                const float kStep = 0.04f;
-                const float kMost = 2.0f;
-                float loT = 0.06f, hiT = -1f;
-                for (float tVal = 0.06f + kStep; tVal <= kMost + 0.001f; tVal += kStep)
-                {
-                    float at = MathF.Min(tVal, kMost);
-                    BendAt(at, a, moves, lo, hi, testB);
-                    if (FingerDepth(f, c, wristPos, wristRot, scale, testB, planes, capsules) > ContactTolCm)
-                    {
-                        hiT = at;
-                        break;
-                    }
-                    loT = at;
-                }
-                if (hiT < 0f)
-                {
-                    // Over a drop/ledge: relaxed 35% droop instead of closing into a fist.
-                    for (int j = 0; j < 3; ++j)
-                        if (moves[j]) a[j] = Math.Clamp(a[j] + kDrape * WrapAngles[j], lo[j], hi[j]);
-                }
-                else
-                {
-                    for (int it = 0; it < 4; ++it)
-                    {
-                        float mid = 0.5f * (loT + hiT);
-                        BendAt(mid, a, moves, lo, hi, testB);
-                        if (FingerDepth(f, c, wristPos, wristRot, scale, testB, planes, capsules) > ContactTolCm) hiT = mid;
-                        else loT = mid;
-                    }
-                    BendAt(loT, a, moves, lo, hi, testB);
-                    testB.CopyTo(a);
-                }
-            }
-
-            if (squeeze > 0f)
-            {
-                for (int j = 0; j < 3; ++j)
-                    if (moves[j]) a[j] = Math.Clamp(a[j] + SqueezeAngles[j] * squeeze, lo[j], hi[j]);
-            }
-
-            // Final depenetration pass so wrap/squeeze never leaves a finger inside geometry.
-            float deep = FingerDepth(f, c, wristPos, wristRot, scale, a, planes, capsules);
-            if (deep > inMost)
-            {
-                float openDeep = FingerDepth(f, c, wristPos, wristRot, scale, open, planes, capsules);
-                bool useZero = openDeep > inMost &&
-                    FingerDepth(f, c, wristPos, wristRot, scale, zero, planes, capsules) < MathF.Min(deep, openDeep);
-                if (useZero || openDeep < deep)
-                {
-                    Span<float> target = useZero ? zero : open;
-                    float loV = 0f, hiV = 1f;
-                    for (int it = 0; it < 5; ++it)
-                    {
-                        float mid = 0.5f * (loV + hiV);
-                        for (int j = 0; j < 3; ++j) testB[j] = a[j] + (target[j] - a[j]) * mid;
-                        if (FingerDepth(f, c, wristPos, wristRot, scale, testB, planes, capsules) > inMost) loV = mid;
-                        else hiV = mid;
-                    }
-                    for (int j = 0; j < 3; ++j) a[j] += (target[j] - a[j]) * hiV;
-                }
-            }
-        }
-
-        a.CopyTo(outBend);
+        float reach = 25f * scale + capsule.Radius;
+        if (Vector3.DistanceSquared(wrist, HandPhysicsGeometry.ClosestPointOnSegment(wrist, capsule.A, capsule.B)) <= reach * reach)
+            _capsules.Add(capsule);
     }
 
-    private static bool IsPalmOn(Vector3 wristPos, Quaternion wristRot, Vector3 palmForwardWorld, Vector3 palmFacing, int side,
-        IReadOnlyList<HandPhysicsGeometry.SurfacePlane> planes, IReadOnlyList<HandPhysicsGeometry.Capsule> capsules, bool held)
+    private static bool PadSupported(Vector3 pad, float radius, Vector3 facing,
+        IReadOnlyList<HandPhysicsGeometry.SurfacePlane> planes, IReadOnlyList<HandPhysicsGeometry.Capsule> capsules)
     {
-        float here = PalmDepth(wristPos, wristRot, palmForwardWorld, side, planes, capsules);
-        Span<float> reach = [1.5f, 3.0f, 4.5f];
-        int count = held ? 3 : 1;
-        for (int i = 0; i < count; ++i)
-        {
-            if (PalmDepth(wristPos + palmFacing * reach[i], wristRot, palmForwardWorld, side, planes, capsules) > here + 0.4f)
+        for (int i = 0; i < planes.Count; ++i)
+            if (Vector3.Dot(facing, planes[i].Normal) < -0.25f &&
+                Vector3.Dot(pad - planes[i].Point, planes[i].Normal) >= -radius &&
+                HandPhysicsGeometry.SphereVsPlane(pad, radius, planes[i]).Hit)
                 return true;
+        for (int i = 0; i < capsules.Count; ++i)
+        {
+            var contact = HandPhysicsGeometry.SphereVsCapsule(pad, radius, capsules[i]);
+            if (contact.Hit && Vector3.Dot(facing, contact.PushOutNormal) < -0.25f) return true;
         }
         return false;
     }
 
-    private static float PalmDepth(Vector3 wristPos, Quaternion wristRot, Vector3 palmForwardWorld, int side,
+    private static void YieldFinger(int f, in FingerChainInput chain, in HandInput input,
+        IReadOnlyList<HandPhysicsGeometry.SurfacePlane> planes, IReadOnlyList<HandPhysicsGeometry.Capsule> capsules,
+        ReadOnlySpan<float> lo, ReadOnlySpan<float> hi, Span<float> bends)
+    {
+        const float limit = SkinMarginCm + ContactTolCm;
+        float depth = FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, bends, planes, capsules);
+        if (depth <= limit) return;
+
+        // Start at the pad. Move joints closer to the palm when distal motion cannot clear the contact.
+        for (int j = 2; j >= 0; --j)
+        {
+            float start = bends[j];
+            float best = start;
+            float bestDepth = depth;
+            for (int step = 1; step <= 8; ++step)
+            {
+                for (int sign = -1; sign <= 1; sign += 2)
+                {
+                    float end = sign < 0 ? lo[j] : hi[j];
+                    if (end == start) continue;
+                    float candidate = start + (end - start) * (step / 8f);
+                    bends[j] = candidate;
+                    float candidateDepth = FingerDepth(f, chain, input.WristPos, input.WristRot,
+                        input.Scale, bends, planes, capsules);
+                    if (candidateDepth <= limit)
+                    {
+                        float clear = candidate;
+                        float blocked = candidate - (end - start) / 8f;
+                        for (int iteration = 0; iteration < 5; ++iteration)
+                        {
+                            bends[j] = (clear + blocked) * 0.5f;
+                            if (FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, bends, planes, capsules) <= limit)
+                                clear = bends[j];
+                            else
+                                blocked = bends[j];
+                        }
+                        bends[j] = clear;
+                        return;
+                    }
+                    if (candidateDepth + 0.001f < bestDepth)
+                    {
+                        bestDepth = candidateDepth;
+                        best = candidate;
+                    }
+                }
+            }
+            bends[j] = best;
+            depth = bestDepth;
+        }
+    }
+
+    private static void LimitWrap(int f, in FingerChainInput chain, in HandInput input,
+        IReadOnlyList<HandPhysicsGeometry.SurfacePlane> planes, IReadOnlyList<HandPhysicsGeometry.Capsule> capsules,
+        ReadOnlySpan<float> yield, Span<float> target)
+    {
+        const float limit = SkinMarginCm + ContactTolCm;
+        if (FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, yield, planes, capsules) > limit)
+        {
+            yield.CopyTo(target);
+            return;
+        }
+
+        // Stop on the first blocking pose even if the final pose could reach the other side of a thin surface.
+        Span<float> sample = stackalloc float[3];
+        float allowed = 0f;
+        for (int step = 1; step <= 8; ++step)
+        {
+            float fraction = step / 8f;
+            for (int j = 0; j < 3; ++j) sample[j] = yield[j] + (target[j] - yield[j]) * fraction;
+            if (FingerDepth(f, chain, input.WristPos, input.WristRot, input.Scale, sample, planes, capsules) > limit)
+                break;
+            allowed = fraction;
+        }
+        for (int j = 0; j < 3; ++j) target[j] = yield[j] + (target[j] - yield[j]) * allowed;
+    }
+
+    private static bool IsPalmOn(in HandInput input, Vector3 facing,
         IReadOnlyList<HandPhysicsGeometry.SurfacePlane> planes, IReadOnlyList<HandPhysicsGeometry.Capsule> capsules)
     {
-        Vector3 along = palmForwardWorld.LengthSquared() > 0.25f
-            ? palmForwardWorld
-            : Vector3.Transform(side == 0 ? Vector3.UnitX : -Vector3.UnitX, wristRot);
-        Vector3 palmCenter = wristPos + along * 4.5f;
-        float palmR = 3.2f;
-        float deepest = 0f;
-
-        for (int i = 0; i < planes.Count; ++i)
-        {
-            var c = HandPhysicsGeometry.SphereVsPlane(palmCenter, palmR, planes[i]);
-            if (c.Hit && c.Depth > deepest) deepest = c.Depth;
-        }
-        for (int i = 0; i < capsules.Count; ++i)
-        {
-            var c = HandPhysicsGeometry.SphereVsCapsule(palmCenter, palmR, capsules[i]);
-            if (c.Hit && c.Depth > deepest) deepest = c.Depth;
-        }
-        return deepest;
+        if (!HandPhysicsGeometry.Unit(input.PalmForwardWorld, out var forward)) return false;
+        float scale = input.Scale;
+        Vector3 center = input.WristPos + forward * (4.5f * scale);
+        float reach = input.Touching ? 1.75f : 0.75f;
+        return PadSupported(center + facing * (reach * scale), 3.2f * scale, facing, planes, capsules);
     }
 
     internal static void PoseFingerWorld(in FingerChainInput c, Vector3 wristPos, Quaternion wristRot, float scale,
@@ -600,7 +369,7 @@ internal sealed class FingerSurfaceSolver
         for (int j = 0; j < 3; ++j)
         {
             if (f == 0 && j == 0) continue; // Thumb metacarpal sits in the palm.
-            float r = SegmentRadiusCm[f, j] + SkinMarginCm;
+            float r = SegmentRadiusCm[f, j] * scale + SkinMarginCm;
             var seg = new HandPhysicsGeometry.Capsule(joints[j], joints[j + 1], r);
 
             for (int i = 0; i < planes.Count; ++i)

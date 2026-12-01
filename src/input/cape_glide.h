@@ -20,16 +20,20 @@ struct CapeInput {
     bool gliding = false;
     bool consumeTriggers = false;
     bool stepOff = false;
+    bool diveBomb = false;
+    float glidePitch = 0.f;
 };
 
 class CapeGlide {
 public:
-    // Keep enum values aligned with RoomscaleScript.CapePhase.
-    enum class Phase { Idle, WaitForLeft, RightGrip, Spread, Ready, Starting, Gliding, ReleaseBoth };
+    // Keep enum values aligned with RoomscaleScript.CapePhase (0..7) and CapeGlideSkin (Diving=8).
+    enum class Phase { Idle, WaitForLeft, RightGrip, Spread, Ready, Starting, Gliding, ReleaseBoth, Diving };
     Phase phase() const { return phase_; }
-    bool active() const { return phase_ >= Phase::Ready && phase_ <= Phase::Gliding; }
+    bool active() const { return (phase_ >= Phase::Ready && phase_ <= Phase::Gliding) || phase_ == Phase::Diving; }
 
     void interrupt() {
+        pullUpUntil_ = 0;
+        wasPitchingDown_ = false;
         if (phase_ != Phase::Idle)
             phase_ = Phase::ReleaseBoth;
     }
@@ -63,23 +67,50 @@ public:
         const bool tracked = triggerValid &&
             valid_pose(frame.head.locationFlags, frame.head.pose.position) &&
             valid_hand(input.hands[0]) && valid_hand(input.hands[1]);
-        const bool holdingPose = gliding || phase_ == Phase::Ready || phase_ == Phase::Starting || phase_ == Phase::Gliding;
-        const bool posed = tracked && leftTrigger && rightTrigger &&
-            arms_raised(input, frame, holdingPose);
+        const bool triggersHeld = tracked && leftTrigger && rightTrigger;
+        const bool wasFlying = phase_ == Phase::Gliding || phase_ == Phase::Diving;
+        if (wasFlying && triggersHeld) {
+            if (gliding || eligible) {
+                const bool diving = dive_pose(input, frame, phase_ == Phase::Diving);
+                if (diving) {
+                    phase_ = Phase::Diving;
+                    pullUpUntil_ = 0;
+                    wasPitchingDown_ = false;
+                    return {true, true, true, false, true, 0.f};
+                }
+                if (phase_ == Phase::Diving) {
+                    // Exiting Dive Bomb: apply a strong pull-up pulse so Batman swoops
+                    // cleanly back into level gliding instead of continuing downward.
+                    pullUpUntil_ = now + 550;
+                    pullUpStrength_ = -1.f;
+                    wasPitchingDown_ = false;
+                }
+                phase_ = gliding ? Phase::Gliding : Phase::Starting;
+                const float pitch = gliding ? glide_pitch(input, frame, now) : 0.f;
+                return {true, gliding, true, false, false, pitch};
+            }
+            // Landed while still holding triggers (gliding or dive-bombing); release cleanly.
+            return require_release();
+        }
+
+        const bool holdingPose = gliding || phase_ == Phase::Ready || phase_ == Phase::Starting;
+        const bool posed = triggersHeld && arms_raised(input, frame, holdingPose);
 
         if (!posed) {
             phase_ = Phase::Idle;
+            pullUpUntil_ = 0;
+            wasPitchingDown_ = false;
             return {};
         }
 
         if (gliding) {
             phase_ = Phase::Gliding;
-            return {true, true, true, false};
+            return {true, true, true, false, false, glide_pitch(input, frame, now)};
         }
 
         if (eligible) {
             phase_ = Phase::Starting;
-            return {true, false, true, false};
+            return {true, false, true, false, false};
         }
 
         if (edgeLaunch) {
@@ -89,15 +120,13 @@ public:
             } else if (now >= deadline_) {
                 return require_release();
             }
-            return {false, false, true, true};
+            return {false, false, true, true, false};
         }
 
         // CanPrepare: hold arms raised + both triggers at a railing or rooftop edge
         // so RoomscaleScript's TryCapeEdgeLaunch can initiate the drop.
-        if (phase_ == Phase::Gliding)
-            return require_release();
         phase_ = Phase::Ready;
-        return {false, false, true, false};
+        return {false, false, true, false, false};
     }
 
 private:
@@ -122,13 +151,63 @@ private:
         const float span = std::hypot(right.x - left.x, right.z - left.z);
         return leftY >= minY && rightY >= minY && span >= minSpan;
     }
+    // Dive Bomb pose while already gliding with both triggers held:
+    // enter when arms lower toward lap/waist (avgY <= -0.35 m) or tuck in (span <= 0.42 m);
+    // exit back to gliding when both arms raise back out (y >= -0.28 m, span >= 0.50 m).
+    static bool dive_pose(const InputSnapshot& input, const CapeFrame& frame, bool currentlyDiving) {
+        const float headY = frame.head.pose.position.y;
+        const auto left = input.hands[0].grip.value.position;
+        const auto right = input.hands[1].grip.value.position;
+        const float leftY = left.y - headY;
+        const float rightY = right.y - headY;
+        const float avgY = (leftY + rightY) * 0.5f;
+        const float span = std::hypot(right.x - left.x, right.z - left.z);
+        if (currentlyDiving)
+            return !(leftY >= -0.28f && rightY >= -0.28f && span >= 0.50f);
+        return avgY <= -0.35f || span <= 0.42f;
+    }
+    // Proportional glide pitch:
+    // - Arms dipped slightly below -0.08 m -> pitch downward (+0.35..+1.0).
+    // - Raising arms back up from a downward dip -> brief automatic pull-up (-0.80 for 400 ms)
+    //   so Batman levels back out into normal gliding instead of staying nose-down.
+    // - Raising arms above +0.04 m -> smooth upward pull (-0.35..-1.0).
+    // - Exiting Dive Bomb -> 550 ms full pull-up (-1.0) to swoop back into gliding.
+    float glide_pitch(const InputSnapshot& input, const CapeFrame& frame, uint64_t now) {
+        const float headY = frame.head.pose.position.y;
+        const float avgY = ((input.hands[0].grip.value.position.y - headY) +
+                            (input.hands[1].grip.value.position.y - headY)) * 0.5f;
+        if (avgY < -0.08f) {
+            wasPitchingDown_ = true;
+            pullUpUntil_ = 0;
+            const float t = std::clamp((-0.08f - avgY) / 0.27f, 0.f, 1.f);
+            return 0.35f + 0.65f * t;
+        }
+        if (wasPitchingDown_) {
+            wasPitchingDown_ = false;
+            pullUpUntil_ = now + 400;
+            pullUpStrength_ = -0.80f;
+        }
+        float upPitch = 0.f;
+        if (avgY >= 0.04f) {
+            const float t = std::clamp((avgY - 0.04f) / 0.16f, 0.f, 1.f);
+            upPitch = -(0.35f + 0.65f * t);
+        }
+        if (pullUpUntil_ && now < pullUpUntil_)
+            return (std::min)(upPitch, pullUpStrength_);
+        pullUpUntil_ = 0;
+        return upPitch;
+    }
     CapeInput require_release() {
+        pullUpUntil_ = 0;
+        wasPitchingDown_ = false;
         phase_ = Phase::ReleaseBoth;
         return {};
     }
 
     Phase phase_ = Phase::Idle;
     uintptr_t pawn_ = 0;
-    uint64_t lastTick_ = 0, deadline_ = 0;
+    uint64_t lastTick_ = 0, deadline_ = 0, pullUpUntil_ = 0;
+    float pullUpStrength_ = 0.f;
+    bool wasPitchingDown_ = false;
 };
 }

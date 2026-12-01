@@ -1,4 +1,5 @@
 #include "../src/hud_projection.h"
+#include "../src/input/forearm_hologram.h"
 #include <cstdio>
 #include <limits>
 
@@ -44,5 +45,12 @@ int main()
     aspect=state.apply(1.2f,correction);
     aspect=state.apply(0.9f,correction);
     check(near(state.apply(aspect,1),0.9f), "new authored aspect is retained");
+    using namespace akvr::forearm;
+    const auto adjusted = sanitize({2.f, std::numeric_limits<float>::quiet_NaN(), -60.f, 5});
+    check(near(adjusted.along, 1.f) && near(adjusted.lift, 12.f) &&
+        near(adjusted.side, -18.f) && adjusted.map == 1, "forearm placement clamps mixed input");
+    const auto reset = sanitize({});
+    check(near(reset.along, 0.25f) && near(reset.lift, 12.f) &&
+        near(reset.side, 0.f) && reset.map == 0, "forearm defaults leave map off near elbow");
     return failed ? 1 : 0;
 }

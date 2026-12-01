@@ -18,6 +18,14 @@ $sdk = Join-Path $bin 'sdk\BmSDK.dll'
 & rtk proxy dotnet build (Join-Path $repo 'integrations\Roomscale\Roomscale.csproj') -c Release "-p:BmSdkDll=$sdk" -v:q
 if ($LASTEXITCODE -ne 0) { throw 'Roomscale helper compilation failed.' }
 $dll = if ($RuntimePayload) { $RuntimePayload } else { Join-Path $repo '..\builds\current\runtime\Release\dinput8.dll' }
+$wristScript = Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\WristHologram.cs'
+$hasWristHologram = Test-Path -LiteralPath $wristScript -PathType Leaf
+if ($hasWristHologram) {
+    foreach ($export in 'akvr_forearm_settings','akvr_forearm_beam_enabled') {
+        if (-not (Test-ModExport $dll $export)) { throw "Installed wrist hologram requires $export. Rebuild the combined runtime." }
+    }
+    if (Test-ModExport $dll 'akvr_forearm_map_active') { throw 'The combined runtime still contains the paused forearm map. Rebuild it before deployment.' }
+}
 foreach ($export in 'akvr_script_camera_finalize','akvr_roomscale_api_version','akvr_roomscale_prepare','akvr_roomscale_complete','akvr_roomscale_helper_report','akvr_body_follow_query','akvr_body_follow_observe','akvr_arm_ik_evaluate','akvr_direct_head_pose_read_v1','akvr_batmobile_battle_camera','akvr_batmobile_battle_ray','akvr_batmobile_battle_depth','akvr_batmobile_battle_hit','akvr_arm_ik_read_battle_switch_grip','akvr_batmobile_cockpit_driver') {
     if (-not (Test-ModExport $dll $export)) { throw "Built payload lacks $export; run tools/validate_input.ps1 first." }
 }
@@ -57,6 +65,9 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\FreeflowContact.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\FreeflowContact.cs'); Name='FreeflowContact.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\MotionCombat.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\MotionCombat.cs'); Name='MotionCombat.cs' }
 )
+if ($hasWristHologram) {
+    $updates += @{ Source=(Join-Path $repo 'integrations\Roomscale\WristHologram.cs'); Target=$wristScript; Name='WristHologram.cs' }
+}
 $combatAssetsDir = Join-Path $repo 'assets\combat'
 if (Test-Path -LiteralPath $combatAssetsDir -PathType Container) {
     foreach ($asset in Get-ChildItem -LiteralPath $combatAssetsDir -Filter '*.png' -File) {

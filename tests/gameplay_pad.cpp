@@ -234,10 +234,10 @@ void test_cape_glide() {
         glideTest.triggers(true, true);
         CHECK(glideTest.step().wButtons == 0);
         // Raising only one arm is not enough.
-        glideTest.input.hands[0].grip.value.position.y = -.20f;
+        glideTest.input.hands[0].grip.value.position.y = -.05f;
         CHECK(glideTest.step(10).wButtons == 0);
         // Raising both arms enters Ready on ground or Starting (holding A) in air.
-        glideTest.input.hands[1].grip.value.position.y = -.20f;
+        glideTest.input.hands[1].grip.value.position.y = -.05f;
         const auto armed = glideTest.step(10);
         CHECK(armed.wButtons == (groundGrab ? 0 : glide));
         CHECK(armed.bLeftTrigger == 0 && armed.bRightTrigger == 0);
@@ -270,6 +270,8 @@ void test_cape_glide() {
     for (int interruption = 0; interruption < 9; ++interruption) {
         CapeReplay flight;
         flight.spread();
+        flight.input.hands[0].grip.value.position.y = -.04f;
+        flight.input.hands[1].grip.value.position.y = -.04f;
         flight.triggers(true, true);
         flight.input.hands[0].stick = {{0.f, -.6f}, true};
         flight.input.hands[1].stick = {{.5f, .45f}, true};
@@ -285,9 +287,39 @@ void test_cape_glide() {
         flight.input.hands[1].stick = {{-.75f, 0.f}, true};
         state = flight.step(15);
         CHECK(state.wButtons == glide && state.sThumbLX < -28000 && state.sThumbRX == 0);
+        // Extended arms angled slightly downward smoothly pitch glide downward (without Dive Bomb).
+        flight.input.hands[0].stick = {{0.f, 0.f}, true};
+        flight.input.hands[0].grip.value.position.y = -.04f;
+        flight.input.hands[1].grip.value.position.y = -.04f;
+        CHECK(flight.step(10).sThumbLY == 0);
+        flight.input.hands[0].grip.value.position.y = -.16f;
+        flight.input.hands[1].grip.value.position.y = -.16f;
+        const auto mildDown = flight.step(10);
+        CHECK(mildDown.wButtons == glide && mildDown.bRightTrigger == 0 && mildDown.sThumbLY > 16000);
+        flight.input.hands[0].grip.value.position.y = -.30f;
+        flight.input.hands[1].grip.value.position.y = -.30f;
+        const auto steepDown = flight.step(10);
+        CHECK(steepDown.wButtons == glide && steepDown.bRightTrigger == 0 && steepDown.sThumbLY > mildDown.sThumbLY);
+        // Raising arms back up from downward glide triggers level-out pull-up, then settles to 0.
+        flight.input.hands[0].grip.value.position.y = -.02f;
+        flight.input.hands[1].grip.value.position.y = -.02f;
+        CHECK(flight.step(10).sThumbLY < -20000);
+        // After 400 ms level-out pulse expires, returns to steady level glide (0).
+        for (int k = 0; k < 5; ++k) flight.step(100);
+        CHECK(flight.step(10).sThumbLY == 0);
+        // Raising arms high pulls nose upward continuously.
+        flight.input.hands[0].grip.value.position.y = .12f;
+        flight.input.hands[1].grip.value.position.y = .12f;
+        CHECK(flight.step(10).sThumbLY < -18000);
+        flight.spread();
+        flight.input.hands[0].grip.value.position.y = -.02f;
+        flight.input.hands[1].grip.value.position.y = -.02f;
         switch (interruption) {
         case 0: flight.triggers(false, true); break;
-        case 1: flight.input.hands[0].grip.value.position.y = -.60f; break; // lowered left arm
+        case 1:
+            flight.input.hands[0].grip.value.position.y = -.40f;
+            flight.input.hands[1].grip.value.position.y = -.40f;
+            break; // lowered arms -> dive bomb
         case 2: flight.frame.mode = CapePawnMode::OnFoot; break;
         case 3: flight.input.hands[0].grip.flags = 0; break;
         case 4: flight.frame = {}; break;
@@ -295,9 +327,32 @@ void test_cape_glide() {
         case 6: flight.input.focused = false; break;
         case 7: flight.triggers(false, false); break;
         case 8:
-            flight.input.hands[0].grip.value.position = {-.08f, -.28f, -.10f};
-            flight.input.hands[1].grip.value.position = { .08f, -.28f, -.10f};
-            break; // hands brought together (span 0.16 < 0.20)
+            flight.input.hands[0].grip.value.position = {-.16f, -.20f, -.10f};
+            flight.input.hands[1].grip.value.position = { .16f, -.20f, -.10f};
+            break; // hands tucked in (span 0.32 <= 0.42) -> dive bomb
+        }
+        if (interruption == 1 || interruption == 8) {
+            const auto diving = flight.step(10);
+            CHECK(diving.wButtons == glide && diving.bRightTrigger == 255 && diving.bLeftTrigger == 0);
+            CHECK(flight.pad.cape_phase() == CapeGlide::Phase::Diving);
+            // Raising arms back up returns cleanly to normal gliding (releases RT) with pull-up swoop.
+            flight.spread();
+            flight.input.hands[0].grip.value.position.y = -.02f;
+            flight.input.hands[1].grip.value.position.y = -.02f;
+            const auto resumed = flight.step(10);
+            CHECK(resumed.wButtons == glide && resumed.bRightTrigger == 0 && resumed.bLeftTrigger == 0);
+            CHECK(resumed.sThumbLY == -32768);
+            CHECK(flight.pad.cape_phase() == CapeGlide::Phase::Gliding);
+            // Releasing a trigger while diving stops both glide and dive.
+            flight.lowered();
+            CHECK(flight.step(10).bRightTrigger == 255);
+            flight.triggers(false, true);
+            const auto stopped = flight.step(10);
+            CHECK(stopped.wButtons == 0 && flight.pad.cape_phase() == CapeGlide::Phase::Idle);
+            flight.triggers(false, false);
+            const auto released = flight.step(10);
+            CHECK(released.wButtons == 0 && released.bRightTrigger == 0);
+            continue;
         }
         CHECK(flight.step(10).wButtons == 0);
         // Re-raising arms in CanGlide after breaking pose immediately catches glide again (except interrupt cases needing trigger release).

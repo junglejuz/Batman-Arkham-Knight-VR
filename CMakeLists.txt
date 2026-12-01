@@ -86,6 +86,10 @@ target_compile_definitions(akvr PRIVATE XR_USE_GRAPHICS_API_D3D11 XR_USE_PLATFOR
 target_link_libraries(akvr PRIVATE minhook imgui_dx11 openxr_loader d3d11 d3dcompiler dwmapi dxgi xinput9_1_0 windowscodecs ole32
     "${REFS}/openvr/lib/win64/openvr_api.lib")
 set_target_properties(akvr PROPERTIES OUTPUT_NAME "${AKVR_PROXY}" PREFIX "")
+# CRASHSYMS 2026-12-01: Release also writes the .pdb so crash dumps can name our functions
+# (tools/akvr_watch.ps1 archives it). /OPT:REF,ICF keep the linker's normal Release output.
+target_compile_options(akvr PRIVATE $<$<CONFIG:Release>:/Zi>)
+target_link_options(akvr PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
 
 # Explicit opt-in executable: never injects into or deploys to the game.
 add_executable(controller_runtime_probe EXCLUDE_FROM_ALL

@@ -26,8 +26,8 @@ internal sealed class HandContactSolver
     private const float StaticFrictionStepCm = 0.08f;
     private const float MaxOffsetCm = 32f;
     private const long TouchWindowMs = 95;
-    private const long PlaneLifetimeMs = 220;
     private const int MaxPlanesPerHand = 12;
+    private const long StaticProbeMemoryMs = 45;
 
     private static readonly Vector3 PalmTraceExtent = new(4.0f, 4.0f, 2.4f);
     private static readonly Vector3 ProbeTraceExtent = new(0.6f, 0.6f, 0.6f);
@@ -57,6 +57,10 @@ internal sealed class HandContactSolver
         public long TouchUntil;
         public long WorldTouchUntil;
         public long LastTick;
+        public long LastFingerProbe;
+        public int FingerContactEpoch;
+        public readonly Vector3[] PreviousFingerTips = new Vector3[5];
+        public readonly HandPhysicsGeometry.SurfacePlane[] StaticProbeHits = new HandPhysicsGeometry.SurfacePlane[MaxPlanesPerHand];
         public HandPhysicsGeometry.OneEuroFilter3 OffsetFilter;
         public readonly List<HandPhysicsGeometry.SurfacePlane> Planes = new(MaxPlanesPerHand);
         public readonly List<HandPhysicsGeometry.Capsule> HandCapsules = new(18);
@@ -109,6 +113,9 @@ internal sealed class HandContactSolver
         h.WorldTouchUntil = 0;
         h.LastTick = 0;
         h.Planes.Clear();
+        h.LastFingerProbe = 0;
+        Array.Clear(h.StaticProbeHits);
+        ++h.FingerContactEpoch;
         h.HandCapsules.Clear();
         h.OffsetFilter.Reset(Vector3.Zero);
     }
@@ -180,8 +187,6 @@ internal sealed class HandContactSolver
         h.DesiredPos = desiredPos;
         h.DesiredRot = desiredWorldRot;
 
-        PrunePlanes(h.Planes, now);
-
         if (!h.Active || Vector3.DistanceSquared(h.ConstrainedPos, desiredPos) > TeleportThreshold * TeleportThreshold)
         {
             h.ConstrainedPos = desiredPos;
@@ -192,6 +197,8 @@ internal sealed class HandContactSolver
             h.Offset = Vector3.Zero;
             h.Settle = 1f;
             h.Active = true;
+            ResetFingerProbes(side);
+            ++h.FingerContactEpoch;
             h.OffsetFilter.Reset(Vector3.Zero);
             UpdateHandCapsules(side, h, palmForwardLocal);
             return false;
@@ -255,7 +262,7 @@ internal sealed class HandContactSolver
         Vector3 handSpeedEst = controllerStep / dt;
         if (stepDelta.LengthSquared() > 1e-5f)
         {
-            if (SweepWorld(pawn, h.ConstrainedPos, ref candidate, handSpeedEst, h.Planes, out var worldNormal, now))
+            if (SweepWorld(pawn, h.ConstrainedPos, ref candidate, handSpeedEst, out var worldNormal))
             {
                 hitAny = true;
                 hitWorld = true;
@@ -266,20 +273,15 @@ internal sealed class HandContactSolver
         {
             // Confirm surface is still present right behind the resting palm without moving the wrist.
             Vector3 checkEnd = h.ConstrainedPos - h.ContactNormal * 1.5f;
-            Actor? stillHit = pawn.Trace(out var hitLoc, out var hitNorm, checkEnd, h.ConstrainedPos,
+            Actor? stillHit = pawn.Trace(out _, out var hitNorm, checkEnd, h.ConstrainedPos,
                 BmSDK.Component.ECollisionFilter.COF_TraceWorldActors, PalmTraceExtent, out _, 0);
             if (stillHit != null && stillHit.IsValid && stillHit.Ptr != pawn.Ptr && HandPhysicsGeometry.Unit(hitNorm, out var n))
             {
                 hitAny = true;
                 hitWorld = true;
                 accumulatedNormal += n;
-                Vector3 surfacePoint = hitLoc - n * BoxSupportRadius(n, PalmTraceExtent);
-                RecordPlane(h.Planes, surfacePoint, n, halfExtent: 18f, now, (int)(stillHit.Ptr & 0x7FFFFFFF));
             }
         }
-
-        // 6-ray calibrated palm, knuckle & fingertip fan (feeds FingerSurfaceSolver ONLY — never pushes the wrist sideways).
-        ProbeNearbySurface(pawn, candidate, desiredWorldRot, side, palmFacingLocal, palmForwardLocal, h.Planes, now);
 
         // 2. Self-body capsules (torso, cowl/head, opposite upper arm).
         byte sideBit = (byte)(1 << side);
@@ -476,6 +478,15 @@ internal sealed class HandContactSolver
     }
 
     // Update a hand's finger capsules from the finger rig so the opposite hand's fingers can collide with them.
+    internal void ResetFingerProbes(int side)
+    {
+        var hand = _hands[side];
+        hand.LastFingerProbe = 0;
+        Array.Clear(hand.StaticProbeHits);
+        hand.Planes.Clear();
+        SetHandFingerCapsules(side, ReadOnlySpan<HandPhysicsGeometry.Capsule>.Empty);
+    }
+
     internal void SetHandFingerCapsules(int side, ReadOnlySpan<HandPhysicsGeometry.Capsule> fingerCapsules)
     {
         var h = _hands[side];
@@ -488,7 +499,7 @@ internal sealed class HandContactSolver
     }
 
     private static bool SweepWorld(RPawnPlayerBm pawn, Vector3 start, ref Vector3 target, Vector3 handVelocity,
-        List<HandPhysicsGeometry.SurfacePlane> planes, out Vector3 lastNormal, long now)
+        out Vector3 lastNormal)
     {
         lastNormal = Vector3.Zero;
         Vector3 current = start;
@@ -531,11 +542,6 @@ internal sealed class HandContactSolver
 
             anyHit = true;
             lastNormal = n;
-            // UE3 swept-box Trace returns hitLoc at the box CENTER; shift back by box support along normal
-            // to record the TRUE world surface point (prevents double-counting palm extent).
-            Vector3 surfacePoint = hitLoc - n * BoxSupportRadius(n, PalmTraceExtent);
-            RecordPlane(planes, surfacePoint, n, halfExtent: 18f, now, (int)(hit.Ptr & 0x7FFFFFFF));
-
             // Advance to impact with minimal skin clearance, then slide remaining movement along the hit plane.
             Vector3 toHit = hitLoc - current;
             float hitFrac = remaining.LengthSquared() > 1e-6f
@@ -555,80 +561,85 @@ internal sealed class HandContactSolver
     private static float BoxSupportRadius(Vector3 normal, Vector3 extent) =>
         MathF.Abs(normal.X) * extent.X + MathF.Abs(normal.Y) * extent.Y + MathF.Abs(normal.Z) * extent.Z;
 
-    private static void ProbeNearbySurface(RPawnPlayerBm pawn, Vector3 wristPos, Quaternion wristWorldRot, int side,
-        Vector3 palmFacingLocal, Vector3 palmForwardLocal, List<HandPhysicsGeometry.SurfacePlane> planes, long now)
+    internal void ProbeFingerSurfaces(RPawnPlayerBm pawn, int side, in FingerSurfaceSolver.HandInput input, long now)
     {
-        Vector3 palmForward = palmForwardLocal.LengthSquared() > 0.25f
-            ? Vector3.Transform(palmForwardLocal, wristWorldRot)
-            : Vector3.Transform(side == 0 ? Vector3.UnitX : -Vector3.UnitX, wristWorldRot);
-        Vector3 palmFacing = palmFacingLocal.LengthSquared() > 0.25f
-            ? Vector3.Transform(palmFacingLocal, wristWorldRot)
-            : Vector3.Transform(side == 0 ? -Vector3.UnitZ : Vector3.UnitZ, wristWorldRot);
-        if (!HandPhysicsGeometry.Unit(palmForward, out palmForward) || !HandPhysicsGeometry.Unit(palmFacing, out palmFacing))
+        var hand = _hands[side];
+        hand.Planes.Clear();
+        if (!HandPhysicsGeometry.Unit(input.PalmFacingWorld, out var facing) ||
+            !HandPhysicsGeometry.Unit(input.PalmForwardWorld, out var forward))
+        {
+            ResetFingerProbes(side);
             return;
-        Vector3 palmAcross = Vector3.Cross(palmFacing, palmForward);
-        if (!HandPhysicsGeometry.Unit(palmAcross, out palmAcross)) return;
-
-        // 6-ray compact palm + knuckle + fingertip fan with tight 14 cm patch extents
-        // so fingers conform to curves, corners, and drape cleanly over railing/ledge edges.
-        Vector3 palmCenter = wristPos + palmForward * 5.0f;
-        Vector3 indexKnuckle = wristPos + palmForward * 8.5f + palmAcross * 3.0f;
-        Vector3 middleTip = wristPos + palmForward * 13.0f;
-        Vector3 pinkyKnuckle = wristPos + palmForward * 8.5f - palmAcross * 3.0f;
-        Span<Vector3> origins =
-        [
-            palmCenter - palmFacing * 2.0f,
-            indexKnuckle - palmFacing * 2.0f,
-            middleTip - palmFacing * 2.0f,
-            pinkyKnuckle - palmFacing * 2.0f,
-            palmCenter - palmForward * 1.5f,
-            palmCenter + palmFacing * 2.0f,
-        ];
-        Span<Vector3> ends =
-        [
-            palmCenter + palmFacing * 9.5f,
-            indexKnuckle + palmFacing * 9.0f,
-            middleTip + palmFacing * 9.5f,
-            pinkyKnuckle + palmFacing * 9.0f,
-            palmCenter + palmForward * 12.0f,
-            palmCenter - palmFacing * 6.5f,
-        ];
-
-        for (int i = 0; i < origins.Length; ++i)
-        {
-            Actor? hit = pawn.Trace(out var hitLoc, out var hitNorm, ends[i], origins[i],
-                BmSDK.Component.ECollisionFilter.COF_TraceWorldActors, ProbeTraceExtent, out _, 0);
-            if (hit != null && hit.IsValid && hit.Ptr != pawn.Ptr && HandPhysicsGeometry.Unit(hitNorm, out var n))
-            {
-                Vector3 surfacePoint = hitLoc - n * BoxSupportRadius(n, ProbeTraceExtent);
-                RecordPlane(planes, surfacePoint, n, halfExtent: 14f, now, (int)(hit.Ptr & 0x7FFFFFFF));
-            }
         }
+
+        float scale = input.Scale;
+        Vector3 palm = input.WristPos + forward * (4.5f * scale);
+        TraceFingerSurface(pawn, hand, 0, palm, palm - facing * (2f * scale), palm + facing * (6f * scale), 3.4f * scale, now);
+        Vector3 knuckles = palm + forward * (3f * scale);
+        TraceFingerSurface(pawn, hand, 1, knuckles, knuckles - facing * (2f * scale), knuckles + facing * (6f * scale), 3.4f * scale, now);
+
+        bool consecutive = hand.LastFingerProbe > 0 && now - hand.LastFingerProbe <= 70;
+        Span<float> unbent = stackalloc float[3];
+        unbent.Clear();
+        Span<Vector3> joints = stackalloc Vector3[4];
+        for (int finger = 0; finger < 5; ++finger)
+        {
+            var chain = input.GetFinger(finger);
+            FingerSurfaceSolver.PoseFingerWorld(chain, input.WristPos, input.WristRot, scale, unbent, joints);
+            Vector3 middle = (joints[1] + joints[2]) * 0.5f;
+            Vector3 tip = joints[3];
+            TraceFingerSurface(pawn, hand, 2 + finger * 2, middle, middle - facing * (3f * scale), middle + facing * (3f * scale), 2.2f * scale, now);
+
+            // When advancing, start the pad probe at its previous position to catch a thin surface between updates.
+            Vector3 direction = HandPhysicsGeometry.Unit(tip - joints[2], out var distal) ? distal : forward;
+            if (!HandPhysicsGeometry.Unit(direction + facing, out direction)) direction = facing;
+            Vector3 start = tip - direction * (3f * scale);
+            Vector3 movement = tip - hand.PreviousFingerTips[finger];
+            float moved = movement.Length();
+            if (consecutive && moved >= scale && moved <= 12f * scale)
+            {
+                Vector3 approach = movement / moved;
+                start = hand.PreviousFingerTips[finger] - approach * scale;
+                direction = approach;
+            }
+            TraceFingerSurface(pawn, hand, 3 + finger * 2, tip, start, tip + direction * (3f * scale), 2.2f * scale, now);
+            hand.PreviousFingerTips[finger] = tip;
+        }
+        hand.LastFingerProbe = now;
     }
 
-    private static void RecordPlane(List<HandPhysicsGeometry.SurfacePlane> planes, Vector3 point, Vector3 normal,
-        float halfExtent, long now, int sourceId)
+    private static void TraceFingerSurface(RPawnPlayerBm pawn, HandState hand, int probe, Vector3 sample,
+        Vector3 start, Vector3 end, float halfExtent, long now)
     {
-        long expires = now + PlaneLifetimeMs;
-        for (int i = 0; i < planes.Count; ++i)
+        ref var previous = ref hand.StaticProbeHits[probe];
+        if (!HandPhysicsGeometry.IsFinite(start) || !HandPhysicsGeometry.IsFinite(end))
         {
-            var p = planes[i];
-            if (Vector3.Dot(p.Normal, normal) > 0.94f && MathF.Abs(Vector3.Dot(point - p.Point, p.Normal)) < 3.0f &&
-                Vector3.DistanceSquared(p.Point, point) < 25f * 25f)
-            {
-                planes[i] = new HandPhysicsGeometry.SurfacePlane(Vector3.Lerp(p.Point, point, 0.5f), normal, halfExtent, expires, sourceId);
-                return;
-            }
+            previous = default;
+            return;
         }
-        if (planes.Count >= MaxPlanesPerHand) planes.RemoveAt(0);
-        planes.Add(new HandPhysicsGeometry.SurfacePlane(point, normal, halfExtent, expires, sourceId));
-    }
 
-    private static void PrunePlanes(List<HandPhysicsGeometry.SurfacePlane> planes, long now)
-    {
-        for (int i = planes.Count - 1; i >= 0; --i)
-            if (now >= planes[i].ExpiresAt)
-                planes.RemoveAt(i);
+        Actor? hit = pawn.Trace(out var loc, out var normal, end, start,
+            BmSDK.Component.ECollisionFilter.COF_TraceWorldActors, ProbeTraceExtent, out _, 0);
+        if (hit is { IsValid: true } && hit.Ptr != pawn.Ptr && HandPhysicsGeometry.Unit(normal, out var n) &&
+            Vector3.Dot(end - start, n) < 0f && HandPhysicsGeometry.IsFinite(loc))
+        {
+            // The swept box reports its center at impact. Keep each hit at its own surface position.
+            Vector3 point = loc - n * BoxSupportRadius(n, ProbeTraceExtent);
+            var plane = new HandPhysicsGeometry.SurfacePlane(point, n, halfExtent, now + StaticProbeMemoryMs,
+                (int)(hit.Ptr & 0x7FFFFFFF));
+            hand.Planes.Add(plane);
+            previous = hit.bStatic ? plane : default;
+            return;
+        }
+
+        // A sweep that starts inside a surface can miss. Briefly keep the last static hit while
+        // the same sample remains pressed into its footprint, dropping it immediately on lift or slide off.
+        if (now >= previous.ExpiresAt) return;
+        Vector3 offset = sample - previous.Point;
+        float distance = Vector3.Dot(offset, previous.Normal);
+        Vector3 tangent = offset - previous.Normal * distance;
+        if (distance <= 0f && distance >= -halfExtent * 2f && tangent.LengthSquared() <= halfExtent * halfExtent)
+            hand.Planes.Add(previous);
     }
 
     private void UpdateHandCapsules(int side, HandState h, Vector3 palmForwardLocal = default)

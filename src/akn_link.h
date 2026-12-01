@@ -8,6 +8,7 @@ bool akvr_engine_stereo();                     // decided once in DllMain from t
 void akvr_engine_stereo_detect();              // DllMain: kernel32 only
 bool akn_link();                               // the AKN exports were found (retried until they are)
 ID3D11Texture2D* akn_get_pair(long* seq);      // 2W x H, left half = left eye; null before the first 3D frame
+ID3D11Texture2D* akn_get_eye_depth(int eye, float projZ2[2]); // Per-eye hardware scene depth + {P22, P32}
 ID3D11Texture2D* akn_get_hud(long* seq);       // window size, transparent where there is no HUD; null when off
 void akn_send_eyes(const float tan8[8], const float off2[2], int asym);   // lens tangents l,r,u,d per eye; offsets in game units
 void akn_send_present();                       // AKVR's Present: the frame and its HUD are complete

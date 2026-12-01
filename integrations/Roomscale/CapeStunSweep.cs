@@ -241,7 +241,7 @@ internal sealed class CapeStunSweep
             hit.Attacker = pawn;
             hit.DamageType = RDmgType_BlockBreakerWeak.StaticClass();
             hit.DamageAmount = 0f;
-            hit.StunTime = 2f;
+            hit.StunTime = 3.5f;
             hit.bCanBeBlocked = false;
             hit.HitReactionHeading = outward;
             target.Attempted = true;
@@ -251,6 +251,7 @@ internal sealed class CapeStunSweep
             {
                 ++landed;
                 target.HitTick = now;
+                MotionCombat.MarkCapeStunned(victim.Ptr, now);
                 target.ConfirmPending = true;
                 if (contact && Alive(victim) && victim.Physics == Actor.EPhysics.PHYS_Walking)
                 {

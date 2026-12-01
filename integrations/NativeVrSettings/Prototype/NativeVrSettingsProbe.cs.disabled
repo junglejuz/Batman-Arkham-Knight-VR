@@ -1,0 +1,206 @@
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using BmSDK;
+using BmSDK.BmGame;
+using BmSDK.Framework;
+using Debug = BmSDK.Framework.Debug;
+
+namespace AKVRNativeSettings;
+
+// Quarantined after the startup crash. These redirects register even when the marker is absent.
+
+internal static partial class NativeVrSettingsMenu
+{
+    private const string SupportedExecutable = "2684B84DEC2C31E5A00BFF070B00AE41D4FED4FC4BADE51E0D5BC64BFE1B83DB";
+    private const int TraceLimit = 240;
+    private static readonly Lazy<bool> ProbeEnabled = new(() => IsEnabled("akvr_native_settings_probe.enable"));
+    private static readonly Lazy<bool> SupportedBuild = new(CheckBuild);
+    private static int _traceCount;
+    [ThreadStatic] private static nint _settingUp;
+    [ThreadStatic] private static bool _tracingTransition;
+
+    private static string MarkerPath(string name) =>
+        Path.Combine(Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory, name);
+
+    private static bool IsEnabled(string marker) => File.Exists(MarkerPath(marker)) && SupportedBuild.Value;
+
+    private static bool CheckBuild()
+    {
+        try
+        {
+            string? exe = Environment.ProcessPath;
+            if (exe == null) return false;
+            using var stream = File.OpenRead(exe);
+            if (Convert.ToHexString(SHA256.HashData(stream)) == SupportedExecutable) return true;
+            Debug.Log("AKVR native settings: unsupported BatmanAK.exe");
+        }
+        catch (Exception error)
+        {
+            Debug.Log($"AKVR native settings: disabled ({error.GetType().Name})");
+        }
+        return false;
+    }
+
+    private static bool CanTrace => _traceCount < TraceLimit && ProbeEnabled.Value;
+
+    private static void Trace(string message)
+    {
+        if (_traceCount++ < TraceLimit)
+            Debug.Log($"AKVR native settings probe: {message}");
+    }
+
+    private static nint BeginSetup(RGFxMovieUI movie, FString target)
+    {
+        nint previous = _settingUp;
+        if (CanTrace)
+        {
+            try
+            {
+                Trace($"setup {movie.GetType().Name} target={target} movie={movie.MovieInfo?.GetPathName()}");
+                _settingUp = movie.Ptr;
+            }
+            catch (Exception error)
+            {
+                Trace($"setup inspection failed ({error.GetType().Name})");
+            }
+        }
+        return previous;
+    }
+
+    [Redirect(typeof(RGFxMovieUI_Pause), nameof(RGFxMovieUI_Pause.XI_SetupMenu))]
+    private static void SetupPause(RGFxMovieUI_Pause movie, FString target)
+    {
+        nint previous = BeginSetup(movie, target);
+        nint previousRoot = _rootSetup;
+        bool previousGameRow = _hasStockGameRow;
+        _rootSetup = MenuEnabled.Value && IsGameplayPause(movie) && ResolveBridge() ? movie.Ptr : 0;
+        _hasStockGameRow = false;
+        try { movie.XI_SetupMenu(target); }
+        finally
+        {
+            _hasStockGameRow = previousGameRow;
+            _rootSetup = previousRoot;
+            _settingUp = previous;
+        }
+    }
+
+    [Redirect(typeof(RGFxMovieUI_PauseOptionsGame), nameof(RGFxMovieUI_PauseOptionsGame.XI_SetupMenu))]
+    private static void SetupGameOptions(RGFxMovieUI_PauseOptionsGame movie, FString target)
+    {
+        nint previous = BeginSetup(movie, target);
+        nint previousPage = _buildingPage;
+        if (_pageOwner == movie.Ptr)
+        {
+            if (IsMovie(movie, "PauseGame")) _buildingPage = movie.Ptr;
+            else _pageOwner = 0;
+        }
+        try
+        {
+            // The stock setup sets MenuPath and initializes the native screen. Its rows are
+            // substituted only for the game-options instance opened through VR Settings.
+            movie.XI_SetupMenu(target);
+            if (_buildingPage == movie.Ptr)
+            {
+                AddRow(movie, FirstPersonId, FirstPersonLabel);
+                AddRow(movie, DlssId, DlssLabel);
+                RefreshValues(movie);
+                Debug.Log("AKVR native settings: VR Settings page opened");
+            }
+        }
+        finally
+        {
+            _buildingPage = previousPage;
+            _settingUp = previous;
+        }
+    }
+
+    [Redirect(typeof(RGFxMovieUI), nameof(RGFxMovieUI.UC_AddButton))]
+    private static void AddButton(RGFxMovieUI movie, int id, FString label, bool rollOver, bool showNew,
+        bool disabled, FString locBase)
+    {
+        if (_settingUp == movie.Ptr && CanTrace)
+            Trace($"button id={id} label={label} disabled={disabled} loc={locBase}");
+        movie.UC_AddButton(id, label, rollOver, showNew, disabled, locBase);
+        if (_rootSetup == movie.Ptr && !_hasStockGameRow && id == StockGameOptionsId &&
+            label.ToString() == "OptionsGame" && !disabled)
+        {
+            _hasStockGameRow = true;
+            AddRow(movie, VrSettingsId, "VR SETTINGS");
+            _entryOwner = movie.Ptr;
+        }
+    }
+
+    [Redirect(typeof(RGFxMovieUI), nameof(RGFxMovieUI.UC_AddListItem))]
+    private static void AddListItem(RGFxMovieUI movie, int id, FString label, FString parameters,
+        bool disabled, FString locBase)
+    {
+        if (_settingUp == movie.Ptr && CanTrace)
+            Trace($"list id={id} label={label} params={parameters} disabled={disabled} loc={locBase}");
+        if (_buildingPage != movie.Ptr)
+            movie.UC_AddListItem(id, label, parameters, disabled, locBase);
+    }
+
+    [Redirect(typeof(RGFxMovieUI_Pause), nameof(RGFxMovieUI_Pause.XI_OnClicked))]
+    private static void ClickPause(RGFxMovieUI_Pause movie, int id)
+    {
+        if (CanTrace) Trace($"pause click id={id}");
+        if (id == VrSettingsId && _entryOwner == movie.Ptr && IsGameplayPause(movie))
+        {
+            _launchOwner = movie.Ptr;
+            _launchDeadline = Environment.TickCount64 + 3000;
+            movie.XI_OnClicked(StockGameOptionsId);
+            return;
+        }
+        _launchOwner = 0;
+        movie.XI_OnClicked(id);
+    }
+
+    [Redirect(typeof(RGFxMovieUI_PauseBase), nameof(RGFxMovieUI_PauseBase.GotoPauseScreen))]
+    private static void OpenPauseScreen(RGFxMovieUI_PauseBase movie, int screenId)
+    {
+        bool wasOpening = _openingPage;
+        bool wasTracing = _tracingTransition;
+        bool launching = _launchOwner == movie.Ptr;
+        bool tracing = CanTrace;
+        if (launching || tracing)
+        {
+            var screens = movie.PauseScreens;
+            Class? screenClass = screens != null && screenId >= 0 && screenId < screens.Count ? screens[screenId].TheClass : null;
+            if (tracing)
+            {
+                _tracingTransition = true;
+                Trace($"{movie.GetType().Name} opens pause screen id={screenId} class={screenClass?.GetPathName()}");
+            }
+            if (launching)
+            {
+                _launchOwner = 0;
+                _openingPage = Environment.TickCount64 <= _launchDeadline && screenClass is { IsValid: true } &&
+                    HasName(screenClass, "RGFxMovieUI_PauseOptionsGame");
+                if (!_openingPage) Debug.Log("AKVR native settings: stock Game Options transition did not match");
+            }
+        }
+        try { movie.GotoPauseScreen(screenId); }
+        finally
+        {
+            _openingPage = wasOpening;
+            _tracingTransition = wasTracing;
+        }
+    }
+
+    [Redirect(typeof(RGFxMovieUI_Pause), nameof(RGFxMovieUI_Pause.CloseScreen))]
+    private static void ClosePause(RGFxMovieUI_Pause movie)
+    {
+        if (CanTrace) Trace("pause close");
+        if (_entryOwner == movie.Ptr) _entryOwner = 0;
+        movie.CloseScreen();
+    }
+
+    [Redirect(typeof(RGFxMovieUI_PauseOptionsGame), nameof(RGFxMovieUI_PauseOptionsGame.CloseScreen))]
+    private static void CloseGameOptions(RGFxMovieUI_PauseOptionsGame movie)
+    {
+        if (CanTrace) Trace("game options close");
+        try { movie.CloseScreen(); }
+        finally { if (_pageOwner == movie.Ptr) _pageOwner = 0; }
+    }
+}
