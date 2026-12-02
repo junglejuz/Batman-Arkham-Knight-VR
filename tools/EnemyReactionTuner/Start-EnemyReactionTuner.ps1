@@ -1,0 +1,169 @@
+<#
+.SYNOPSIS
+  Local, offline server for the AKVR Enemy Reaction Tuner (works with Batman: Arkham Knight closed or running).
+
+.DESCRIPTION
+  Serves tools\EnemyReactionTuner\index.html on http://localhost:<port>/ and gives the page two buttons:
+    Save to Repo     -> integrations\Roomscale\akvr_enemy_reactions.json
+    Export to Game   -> the repo file AND <GameRoot>\Binaries\Win64\akvr_enemy_reactions.json
+  MotionCombat.cs polls the game copy twice a second, so an export while the game runs applies on the next punch.
+  Listens on localhost only; every API call must carry the per-launch token embedded in the served page.
+#>
+param(
+    [string]$GameRoot,
+    [int]$Port = 8765,
+    [switch]$NoBrowser
+)
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+$repo = Split-Path -Parent (Split-Path -Parent $here)
+$repoJson = Join-Path $repo 'integrations\Roomscale\akvr_enemy_reactions.json'
+$settingsPath = Join-Path $here 'tuner_settings.json'
+$defaultGameRoot = 'K:\Gaming\New folder\steamapps\common\Batman Arkham Knight'
+$utf8 = New-Object System.Text.UTF8Encoding $false
+
+if (-not $GameRoot) {
+    if (Test-Path -LiteralPath $settingsPath) {
+        try { $GameRoot = (Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json).gameRoot } catch { }
+    }
+    if (-not $GameRoot) { $GameRoot = $defaultGameRoot }
+}
+
+function Get-GameJsonPath { Join-Path $script:GameRoot 'Binaries\Win64\akvr_enemy_reactions.json' }
+function Test-GameRoot([string]$root) {
+    return $root -and (Test-Path -LiteralPath (Join-Path $root 'Binaries\Win64\BatmanAK.exe') -PathType Leaf)
+}
+function Read-Text([string]$path) {
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return [IO.File]::ReadAllText($path, $utf8) }
+    return $null
+}
+# Write via a temp file in the same folder, then swap it in, so the game never reads a half-written file.
+function Write-Atomic([string]$path, [string]$text) {
+    $dir = Split-Path -Parent $path
+    if (-not (Test-Path -LiteralPath $dir)) { throw "Folder not found: $dir" }
+    $tmp = Join-Path $dir ('.akvr_enemy_reactions.' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    [IO.File]::WriteAllText($tmp, $text, $utf8)
+    try {
+        if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::Replace($tmp, $path, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $path) }
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    }
+}
+function Get-Status {
+    $found = Test-GameRoot $script:GameRoot
+    $gameJson = if ($found) { Read-Text (Get-GameJsonPath) } else { $null }
+    return [ordered]@{
+        ok = $true
+        gameRoot = $script:GameRoot
+        gameFound = [bool]$found
+        running = [bool](Get-Process -Name BatmanAK -ErrorAction SilentlyContinue)
+        gameJson = $gameJson
+        repoPath = $repoJson
+    }
+}
+function Assert-ReactionJson([string]$text) {
+    if ($text.Length -gt 262144) { throw 'JSON is too large.' }
+    $doc = $text | ConvertFrom-Json
+    if (-not $doc.gestures) { throw 'JSON has no "gestures" object.' }
+    if ($doc.schemaVersion -ne 1) { throw 'Unsupported schemaVersion (expected 1).' }
+}
+
+$token = [Guid]::NewGuid().ToString('N')
+$listener = $null
+for ($p = $Port; $p -lt $Port + 10; $p++) {
+    $candidate = New-Object System.Net.HttpListener
+    $candidate.Prefixes.Add("http://localhost:$p/")
+    try { $candidate.Start(); $listener = $candidate; $Port = $p; break } catch { $candidate.Close() }
+}
+if (-not $listener) { throw "No free port between $Port and $($Port + 9)." }
+$url = "http://localhost:$Port/"
+Write-Host "AKVR Enemy Reaction Tuner running at $url"
+Write-Host "Repo JSON : $repoJson"
+Write-Host "Game JSON : $(Get-GameJsonPath)$(if (-not (Test-GameRoot $GameRoot)) { '  (game folder not found - set it from the page)' })"
+Write-Host 'Close this window (or press Ctrl+C) to stop.'
+
+if (-not $NoBrowser) {
+    # Prefer an app-style Edge window so it feels like a desktop tool; fall back to the default browser.
+    $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($edge) { Start-Process -FilePath $edge -ArgumentList "--app=$url" } else { Start-Process $url }
+}
+
+function Send([System.Net.HttpListenerResponse]$res, [int]$code, [string]$type, [string]$body) {
+    $bytes = $utf8.GetBytes($body)
+    $res.StatusCode = $code
+    $res.ContentType = $type
+    $res.Headers['Cache-Control'] = 'no-store'
+    $res.ContentLength64 = $bytes.Length
+    $res.OutputStream.Write($bytes, 0, $bytes.Length)
+    $res.OutputStream.Close()
+}
+function SendJson($res, [int]$code, $obj) { Send $res $code 'application/json; charset=utf-8' ($obj | ConvertTo-Json -Depth 6 -Compress) }
+
+try {
+    while ($listener.IsListening) {
+        $context = $listener.GetContext()
+        $req = $context.Request
+        $res = $context.Response
+        try {
+            $path = $req.Url.AbsolutePath
+            if ($req.HttpMethod -eq 'GET' -and ($path -eq '/' -or $path -eq '/index.html')) {
+                $html = [IO.File]::ReadAllText((Join-Path $here 'index.html'), $utf8).Replace('__AKVR_TOKEN__', $token)
+                Send $res 200 'text/html; charset=utf-8' $html
+                continue
+            }
+            if ($req.HttpMethod -eq 'GET' -and $path -eq '/ak_anim_library.js') {
+                $lib = Join-Path $here 'ak_anim_library.js'
+                if (Test-Path -LiteralPath $lib -PathType Leaf) { Send $res 200 'text/javascript; charset=utf-8' ([IO.File]::ReadAllText($lib, $utf8)) }
+                else { Send $res 404 'text/javascript; charset=utf-8' '// run Extract-AkAnimations.bat' }
+                continue
+            }
+            if (-not $path.StartsWith('/api/')) { SendJson $res 404 @{ ok = $false; error = 'Not found' }; continue }
+            if ($req.Headers['X-AKVR-Token'] -ne $token) { SendJson $res 403 @{ ok = $false; error = 'Bad token - reload the page' }; continue }
+            $body = ''
+            if ($req.HasEntityBody) {
+                $reader = New-Object IO.StreamReader($req.InputStream, $utf8)
+                $body = $reader.ReadToEnd()
+                $reader.Close()
+            }
+            switch ("$($req.HttpMethod) $path") {
+                'GET /api/status' { SendJson $res 200 (Get-Status) }
+                'GET /api/config' {
+                    $text = Read-Text $repoJson
+                    if (-not $text) { $text = '{"schemaVersion":1,"gestures":{}}' }
+                    SendJson $res 200 @{ ok = $true; text = $text; status = (Get-Status) }
+                }
+                'POST /api/save' {
+                    Assert-ReactionJson $body
+                    Write-Atomic $repoJson $body
+                    Write-Host "$(Get-Date -Format HH:mm:ss) saved $repoJson"
+                    SendJson $res 200 @{ ok = $true; repoPath = $repoJson; status = (Get-Status) }
+                }
+                'POST /api/export' {
+                    Assert-ReactionJson $body
+                    if (-not (Test-GameRoot $GameRoot)) { throw "Game folder not found: $GameRoot (click the Game pill to set it)" }
+                    Write-Atomic $repoJson $body
+                    Write-Atomic (Get-GameJsonPath) $body
+                    Write-Host "$(Get-Date -Format HH:mm:ss) exported to $(Get-GameJsonPath)"
+                    SendJson $res 200 @{ ok = $true; repoPath = $repoJson; gamePath = (Get-GameJsonPath); status = (Get-Status) }
+                }
+                'POST /api/gameroot' {
+                    $candidate = ($body | ConvertFrom-Json).gameRoot
+                    if ($candidate) { $candidate = $candidate.Trim().Trim('"').TrimEnd('\') }
+                    if ($candidate -match '\\Binaries\\Win64$') { $candidate = Split-Path -Parent (Split-Path -Parent $candidate) }
+                    if (-not (Test-GameRoot $candidate)) { throw "BatmanAK.exe not found under $candidate\Binaries\Win64" }
+                    $script:GameRoot = $candidate
+                    [IO.File]::WriteAllText($settingsPath, (@{ gameRoot = $candidate } | ConvertTo-Json), $utf8)
+                    SendJson $res 200 @{ ok = $true; status = (Get-Status) }
+                }
+                default { SendJson $res 404 @{ ok = $false; error = 'Unknown API' } }
+            }
+        } catch {
+            try { SendJson $res 400 @{ ok = $false; error = $_.Exception.Message } } catch { }
+        }
+    }
+} finally {
+    $listener.Stop()
+    $listener.Close()
+}

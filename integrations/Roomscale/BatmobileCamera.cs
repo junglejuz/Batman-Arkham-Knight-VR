@@ -30,6 +30,8 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
     private bool _driverHidden, _driverTemporary, _driverVisible, _hidePawn, _hidePlayer, _crazyCamera;
     private int _hidePitch, _hideYaw;
     private readonly List<MeshState> _meshes = new();
+    private bool _roofHidden;
+    private readonly List<(SkeletalMeshComponent Mesh, FName Bone)> _hiddenRoofBones = new();
 
     [ComponentRedirect(nameof(R3rdPersonCamera.UpdateCamera))]
     private void UpdateCamera(float dt)
@@ -157,6 +159,8 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
         if (extra.Count is >= 0 and <= 64)
             for (int i = 0; i < extra.Count; i++) MakeVisible(extra[i]);
         Debug.Log($"AKVR Batmobile: first-person cockpit active. Seat local={_seat}, Mk II={mk2}, boarding={fromEntry}.");
+        _roofHidden = false;
+        UpdateRoofVisibility(car, BatmobileCameraNative.HideRoof());
         return true;
     }
 
@@ -208,6 +212,7 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
             Owner.Rotation = finalPov.Rotation;
         }
         _settled = Math.Min(SettleTime, _settled + step);
+        UpdateRoofVisibility(car, BatmobileCameraNative.HideRoof());
     }
 
     private void ClearView()
@@ -247,10 +252,58 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
             if (_driver.bHidden != _driverHidden) _driver.SetHidden(_driverHidden);
             _driver.bIsTemporarilyHidden = _driverTemporary;
         }
+        RestoreRoofBones();
         foreach (var mesh in _meshes) mesh.Restore();
         _meshes.Clear();
         _car = null;
         _driver = null;
+    }
+
+    private static bool IsRoofBone(string name)
+    {
+        string lower = name.ToLowerInvariant();
+        if (lower.Contains("seat") || lower.Contains("dash") || lower.Contains("wheel") ||
+            lower.Contains("steer") || lower.Contains("console") || lower.Contains("screen") ||
+            lower.Contains("panel") || lower.Contains("monitor") || lower.Contains("handle") ||
+            lower.Contains("root") || lower.Contains("chassis"))
+            return false;
+        return lower.Contains("canopy") || lower.Contains("roof") || lower.Contains("hatch") ||
+            lower.Contains("windshield") || lower.Contains("windscreen") || lower.Contains("cockpit_door") ||
+            lower.Contains("cockpit_lid") || lower.Contains("cockpit_top") || lower.Contains("cockpit_glass") ||
+            lower.Contains("cockpit_cover") || lower.Contains("cockpit");
+    }
+
+    private void UpdateRoofVisibility(RVehicleBatmobileBase car, bool hide)
+    {
+        if (hide == _roofHidden) return;
+        if (!hide)
+        {
+            RestoreRoofBones();
+            return;
+        }
+        RestoreRoofBones();
+        foreach (var comp in new[] { car.Mesh, car.BatmobileViewMesh })
+        {
+            if (comp?.IsValid != true) continue;
+            for (int i = 0; i < 256; i++)
+            {
+                var bone = comp.GetBoneName(i);
+                string s = bone.ToString();
+                if (string.IsNullOrEmpty(s) || s == "None") break;
+                if (!IsRoofBone(s)) continue;
+                comp.HideBoneByName(bone, SkeletalMeshComponent.EPhysBodyOp.PBO_None);
+                _hiddenRoofBones.Add((comp, bone));
+            }
+        }
+        _roofHidden = true;
+    }
+
+    private void RestoreRoofBones()
+    {
+        foreach (var (comp, bone) in _hiddenRoofBones)
+            if (comp.IsValid) comp.UnHideBoneByName(bone);
+        _hiddenRoofBones.Clear();
+        _roofHidden = false;
     }
 
     private void MakeVisible(SkeletalMeshComponent? mesh)
@@ -323,10 +376,13 @@ internal static class BatmobileCameraNative
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int Seat(nint camera, nint driver, nint car, float x, float y, float z,
         float pitch, float yaw, float roll, float physicalPitch, float physicalRoll);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int Flag();
 
     private static FirstPerson? _enabled;
     private static Eye? _eye;
     private static Seat? _seat;
+    private static Flag? _hideRoof;
     private static bool _resolved;
 
     internal static bool Enabled(nint camera)
@@ -341,11 +397,14 @@ internal static class BatmobileCameraNative
                 _enabled = Export<FirstPerson>(module, "akvr_batmobile_first_person");
                 _eye = Export<Eye>(module, "akvr_batmobile_animation_eye");
                 _seat = Export<Seat>(module, "akvr_batmobile_cockpit_finalize");
+                _hideRoof = Export<Flag>(module, "akvr_batmobile_hide_roof");
                 if (_enabled != null && _eye != null && _seat != null) break;
             }
         }
         return _eye != null && _seat != null && _enabled?.Invoke(camera) == 1;
     }
+
+    internal static bool HideRoof() => _hideRoof?.Invoke() == 1;
 
     private static T? Export<T>(nint module, string name) where T : Delegate =>
         GetProcAddress(module, name) is var address && address != 0 ?
@@ -384,5 +443,13 @@ public sealed class BatmobileCockpitDodge : ScriptComponent<RVehicleBatmobileBas
             return;
         }
         Owner.BattleDodge(direction);
+    }
+
+    [ComponentRedirect(nameof(RVehicleBatmobileBase.PlayCockpitClose))]
+    private void PlayCockpitClose()
+    {
+        if (BatmobileHandles.Active?.ShouldKeepRoofOpen(Owner.Ptr) == true)
+            return;
+        Owner.PlayCockpitClose();
     }
 }

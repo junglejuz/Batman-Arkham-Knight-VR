@@ -38,6 +38,8 @@ public sealed unsafe class CounterIndicators : Script
     internal const int CueCritRingBase = 45;     // 45..52 (8 frames)
     internal const int CueCounterRingBase = 53;  // 53..60 (8 frames)
     internal const int CuePunchRingAnim = 61;    // Rotating/breathing thin ring + shimmer cross overlay
+    internal const int CueBatclawCable = 62;     // Braided steel Batclaw grappling cable
+    internal const int CueBatclawPullArrow = 63; // Flat 3D cyan Arkham Shadow Pull-Back arrow on top of Batclaw
 
     internal const int HitStyleNormal = 0;
     internal const int HitStyleCritical = 1;
@@ -63,6 +65,23 @@ public sealed unsafe class CounterIndicators : Script
     private static long hitDurationMs;
     private static int hitStyle;
 
+    // Live Batclaw 3D steel cable + on-gadget Pull-Back arrow state (Arkham Shadow 1-to-1)
+    private static bool batclawCableActive;
+    private static bool batclawDrawFallbackCable;
+    private static bool batclawShowPullOnHand;
+    private static Vector3 batclawCableStart;
+    private static Vector3 batclawCableEnd;
+
+    internal static void SetBatclawVisual(bool cableActive, bool showPullOnHand, Vector3 startWorld, Vector3 endWorld,
+        bool drawFallbackCable = true)
+    {
+        batclawCableActive = cableActive;
+        batclawDrawFallbackCable = drawFallbackCable;
+        batclawShowPullOnHand = showPullOnHand;
+        batclawCableStart = startWorld;
+        batclawCableEnd = endWorld;
+    }
+
     internal static void SetCombatCues(RPawnVillain? lockOnTarget, RPawnVillain? comboTarget,
         ComboPromptStep step, long promptShownAt, Vector3 contact, Vector3 swingDir,
         long flashStartedAt, long flashDurationMs, int style)
@@ -86,6 +105,8 @@ public sealed unsafe class CounterIndicators : Script
         hitStartedAt = 0;
         hitDurationMs = 0;
         hitStyle = 0;
+        batclawCableActive = false;
+        batclawShowPullOnHand = false;
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -107,10 +128,15 @@ public sealed unsafe class CounterIndicators : Script
     public override void OnEnterGame() { _hadCue = false; _fault = false; _controller = null; }
     public override void OnUnload() => Clear();
 
+    private nint _stableTargetPtr;
+    private Vector3 _stableAnchor;
+    private Vector3 _stableRight;
+
     private void Clear()
     {
         if (_publish != null && _hadCue) _publish(null, 0);
         _hadCue = false;
+        _stableTargetPtr = 0;
     }
 
     public override void OnTick()
@@ -212,51 +238,109 @@ public sealed unsafe class CounterIndicators : Script
                     AddWorldQuad(corners, ref count, eye, forward, chest, CueHitFlash, 1.02f * pulse, 0f);
             }
 
-            // 3. Active Arkham Shadow multi-layer animated rhythm prompt placed IN FRONT of the enemy at punching reach!
-            if (count < MaxCues && IsStandingTarget(strikeTarget) && activeStep.Prompt != StrikePrompt.None)
+            // 2.5. Batclaw 3D braided steel cable (2 perpendicular ribbons for full 3D cylinder visibility!)
+            //      + 1-to-1 Arkham Shadow flat horizontal cyan Pull-Back arrow lying right on top of the Batclaw barrel!
+            if (batclawCableActive && count + 3 <= MaxCues)
+            {
+                Vector3 seg = batclawCableEnd - batclawCableStart;
+                float segLen = seg.Length();
+                if (segLen > 8f)
+                {
+                    Vector3 cableDir = seg / segLen;
+                    Vector3 mid = (batclawCableStart + batclawCableEnd) * 0.5f;
+                    Vector3 side = Vector3.Cross(cableDir, Vector3.UnitZ);
+                    if (side.LengthSquared() < 0.001f) side = viewRight;
+                    else side = Vector3.Normalize(side);
+                    Vector3 upPerp = Vector3.Normalize(Vector3.Cross(side, cableDir));
+
+                    // Two perpendicular ribbons only as fallback when native RHarpoonGun.HarpoonRope is unavailable!
+                    if (batclawDrawFallbackCable)
+                    {
+                        WriteRectQuad(corners + count++ * 13, mid, cableDir, side, segLen * 0.5f, 2.2f, CueBatclawCable);
+                        if (count < MaxCues)
+                            WriteRectQuad(corners + count++ * 13, mid, cableDir, upPerp, segLen * 0.5f, 2.2f, CueBatclawCable);
+                    }
+
+                    if (batclawShowPullOnHand && count < MaxCues)
+                    {
+                        // Exact Arkham Shadow flat horizontal cyan arrow lying right above the Batclaw barrel,
+                        // angled straight back along the cable toward Batman's chest!
+                        float pullPhase = (now % 500L) / 500f;
+                        Vector3 backAlongCable = -cableDir;
+                        Vector3 arrowPos = batclawCableStart + Vector3.UnitZ * 8.5f + backAlongCable * (pullPhase * 7.5f);
+                        WriteRectQuad(corners + count++ * 13, arrowPos, side, backAlongCable, 5.5f, 8.5f, CueBatclawPullArrow);
+                    }
+                }
+            }
+
+            // 3. Active Arkham Shadow multi-layer animated rhythm prompt anchored STABLY in world space!
+            if (count < MaxCues && IsPromptTargetValid(strikeTarget, activeStep.Prompt) &&
+                activeStep.Prompt != StrikePrompt.None && activeStep.Prompt != StrikePrompt.BatclawPull)
             {
                 var target = strikeTarget!;
                 float scale = FreeflowContact.PromptScale(now - strikePromptShownAt);
-                Vector3 targetRight = Vector3.Cross(Vector3.UnitZ, Vector3.Normalize(new Vector3(forward.X, forward.Y, 0f)));
-                if (targetRight.LengthSquared() < .001f) targetRight = Vector3.UnitY;
-                else targetRight = Vector3.Normalize(targetRight);
-                Vector3 towardEye = TowardEyeHorizontal(eye, target.Location);
-                // Pull all combo indicators 32 uu (~32 cm) in front of the enemy's center so you can physically punch them!
-                Vector3 frontOffset = towardEye * 32f;
+
+                // World-space stabilization (Arkham Shadow style):
+                // Anchor the enemy's base position and facing right-axis when we lock onto them so turning your head
+                // or enemy hit-reaction staggers NEVER orbit or jitter the hit marks around!
+                Vector3 toTargetHoriz = new(target.Location.X - eye.X, target.Location.Y - eye.Y, 0f);
+                Vector3 freshRight = toTargetHoriz.LengthSquared() > 1f
+                    ? Vector3.Normalize(Vector3.Cross(Vector3.UnitZ, Vector3.Normalize(toTargetHoriz)))
+                    : viewRight;
+                if (_stableTargetPtr != target.Ptr)
+                {
+                    _stableTargetPtr = target.Ptr;
+                    _stableAnchor = target.Location;
+                    _stableRight = freshRight;
+                }
+                else
+                {
+                    // Ignore small hit-stagger jitter (<= 22uu); smoothly follow only genuine enemy relocation.
+                    Vector3 drift = target.Location - _stableAnchor;
+                    if (drift.LengthSquared() > 22f * 22f)
+                        _stableAnchor = Vector3.Lerp(_stableAnchor, target.Location, 0.14f);
+                    else
+                        _stableAnchor.Z = _stableAnchor.Z + (target.Location.Z - _stableAnchor.Z) * 0.08f;
+                    // Only re-orient right-axis slowly if player walked around the enemy.
+                    if (Vector3.Dot(_stableRight, freshRight) < 0.92f)
+                        _stableRight = Vector3.Normalize(Vector3.Lerp(_stableRight, freshRight, 0.12f));
+                }
+                Vector3 targetRight = _stableRight;
 
                 if (activeStep.HasPreviewSecond && count + 2 < MaxCues)
                 {
-                    Vector3 secondPos = FreeflowContact.ProjectWidgetToReach(eye, ZonePosition(target, targetRight, activeStep.SecondZone), 64f);
+                    Vector3 secondPos = FreeflowContact.ProjectWidgetToReach(eye, ZonePosition(_stableAnchor, targetRight, activeStep.SecondZone), 54f);
                     AddWorldQuad(corners, ref count, eye, forward, secondPos, CuePunchRingNext, 0.72f);
                 }
                 if (activeStep.HasPreviewNext && count + 1 < MaxCues)
                 {
-                    Vector3 nextPos = FreeflowContact.ProjectWidgetToReach(eye, ZonePosition(target, targetRight, activeStep.NextZone), 64f);
+                    Vector3 nextPos = FreeflowContact.ProjectWidgetToReach(eye, ZonePosition(_stableAnchor, targetRight, activeStep.NextZone), 54f);
                     AddWorldQuad(corners, ref count, eye, forward, nextPos, CuePunchRingNext, 0.80f);
                 }
 
-                // Smooth continuous directional sweep (0..1 sawtooth over 520ms) so arrows visibly glide in the swing direction!
-                float sweepPhase = ((now - strikePromptShownAt) % 520L) / 520f;
+                // Subtle, rock-steady directional nudge (0..1 over 560ms, +-2.5uu) so arrows stay crisp and static in world!
+                float sweepPhase = ((now - strikePromptShownAt) % 560L) / 560f;
                 if (sweepPhase < 0f) sweepPhase += 1f;
                 float sweep = sweepPhase - 0.5f;
-                float arrowPulse = 1.0f + 0.09f * MathF.Sin(sweepPhase * MathF.PI);
-                Vector3 promptPos = PromptWorldPosition(target, eye, targetRight, activeStep, sweep);
+                float arrowPulse = 1.0f + 0.06f * MathF.Sin(sweepPhase * MathF.PI);
+                Vector3 promptPos = PromptWorldPosition(_stableAnchor, eye, targetRight, activeStep, sweep);
                 MotionCombat.ActivePromptWorldPos = promptPos;
                 MotionCombat.HasActivePromptPos = true;
 
                 int promptKind;
                 float sizeMult;
+                float promptAngleRad = 0f;
                 bool addAnimOverlay = false;
                 float overlaySpinSpeed = 0.0024f;
                 switch (activeStep.Prompt)
                 {
                     case StrikePrompt.SwingLeft:
-                        // swing_left.png IS the >> chevron (left-hand inward hook swinging RIGHTWARD across enemy's jaw!)
+                        // swing_left.png IS the >> chevron (rightward hook across enemy's jaw)
                         promptKind = CueSwingLeft;
                         sizeMult = 1.38f * scale * arrowPulse;
                         break;
                     case StrikePrompt.SwingRight:
-                        // swing_right.png IS the << chevron (right-hand inward hook swinging LEFTWARD across enemy's jaw!)
+                        // swing_right.png IS the << chevron (leftward hook across enemy's jaw)
                         promptKind = CueSwingRight;
                         sizeMult = 1.38f * scale * arrowPulse;
                         break;
@@ -267,6 +351,37 @@ public sealed unsafe class CounterIndicators : Script
                     case StrikePrompt.HammerDown:
                         promptKind = CueSwingDown;
                         sizeMult = 1.44f * scale * arrowPulse;
+                        break;
+                    case StrikePrompt.DiagUpRight:
+                        // Diagonal ↗ (up-right 45 deg, matching Arkham Shadow diagonal swipe!)
+                        promptKind = CueSwingUppercut;
+                        promptAngleRad = -MathF.PI / 4f;
+                        sizeMult = 1.42f * scale * arrowPulse;
+                        break;
+                    case StrikePrompt.DiagUpLeft:
+                        // Diagonal ↖ (up-left 45 deg, matching Arkham Shadow diagonal swipe!)
+                        promptKind = CueSwingUppercut;
+                        promptAngleRad = MathF.PI / 4f;
+                        sizeMult = 1.42f * scale * arrowPulse;
+                        break;
+                    case StrikePrompt.DiagDownRight:
+                        // Diagonal ↘ (down-right 45 deg)
+                        promptKind = CueSwingUppercut;
+                        promptAngleRad = -3f * MathF.PI / 4f;
+                        sizeMult = 1.42f * scale * arrowPulse;
+                        break;
+                    case StrikePrompt.DiagDownLeft:
+                        // Diagonal ↙ (down-left 45 deg)
+                        promptKind = CueSwingUppercut;
+                        promptAngleRad = 3f * MathF.PI / 4f;
+                        sizeMult = 1.42f * scale * arrowPulse;
+                        break;
+                    case StrikePrompt.BatclawPull:
+                        // Batclaw Hooked Pull-Back indicator: chevron + spinning ring pulsing TOWARD Batman in 3D depth!
+                        promptKind = CueSwingDown;
+                        sizeMult = 1.48f * scale * arrowPulse;
+                        addAnimOverlay = true;
+                        overlaySpinSpeed = 0.0055f;
                         break;
                     case StrikePrompt.Flurry:
                         int rem = Math.Clamp(activeStep.FlurryRemaining, 1, 5);
@@ -283,7 +398,7 @@ public sealed unsafe class CounterIndicators : Script
                         addAnimOverlay = true;
                         break;
                 }
-                AddWorldQuad(corners, ref count, eye, forward, promptPos, promptKind, sizeMult);
+                AddWorldQuad(corners, ref count, eye, forward, promptPos, promptKind, sizeMult, promptAngleRad);
                 if (addAnimOverlay && count < MaxCues)
                 {
                     float spin = (now % 100000L) * overlaySpinSpeed;
@@ -293,6 +408,7 @@ public sealed unsafe class CounterIndicators : Script
             }
             else
             {
+                _stableTargetPtr = 0;
                 MotionCombat.HasActivePromptPos = false;
             }
 
@@ -366,41 +482,62 @@ public sealed unsafe class CounterIndicators : Script
         return d.LengthSquared() > 1f ? Vector3.Normalize(d) : Vector3.UnitX;
     }
 
-    private static Vector3 PromptWorldPosition(RPawnVillain target, Vector3 eye, Vector3 targetRight,
+    private static Vector3 PromptWorldPosition(Vector3 anchor, Vector3 eye, Vector3 targetRight,
         ComboPromptStep step, float wave)
     {
-        // Exact Arkham Shadow skeletal projection (placement.md):
-        // head + normalize(point - head) * min(dist - 10uu, 76uu)
-        // Guarantees every circle & swing chevron sits <= 76cm from your eyes, right at punching reach!
-        Vector3 rawAnchor = step.Prompt switch
+        // Rock-solid world-space placement with subtle +-2.5uu directional nudge along the exact swipe direction!
+        Vector3 rawAnchor;
+        if (CombatHandMotion.IsDirectionalPrompt(step.Prompt))
         {
-            // SwingLeft (>>): sits left of enemy's face and sweeps continuously rightward across jaw!
-            StrikePrompt.SwingLeft => target.Location + Vector3.UnitZ * 36f - targetRight * (20f - wave * 14f),
-            // SwingRight (<<): sits right of enemy's face and sweeps continuously leftward across jaw!
-            StrikePrompt.SwingRight => target.Location + Vector3.UnitZ * 36f + targetRight * (20f - wave * 14f),
-            // Uppercut (^^): sweeps continuously upward!
-            StrikePrompt.Uppercut => target.Location + Vector3.UnitZ * (32f + wave * 12f),
-            // HammerDown (vv): sweeps continuously downward!
-            StrikePrompt.HammerDown => target.Location + Vector3.UnitZ * (44f - wave * 12f),
-            _ => ZonePosition(target, targetRight, step.Zone),
-        };
-        return FreeflowContact.ProjectWidgetToReach(eye, rawAnchor, 64f);
+            var (dirR, dirU) = CombatHandMotion.DirectionalPromptAxis(step.Prompt);
+            Vector3 basePos = step.Prompt switch
+            {
+                StrikePrompt.SwingLeft or StrikePrompt.DiagUpRight or StrikePrompt.DiagDownRight =>
+                    anchor + Vector3.UnitZ * 34f - targetRight * 14f,
+                StrikePrompt.SwingRight or StrikePrompt.DiagUpLeft or StrikePrompt.DiagDownLeft =>
+                    anchor + Vector3.UnitZ * 34f + targetRight * 14f,
+                StrikePrompt.Uppercut => anchor + Vector3.UnitZ * 30f,
+                StrikePrompt.HammerDown => anchor + Vector3.UnitZ * 42f,
+                _ => anchor + Vector3.UnitZ * 34f,
+            };
+            rawAnchor = basePos + (targetRight * dirR + Vector3.UnitZ * dirU) * (wave * 5f);
+        }
+        else if (step.Prompt == StrikePrompt.BatclawPull)
+        {
+            // Visibly pulls toward Batman in 3D stereo depth so the yank gesture is unmistakable!
+            Vector3 toward = TowardEyeHorizontal(eye, anchor);
+            rawAnchor = anchor + Vector3.UnitZ * 26f + toward * (18f + (wave + 0.5f) * 20f);
+            return FreeflowContact.ProjectWidgetToReach(eye, rawAnchor, 90f);
+        }
+        else
+        {
+            rawAnchor = ZonePosition(anchor, targetRight, step.Zone);
+        }
+        return FreeflowContact.ProjectWidgetToReach(eye, rawAnchor, 54f);
     }
 
     private static bool IsStandingTarget(RPawnVillain? enemy) =>
         enemy is { IsValid: true, bDeleteMe: false, Health: > 0, Physics: Actor.EPhysics.PHYS_Walking } &&
         !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable();
 
+    // During Batclaw Slow-Motion Slam (HammerDown), the enemy is floating airborne in knockback state right in front of Batman!
+    private static bool IsPromptTargetValid(RPawnVillain? enemy, StrikePrompt prompt) =>
+        enemy is { IsValid: true, bDeleteMe: false, Health: > 0 } &&
+        (prompt == StrikePrompt.HammerDown
+            ? (enemy.Physics == Actor.EPhysics.PHYS_Walking || enemy.Physics == Actor.EPhysics.PHYS_Falling)
+            : (enemy.Physics == Actor.EPhysics.PHYS_Walking &&
+               !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable()));
+
     // Wide, non-overlapping Arkham Shadow triangular body-zone spacing (matches reference screenshot 1-to-1):
     // - LeftChest:  lower-left ribs (-34uu, Z+10uu)
     // - RightChest: mid-right chest (+32uu, Z+26uu)
     // - Head:       upper-left head (-12uu, Z+52uu)
-    private static Vector3 ZonePosition(RPawnVillain target, Vector3 targetRight, StrikeZone zone) => zone switch
+    private static Vector3 ZonePosition(Vector3 anchor, Vector3 targetRight, StrikeZone zone) => zone switch
     {
-        StrikeZone.Head => target.Location + Vector3.UnitZ * 52f - targetRight * 12f,
-        StrikeZone.LeftChest => target.Location + Vector3.UnitZ * 10f - targetRight * 34f,
-        StrikeZone.RightChest => target.Location + Vector3.UnitZ * 26f + targetRight * 32f,
-        _ => target.Location + Vector3.UnitZ * 24f,
+        StrikeZone.Head => anchor + Vector3.UnitZ * 52f - targetRight * 12f,
+        StrikeZone.LeftChest => anchor + Vector3.UnitZ * 10f - targetRight * 34f,
+        StrikeZone.RightChest => anchor + Vector3.UnitZ * 26f + targetRight * 32f,
+        _ => anchor + Vector3.UnitZ * 24f,
     };
 
     internal static bool Eligible(RPawnVillain enemy, RPawnPlayerBm player)

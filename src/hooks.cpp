@@ -15,7 +15,13 @@
 extern "C" int akvr_shader_save(unsigned long long h, const wchar_t* path);   // DIAGKIT (hudsplit.cpp)
 
 static volatile LONG g_batmobileCockpitMarkers = 0;
+static volatile LONG g_batmobileHideRoof = 0;
 static volatile LONG g_battleMonitorPreview = 0;
+static volatile LONG g_combatNoEnemyAttacks = 0;
+extern "C" __declspec(dllexport) int akvr_combat_no_enemy_attacks()
+{
+    return InterlockedCompareExchange(&g_combatNoEnemyAttacks, 0, 0) != 0;
+}
 extern "C" __declspec(dllexport) int akvr_battle_monitor_preview()
 {
     return InterlockedCompareExchange(&g_battleMonitorPreview, 0, 0) != 0;
@@ -29,6 +35,10 @@ extern "C" __declspec(dllexport) int akvr_batmobile_handle_wizard(int status)
 extern "C" __declspec(dllexport) int akvr_batmobile_cockpit_markers()
 {
     return InterlockedCompareExchange(&g_batmobileCockpitMarkers, 0, 0) != 0;
+}
+extern "C" __declspec(dllexport) int akvr_batmobile_hide_roof()
+{
+    return InterlockedCompareExchange(&g_batmobileHideRoof, 0, 0) != 0;
 }
 #include <windows.h>
 #include <intrin.h>  // _ReturnAddress (desktop guard)
@@ -1300,6 +1310,7 @@ namespace
         fprintf(f, "afw=%d\n",          g_afwSet);           // AFW: read by AKN (afw.cpp) at start
         fprintf(f, "monorender=%d\n",   g_monoRendering ? 1 : 0);
         fprintf(f, "first_person=%d\n", akvr_fp() ? 1 : 0);   // FIRSTPERSON
+        fprintf(f, "batmobile_hide_roof=%d\n", akvr_batmobile_hide_roof() ? 1 : 0);
         fprintf(f, "fp_forward_cm=%.1f\n", akvr_fp_fwd());
         fprintf(f, "fp_up_cm=%.1f\n", akvr_fp_up());
         fprintf(f, "fp_crouch_forward_cm=%.1f\n", akvr_fp_crouch_fwd());
@@ -1403,6 +1414,7 @@ namespace
             if (sscanf(line, "afw=%d", &iv) == 1) g_afwSet = iv ? 1 : 0;
             if (sscanf(line, "monorender=%d", &iv) == 1) g_monoRendering = iv != 0;
             if (sscanf(line, "first_person=%d", &iv) == 1) akvr_fp_set(iv != 0);   // FIRSTPERSON
+            if (sscanf(line, "batmobile_hide_roof=%d", &iv) == 1) InterlockedExchange(&g_batmobileHideRoof, iv != 0 ? 1 : 0);
             if (sscanf(line, "fp_forward_cm=%f", &v) == 1) akvr_fp_fwd_set(v);
             if (sscanf(line, "fp_up_cm=%f", &v) == 1) akvr_fp_up_set(v);
             if (sscanf(line, "fp_crouch_forward_cm=%f", &v) == 1) akvr_fp_crouch_fwd_set(v);
@@ -2810,6 +2822,11 @@ namespace
                 bool fp = akvr_fp();
                 // FPFIX 2026-10-11 (JJ: fix first person before the release): back on the panel while it is being fixed
                 if (ImGui::Checkbox("first person  (or click both sticks twice quickly)", &fp)) { akvr_fp_set(fp); settings_save(); }
+                {
+                    bool noEnemyAtk = InterlockedCompareExchange(&g_combatNoEnemyAttacks, 0, 0) != 0;
+                    if (ImGui::Checkbox("Combat testing: prevent enemies from attacking", &noEnemyAtk))
+                        InterlockedExchange(&g_combatNoEnemyAttacks, noEnemyAtk ? 1 : 0);
+                }
                 if (fp)
                 {
                     if (akn_query("akn_cowl_test_state") >= 0) {
@@ -3956,11 +3973,16 @@ namespace
             bool markers = akvr_batmobile_cockpit_markers() != 0;
             if (ImGui::Checkbox("Batmobile cockpit markers", &markers))
                 InterlockedExchange(&g_batmobileCockpitMarkers, markers ? 1 : 0);
+            bool hideRoof = akvr_batmobile_hide_roof() != 0;
+            if (ImGui::Checkbox("Hide Batmobile roof", &hideRoof)) {
+                InterlockedExchange(&g_batmobileHideRoof, hideRoof ? 1 : 0);
+                settings_save();
+            }
             bool battleMonitor = akvr_battle_monitor_preview() != 0;
             if (ImGui::Checkbox("Battle Mode monitor preview", &battleMonitor))
                 InterlockedExchange(&g_battleMonitorPreview, battleMonitor ? 1 : 0);
             const LONG status = InterlockedCompareExchange(&g_handleWizardStatus, 0, 0);
-            if (status >= 2 && status <= 7) {
+            if (status >= 2 && status <= 9) {
                 if (ImGui::Button("Cancel Batmobile calibration"))
                     InterlockedExchange(&g_handleWizardRequest, 2);
             } else {
@@ -3975,6 +3997,10 @@ namespace
                 }
                 if (ImGui::Button("Calibrate Battle Mode switch")) {
                     InterlockedExchange(&g_handleWizardRequest, 4);
+                    InterlockedExchange(&g_panelCmd, 2);
+                }
+                if (ImGui::Button("Calibrate Batmobile roof switch")) {
+                    InterlockedExchange(&g_handleWizardRequest, 5);
                     InterlockedExchange(&g_panelCmd, 2);
                 }
                 ImGui::EndDisabled();

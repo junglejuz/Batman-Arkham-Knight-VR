@@ -263,6 +263,15 @@ void akvr_gamepad_poll_menu()
     const auto& input = akvr_xr_input_snapshot();
     const auto& left = input.hands[0];
     const auto& right = input.hands[1];
+    static bool gripHeld[2]{};
+    constexpr WORD bumpers[] = {XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER};
+    for (unsigned hand = 0; hand < 2; ++hand)
+    {
+        const auto& grip = input.hands[hand].squeeze;
+        gripHeld[hand] = input.ready && input.focused && grip.active && std::isfinite(grip.value) &&
+            grip.value >= (gripHeld[hand] ? .45f : .65f);
+        if (gripHeld[hand]) pad.wButtons |= bumpers[hand];
+    }
     if (input.ready && input.focused && (left.stick.active || right.primary.active ||
         right.secondary.active || left.stickClick.active || right.stickClick.active))
     {

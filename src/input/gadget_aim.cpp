@@ -235,7 +235,7 @@ extern "C" __declspec(dllexport) void akvr_publish_combat_cues_v2(const float* v
         unsigned written = 0;
         for (unsigned i = 0; i < count; ++i) {
             const float kind = vertices[i * 13 + 12];
-            if (!(kind >= 0 && kind <= 61)) continue;
+            if (!(kind >= 0 && kind <= 63)) continue;
             cues.kinds[written] = static_cast<unsigned>(kind);
             for (int corner = 0; corner < 4; ++corner)
                 for (int axis = 0; axis < 3; ++axis)

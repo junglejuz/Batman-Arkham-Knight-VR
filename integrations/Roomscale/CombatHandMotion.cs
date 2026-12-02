@@ -7,7 +7,21 @@ internal enum CombatStroke { None, Strike, Reach }
 
 internal enum PunchDirection { None, Straight, SwingLeft, SwingRight, Uppercut, HammerDown }
 
-internal enum StrikePrompt { None, Straight, SwingLeft, SwingRight, Uppercut, HammerDown, Flurry }
+internal enum StrikePrompt
+{
+    None,
+    Straight,
+    SwingLeft,
+    SwingRight,
+    Uppercut,
+    HammerDown,
+    DiagUpRight,
+    DiagUpLeft,
+    DiagDownRight,
+    DiagDownLeft,
+    BatclawPull,
+    Flurry,
+}
 
 internal enum StrikeZone { Chest, Head, LeftChest, RightChest }
 
@@ -17,7 +31,7 @@ internal struct CombatHandMotion
     private long previousTick, lastTriggerTick, fistHeldUntil, lastMoveTick;
     private uint origin;
     private bool armed, prevCounterWindow;
-    private float peakSpeed;
+    private float peakSpeed, maxFwdX;
 
     // Exact Arkham Shadow build 350961 constants (gesture-spec.md & counter-constants.json):
     internal const float CriticalSpeedThreshold = 3.20f;      // GetPunchLandData critical-speed literal
@@ -25,10 +39,9 @@ internal struct CombatHandMotion
     internal const float OffscreenReachDist = 0.41f;          // OFFSCREEN_REACH_DIST = 0.41m
     internal const float OffscreenTooLow = -0.45f;            // OFFSCREEN_TOO_LOW = 0.45m below head
     internal const float MinForwardOnscreen = 0.30f;          // MIN_FORWARD_ONSCREEN = 0.30m
-    internal const float PunchLocationMaxError = 0.25f;       // tan(angle) * targetDist <= 0.25m
+    internal const float PunchLocationMaxError = 0.48f;       // Generous guide-cone tolerance (hit marks guide your punch, not pinpoint needles!)
     private const long FistReleaseGraceMs = 200;              // UpdateFistHeld 0.20s release grace
     private const long NormalCooldownMs = 190;                // Prevents follow-through from double-triggering next mark
-    private const long BeatdownCooldownMs = 140;              // Per-hand cooldown during Beatdown (other hand still hits in 45ms!)
 
     internal Vector3 StrokeTravel { get; private set; }
     internal float PeakSpeed { get; private set; }
@@ -44,21 +57,41 @@ internal struct CombatHandMotion
     {
         armed = false;
         lastTriggerTick = now;
+        maxFwdX = previous.X;
         StrokeTravel = travel;
         PeakSpeed = speed;
         peakSpeed = 0f;
         directionalRun = default;
     }
 
-    // Wind-up-proof directional arrow swing detector:
-    // Checks instantaneous fist velocity + monotonic directional run in the EXACT arrow direction!
+    internal static bool IsDirectionalPrompt(StrikePrompt prompt) => prompt is
+        StrikePrompt.SwingLeft or StrikePrompt.SwingRight or
+        StrikePrompt.Uppercut or StrikePrompt.HammerDown or
+        StrikePrompt.DiagUpRight or StrikePrompt.DiagUpLeft or
+        StrikePrompt.DiagDownRight or StrikePrompt.DiagDownLeft;
+
+    internal static (float Right, float Up) DirectionalPromptAxis(StrikePrompt prompt) => prompt switch
+    {
+        StrikePrompt.SwingLeft => (1f, 0f),                      // >> (rightward)
+        StrikePrompt.SwingRight => (-1f, 0f),                    // << (leftward)
+        StrikePrompt.Uppercut => (0f, 1f),                       // ^^ (upward)
+        StrikePrompt.HammerDown => (0f, -1f),                    // vv (downward)
+        StrikePrompt.DiagUpRight => (0.7071068f, 0.7071068f),    // ↗ (up-right 45 deg)
+        StrikePrompt.DiagUpLeft => (-0.7071068f, 0.7071068f),    // ↖ (up-left 45 deg)
+        StrikePrompt.DiagDownRight => (0.7071068f, -0.7071068f), // ↘ (down-right 45 deg)
+        StrikePrompt.DiagDownLeft => (-0.7071068f, -0.7071068f), // ↙ (down-left 45 deg)
+        _ => (0f, 0f),
+    };
+
+    // Wind-up-proof directional arrow swing detector (supports all 4 cardinal + 4 diagonal 45-deg Arkham Shadow arrows!):
+    // Projects fist velocity + monotonic directional run onto the exact arrow direction (dirRight, dirUp).
     // Moving your hand the opposite way to wind up NEVER triggers a false punch and NEVER locks out cooldown!
     internal bool TryMatchDirectionalArrow(long now, StrikePrompt prompt, Vector3 gazeForward,
         out Vector3 matchedTravel, out float matchedSpeed)
     {
         matchedTravel = default;
         matchedSpeed = 0f;
-        if (!FistHeld || previousTick == 0) return false;
+        if (!FistHeld || previousTick == 0 || !IsDirectionalPrompt(prompt)) return false;
         if (lastTriggerTick != 0 && now - lastTriggerTick < NormalCooldownMs) return false;
 
         Vector2 fwd = new(gazeForward.X, gazeForward.Y);
@@ -69,23 +102,20 @@ internal struct CombatHandMotion
         float velFwd = lastVelocity.X * fwd.X + lastVelocity.Y * fwd.Y;
         float velRight = lastVelocity.X * right.X + lastVelocity.Y * right.Y;
         float velUp = lastVelocity.Z;
-        float planarVel = MathF.Sqrt(velFwd * velFwd + velRight * velRight);
 
         float runRight = directionalRun.X * right.X + directionalRun.Y * right.Y;
         float runUp = directionalRun.Z;
 
-        bool matched = prompt switch
-        {
-            // SwingLeft displays >> (deliberate RIGHTWARD whip >= 1.35 m/s over >= 0.11m — never slow drift!)
-            StrikePrompt.SwingLeft => velRight >= 1.35f && velRight >= MathF.Abs(velFwd) * 0.60f && runRight >= 0.11f,
-            // SwingRight displays << (deliberate LEFTWARD whip <= -1.35 m/s over >= 0.11m — never slow drift!)
-            StrikePrompt.SwingRight => velRight <= -1.35f && -velRight >= MathF.Abs(velFwd) * 0.60f && runRight <= -0.11f,
-            // Uppercut displays ^^ (deliberate UPWARD punch >= 1.35 m/s over >= 0.11m)
-            StrikePrompt.Uppercut => velUp >= 1.35f && velUp >= planarVel * 0.60f && runUp >= 0.11f,
-            // HammerDown displays vv (deliberate DOWNWARD slam <= -1.35 m/s over >= 0.11m)
-            StrikePrompt.HammerDown => velUp <= -1.35f && -velUp >= planarVel * 0.60f && runUp <= -0.11f,
-            _ => false,
-        };
+        var (dirRight, dirUp) = DirectionalPromptAxis(prompt);
+        float velAlong = velRight * dirRight + velUp * dirUp;
+        float runAlong = runRight * dirRight + runUp * dirUp;
+        float screenSpeed = MathF.Sqrt(velRight * velRight + velUp * velUp);
+
+        // Deliberate swipe in the exact arrow direction (>= 1.15 m/s along arrow over >= 0.09m, within ~56 deg cone).
+        bool matched = velAlong >= 1.15f &&
+            runAlong >= 0.09f &&
+            velAlong >= screenSpeed * 0.55f &&
+            velAlong >= MathF.Abs(velFwd) * 0.45f;
         if (!matched) return false;
 
         matchedTravel = directionalRun;
@@ -94,28 +124,69 @@ internal struct CombatHandMotion
         return true;
     }
 
-    // Direct physical fist-through-circle hit (deliberate forward punch >= 1.25 m/s normal, >= 0.80 m/s for rapid Beatdown).
-    // Requires `armed` so a single punch follow-through NEVER double-triggers two consecutive Beatdown hits!
-    internal bool TryMatchDirectCircleHit(long now, Vector3 gazeForward, out Vector3 travel, out float speed, bool rapidFlurry = false)
+    // Direct physical fist-through-circle hit for regular single/chain circles (deliberate forward punch >= 0.85 m/s).
+    internal bool TryMatchDirectCircleHit(long now, Vector3 gazeForward, out Vector3 travel, out float speed)
     {
         travel = default;
         speed = 0f;
         if (!armed || !FistHeld || previousTick == 0) return false;
-        long cd = rapidFlurry ? BeatdownCooldownMs : NormalCooldownMs;
-        if (lastTriggerTick != 0 && now - lastTriggerTick < cd) return false;
+        if (lastTriggerTick != 0 && now - lastTriggerTick < NormalCooldownMs) return false;
 
         Vector2 fwd = new(gazeForward.X, gazeForward.Y);
         if (fwd.LengthSquared() < .0001f) return false;
         fwd = Vector2.Normalize(fwd);
         float velFwd = lastVelocity.X * fwd.X + lastVelocity.Y * fwd.Y;
         float speed3D = lastVelocity.Length();
-        float minFwd = rapidFlurry ? 0.80f : 1.25f;
-        float minRatio = rapidFlurry ? 0.55f : 0.70f;
-        if (velFwd < minFwd || velFwd < speed3D * minRatio) return false;
+        if (velFwd < 0.85f || velFwd < speed3D * 0.55f) return false;
 
         travel = directionalRun.LengthSquared() > 0.001f ? directionalRun : lastVelocity * 0.10f;
         speed = MathF.Max(speed3D, velFwd);
         CommitStrike(now, travel, speed);
+        return true;
+    }
+
+    // Any-speed (fast OR slow) 1-to-1 physical punch detector for Beatdown (5->4->3->2->1) and regular 3-hit (3->2->1) countdowns.
+    // The circle acts purely as a visual guide (no brittle eye-ray rejection); requires >= 5.5cm intentional forward stroke
+    // from `guard` at >= 0.38 m/s so off-hand shoulder sway NEVER double-triggers two numbers at once, while follow-through
+    // stays disarmed until you pull back >= 5.5cm!
+    internal bool TryMatchBeatdownPunch(long now, Vector3 handLocal, bool directFistHit, bool locMatched,
+        out Vector3 travel, out float speed)
+    {
+        travel = default;
+        speed = 0f;
+        if (!armed || !FistHeld || previousTick == 0) return false;
+
+        float velFwd = lastVelocity.X;
+        float speed3D = lastVelocity.Length();
+        float fwdFromGuard = handLocal.X - guard.X;
+
+        // Require an actual intentional forward punch stroke (>= 5.5cm from guard at >= 0.38 m/s) —
+        // works at ANY punch speed (slow or fast), never requires pinpoint circle overlap, and immune to off-hand sway!
+        bool hit = fwdFromGuard >= 0.055f && velFwd >= 0.38f && velFwd >= speed3D * 0.45f;
+        if (!hit) return false;
+
+        travel = directionalRun.LengthSquared() > 0.001f ? directionalRun : (handLocal - guard);
+        if (travel.LengthSquared() < 0.001f) travel = lastVelocity * 0.10f;
+        speed = MathF.Max(speed3D, velFwd);
+        CommitStrike(now, travel, speed);
+        return true;
+    }
+
+    // Batclaw Yank / Pull-Back gesture (Arkham Shadow 1-to-1):
+    // Works with fist OR open/trigger hand. Tracks furthest forward extension `maxPullX`;
+    // fires the instant you yank your hand back toward your chest (velFwd <= -0.75 m/s over >= 8.5cm).
+    internal bool TryMatchPullBack(long now, Vector3 handLocal, ref float maxPullX, out float pullSpeed)
+    {
+        pullSpeed = 0f;
+        if (previousTick == 0) return false;
+        if (!float.IsFinite(maxPullX) || handLocal.X > maxPullX)
+            maxPullX = handLocal.X;
+        float pulledDist = maxPullX - handLocal.X;
+        float velBack = -lastVelocity.X;
+        if (pulledDist < 0.085f || velBack < 0.75f) return false;
+
+        pullSpeed = velBack;
+        CommitStrike(now, new Vector3(-pulledDist, 0f, 0f), velBack);
         return true;
     }
 
@@ -204,16 +275,41 @@ internal struct CombatHandMotion
         }
         prevCounterWindow = counterWindowActive;
 
-        long cooldown = rapidFlurry ? BeatdownCooldownMs : NormalCooldownMs;
-        bool cooldownClear = lastTriggerTick == 0 || now - lastTriggerTick >= cooldown;
+        if (rapidFlurry)
+        {
+            // Beatdown physical hysteresis rearm (ZERO time cooldown!):
+            // Track furthest forward extension `maxFwdX` while disarmed; the instant the fist pulls back >= 5.5cm
+            // (or actively retracts backward), rearm immediately so the next punch fires at ANY speed (fast or slow),
+            // while forward follow-through NEVER rearms or double-triggers!
+            if (!armed)
+            {
+                if (hand.X > maxFwdX) maxFwdX = hand.X;
+                bool pulledBack = (maxFwdX - hand.X >= 0.055f) ||
+                    lastVelocity.X <= -0.22f || outwardSpeed <= -0.22f;
+                if (pulledBack)
+                {
+                    armed = true;
+                    guard = hand;
+                    peakSpeed = 0f;
+                }
+            }
+            else if (hand.X < guard.X || lastVelocity.X < 0.15f)
+            {
+                // Keep guard anchored at the hand while resting/hovering or pulling back so `hand.X - guard.X`
+                // strictly measures the forward travel of the current punch (prevents off-hand sway double-triggers!).
+                guard = hand;
+            }
+            // Let TryMatchBeatdownPunch handle Beatdown strikes directly so Sample() NEVER prematurely
+            // consumes `armed` before the fist reaches the Beatdown circle!
+            return CombatStroke.None;
+        }
+
+        bool cooldownClear = lastTriggerTick == 0 || now - lastTriggerTick >= NormalCooldownMs;
 
         // Rearm punch symmetrically for both lead (left) and rear (right) hands.
-        // During Beatdown, require an actual retraction (outwardSpeed < -0.16) or clear stop (speed3D < 0.38)
-        // so one punch's follow-through never rearms mid-stroke, while same-hand pull-back rearms immediately!
-        float rearmSpeed = rapidFlurry ? .38f : (swing ? .55f : .40f);
-        float rearmOutward = rapidFlurry ? -.16f : (swing ? -.08f : -.14f);
-        float rearmPlanar = rapidFlurry ? .42f : .50f;
-        if (cooldownClear && ((radius <= .62f && planarSpeed < rearmPlanar) || speed3D < rearmSpeed || outwardSpeed < rearmOutward))
+        float rearmSpeed = swing ? .55f : .40f;
+        float rearmOutward = swing ? -.08f : -.14f;
+        if (cooldownClear && ((radius <= .62f && planarSpeed < .50f) || speed3D < rearmSpeed || outwardSpeed < rearmOutward))
         {
             armed = true;
             guard = hand;
@@ -234,6 +330,7 @@ internal struct CombatHandMotion
         {
             armed = false;
             lastTriggerTick = now;
+            maxFwdX = hand.X;
             StrokeTravel = travel3D;
             PeakSpeed = MathF.Max(peakSpeed, speed3D);
             peakSpeed = 0f;
@@ -244,24 +341,17 @@ internal struct CombatHandMotion
         // so a wind-up movement NEVER consumes `armed` or triggers a cooldown lockout!
         if (swing) return CombatStroke.None;
 
-        // Exact Arkham Shadow PunchDetector thresholds:
-        // - Normal punch: >= 1.15 m/s over >= 0.15m
-        // - Cape-Stun Beatdown rapid alternating punches: >= 0.72 m/s over >= 0.08m with 0.08s cooldown!
-        float minTravel = rapidFlurry ? .08f : .15f;
-        if (FistHeld && travelLenSq >= minTravel * minTravel)
+        // Normal punch (regular circle & distant Punch-To opener): responsive >= 0.85 m/s over >= 0.11m
+        if (FistHeld && travelLenSq >= .11f * .11f &&
+            (planarSpeed >= .85f || outwardSpeed >= .85f || speed3D >= .95f))
         {
-            bool fastEnough = rapidFlurry
-                ? (planarSpeed >= .72f || speed3D >= .80f)
-                : (planarSpeed >= 1.15f || outwardSpeed >= 1.15f || speed3D >= 1.25f);
-            if (fastEnough)
-            {
-                armed = false;
-                lastTriggerTick = now;
-                StrokeTravel = travel3D;
-                PeakSpeed = MathF.Max(peakSpeed, speed3D);
-                peakSpeed = 0f;
-                return CombatStroke.Strike;
-            }
+            armed = false;
+            lastTriggerTick = now;
+            maxFwdX = hand.X;
+            StrokeTravel = travel3D;
+            PeakSpeed = MathF.Max(peakSpeed, speed3D);
+            peakSpeed = 0f;
+            return CombatStroke.Strike;
         }
 
         return CombatStroke.None;
@@ -302,11 +392,11 @@ internal struct CombatHandMotion
         }
     }
 
-    // Exact Arkham Shadow PunchLocationCheck (placement.md):
-    // targetDistance * tan(angle(head->target, head->hand)) <= 0.25m (bypassed for Swing & Hammer).
+    // Exact Arkham Shadow PunchLocationCheck (placement.md) with generous guide tolerance:
+    // Bypassed for all directional swipes so arrow guides never require pinpoint fist overlap.
     internal static bool PassesLocationCheck(Vector3 eye, Vector3 targetWorld, Vector3 handWorld, StrikePrompt prompt)
     {
-        if (prompt is StrikePrompt.SwingLeft or StrikePrompt.SwingRight or StrikePrompt.HammerDown)
+        if (IsDirectionalPrompt(prompt))
             return true;
         Vector3 toTarget = targetWorld - eye;
         Vector3 toHand = handWorld - eye;

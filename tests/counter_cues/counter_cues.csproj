@@ -4,5 +4,6 @@
     <Compile Include="../../integrations/Roomscale/CounterCueGeometry.cs" Link="CounterCueGeometry.cs" />
     <Compile Include="../../integrations/Roomscale/CombatHandMotion.cs" Link="CombatHandMotion.cs" />
     <Compile Include="../../integrations/Roomscale/FreeflowContact.cs" Link="FreeflowContact.cs" />
+    <Compile Include="../../integrations/Roomscale/EnemyReactionConfig.cs" Link="EnemyReactionConfig.cs" />
   </ItemGroup>
 </Project>

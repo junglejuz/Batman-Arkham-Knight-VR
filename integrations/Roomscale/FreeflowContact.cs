@@ -88,54 +88,55 @@ internal static class FreeflowContact
         int p = ((pattern % 6) + 6) % 6;
         return p switch
         {
-            // Pattern 0: Chest Circle (either hand) -> Head Circle (either hand) -> Right Hook << (directional throw!)
+            // Pattern 0: Chest Circle -> Diagonal Up-Left (↖) -> Diagonal Down-Right (↘) -> HammerDown (vv)
             0 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
-                1 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Head),
-                2 => new ComboPromptStep(StrikePrompt.SwingRight, StrikeZone.RightChest),
+                1 => new ComboPromptStep(StrikePrompt.DiagUpLeft, StrikeZone.RightChest),
+                2 => new ComboPromptStep(StrikePrompt.DiagDownRight, StrikeZone.LeftChest),
                 _ => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
             },
-            // Pattern 1: Head Circle (either hand) -> Left Hook >> (throw!) -> Uppercut ^^
+            // Pattern 1: Head Circle -> Diagonal Up-Right (↗) -> Left Hook (<<) -> Uppercut (^^)
             1 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Head),
-                1 => new ComboPromptStep(StrikePrompt.SwingLeft, StrikeZone.LeftChest),
-                2 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
-                _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
-            },
-            // Pattern 2: Chest Circle -> Left Hook >> -> Right Hook << -> Uppercut ^^
-            // (Numbered 5->4->3->2->1 Beatdown Countdown is EXCLUSIVE to Cape-Stunned enemies!)
-            2 => phase switch
-            {
-                0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
-                1 => new ComboPromptStep(StrikePrompt.SwingLeft, StrikeZone.LeftChest),
+                1 => new ComboPromptStep(StrikePrompt.DiagUpRight, StrikeZone.LeftChest),
                 2 => new ComboPromptStep(StrikePrompt.SwingRight, StrikeZone.RightChest),
                 _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
             },
-            // Pattern 3: 3-Hit Alternating Circle Chain (Left -> Right -> Left) with dual preview rings -> Uppercut ^^ (launch!)
+            // Pattern 2: Regular 3-Hit Countdown Sequence (3 -> 2 -> 1 -> Explosive Finisher) — no stun needed!
+            // (Full 5 -> 4 -> 3 -> 2 -> 1 Beatdown remains exclusive to Cape-Stunned enemies!)
+            2 => phase switch
+            {
+                0 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 3),
+                1 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 2),
+                2 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 1),
+                _ => new ComboPromptStep(StrikePrompt.DiagDownLeft, StrikeZone.Head),
+            },
+            // Pattern 3: 3-Hit Alternating Circle Chain (Left -> Right -> Head) with dual preview rings -> Diagonal Up-Right (↗)
             3 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.LeftChest, 0, true, StrikeZone.RightChest, true, StrikeZone.Head, RequireZoneHand: true),
                 1 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.RightChest, 0, true, StrikeZone.Head, false, StrikeZone.Chest, RequireZoneHand: true),
                 2 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Head, 0, false, StrikeZone.Chest, false, StrikeZone.Chest, RequireZoneHand: false),
-                _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
+                _ => new ComboPromptStep(StrikePrompt.DiagUpRight, StrikeZone.Head),
             },
-            // Pattern 4: Straight Circle (either hand) -> Left Hook >> (directional throw!)
+            // Pattern 4: Chest Circle -> Right Hook (>>) -> Diagonal Down-Left (↙) -> Uppercut (^^)
             4 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
                 1 => new ComboPromptStep(StrikePrompt.SwingLeft, StrikeZone.LeftChest),
-                2 => new ComboPromptStep(StrikePrompt.SwingRight, StrikeZone.RightChest),
-                _ => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
+                2 => new ComboPromptStep(StrikePrompt.DiagDownLeft, StrikeZone.RightChest),
+                _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
             },
-            // Pattern 5: Classic Straight (either hand) -> Opposite Hook (directional throw!) -> Uppercut ^^
+            // Pattern 5: Chest Circle -> Opposite Diagonal Up-Hook (↖ / ↗) -> Diagonal Down-Hook -> HammerDown (vv)
             _ => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
-                1 => new ComboPromptStep(lastHand == 0 ? StrikePrompt.SwingRight : StrikePrompt.SwingLeft,
+                1 => new ComboPromptStep(lastHand == 0 ? StrikePrompt.DiagUpLeft : StrikePrompt.DiagUpRight,
                                          lastHand == 0 ? StrikeZone.RightChest : StrikeZone.LeftChest),
-                2 => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
+                2 => new ComboPromptStep(lastHand == 0 ? StrikePrompt.DiagDownRight : StrikePrompt.DiagDownLeft,
+                                         lastHand == 0 ? StrikeZone.LeftChest : StrikeZone.RightChest),
                 _ => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
             },
         };

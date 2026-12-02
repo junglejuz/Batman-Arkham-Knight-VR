@@ -1,0 +1,1931 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AKVR Enemy Reaction Tuner</title>
+<style>
+:root {
+  --bg: #0f1116; --panel: #171a21; --panel2: #1e222b; --line: #2b303b; --text: #e6e8ec; --dim: #9aa2b1;
+  --faint: #6b7383; --accent: #f2b33d; --accent2: #3dbbf2; --good: #4fd18b; --bad: #ff6b6b; --warn: #ffb454;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 13px/1.4 "Segoe UI", system-ui, sans-serif; }
+button, select, input { font: inherit; color: inherit; }
+button { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+button:hover { border-color: #46505f; background: #252a35; }
+button.primary { background: var(--accent); color: #1a1405; border-color: var(--accent); font-weight: 600; }
+button.primary:hover { background: #ffc65c; }
+button:disabled { opacity: .45; cursor: default; }
+select { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 6px; width: 100%; }
+#app { display: grid; grid-template-rows: 52px 1fr; height: 100%; }
+header { display: flex; align-items: center; gap: 10px; padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 15px; margin: 0 12px 0 0; white-space: nowrap; }
+header h1 span { color: var(--accent); }
+.spacer { flex: 1; }
+.pill { padding: 3px 9px; border-radius: 99px; border: 1px solid var(--line); color: var(--dim); white-space: nowrap; font-size: 12px; }
+.pill.dirty { color: var(--warn); border-color: #5a4520; }
+.pill.ok { color: var(--good); border-color: #234a35; }
+.pill.bad { color: var(--bad); border-color: #5a2525; }
+main { display: grid; grid-template-columns: 250px 1fr 390px; min-height: 0; }
+#sidebar { border-right: 1px solid var(--line); overflow-y: auto; background: var(--panel); }
+.group-title { padding: 12px 14px 4px; color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+.gesture { display: grid; grid-template-columns: 30px 1fr auto; gap: 8px; align-items: center; padding: 7px 12px; cursor: pointer; border-left: 3px solid transparent; }
+.gesture:hover { background: #1c2029; }
+.gesture.active { background: #232836; border-left-color: var(--accent); }
+.gesture .glyph { width: 30px; height: 30px; border-radius: 7px; display: grid; place-items: center; background: #252a35; font-size: 15px; color: var(--accent2); font-weight: 700; }
+.gesture .nm { font-weight: 600; }
+.gesture .ds { color: var(--faint); font-size: 11.5px; }
+.gesture .mod { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); visibility: hidden; }
+.gesture.modified .mod { visibility: visible; }
+#stage { position: relative; min-width: 0; display: grid; grid-template-rows: 1fr auto; }
+#view { width: 100%; height: 100%; display: block; cursor: grab; }
+#view:active { cursor: grabbing; }
+#hud { position: absolute; left: 12px; top: 10px; right: 12px; display: flex; gap: 8px; pointer-events: none; flex-wrap: wrap; }
+#hud .tag { background: rgba(15,17,22,.75); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; font-size: 12px; }
+#hud .tag.slow { color: var(--accent2); border-color: #1d4a60; }
+#hud .tag.ko { color: var(--bad); border-color: #5a2525; font-weight: 700; }
+#hud .tag.warn { color: var(--warn); border-color: #5a4520; }
+#camBtns { position: absolute; right: 12px; top: 40px; display: flex; flex-direction: column; gap: 4px; }
+#camBtns button { font-size: 11.5px; padding: 4px 8px; background: rgba(30,34,43,.85); }
+#transport { border-top: 1px solid var(--line); background: var(--panel); padding: 8px 12px; display: grid; grid-template-columns: auto auto 1fr auto auto auto auto; gap: 10px; align-items: center; }
+#transport label { color: var(--dim); display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+#scrub { width: 100%; }
+#panel { border-left: 1px solid var(--line); overflow-y: auto; background: var(--panel); padding-bottom: 24px; }
+.ptitle { padding: 14px 16px 6px; }
+.ptitle h2 { margin: 0; font-size: 17px; }
+.ptitle p { margin: 2px 0 0; color: var(--dim); }
+.presets { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px 4px; }
+.presets button { font-size: 12px; padding: 5px 8px; }
+section { margin: 10px 12px 0; border: 1px solid var(--line); border-radius: 9px; background: var(--panel2); }
+section > h3 { margin: 0; padding: 9px 12px; font-size: 12.5px; letter-spacing: .02em; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; }
+section > h3 small { color: var(--faint); font-weight: 400; }
+.ctl { padding: 8px 12px 6px; }
+.ctl + .ctl { border-top: 1px dashed #2a2f3a; }
+.ctl .row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.ctl .lbl { font-weight: 600; }
+.ctl .val { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ctl .hint { color: var(--faint); font-size: 11.5px; margin-top: 2px; }
+.ctl .sl { display: grid; grid-template-columns: 1fr 74px; gap: 8px; align-items: center; margin-top: 4px; }
+.ctl input[type=range] { width: 100%; accent-color: var(--accent); }
+.ctl input[type=number] { width: 74px; background: #14171d; border: 1px solid var(--line); border-radius: 5px; padding: 3px 5px; }
+.ctl.off { opacity: .38; }
+.ctl.off .hint::after { content: " (not used by this gesture in-game)"; color: var(--warn); }
+.ctl.off.why .hint::after { content: attr(data-why); }
+.seg { display: flex; gap: 0; margin-top: 4px; }
+.seg button { flex: 1; border-radius: 0; padding: 5px 0; }
+.seg button:first-child { border-radius: 6px 0 0 6px; }
+.seg button:last-child { border-radius: 0 6px 6px 0; }
+.seg button.on { background: #3a3220; border-color: var(--accent); color: var(--accent); }
+.tog { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.tog input { margin-top: 3px; accent-color: var(--accent); width: 16px; height: 16px; }
+.animrow { display: grid; grid-template-columns: 1fr auto auto; gap: 4px; margin-top: 4px; }
+.animrow input { width: 100%; background: #14171d; border: 1px solid var(--line); border-radius: 5px; padding: 5px 6px; }
+.animrow button { padding: 4px 8px; }
+.variantRow { display: grid; grid-template-columns: 1fr 1.3fr auto auto; gap: 4px; align-items: center; margin-top: 4px; font-size: 12px; }
+.variantRow .vlabel { color: var(--dim); }
+.variantRow select { padding: 3px; font-size: 12px; }
+.variantRow button { padding: 3px 7px; }
+.slotTabs { margin-top: 6px; }
+.clipEdit .sl { grid-template-columns: 1fr auto; }
+.clipEdit .tiny { color: var(--faint); font-size: 11px; width: 34px; }
+.clipEdit .aim { font-size: 11.5px; padding: 4px 7px; white-space: nowrap; }
+.animList { margin-top: 4px; height: auto; font-family: Consolas, monospace; font-size: 12px; }
+details.adv > summary { cursor: pointer; color: var(--dim); padding: 7px 12px; font-size: 12px; }
+.note { margin: 8px 12px 0; color: var(--dim); font-size: 11.5px; }
+.note b { color: var(--text); }
+#toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #232836; border: 1px solid var(--line); padding: 9px 14px; border-radius: 8px; display: none; max-width: 70%; z-index: 9; }
+#toast.show { display: block; }
+#toast.bad { border-color: var(--bad); }
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; max-width: 560px; }
+dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid var(--line); border-radius: 5px; padding: 6px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>AKVR <span>Enemy Reaction Tuner</span></h1>
+    <span class="pill" id="statusPill">Loading…</span>
+    <span class="pill" id="gamePill" title="Game folder status">Game: ?</span>
+    <div class="spacer"></div>
+    <button id="btnUndo" title="Undo (Ctrl+Z)">↶ Undo</button>
+    <button id="btnRedo" title="Redo (Ctrl+Y)">↷ Redo</button>
+    <button id="btnOpen" title="Load a JSON file">Open…</button>
+    <button id="btnCopy" title="Copy the JSON to the clipboard">Copy JSON</button>
+    <button id="btnSave" title="Save akvr_enemy_reactions.json in the repo">Save to Repo</button>
+    <button id="btnExport" class="primary" title="Save to the repo AND copy into Binaries\Win64 (works while the game is running)">⇪ Export to Game</button>
+    <input type="file" id="fileInput" accept=".json,application/json" hidden>
+  </header>
+  <main>
+    <nav id="sidebar"></nav>
+    <div id="stage">
+      <canvas id="view"></canvas>
+      <div id="hud"></div>
+      <div id="camBtns">
+        <button data-cam="side">Side view</button>
+        <button data-cam="behind">Behind Batman</button>
+        <button data-cam="pov">Batman's eyes (VR)</button>
+        <button data-cam="front">Front</button>
+        <button data-cam="top">Top</button>
+      </div>
+      <div id="transport">
+        <button id="btnPlay" class="primary">▶ Preview</button>
+        <label title="Plays the reaction as if this punch is the one that knocks the enemy out"><input type="checkbox" id="optKo"> Final blow (low HP)</label>
+        <input type="range" id="scrub" min="0" max="1000" value="0" title="Scrub through the reaction">
+        <label title="Which clip variant to preview: auto follows the gesture's swing direction">Push <select id="optSide" style="width:auto"><option value="0">auto</option><option value="-1">← Batman's left</option><option value="1">Batman's right →</option></select></label>
+        <label>Speed <select id="optSpeed" style="width:auto"><option value="1">1×</option><option value="0.5">0.5×</option><option value="0.25">0.25×</option></select></label>
+        <label><input type="checkbox" id="optLoop" checked> Loop</label>
+        <label><input type="checkbox" id="optPath" checked> Show path</label>
+      </div>
+    </div>
+    <aside id="panel"></aside>
+  </main>
+</div>
+<div id="toast"></div>
+<dialog id="gameDlg">
+  <h3 style="margin-top:0">Game folder</h3>
+  <p style="color:var(--dim)">The folder that contains <code>Binaries\Win64\BatmanAK.exe</code>.</p>
+  <input type="text" id="gameRootInput">
+  <p style="text-align:right;margin-bottom:0"><button id="gameDlgCancel">Cancel</button> <button class="primary" id="gameDlgOk">Use this folder</button></p>
+</dialog>
+
+<!-- Built-in defaults: must stay identical to EnemyReactionConfig.CreateDefaults() (checked by tests/counter_cues). -->
+<script id="akvr-defaults" type="application/json">
+{
+  "schemaVersion": 1,
+  "gestures": {
+    "Straight": {
+      "reaction": "RDmgType_BeatDown",
+      "koReaction": "RDmgType_BeatDownEnd",
+      "targetBone": "Auto",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 4.5,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": false,
+      "deferOthers": false
+    },
+    "FlurryHit": {
+      "reaction": "RDmgType_BeatDown",
+      "koReaction": "RDmgType_BeatDownEnd",
+      "targetBone": "Auto",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 2.5,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": false,
+      "deferOthers": false
+    },
+    "FlurryFinisher": {
+      "reaction": "RDmgType_BatClawSlam",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Auto",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 340,
+      "sideThrow": 0,
+      "liftPower": 110,
+      "impulseHorizontal": 580,
+      "impulseVertical": 180,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "SwingLeft": {
+      "reaction": "RDmgType_BigHit",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 340,
+      "sideThrow": 0,
+      "liftPower": 110,
+      "impulseHorizontal": 580,
+      "impulseVertical": 180,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "SwingRight": {
+      "reaction": "RDmgType_BigHit",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 340,
+      "sideThrow": 0,
+      "liftPower": 110,
+      "impulseHorizontal": 580,
+      "impulseVertical": 180,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "Uppercut": {
+      "reaction": "RDmgType_AirStrike",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 220,
+      "sideThrow": 0,
+      "liftPower": 240,
+      "impulseHorizontal": 580,
+      "impulseVertical": 420,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "HammerDown": {
+      "reaction": "RDmgType_BatClawSlam",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 340,
+      "sideThrow": 0,
+      "liftPower": 110,
+      "impulseHorizontal": 580,
+      "impulseVertical": 180,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "DiagUpRight": {
+      "reaction": "RDmgType_AirStrike",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 220,
+      "sideThrow": 0,
+      "liftPower": 240,
+      "impulseHorizontal": 580,
+      "impulseVertical": 420,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "DiagUpLeft": {
+      "reaction": "RDmgType_AirStrike",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 220,
+      "sideThrow": 0,
+      "liftPower": 240,
+      "impulseHorizontal": 580,
+      "impulseVertical": 420,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "DiagDownRight": {
+      "reaction": "RDmgType_BigHit",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 340,
+      "sideThrow": 0,
+      "liftPower": 110,
+      "impulseHorizontal": 580,
+      "impulseVertical": 180,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "DiagDownLeft": {
+      "reaction": "RDmgType_BigHit",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 9,
+      "pushPower": 340,
+      "sideThrow": 0,
+      "liftPower": 110,
+      "impulseHorizontal": 580,
+      "impulseVertical": 180,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    },
+    "ParryStagger": {
+      "reaction": "RDmgType_BeatDownStart",
+      "koReaction": "RDmgType_Counter",
+      "targetBone": "Auto",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 6,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": false,
+      "heavyImpact": false,
+      "deferOthers": false
+    },
+    "ParryKnockdown": {
+      "reaction": "RDmgType_Counter",
+      "koReaction": "RDmgType_Counter",
+      "targetBone": "Auto",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 6,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": false,
+      "deferOthers": false
+    },
+    "CapeStun": {
+      "reaction": "RDmgType_BlockBreakerWeak",
+      "koReaction": "RDmgType_BlockBreakerWeak",
+      "targetBone": "Auto",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 0,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 3.5,
+      "keepStanding": true,
+      "allowKo": false,
+      "heavyImpact": false,
+      "deferOthers": false
+    },
+    "BatclawHook": {
+      "reaction": "RDmgType_ShockedStumble",
+      "koReaction": "RDmgType_ShockedStumble",
+      "targetBone": "Auto",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 1,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": true,
+      "allowKo": false,
+      "heavyImpact": false,
+      "deferOthers": false
+    },
+    "BatclawPull": {
+      "reaction": "RDmgType_SuperStun",
+      "koReaction": "RDmgType_SuperStun",
+      "targetBone": "Auto",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 2,
+      "pushPower": 440,
+      "sideThrow": 0,
+      "liftPower": 55,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": false,
+      "heavyImpact": false,
+      "deferOthers": true
+    },
+    "BatclawLaunch": {
+      "reaction": "RDmgType_AirStrike",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 4.5,
+      "pushPower": 15,
+      "sideThrow": 0,
+      "liftPower": 165,
+      "impulseHorizontal": 580,
+      "impulseVertical": 420,
+      "liftHeight": 58,
+      "floatMs": 1500,
+      "slowMo": 0.25,
+      "flipPitch": 22,
+      "flipRoll": 165,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": false,
+      "heavyImpact": true,
+      "deferOthers": true
+    },
+    "BatclawSlowMoSlam": {
+      "reaction": "RDmgType_BatClawSlam",
+      "koReaction": "RDmgType_BeatDownCriticalEnd",
+      "targetBone": "Head",
+      "animation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 18,
+      "pushPower": 260,
+      "sideThrow": 0,
+      "liftPower": -460,
+      "impulseHorizontal": 580,
+      "impulseVertical": 180,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": true,
+      "heavyImpact": true,
+      "deferOthers": false
+    }
+  }
+}
+</script>
+
+<!-- Real Arkham Knight animations extracted from your install (Extract-AkAnimations.bat). Optional. -->
+<script src="ak_anim_library.js"></script>
+<script>
+'use strict';
+// ───────────────────────────── Data model ─────────────────────────────
+const TOKEN = '__AKVR_TOKEN__';
+const SERVER = location.protocol.startsWith('http') && !TOKEN.startsWith('__');
+const DEFAULTS = JSON.parse(document.getElementById('akvr-defaults').textContent).gestures;
+const FIELD_ORDER = ['reaction', 'koReaction', 'targetBone', 'animation', 'animationToLeft', 'animationToRight', 'damage', 'pushPower', 'sideThrow', 'liftPower',
+  'impulseHorizontal', 'impulseVertical', 'liftHeight', 'floatMs', 'slowMo', 'flipPitch', 'flipRoll', 'flipMs',
+  'stunSeconds', 'keepStanding', 'allowKo', 'heavyImpact', 'deferOthers'];
+// Same hard limits as EnemyReactionConfig.Overlay (values outside are clamped by the game anyway).
+const HARD = { damage: [0, 100], pushPower: [-1500, 1500], sideThrow: [-1500, 1500], liftPower: [-1500, 1500],
+  impulseHorizontal: [0, 3000], impulseVertical: [-3000, 3000], liftHeight: [0, 250], floatMs: [0, 5000],
+  slowMo: [0.15, 1], flipPitch: [-180, 180], flipRoll: [-180, 180], flipMs: [30, 3000], stunSeconds: [0, 10] };
+
+// Supported Arkham Knight hit-reaction classes (EnemyReactionConfig.KnownReactions). `kind` drives the preview only.
+const REACTIONS = [
+  { id: 'RDmgType_BeatDown', label: 'Standing Chest Flinch', kind: 'flinch' },
+  { id: 'RDmgType_BeatDownStart', label: 'Beatdown Opening Flinch', kind: 'flinch' },
+  { id: 'RDmgType_BeatDownEnd', label: 'Beatdown Finisher Knockdown', kind: 'knockdown' },
+  { id: 'RDmgType_BeatDownCritical', label: 'Critical Standing Flinch', kind: 'flinch' },
+  { id: 'RDmgType_BeatDownCriticalStart', label: 'Critical Beatdown Opener', kind: 'flinch' },
+  { id: 'RDmgType_BeatDownCriticalEnd', label: 'Critical KO Finisher', kind: 'knockdown' },
+  { id: 'RDmgType_Strike', label: 'Basic Strike Recoil', kind: 'flinch' },
+  { id: 'RDmgType_QuickStrike', label: 'Quick Jab Recoil', kind: 'flinch' },
+  { id: 'RDmgType_CriticalStrike', label: 'Critical Strike Recoil', kind: 'flinch' },
+  { id: 'RDmgType_HeavyStrike', label: 'Heavy Strike Stagger', kind: 'stumble' },
+  { id: 'RDmgType_MultiStrike', label: 'Multi-Hit Recoil', kind: 'flinch' },
+  { id: 'RDmgType_Counter', label: 'Counter Knockdown', kind: 'knockdown' },
+  { id: 'RDmgType_CounterWeak', label: 'Light Counter Deflect', kind: 'stumble' },
+  { id: 'RDmgType_CriticalCounter', label: 'Critical Counter Knockdown', kind: 'knockdown' },
+  { id: 'RDmgType_SuperStun', label: 'Off-Balance Stumble', kind: 'stumble' },
+  { id: 'RDmgType_SuperStunFinal', label: 'Dizzy Stun Finish', kind: 'stumble' },
+  { id: 'RDmgType_ShockedStumble', label: 'Electric Recoil', kind: 'shock' },
+  { id: 'RDmgType_BlockBreaker', label: 'Guard Break Stagger', kind: 'stumble' },
+  { id: 'RDmgType_BlockBreakerWeak', label: 'Cape Daze (light guard break)', kind: 'stun' },
+  { id: 'RDmgType_GroupStun', label: 'Group Daze', kind: 'stun' },
+  { id: 'RDmgType_BigHit', label: 'Heavy Jaw Knockback', kind: 'knockback' },
+  { id: 'RDmgType_BigZapHit', label: 'Electrified Heavy Knockback', kind: 'knockback' },
+  { id: 'RDmgType_KnockBack', label: 'Knockdown Throw', kind: 'knockback' },
+  { id: 'RDmgType_Ragdoll', label: 'Full Ragdoll Throw', kind: 'knockback' },
+  { id: 'RDmgType_AirStrike', label: 'Airborne Launch', kind: 'airborne' },
+  { id: 'RDmgType_AirStrikeEnd', label: 'Airborne Spike Down', kind: 'slam' },
+  { id: 'RDmgType_AirStrikeEndHigh', label: 'High Airborne Finish', kind: 'airborne' },
+  { id: 'RDmgType_BatClaw', label: 'Batclaw Yank Flinch', kind: 'stumble' },
+  { id: 'RDmgType_BatclawPull', label: 'Pulled Off Feet (Batclaw)', kind: 'knockback' },
+  { id: 'RDmgType_BatClawSlam', label: 'Batclaw Slam', kind: 'slam' },
+  { id: 'RDmgType_BatClawSlamSuper', label: 'Super Batclaw Slam', kind: 'slam' },
+  { id: 'RDmgType_ChargeStrike', label: 'Charge Hit Knockdown', kind: 'knockback' },
+  { id: 'RDmgType_SwingKick', label: 'Spinning Kick Knockback', kind: 'knockback' },
+  { id: 'RDmgType_StrikeFloor', label: 'Ground Hit (enemy already down)', kind: 'slam' },
+];
+const R = Object.fromEntries(REACTIONS.map(r => [r.id, r]));
+
+const ALL_HIT = ['reaction', 'koReaction', 'targetBone', 'animation', 'animationToLeft', 'animationToRight', 'damage', 'pushPower', 'sideThrow', 'liftPower',
+  'impulseHorizontal', 'impulseVertical', 'liftHeight', 'floatMs', 'slowMo', 'flipPitch', 'flipRoll', 'flipMs',
+  'keepStanding', 'allowKo', 'heavyImpact', 'deferOthers'];
+const without = (list, ...drop) => list.filter(f => !drop.includes(f));
+// dir = swing direction as [forward, right]; scene drives the preview setup; uses = settings the game reads.
+const GESTURES = [
+  { id: 'Straight', group: 'Punches', name: 'Straight', glyph: '●', desc: 'Single circle / opener punch', dir: [1, 0], scene: 'hit', throwHit: false, uses: ALL_HIT },
+  { id: 'FlurryHit', group: 'Punches', name: 'Flurry Hit', glyph: '⁵⁴³', desc: 'Beatdown 5→4→3→2 & 3-hit 3→2 rapid punches', dir: [1, 0], scene: 'hit', throwHit: false, uses: ALL_HIT },
+  { id: 'FlurryFinisher', group: 'Punches', name: 'Flurry Finisher', glyph: '①', desc: 'Beatdown / 3-hit final 1 punch', dir: [1, 0], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'SwingLeft', group: 'Arrow strikes', name: 'Swing Left', glyph: '»', desc: '>> rightward jaw hook', dir: [0.35, 1], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'SwingRight', group: 'Arrow strikes', name: 'Swing Right', glyph: '«', desc: '<< leftward jaw hook', dir: [0.35, -1], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'Uppercut', group: 'Arrow strikes', name: 'Uppercut', glyph: '⇈', desc: '^^ straight upward launch', dir: [1, 0], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'HammerDown', group: 'Arrow strikes', name: 'Hammer Down', glyph: '⇊', desc: 'vv downward slam', dir: [1, 0], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'DiagUpRight', group: 'Arrow strikes', name: 'Diagonal Up-Right', glyph: '↗', desc: '45° up-right hook', dir: [0.5, 0.71], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'DiagUpLeft', group: 'Arrow strikes', name: 'Diagonal Up-Left', glyph: '↖', desc: '45° up-left hook', dir: [0.5, -0.71], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'DiagDownRight', group: 'Arrow strikes', name: 'Diagonal Down-Right', glyph: '↘', desc: '45° down-right chop', dir: [0.5, 0.71], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'DiagDownLeft', group: 'Arrow strikes', name: 'Diagonal Down-Left', glyph: '↙', desc: '45° down-left chop', dir: [0.5, -0.71], scene: 'hit', throwHit: true, uses: ALL_HIT },
+  { id: 'ParryStagger', group: 'Defense', name: 'Parry Stagger', glyph: '⛉', desc: 'Parry on healthy enemy → stays standing', dir: [1, 0], scene: 'parry', throwHit: false, uses: without(ALL_HIT, 'koReaction', 'allowKo') },
+  { id: 'ParryKnockdown', group: 'Defense', name: 'Parry Knockdown', glyph: '⛊', desc: 'Parry on low-HP enemy → knockdown', dir: [1, 0], scene: 'parry', throwHit: false, uses: ALL_HIT },
+  { id: 'CapeStun', group: 'Defense', name: 'Cape Stun', glyph: '◠', desc: 'Cape stun pushback', dir: [1, 0], scene: 'cape', throwHit: false, uses: ['reaction', 'animation', 'damage', 'stunSeconds'] },
+  { id: 'BatclawHook', group: 'Batclaw', name: 'Batclaw Hook', glyph: '⌐', desc: 'Claw latches onto enemy', dir: [-1, 0], scene: 'hook', throwHit: false, uses: ['reaction', 'animation', 'damage', 'pushPower', 'sideThrow', 'liftPower', 'keepStanding'] },
+  { id: 'BatclawPull', group: 'Batclaw', name: 'Batclaw Pull', glyph: '⇠', desc: 'Yank pulling enemy toward Batman', dir: [-1, 0], scene: 'pull', throwHit: false, uses: ['reaction', 'animation', 'damage', 'pushPower', 'sideThrow', 'liftPower', 'keepStanding', 'deferOthers'] },
+  { id: 'BatclawLaunch', group: 'Batclaw', name: 'Batclaw Launch', glyph: '⤒', desc: 'Teleport punch → upside-down slow-mo float', dir: [1, 0], scene: 'launch', throwHit: true, uses: ALL_HIT },
+  { id: 'BatclawSlowMoSlam', group: 'Batclaw', name: 'Batclaw Slow-Mo Slam', glyph: '⤓', desc: 'Downward hammer slam finisher from slow-mo', dir: [1, 0], scene: 'slam', throwHit: true, uses: ALL_HIT },
+];
+for (const g of GESTURES) if (g.uses.includes('animation') && !g.uses.includes('animationToLeft')) g.uses.push('animationToLeft', 'animationToRight');
+const G = Object.fromEntries(GESTURES.map(g => [g.id, g]));
+
+const ms = v => (v / 100).toFixed(1) + ' m/s';
+const FIELDS = {
+  damage: { label: 'Damage', min: 0, max: 40, step: 0.5, fmt: v => v + ' HP', hint: 'Health removed by the hit. Straight punches at critical speed deal double.' },
+  pushPower: { label: 'Horizontal Push Power', min: -300, max: 1200, step: 10, fmt: ms, hint: 'How hard the enemy is shoved along your swing. 0 = only the game animation moves them.' },
+  sideThrow: { label: 'Sideways Spin / Throw', min: -800, max: 800, step: 10, fmt: v => (v === 0 ? 'none' : (v > 0 ? 'right ' : 'left ') + ms(Math.abs(v))), hint: 'Extra throw to the right (+) or left (−) of your swing; also spins the body.' },
+  liftPower: { label: 'Upward Lift / Downward Slam', min: -900, max: 900, step: 10, fmt: v => (v >= 0 ? 'up ' : 'down ') + ms(Math.abs(v)), hint: 'Positive pops the enemy into the air, negative drives them into the floor.' },
+  impulseHorizontal: { label: 'Ragdoll Shove', min: 0, max: 2000, step: 10, fmt: v => v.toFixed(0), hint: 'Physics impulse handed to the game\'s ragdoll (only with Heavy/Critical Impact).' },
+  impulseVertical: { label: 'Ragdoll Lift', min: -1500, max: 1500, step: 10, fmt: v => v.toFixed(0), hint: 'Upward part of the ragdoll impulse (only with Heavy/Critical Impact).' },
+  liftHeight: { label: 'Lift Height', min: 0, max: 250, step: 1, fmt: v => (v / 100).toFixed(2) + ' m', hint: 'Extra height the body floats at while airborne.' },
+  floatMs: { label: 'Air Float Duration', min: 0, max: 4000, step: 50, fmt: v => (v / 1000).toFixed(2) + ' s', hint: 'How long the enemy hangs in the air (and slow-motion lasts), in real seconds.' },
+  slowMo: { label: 'Slow-Motion Speed', min: 0.15, max: 1, step: 0.01, fmt: v => v >= 0.999 ? 'off (1.0×)' : v.toFixed(2) + '×', hint: 'World speed while floating. 1.0 = normal speed, 0.25 = Arkham Shadow slow-mo.' },
+  flipPitch: { label: 'Body Flip — Pitch', min: -180, max: 180, step: 1, fmt: v => v + '°', hint: 'Tips the body backward (+) or forward (−), head over heels.' },
+  flipRoll: { label: 'Body Flip — Roll', min: -180, max: 180, step: 1, fmt: v => v + '°', hint: 'Rolls the body sideways; ~165° hangs them upside-down.' },
+  flipMs: { label: 'Flip Speed', min: 30, max: 2000, step: 10, fmt: v => (v / 1000).toFixed(2) + ' s to flip', hint: 'Time it takes to reach the flip angle. Smaller = snappier.' },
+  stunSeconds: { label: 'Stun Duration', min: 0, max: 10, step: 0.1, fmt: v => v.toFixed(1) + ' s', hint: 'How long the enemy stays dazed after the cape hits them.' },
+};
+const TOGGLES = {
+  keepStanding: { label: 'Keep Standing (Non-Lethal)', hint: 'Enemy is never launched and never knocked out by this hit.' },
+  allowKo: { label: 'Allow KO', hint: 'This hit may finish the enemy when their health runs out.' },
+  heavyImpact: { label: 'Heavy / Critical Impact', hint: 'Marks the hit heavy + critical, sends the ragdoll impulse and knocks over nearby enemies.' },
+  deferOthers: { label: 'Defer Other Enemies\' Attacks', hint: 'Other enemies hold their attacks for ~1.8 s so this move is never interrupted.' },
+};
+
+// ───────────────────────────── State, undo, persistence ─────────────────────────────
+const clone = o => JSON.parse(JSON.stringify(o));
+let config = clone(DEFAULTS);
+let savedSnapshot = JSON.stringify(config);
+let current = 'Straight';
+const undoStack = [], redoStack = [];
+let gameInfo = null;
+
+function normalizeProfile(src, fallback) {
+  const out = {};
+  for (const f of FIELD_ORDER) {
+    let v = src && f in src ? src[f] : fallback[f];
+    if (f === 'reaction' || f === 'koReaction') v = R[v] ? v : fallback[f];
+    else if (f === 'targetBone') v = ['Auto', 'Head', 'Chest'].includes(v) ? v : fallback[f];
+    else if (f.startsWith('animation')) v = normalizeClip(v, fallback[f]);
+    else if (typeof fallback[f] === 'boolean') v = typeof v === 'boolean' ? v : fallback[f];
+    else {
+      v = typeof v === 'number' && isFinite(v) ? v : fallback[f];
+      const [lo, hi] = HARD[f]; v = Math.min(hi, Math.max(lo, v));
+      v = Math.round(v * 1000) / 1000;
+    }
+    out[f] = v;
+  }
+  return out;
+}
+function normalizeConfig(doc) {
+  const src = doc && doc.gestures ? doc.gestures : {};
+  const lower = Object.fromEntries(Object.entries(src).map(([k, v]) => [k.toLowerCase(), v]));
+  const out = {};
+  for (const g of GESTURES) out[g.id] = normalizeProfile(lower[g.id.toLowerCase()], DEFAULTS[g.id]);
+  return out;
+}
+function toJson(cfg) {
+  const gestures = {};
+  for (const g of GESTURES) gestures[g.id] = normalizeProfile(cfg[g.id], DEFAULTS[g.id]);
+  return JSON.stringify({ schemaVersion: 1, gestures }, null, 2) + '\n';
+}
+function pushUndo() {
+  undoStack.push(JSON.stringify(config));
+  if (undoStack.length > 200) undoStack.shift();
+  redoStack.length = 0;
+}
+function undo() { if (!undoStack.length) return; redoStack.push(JSON.stringify(config)); config = JSON.parse(undoStack.pop()); afterChange(true); }
+function redo() { if (!redoStack.length) return; undoStack.push(JSON.stringify(config)); config = JSON.parse(redoStack.pop()); afterChange(true); }
+function isDirty() { return JSON.stringify(config) !== savedSnapshot; }
+function sameProfile(a, b) { return JSON.stringify(normalizeProfile(a, b)) === JSON.stringify(normalizeProfile(b, b)); }
+
+function setField(field, value, commit) {
+  if (commit) pushUndo();
+  config[current][field] = value;
+  afterChange(false);
+}
+function afterChange(rebuildPanel) {
+  try { localStorage.setItem('akvr-reaction-draft', JSON.stringify(config)); } catch (e) { }
+  renderSidebar();
+  if (rebuildPanel) renderPanel(); else refreshPanelState();
+  updateStatus();
+  schedulePreview();
+}
+
+// ───────────────────────────── Sidebar & panel ─────────────────────────────
+const $ = id => document.getElementById(id);
+function renderSidebar() {
+  const nav = $('sidebar');
+  nav.innerHTML = '';
+  let group = '';
+  for (const g of GESTURES) {
+    if (g.group !== group) {
+      group = g.group;
+      const t = document.createElement('div'); t.className = 'group-title'; t.textContent = group; nav.appendChild(t);
+    }
+    const el = document.createElement('div');
+    el.className = 'gesture' + (g.id === current ? ' active' : '') + (sameProfile(config[g.id], DEFAULTS[g.id]) ? '' : ' modified');
+    el.title = g.id;
+    el.innerHTML = `<div class="glyph">${g.glyph}</div><div><div class="nm"></div><div class="ds"></div></div><div class="mod" title="Changed from default"></div>`;
+    el.querySelector('.nm').textContent = g.name;
+    el.querySelector('.ds').textContent = g.desc;
+    el.onclick = () => { current = g.id; renderSidebar(); renderPanel(); resetCameraForScene(); playPreview(); };
+    nav.appendChild(el);
+  }
+}
+
+function reactionSelect(field) {
+  const sel = document.createElement('select');
+  for (const r of REACTIONS) {
+    const o = document.createElement('option');
+    o.value = r.id; o.textContent = `${r.label} (${r.id})`; sel.appendChild(o);
+  }
+  sel.value = config[current][field];
+  sel.onchange = () => setField(field, sel.value, true);
+  return sel;
+}
+
+function sliderControl(field) {
+  const spec = FIELDS[field];
+  const wrap = document.createElement('div');
+  wrap.className = 'ctl'; wrap.dataset.field = field;
+  wrap.innerHTML = `<div class="row"><span class="lbl"></span><span class="val"></span></div>
+    <div class="sl"><input type="range"><input type="number"></div><div class="hint"></div>`;
+  wrap.querySelector('.lbl').textContent = spec.label;
+  wrap.querySelector('.hint').textContent = spec.hint;
+  const range = wrap.querySelector('input[type=range]'), num = wrap.querySelector('input[type=number]');
+  const [lo, hi] = HARD[field];
+  range.min = spec.min; range.max = spec.max; range.step = spec.step;
+  num.min = lo; num.max = hi; num.step = spec.step;
+  const show = v => { wrap.querySelector('.val').textContent = spec.fmt(v); };
+  const v0 = config[current][field];
+  range.value = v0; num.value = v0; show(v0);
+  let dragging = false;
+  range.addEventListener('input', () => {
+    if (!dragging) { pushUndo(); dragging = true; }
+    const v = Number(range.value); num.value = v; show(v);
+    config[current][field] = v; afterChange(false);
+  });
+  range.addEventListener('change', () => { dragging = false; });
+  num.addEventListener('change', () => {
+    let v = Number(num.value); if (!isFinite(v)) v = config[current][field];
+    v = Math.min(hi, Math.max(lo, v)); num.value = v; range.value = v; show(v);
+    setField(field, v, true);
+  });
+  return wrap;
+}
+
+function toggleControl(field) {
+  const spec = TOGGLES[field];
+  const wrap = document.createElement('div');
+  wrap.className = 'ctl'; wrap.dataset.field = field;
+  wrap.innerHTML = `<label class="tog"><input type="checkbox"><span><span class="lbl"></span><div class="hint"></div></span></label>`;
+  wrap.querySelector('.lbl').textContent = spec.label;
+  wrap.querySelector('.hint').textContent = spec.hint;
+  const cb = wrap.querySelector('input');
+  cb.checked = !!config[current][field];
+  cb.onchange = () => setField(field, cb.checked, true);
+  return wrap;
+}
+
+function section(title, sub) {
+  const s = document.createElement('section');
+  s.innerHTML = `<h3><span></span><small></small></h3>`;
+  s.querySelector('h3 span').textContent = title;
+  s.querySelector('h3 small').textContent = sub || '';
+  return s;
+}
+
+function renderPanel() {
+  const g = G[current], p = config[current];
+  const panel = $('panel');
+  panel.innerHTML = '';
+  const head = document.createElement('div'); head.className = 'ptitle';
+  head.innerHTML = `<h2></h2><p></p>`;
+  head.querySelector('h2').textContent = `${g.glyph}  ${g.name}`;
+  head.querySelector('p').textContent = `${g.desc} · JSON key "${g.id}"`;
+  panel.appendChild(head);
+
+  const pre = document.createElement('div'); pre.className = 'presets';
+  const addBtn = (label, title, fn) => { const b = document.createElement('button'); b.textContent = label; b.title = title; b.onclick = fn; pre.appendChild(b); return b; };
+  addBtn('Arkham Shadow Default', 'The tuned defaults this mod ships with', () => applyPreset('default'));
+  addBtn('Heavy Ragdoll', 'Big knockdown throw with a strong ragdoll impulse', () => applyPreset('heavy'));
+  addBtn('Stagger Only', 'Enemy stumbles but stays on their feet', () => applyPreset('stagger'));
+  addBtn('↺ Reset to Default', 'Reset only this gesture', () => applyPreset('default'));
+  panel.appendChild(pre);
+
+  // 1. Reaction style
+  const s1 = section('Reaction Style', 'which game animation plays');
+  s1.appendChild(animationPicker());
+  const c1 = document.createElement('div'); c1.className = 'ctl'; c1.dataset.field = 'reaction';
+  c1.innerHTML = `<div class="row"><span class="lbl">Reaction Style</span></div><div class="slot" style="margin-top:4px"></div><div class="hint">Animation the enemy plays when the hit lands and they survive.</div>`;
+  c1.querySelector('.slot').appendChild(reactionSelect('reaction'));
+  s1.appendChild(c1);
+  const c2 = document.createElement('div'); c2.className = 'ctl'; c2.dataset.field = 'koReaction';
+  c2.innerHTML = `<div class="row"><span class="lbl">Knockout Reaction</span></div><div class="slot" style="margin-top:4px"></div><div class="hint">Animation used when this hit knocks the enemy out.</div>`;
+  c2.querySelector('.slot').appendChild(reactionSelect('koReaction'));
+  s1.appendChild(c2);
+  const c3 = document.createElement('div'); c3.className = 'ctl'; c3.dataset.field = 'targetBone';
+  c3.innerHTML = `<div class="row"><span class="lbl">Target Bone</span><span class="val"></span></div><div class="seg"></div><div class="hint">Where the impact lands: head snaps the jaw, chest folds the body. Auto follows the on-screen hit marker.</div>`;
+  for (const b of ['Auto', 'Head', 'Chest']) {
+    const btn = document.createElement('button'); btn.textContent = b;
+    btn.className = p.targetBone === b ? 'on' : '';
+    btn.onclick = () => { setField('targetBone', b, true); renderPanel(); };
+    c3.querySelector('.seg').appendChild(btn);
+  }
+  c3.querySelector('.val').textContent = p.targetBone === 'Head' ? 'Bip01-Head' : p.targetBone === 'Chest' ? 'Bip01-Spine2' : '';
+  s1.appendChild(c3);
+  s1.appendChild(sliderControl('damage'));
+  const n1 = document.createElement('div'); n1.className = 'note'; n1.id = 'reactionNote'; s1.appendChild(n1);
+  panel.appendChild(s1);
+
+  // 2. Hit direction & launch
+  const s2 = section('Hit Direction & Launch', 'where the body goes');
+  for (const f of ['pushPower', 'sideThrow', 'liftPower']) s2.appendChild(sliderControl(f));
+  const adv = document.createElement('details'); adv.className = 'adv';
+  adv.innerHTML = '<summary>Advanced: ragdoll impulse</summary>';
+  adv.appendChild(sliderControl('impulseHorizontal')); adv.appendChild(sliderControl('impulseVertical'));
+  s2.appendChild(adv);
+  panel.appendChild(s2);
+
+  // 3. Airborne & flip
+  const s3 = section('Airborne & Flip', 'hang time, slow-mo, flips');
+  for (const f of ['liftHeight', 'floatMs', 'slowMo', 'flipPitch', 'flipRoll', 'flipMs']) s3.appendChild(sliderControl(f));
+  panel.appendChild(s3);
+
+  // 4. Toggles
+  const s4 = section('Rules', 'on / off switches');
+  for (const f of ['keepStanding', 'allowKo', 'heavyImpact', 'deferOthers']) s4.appendChild(toggleControl(f));
+  s4.appendChild(sliderControl('stunSeconds'));
+  panel.appendChild(s4);
+
+  const foot = document.createElement('p'); foot.className = 'note';
+  foot.innerHTML = '<b>Preview is a stand-in:</b> the mannequin approximates each reaction so you can judge direction, height, timing and slow-mo. The real animation comes from the game\'s <code>RDmgType_*</code> class. Greyed-out settings are ignored by the game for this gesture.';
+  panel.appendChild(foot);
+  refreshPanelState();
+}
+
+let clipSlot = 'animation';
+const SLOTS = [['animation', 'Main'], ['animationToLeft', "← To left"], ['animationToRight', 'To right →']];
+function animationPicker() {
+  const wrap = document.createElement('div');
+  wrap.className = 'ctl'; wrap.dataset.field = 'animation';
+  const total = Object.keys(CLIPS).length;
+  wrap.innerHTML = `<div class="row"><span class="lbl">Real Animation</span><span class="val"></span></div>
+    <div class="seg slotTabs"></div>
+    <div class="animrow"><input type="search" class="animSearch"><button class="prev" title="Previous clip">◀</button><button class="next" title="Next clip">▶</button></div>
+    <select class="animList" size="9"></select>
+    <label class="tog" style="margin-top:4px"><input type="checkbox" class="animMirror"><span>Mirror (play it toward the opposite side)</span></label>
+    <div class="clipEdit">
+      <div class="row" style="margin-top:8px"><span class="lbl">Part to play</span><span class="val winVal"></span></div>
+      <div class="sl"><input type="range" class="winStart"><span class="tiny">start</span></div>
+      <div class="sl"><input type="range" class="winEnd"><span class="tiny">end</span></div>
+      <div class="hint">Cut off a wind-up at the start or an ending that doesn't fit. After an end cut the enemy blends back to its combat stance.</div>
+      <div class="row" style="margin-top:8px"><span class="lbl">Turn before playing</span><span class="val turnVal"></span></div>
+      <div class="sl"><input type="range" class="turn" min="-180" max="180" step="1"><button class="aim" title="Turn the enemy so this clip's travel goes the way this hit should send them">Aim along hit</button></div>
+      <div class="hint">Rotates the enemy as the clip starts, so a clip that drifts sideways can travel toward you (Batclaw pull) or along your swing.</div>
+    </div>
+    <div class="hint mainHint"></div>`;
+  const search = wrap.querySelector('.animSearch'), list = wrap.querySelector('.animList');
+  const hint = wrap.querySelector('.mainHint'), val = wrap.querySelector('.val');
+  const mirror = wrap.querySelector('.animMirror'), edit = wrap.querySelector('.clipEdit');
+  const ws = wrap.querySelector('.winStart'), we = wrap.querySelector('.winEnd'), turn = wrap.querySelector('.turn');
+  const tabs = wrap.querySelector('.slotTabs');
+  for (const [field, label] of SLOTS) {
+    const b = document.createElement('button'); b.textContent = label; b.className = field === clipSlot ? 'on' : '';
+    b.title = field === 'animation' ? 'Clip for this gesture' : field === 'animationToLeft'
+      ? "Optional: clip when the hit pushes the enemy toward Batman's left (cape: right hand sweeping left)"
+      : "Optional: clip when the hit pushes the enemy toward Batman's right (cape: left hand sweeping right)";
+    b.onclick = () => { clipSlot = field; $('optSide').value = field === 'animationToLeft' ? '-1' : field === 'animationToRight' ? '1' : '0'; renderPanel(); playPreview(); };
+    tabs.appendChild(b);
+  }
+  if (!LIB) {
+    for (const el of [search, list, mirror, ws, we, turn]) el.disabled = true;
+    edit.style.display = 'none';
+    hint.innerHTML = 'Animation library not built yet. Double-click <b>Extract-AkAnimations.bat</b> in this folder (uses UModel on your game files), then reload.';
+    return wrap;
+  }
+  const cur = () => clipOf(config[current][clipSlot]);
+  let dragging = false;
+  const store = (changes, commit) => {
+    if (commit) pushUndo(); else if (!dragging) { pushUndo(); dragging = true; }
+    config[current][clipSlot] = packClip(Object.assign(cur(), changes));
+    afterChange(false); show();
+  };
+  for (const el of [ws, we, turn]) el.addEventListener('change', () => { dragging = false; });
+  search.placeholder = `Search ${total} clips: Strike_End, Counter, Electrocute, BatClaw…`;
+  hint.textContent = clipSlot === 'animation'
+    ? "Plays a real Arkham Knight clip on the enemy when this hit lands. Most reactions drift toward Batman's left; Mirror flips them."
+    : "Optional direction variant. Leave it on “same as Main” to use the main clip for this side too.";
+  const fill = () => {
+    const q = search.value.trim().toLowerCase();
+    list.innerHTML = '';
+    const none = document.createElement('option'); none.value = '';
+    none.textContent = clipSlot === 'animation' ? "— Game's own reaction (no custom clip) —" : '— same as Main —';
+    list.appendChild(none);
+    for (const set of LIB.sets) {
+      const clips = set.clips.filter(c => !q || c.name.toLowerCase().includes(q) || set.label.toLowerCase().includes(q));
+      if (!clips.length) continue;
+      const og = document.createElement('optgroup'); og.label = `${set.label} · ${set.set}`;
+      for (const c of clips) { const o = document.createElement('option'); o.value = c.name; o.textContent = `${c.name}  (${c.duration.toFixed(1)} s)`; og.appendChild(o); }
+      list.appendChild(og);
+    }
+    list.value = cur().clip;
+  };
+  const show = () => {
+    const ch = cur(), c = CLIPS[ch.clip];
+    val.textContent = ch.clip ? (c ? `${c.duration.toFixed(2)} s${ch.mirror ? ' · mirrored' : ''}` : 'not in library') : (clipSlot === 'animation' ? 'game default' : 'same as Main');
+    mirror.checked = ch.mirror; mirror.disabled = !ch.clip;
+    edit.style.display = c ? '' : 'none';
+    if (!c) return;
+    const dur = c.duration;
+    for (const el of [ws, we]) { el.min = 0; el.max = dur.toFixed(2); el.step = 0.01; }
+    const w = clipWindow(c, ch);
+    ws.value = w.start; we.value = w.end; turn.value = ch.turn;
+    wrap.querySelector('.winVal').textContent = `${w.start.toFixed(2)} → ${w.end.toFixed(2)} s of ${dur.toFixed(2)} s (${w.len.toFixed(2)} s)`;
+    wrap.querySelector('.turnVal').textContent = ch.turn ? `${ch.turn > 0 ? '+' : ''}${ch.turn}°` : 'none';
+  };
+  const choose = v => {
+    const ch = cur();
+    if (v === ch.clip) return;
+    store({ clip: v, mirror: v ? mirror.checked : false, start: 0, end: 0, turn: 0 }, true);
+  };
+  search.addEventListener('input', fill);
+  list.addEventListener('change', () => choose(list.value));
+  mirror.addEventListener('change', () => store({ mirror: mirror.checked }, true));
+  ws.addEventListener('input', () => {
+    const c = CLIPS[cur().clip]; const w = clipWindow(c, cur());
+    store({ start: Math.min(Number(ws.value), w.end - 0.05) }, false);
+  });
+  we.addEventListener('input', () => {
+    const c = CLIPS[cur().clip]; const v = Number(we.value);
+    store({ end: v >= c.duration - 0.005 ? 0 : Math.max(v, cur().start + 0.05) }, false);
+  });
+  turn.addEventListener('input', () => store({ turn: Number(turn.value) }, false));
+  wrap.querySelector('.aim').onclick = () => {
+    const ch = cur(), c = clipData(ch.clip); if (!c) return;
+    const side = clipSlot === 'animationToLeft' ? -1 : clipSlot === 'animationToRight' ? 1 : previewSide(G[current]);
+    store({ turn: aimTurn(c, ch, desiredTravel(G[current], side)) }, true);
+    toast(`Turned ${cur().turn}° so the clip travels the way this hit sends the enemy`);
+  };
+  const step = d => {
+    const opts = [...list.options]; let i = opts.findIndex(o => o.value === list.value);
+    i = clamp(i + d, 0, opts.length - 1); list.value = opts[i].value; choose(list.value);
+  };
+  wrap.querySelector('.prev').onclick = () => step(-1);
+  wrap.querySelector('.next').onclick = () => step(1);
+  fill(); show();
+  return wrap;
+}
+
+function refreshPanelState() {
+  const g = G[current], p = config[current];
+  for (const el of document.querySelectorAll('#panel .ctl[data-field]')) {
+    const f = el.dataset.field;
+    let off = !g.uses.includes(f), why = '';
+    if (!off && (f === 'impulseHorizontal' || f === 'impulseVertical') && (!p.heavyImpact || p.keepStanding)) { off = true; why = ' (needs Heavy / Critical Impact and Keep Standing off)'; }
+    if (!off && ['pushPower', 'sideThrow', 'liftPower', 'liftHeight', 'floatMs', 'slowMo', 'flipPitch', 'flipRoll', 'flipMs', 'heavyImpact'].includes(f) && p.keepStanding && g.scene !== 'launch') { off = true; why = ' (ignored while Keep Standing is on)'; }
+    if (!off && f === 'koReaction' && (!p.allowKo || p.keepStanding)) { off = true; why = ' (Allow KO is off)'; }
+    el.classList.toggle('off', off);
+    el.classList.toggle('why', !!why);
+    if (why) el.dataset.why = why; else delete el.dataset.why;
+    el.querySelectorAll('input,select,button').forEach(i => { i.tabIndex = off ? -1 : 0; });
+  }
+  const note = $('reactionNote');
+  if (note) {
+    const bits = [];
+    if (p.reaction === 'RDmgType_BeatDown') bits.push('First hit of a chain automatically plays <b>BeatDownStart</b>.');
+    if (p.koReaction === 'RDmgType_BeatDownEnd') bits.push('A critical-speed knockout automatically upgrades to <b>BeatDownCriticalEnd</b>.');
+    if (g.scene === 'launch') bits.push('Lift / float / flip / slow-mo here drive the Batclaw upside-down hang; it ends when you slam (or after the float time, min 0.3 s).');
+    if (g.scene === 'pull') bits.push('The reel-in itself is fixed; Push Power adds the extra lunge toward Batman.');
+    if (g.id === 'ParryKnockdown') bits.push('Used when the parried enemy has ≤ 8 HP; plays the Knockout Reaction while Allow KO is on.');
+    if (g.id === 'ParryStagger') bits.push('Used when the parried enemy has more than 8 HP; never knocks out.');
+    note.innerHTML = bits.join(' ');
+    note.style.display = bits.length ? '' : 'none';
+  }
+}
+
+function applyPreset(kind) {
+  pushUndo();
+  const p = config[current], d = DEFAULTS[current];
+  if (kind === 'default') Object.assign(p, clone(d));
+  else if (kind === 'heavy') Object.assign(p, {
+    reaction: 'RDmgType_KnockBack', koReaction: 'RDmgType_BeatDownCriticalEnd', targetBone: p.targetBone === 'Auto' ? 'Chest' : p.targetBone,
+    pushPower: 560, sideThrow: 0, liftPower: 260, impulseHorizontal: 900, impulseVertical: 500,
+    liftHeight: 0, floatMs: 0, slowMo: 1, flipPitch: 0, flipRoll: 0,
+    keepStanding: false, allowKo: true, heavyImpact: true, animation: '', animationToLeft: '', animationToRight: '' });
+  else if (kind === 'stagger') Object.assign(p, {
+    reaction: 'RDmgType_SuperStun', pushPower: 0, sideThrow: 0, liftPower: 0, liftHeight: 0, floatMs: 0, slowMo: 1,
+    flipPitch: 0, flipRoll: 0, keepStanding: true, allowKo: false, heavyImpact: false, animation: '', animationToLeft: '', animationToRight: '' });
+  if (current === 'CapeStun' && kind !== 'default') p.reaction = kind === 'heavy' ? 'RDmgType_BlockBreaker' : 'RDmgType_BlockBreakerWeak';
+  afterChange(true);
+  toast(kind === 'default' ? `${G[current].name} reset to default` : `Applied preset to ${G[current].name}`);
+}
+
+// ───────────────────────────── Save / export ─────────────────────────────
+function toast(msg, bad) {
+  const t = $('toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.className = ''; }, bad ? 6000 : 2600);
+}
+function updateStatus() {
+  const pill = $('statusPill');
+  if (isDirty()) { pill.textContent = '● Unsaved changes'; pill.className = 'pill dirty'; }
+  else { pill.textContent = SERVER ? '✓ Saved' : 'Offline file mode'; pill.className = 'pill ok'; }
+  $('btnUndo').disabled = !undoStack.length;
+  $('btnRedo').disabled = !redoStack.length;
+  const gp = $('gamePill');
+  if (!SERVER) { gp.textContent = 'Game: export by download'; gp.className = 'pill'; gp.title = 'Start the tuner with Start-EnemyReactionTuner.bat for one-click export'; }
+  else if (!gameInfo) { gp.textContent = 'Game: ?'; gp.className = 'pill'; }
+  else if (!gameInfo.gameFound) { gp.textContent = 'Game folder not found — click to set'; gp.className = 'pill bad'; }
+  else {
+    const inSync = gameInfo.gameJson === toJson(config);
+    gp.textContent = (gameInfo.running ? 'Game running · ' : 'Game closed · ') + (inSync ? 'in-game file up to date' : 'in-game file differs');
+    gp.className = 'pill ' + (inSync ? 'ok' : 'dirty');
+  }
+  if (SERVER && gameInfo) gp.title = `${gameInfo.gameRoot}\\Binaries\\Win64\\akvr_enemy_reactions.json — click to change the game folder`;
+}
+async function api(path, body) {
+  const r = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-AKVR-Token': TOKEN, 'Content-Type': 'application/json' }, body });
+  const data = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+  if (!r.ok || data.ok === false) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+async function refreshGame() { if (!SERVER) return; try { gameInfo = await api('/api/status'); } catch (e) { gameInfo = null; } updateStatus(); }
+async function save(exportToGame) {
+  const text = toJson(config);
+  if (!SERVER) {
+    downloadJson(text);
+    toast(exportToGame ? 'Downloaded akvr_enemy_reactions.json — copy it into Batman Arkham Knight\\Binaries\\Win64 (start the tuner with the .bat for one-click export).' : 'Downloaded akvr_enemy_reactions.json');
+    savedSnapshot = JSON.stringify(config); updateStatus(); return;
+  }
+  try {
+    const res = await api(exportToGame ? '/api/export' : '/api/save', text);
+    savedSnapshot = JSON.stringify(config);
+    gameInfo = res.status || gameInfo;
+    updateStatus();
+    toast(exportToGame ? `Exported ✓ ${res.gamePath}${res.status && res.status.running ? ' — the running game reloads it within a second' : ''}` : `Saved ✓ ${res.repoPath}`);
+  } catch (e) { toast('Save failed: ' + e.message, true); }
+}
+function downloadJson(text) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  a.download = 'akvr_enemy_reactions.json'; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+async function copyJson() {
+  const text = toJson(config);
+  try { await navigator.clipboard.writeText(text); toast('JSON copied to clipboard'); }
+  catch (e) { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('JSON copied to clipboard'); }
+}
+function loadFromText(text, label) {
+  try {
+    const doc = JSON.parse(text);
+    pushUndo(); config = normalizeConfig(doc); afterChange(true); toast(`Loaded ${label}`);
+  } catch (e) { toast('Not a valid reactions JSON: ' + e.message, true); }
+}
+
+// ───────────────────────────── 3D math ─────────────────────────────
+const D2R = Math.PI / 180;
+const v3 = (x, y, z) => [x, y, z];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const len = a => Math.hypot(a[0], a[1], a[2]);
+const norm = a => { const l = len(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const ease = t => 1 - (1 - clamp(t, 0, 1)) ** 2;
+const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+// 3x3 row-major
+const mm = (a, b) => {
+  const o = new Array(9);
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+  return o;
+};
+const mv = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
+const rz = d => { const c = Math.cos(d * D2R), s = Math.sin(d * D2R); return [c, -s, 0, s, c, 0, 0, 0, 1]; };
+const ry = d => { const c = Math.cos(d * D2R), s = Math.sin(d * D2R); return [c, 0, s, 0, 1, 0, -s, 0, c]; };
+const rx = d => { const c = Math.cos(d * D2R), s = Math.sin(d * D2R); return [1, 0, 0, 0, c, -s, 0, s, c]; };
+const I3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+const child = (f, offset, rot) => ({ R: rot ? mm(f.R, rot) : f.R, T: add(f.T, mv(f.R, offset)) });
+
+// ───────────────────────────── Real animation library
+const LIB = window.AKVR_ANIM_LIBRARY || null;
+const CLIPS = {};
+if (LIB) for (const set of LIB.sets) for (const c of set.clips) CLIPS[c.name] = Object.assign(c, { set: set.set, label: set.label });
+const BONE = LIB ? Object.fromEntries(LIB.bones.map((b, i) => [b.name, i])) : {};
+function decodeI16(b64) {
+  const bin = atob(b64), u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return new Int16Array(u8.buffer);
+}
+const quatMat = (x, y, z, w) => [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+  2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+  2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)];
+// World-space bone transforms (clip space) for frame index fi.
+function clipPose(c, fi) {
+  const nb = LIB.bones.length; fi = clamp(Math.round(fi), 0, c.frames - 1);
+  const out = new Array(nb);
+  for (let i = 0; i < nb; i++) {
+    const o = (fi * nb + i) * 4, r = c.r;
+    const R = quatMat(r[o] / 32767, r[o + 1] / 32767, r[o + 2] / 32767, r[o + 3] / 32767);
+    const b = LIB.bones[i];
+    const pos = i === 0 ? [c.p[fi * 3] / 10, c.p[fi * 3 + 1] / 10, c.p[fi * 3 + 2] / 10] : b.pos;
+    if (b.parent < 0) out[i] = { R, T: pos };
+    else { const P = out[b.parent]; out[i] = { R: mm(P.R, R), T: add(P.T, mv(P.R, pos)) }; }
+  }
+  return out;
+}
+// Clip slot value: '' | 'Clip' | 'Clip:M' | {clip, mirror, start, end, turn}. clipOf() returns the object form.
+const CLIP_NAME = /^[A-Za-z0-9_]{1,96}$/;
+function clipOf(v) {
+  if (v && typeof v === 'object') return { clip: v.clip || '', mirror: !!v.mirror, start: +v.start || 0, end: +v.end || 0, turn: +v.turn || 0 };
+  const s = v || '', m = s.endsWith(':M');
+  return { clip: m ? s.slice(0, -2) : s, mirror: m, start: 0, end: 0, turn: 0 };
+}
+// Stored form: plain string unless trimmed/turned (same rule as EnemyReactionConfig's writer).
+function packClip(c) {
+  if (!c.clip) return '';
+  if (!c.start && !c.end && !c.turn) return c.clip + (c.mirror ? ':M' : '');
+  const r3 = v => Math.round(v * 1000) / 1000;
+  return { clip: c.clip, mirror: !!c.mirror, start: r3(c.start), end: r3(c.end), turn: Math.round(c.turn) };
+}
+function normalizeClip(v, fallback) {
+  if (v === '' || v == null) return '';
+  if (typeof v === 'string') return /^[A-Za-z0-9_]{1,96}(:M)?$/.test(v) ? v : fallback;
+  if (typeof v !== 'object') return fallback;
+  const c = clipOf(v);
+  if (c.clip.endsWith(':M')) { c.clip = c.clip.slice(0, -2); c.mirror = true; }
+  if (!CLIP_NAME.test(c.clip)) return fallback;
+  c.start = clamp(c.start, 0, 30); c.end = clamp(c.end, 0, 30); c.turn = clamp(c.turn, -180, 180);
+  if (c.end > 0 && c.end <= c.start) c.end = 0;
+  return packClip(c);
+}
+// Which clip a hit plays: side -1 = pushed toward Batman's left, +1 = right, 0 = straight (same rule as the game).
+function clipSpecFor(p, side) {
+  const l = clipOf(p.animationToLeft), r = clipOf(p.animationToRight);
+  return side < 0 && l.clip ? p.animationToLeft : side > 0 && r.clip ? p.animationToRight : p.animation;
+}
+function previewSide(g) {
+  const forced = Number($('optSide').value);
+  if (forced) return forced;
+  const d = norm([g.dir[0], g.dir[1], 0]);
+  return d[1] > 0.35 ? 1 : d[1] < -0.35 ? -1 : 0;
+}
+function clipData(name) {
+  const c = name && CLIPS[name];
+  if (!c) return null;
+  if (!c.r) {
+    c.r = decodeI16(c.rot); c.p = decodeI16(c.root);
+    // Turn each clip so the thug starts facing Batman (world -x), whatever direction it was authored in.
+    const pose = clipPose(c, 0);
+    const right = sub(pose[BONE.Bip01_R_Thigh].T, pose[BONE.Bip01_L_Thigh].T);
+    const fwd = [right[1], -right[0]];
+    c.facing = 180 - Math.atan2(fwd[1], fwd[0]) / D2R;
+  }
+  return c;
+}
+// The part of the clip that plays (seconds into the clip).
+function clipWindow(c, ch) {
+  const end = ch.end > 0 ? Math.min(ch.end, c.duration) : c.duration;
+  const start = Math.min(ch.start, end);
+  return { start, end, len: Math.max(0, end - start) };
+}
+// Travel of the played part, with the enemy facing Batman (x = away from Batman, y = Batman's right), mirror applied.
+function clipTravel(c, ch) {
+  const w = clipWindow(c, ch), f0 = Math.round(w.start * LIB.fps), f1 = Math.min(c.frames - 1, Math.round(w.end * LIB.fps));
+  const l = mv(rz(c.facing), [(c.p[f1 * 3] - c.p[f0 * 3]) / 10, (c.p[f1 * 3 + 1] - c.p[f0 * 3 + 1]) / 10, 0]);
+  if (ch.mirror) l[1] = -l[1];
+  return l;
+}
+// Where a gesture should send the enemy: toward Batman for the Batclaw hook/pull, along the push otherwise.
+function desiredTravel(g, side) {
+  if (g.scene === 'hook' || g.scene === 'pull') return [-1, 0, 0];
+  if (g.scene === 'cape') return side ? norm([0.5, side, 0]) : [1, 0, 0];
+  const h = norm([g.dir[0], g.dir[1], 0]);
+  if (side && Math.abs(h[1]) < 0.35) return norm([h[0], side * 0.8, 0]);
+  return h;
+}
+// Turn (deg) that points the clip's travel along the desired direction.
+function aimTurn(c, ch, desired) {
+  const t = clipTravel(c, ch);
+  if (Math.hypot(t[0], t[1]) < 15) return 0;
+  const a = (Math.atan2(desired[1], desired[0]) - Math.atan2(t[1], t[0])) / D2R;
+  return Math.round(((a % 360) + 540) % 360 - 180);
+}
+
+// ───────────────────────────── Reaction simulation ─────────────────────────────
+// World: x = away from Batman (forward), y = Batman's right, z = up. Units: Unreal units (cm), seconds.
+const GRAVITY = 1100, DT = 1 / 120, STANDOFF = 102, PELVIS = 94;
+const CORE_KINDS = { flinch: { shove: 70, hop: 0 }, stumble: { shove: 160, hop: 0 }, shock: { shove: 0, hop: 0 },
+  stun: { shove: 60, hop: 0 }, knockback: { shove: 420, hop: 140 }, knockdown: { shove: 120, hop: 40 },
+  airborne: { shove: 120, hop: 330 }, slam: { shove: 40, hop: 0 }, clip: { shove: 0, hop: 0 } };
+const DOWN_KINDS = new Set(['knockback', 'knockdown', 'airborne', 'slam']);
+
+function decideKo(g, p, finalBlow) {
+  if (g.scene === 'cape' || g.scene === 'hook' || g.scene === 'pull' || g.id === 'ParryStagger') return { useKo: false, endsKo: false };
+  const allow = p.allowKo && !p.keepStanding;
+  if (g.id === 'ParryKnockdown') return { useKo: allow, endsKo: allow && finalBlow };
+  if (g.throwHit) return { useKo: allow && finalBlow, endsKo: allow && finalBlow };
+  return { useKo: allow && finalBlow, endsKo: allow && finalBlow };
+}
+
+function simulate(gid, p, opt) {
+  const g = G[gid], scene = g.scene;
+  const ko = decideKo(g, p, opt.finalBlow);
+  let rid = ko.useKo ? p.koReaction : p.reaction;
+  if (!ko.useKo && rid === 'RDmgType_BeatDown' && (gid === 'Straight' || gid === 'FlurryHit')) rid = 'RDmgType_BeatDownStart';
+  let kind = (R[rid] || R['RDmgType_BeatDown']).kind;
+  if (p.keepStanding && DOWN_KINDS.has(kind)) kind = 'stumble';
+  const pushSide = previewSide(g);
+  const choice = clipOf(g.uses.includes('animation') ? clipSpecFor(p, pushSide) : '');
+  const clip = clipData(choice.clip);
+  const win = clip ? clipWindow(clip, choice) : null;
+  if (clip) kind = 'clip';
+  const launchUsed = g.uses.includes('pushPower') && (!p.keepStanding || scene === 'launch');
+  const airUsed = g.uses.includes('liftHeight') && (!p.keepStanding || scene === 'launch');
+
+  let h = norm([g.dir[0], g.dir[1], 0]);
+  const side = [-h[1], h[0], 0];
+  const st = { x: STANDOFF, y: 0, z: 0, vx: 0, vy: 0, vz: 0, lift: 0, fp: 0, fr: 0, lying: 0, lieSign: 1, spin: 0,
+    falling: false, down: false, landedAt: -1, restAt: -1, getUpAt: -1, ko: false, hookT: -1, pullT: -1 };
+  const frames = [], events = [];
+  let t0 = -0.45, tEnd = 3.2;
+  if (scene === 'hook') { st.x = 620; tEnd = 2.2; }
+  if (scene === 'pull') { st.x = 620; tEnd = 2.4; }
+  if (scene === 'cape') { st.x = 115; tEnd = Math.min(4.5, 1.2 + p.stunSeconds); }
+  if (scene === 'launch') { st.x = 150; tEnd = Math.max(2.5, p.floatMs / 1000 + 2.2); }
+  if (scene === 'slam') { t0 = -0.9; tEnd = 2.8; }
+  if (clip) tEnd = Math.max(tEnd, win.len + (choice.end > 0 ? 1.1 : 0.8));
+  const launchProfile = config.BatclawLaunch;
+
+  // Air effect window (real time): generic hits restore after max(flip, float) + 60 ms; launch hangs for floatMs.
+  const airActive = airUsed && (p.liftHeight > 0.5 || p.flipPitch || p.flipRoll || p.slowMo < 0.999);
+  let airEnd = scene === 'launch' ? Math.max(0.3, p.floatMs / 1000) : (Math.max(p.flipMs, p.floatMs) + 60) / 1000;
+  if (scene === 'launch' && opt.chainSlam) tEnd = airEnd + 2.2;
+  const buoyant = airActive && (scene === 'launch' || p.floatMs > 0);
+  let impactDone = false, slamDone = false;
+
+  for (let t = t0; t <= tEnd + 1e-9; t += DT) {
+    let dil = 1;
+    // ── Scene setup before the hit
+    if (t < 0) {
+      if (scene === 'slam') {
+        // floating upside-down from the Batclaw launch, in its slow-mo
+        st.z = 60; st.lift = launchProfile.liftHeight; st.fp = launchProfile.flipPitch; st.fr = launchProfile.flipRoll;
+        dil = launchProfile.slowMo;
+      }
+      if (scene === 'pull' && t > -0.3) { st.hookT = 1; }
+    }
+    // ── Impact
+    if (t >= 0 && !impactDone) {
+      impactDone = true;
+      events.push({ t: 0, type: 'impact' });
+      if (scene === 'launch') { st.x = STANDOFF; st.z += 42; }
+      if (scene === 'slam') { st.lift = 0; st.fp = 0; st.fr = 0; events.push({ t: 0, type: 'timeRestore' }); }
+      if (scene === 'hook') { st.hookT = 0; }
+      if (scene === 'pull') { st.pullT = 0; }
+      const any = p.pushPower || p.sideThrow || p.liftPower;
+      if (launchUsed && any) {
+        st.vx = h[0] * p.pushPower + side[0] * p.sideThrow; st.vy = h[1] * p.pushPower + side[1] * p.sideThrow; st.vz = p.liftPower;
+      } else if (scene !== 'hook' && scene !== 'pull') {
+        const core = CORE_KINDS[kind];
+        st.vx = h[0] * core.shove; st.vy = h[1] * core.shove; st.vz = core.hop;
+      }
+      if (scene === 'launch' || scene === 'slam' || st.vz > 0) st.falling = true;
+      st.spin = clamp(h[1] * 70 + p.sideThrow * 0.12, -220, 220) * (DOWN_KINDS.has(kind) || ko.endsKo ? 1 : 0.25);
+      if (DOWN_KINDS.has(kind) || ko.endsKo) { st.down = true; st.lieSign = (kind === 'slam' && p.liftPower < -200) ? -1 : 1; }
+      if (ko.endsKo) st.ko = true;
+    }
+    // ── Pull reel-in (fixed in-game: ~2.8 uu/ms until 1.4 m away)
+    if (scene === 'pull' && st.pullT >= 0) {
+      const stop = Math.max(140, 620 - 125); // same as MotionCombat: a ~1.25 m yank, then the punch teleports Batman in
+      if (st.x > stop + 1) st.x = Math.max(stop, st.x - 2800 * DT);
+    }
+    // ── Air window
+    const inAir = t >= 0 && airActive && t < airEnd && !(scene === 'launch' && slamDone);
+    if (t >= 0 && airActive) {
+      if (inAir) {
+        const e = ease(t / Math.max(0.03, p.flipMs / 1000));
+        st.lift = p.liftHeight * e; st.fp = p.flipPitch * e; st.fr = p.flipRoll * e;
+        dil = p.slowMo;
+      } else if (scene !== 'launch' || !opt.chainSlam) {
+        // game snaps the mesh back when the effect ends
+        st.lift = Math.max(0, st.lift - 900 * DT); st.fp *= 0.7; st.fr *= 0.7;
+      }
+    }
+    // ── Chained slam for the Batclaw launch preview
+    if (scene === 'launch' && opt.chainSlam && !slamDone && t >= airEnd) {
+      slamDone = true;
+      const s = config.BatclawSlowMoSlam;
+      events.push({ t, type: 'impact', slam: true }); events.push({ t, type: 'timeRestore' });
+      st.lift = 0; st.fp = 0; st.fr = 0; st.vx = s.pushPower; st.vy = 0; st.vz = s.liftPower; st.falling = true;
+      st.down = true; st.lieSign = s.liftPower < -200 ? -1 : 1;
+      if (opt.finalBlow && s.allowKo && !s.keepStanding) st.ko = true;
+    }
+    // ── Physics (game time)
+    const gdt = DT * dil;
+    if (t >= 0 || scene === 'slam') {
+      if (st.falling || st.z > 0) {
+        st.vz -= GRAVITY * gdt;
+        if (buoyant && inAir && st.vz < 15) { st.vz = 22; const d = Math.pow(0.85, gdt * 90); st.vx *= d; st.vy *= d; }
+        st.x += st.vx * gdt; st.y += st.vy * gdt; st.z += st.vz * gdt;
+        if (st.z <= 0 && t >= 0) {
+          const impactSpeed = -st.vz;
+          st.z = 0; st.falling = false;
+          if (impactSpeed > 120) events.push({ t, type: 'land', power: impactSpeed });
+          if (st.down && impactSpeed > 250 && p.heavyImpact) { st.vz = impactSpeed * 0.18; st.falling = true; }
+          else st.vz = 0;
+          if (st.landedAt < 0) st.landedAt = t;
+        }
+      } else if (t >= 0) {
+        const sp = Math.hypot(st.vx, st.vy);
+        const decel = (st.down ? 520 : 1500) * gdt;
+        if (sp > 0) { const k = Math.max(0, sp - decel) / sp; st.vx *= k; st.vy *= k; }
+        st.x += st.vx * gdt; st.y += st.vy * gdt;
+        if (sp < 5 && st.restAt < 0 && t > 0.15) st.restAt = t;
+      }
+      // never pass through Batman
+      const r = Math.hypot(st.x, st.y);
+      if (r < 55) { st.x *= 55 / r; st.y *= 55 / r; st.vx = Math.max(0, st.vx); }
+    }
+    // ── Lying down / getting up
+    if (st.down && t >= 0) {
+      const falling = st.lying < 1 && st.getUpAt < 0;
+      if (falling) st.lying = Math.min(1, st.lying + gdt / (kind === 'slam' ? 0.22 : 0.5));
+      if (!st.ko && st.getUpAt < 0 && st.restAt > 0 && t > st.restAt + 1.1) { st.getUpAt = t; events.push({ t, type: 'getup' }); }
+      if (st.getUpAt > 0) { st.lying = Math.max(0, 1 - (t - st.getUpAt) / 0.9); if (st.lying === 0) st.down = false; }
+      if (st.ko && st.restAt > 0 && !events.some(e => e.type === 'ko')) events.push({ t, type: 'ko' });
+    }
+    st.yaw = (st.yaw || 0) + st.spin * gdt * (st.lying < 1 && st.down ? 1 : 0.3);
+    frames.push({ t, x: st.x, y: st.y, z: st.z, lift: st.lift, fp: st.fp, fr: st.fr, lying: st.lying,
+      lieSign: st.lieSign, yaw: st.yaw, dil, down: st.down, getUp: st.getUpAt > 0 ? t - st.getUpAt : -1,
+      hook: (scene === 'hook' || scene === 'pull') && t > -0.25 && (scene === 'hook' || st.pullT < 0 || t < 0.25) });
+  }
+  return { frames, events, kind, rid, ko, scene, gid, h, airEnd, airActive, t0, clip, choice, win, side: pushSide };
+}
+
+// ───────────────────────────── Pose library ─────────────────────────────
+function guardPose() {
+  return { spineP: 8, spineR: 0, spineY: 0, neckP: -4, headY: 0,
+    shP: [55, 55], shR: [12, 12], shY: [0, 0], elb: [115, 115], hipP: [12, -6], hipR: [4, 4], knee: [18, 14] };
+}
+function reactionPose(kind, tau, f, boneHead) {
+  const P = guardPose();
+  if (tau < 0) return P;
+  const recoil = Math.exp(-tau * 5) * Math.sin(Math.min(tau * 18, Math.PI / 2));
+  const wob = Math.sin(tau * 11);
+  switch (kind) {
+    case 'flinch':
+      if (boneHead) { P.neckP = -4 - 34 * recoil; P.spineP = 8 - 14 * recoil; P.headY = 14 * recoil; }
+      else { P.spineP = 8 + 26 * recoil; P.neckP = 12 * recoil; }
+      P.shP = [55 - 30 * recoil, 55 - 25 * recoil]; P.elb = [115 - 40 * recoil, 115 - 35 * recoil];
+      break;
+    case 'stumble': {
+      const a = Math.exp(-tau * 1.8);
+      P.spineP = 8 - 22 * a; P.spineR = 9 * wob * a; P.neckP = -14 * a;
+      P.shP = [20 + 50 * Math.sin(tau * 9) * a, 25 - 45 * Math.sin(tau * 9) * a]; P.shR = [35 * a + 10, 35 * a + 10]; P.elb = [40, 50];
+      P.hipP = [10 + 22 * Math.sin(tau * 9) * a, 10 - 22 * Math.sin(tau * 9) * a]; P.knee = [20 + 15 * a, 20 + 15 * a];
+      break;
+    }
+    case 'shock': {
+      const a = tau < 0.9 ? 1 : Math.exp(-(tau - 0.9) * 4);
+      const j = n => Math.sin(tau * (60 + n * 7) + n) * 7 * a;
+      P.spineP = -10 * a + j(1); P.spineR = j(2); P.neckP = -22 * a + j(3); P.headY = j(4) * 2;
+      P.shP = [10 + j(5), 10 + j(6)]; P.shR = [55 * a + 10, 55 * a + 10]; P.elb = [20 + j(7), 20 + j(8)];
+      P.knee = [25 * a + 10, 25 * a + 10];
+      break;
+    }
+    case 'stun': {
+      const a = Math.min(1, tau * 4);
+      P.spineP = 8 + 18 * a; P.spineR = 7 * Math.sin(tau * 3) * a; P.neckP = 14 * a; P.headY = 12 * Math.sin(tau * 2.2);
+      P.shP = [100 * a + 50 * (1 - a), 100 * a + 50 * (1 - a)]; P.shR = [5, 5]; P.elb = [140, 140];
+      P.knee = [28, 28]; P.hipP = [18, 18];
+      break;
+    }
+    default: {
+      // airborne / knocked down: limbs flail then splay
+      const fl = Math.sin(tau * 13);
+      const lyingSplay = f.lying;
+      P.spineP = lerp(-12 + 8 * fl, 0, lyingSplay); P.neckP = lerp(-20, -10, lyingSplay);
+      P.shP = [lerp(70 + 60 * fl, 20, lyingSplay), lerp(70 - 60 * fl, 30, lyingSplay)];
+      P.shR = [lerp(45, 75, lyingSplay), lerp(45, 60, lyingSplay)]; P.elb = [lerp(50, 25, lyingSplay), lerp(60, 35, lyingSplay)];
+      P.hipP = [lerp(25 + 25 * fl, 8, lyingSplay), lerp(25 - 25 * fl, -4, lyingSplay)]; P.hipR = [lerp(8, 14, lyingSplay), lerp(8, 10, lyingSplay)];
+      P.knee = [lerp(55, 20, lyingSplay), lerp(40, 35, lyingSplay)];
+    }
+  }
+  if (f.getUp >= 0) {
+    const u = smooth(f.getUp / 0.9), G0 = guardPose();
+    for (const k in P) P[k] = Array.isArray(P[k]) ? P[k].map((v, i) => lerp(v, G0[k][i], u)) : lerp(P[k], G0[k], u);
+    P.knee = P.knee.map(v => v + 70 * Math.sin(u * Math.PI)); P.hipP = P.hipP.map(v => v + 60 * Math.sin(u * Math.PI));
+  }
+  return P;
+}
+
+// Batman's punch: returns right/left arm angles for the gesture at time t (impact at 0).
+function batmanPose(sim, t) {
+  const P = guardPose();
+  P.spineP = 4;
+  const g = G[sim.gid];
+  const u = clamp((t + 0.22) / 0.22, 0, 1), back = clamp(1 - (t - 0.05) / 0.35, 0, 1);
+  const k = t < 0 ? smooth(u) : back;
+  const hand = sim.gid.endsWith('Left') || sim.gid === 'SwingLeft' ? 0 : 1;
+  const H = (sim.gid === 'SwingLeft' || sim.gid === 'DiagUpRight' || sim.gid === 'DiagDownRight') ? 0 : 1; // hooks swing with the far hand
+  const arm = ['SwingLeft', 'SwingRight', 'DiagUpRight', 'DiagUpLeft', 'DiagDownRight', 'DiagDownLeft'].includes(sim.gid) ? H : hand;
+  const set = (i, sp, sy, el, sr) => { P.shP[i] = lerp(P.shP[i], sp, k); P.shY[i] = lerp(P.shY[i], sy, k); P.elb[i] = lerp(P.elb[i], el, k); if (sr !== undefined) P.shR[i] = lerp(P.shR[i], sr, k); };
+  const s = arm === 1 ? 1 : -1;
+  switch (sim.gid) {
+    case 'SwingLeft': case 'SwingRight': set(arm, 85, -s * lerp(60, -20, u), 25); break;
+    case 'Uppercut': case 'DiagUpRight': case 'DiagUpLeft': set(arm, lerp(10, 130, u), sim.gid === 'Uppercut' ? 0 : -s * 25, lerp(110, 60, u)); break;
+    case 'HammerDown': case 'DiagDownRight': case 'DiagDownLeft': set(arm, lerp(160, 70, u), sim.gid === 'HammerDown' ? 0 : -s * 25, lerp(70, 10, u)); break;
+    case 'ParryStagger': case 'ParryKnockdown': set(1, 95, -10, 50); set(0, 80, 20, 90); break;
+    case 'CapeStun': P.shR = [lerp(12, 80, k), lerp(12, 80, k)]; P.shP = [lerp(55, 40, k), lerp(55, 40, k)]; P.elb = [lerp(115, 20, k), lerp(115, 20, k)]; break;
+    case 'BatclawHook': P.shP[1] = 90; P.elb[1] = 5; break;
+    case 'BatclawPull': { const y = clamp(t / 0.2, 0, 1); P.shP[1] = lerp(90, 40, y); P.elb[1] = lerp(5, 120, y); break; }
+    case 'BatclawSlowMoSlam': set(1, lerp(160, 60, u), 0, lerp(60, 10, u)); break;
+    default: set(arm, 90, 0, 5);
+  }
+  if (sim.scene === 'launch' && sim.airEnd && t > sim.airEnd - 0.25 && t < sim.airEnd + 0.4) {
+    const v = clamp((t - (sim.airEnd - 0.25)) / 0.25, 0, 1), b = clamp(1 - (t - sim.airEnd) / 0.4, 0, 1);
+    P.shP[1] = lerp(55, lerp(160, 60, v), b); P.elb[1] = lerp(115, 10, b * v);
+  }
+  return P;
+}
+
+// ───────────────────────────── Mannequin geometry ─────────────────────────────
+const ENEMY_COL = { jacket: '#5d7088', shirt: '#9aa6b5', pants: '#343a46', skin: '#c99877', boot: '#1d2026' };
+const BAT_COL = { jacket: '#2a2e36', shirt: '#2a2e36', pants: '#22252c', skin: '#2a2e36', boot: '#15171b', belt: '#d6a92e' };
+
+function buildFigure(root, P, col, out, opts = {}) {
+  const box = (f, c, s, color, tag) => out.push({ f, c, s, color, tag });
+  box(root, [0, 0, 2], [20, 32, 16], col.belt || col.pants);
+  const spine = child(root, [0, 0, 6], mm(mm(ry(P.spineP), rx(P.spineR)), rz(P.spineY)));
+  box(spine, [0, 0, 14], [19, 30, 22], col.shirt);
+  box(spine, [0, 0, 38], [25, 42, 28], col.jacket, 'chest');
+  const neck = child(spine, [0, 0, 53], mm(ry(P.neckP), rz(P.headY)));
+  box(neck, [1, 0, 13], [21, 19, 24], col.skin, 'head');
+  if (opts.bat) { box(neck, [0, -6, 28], [4, 3, 9], col.skin); box(neck, [0, 6, 28], [4, 3, 9], col.skin); }
+  const hands = [];
+  for (let i = 0; i < 2; i++) {
+    const s = i === 1 ? 1 : -1;
+    const sh = child(spine, [0, s * 24, 46], mm(mm(rz(P.shY[i] || 0), ry(-P.shP[i])), rx(s * P.shR[i])));
+    box(sh, [0, 0, -14], [10, 10, 28], col.jacket);
+    const el = child(sh, [0, 0, -28], ry(-P.elb[i]));
+    box(el, [0, 0, -13], [9, 9, 26], col.jacket);
+    box(el, [0, 0, -30], [10, 9, 10], opts.bat ? '#1b1d22' : col.skin);
+    hands.push(child(el, [0, 0, -30]));
+  }
+  for (let i = 0; i < 2; i++) {
+    const s = i === 1 ? 1 : -1;
+    const hip = child(root, [0, s * 10, -4], mm(ry(-P.hipP[i]), rx(s * P.hipR[i])));
+    box(hip, [0, 0, -22], [14, 14, 44], col.pants);
+    const kn = child(hip, [0, 0, -44], ry(P.knee[i]));
+    box(kn, [0, 0, -21], [12, 12, 42], col.pants);
+    box(kn, [7, 0, -45], [26, 11, 8], col.boot);
+  }
+  return { spine, neck, hands };
+}
+function legHeight(P) {
+  const a = (P.hipP[0] + P.hipP[1]) / 2, k = (P.knee[0] + P.knee[1]) / 2;
+  return 4 + 44 * Math.cos(a * D2R) + 42 * Math.cos((k - a) * D2R) + 8;
+}
+
+// ───────────────────────────── Renderer ─────────────────────────────
+const canvas = $('view'), ctx = canvas.getContext('2d');
+const cam = { yaw: 90, pitch: 8, dist: 520, target: [190, 0, 85], mode: 'orbit' };
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  const r = canvas.getBoundingClientRect(); DPR = window.devicePixelRatio || 1;
+  W = r.width; H = r.height; canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+}
+function camBasis() {
+  let pos, tgt;
+  if (cam.mode === 'pov') { pos = [0, 0, 172]; tgt = [STANDOFF + 200, 0, 120]; }
+  else {
+    tgt = cam.target;
+    const cp = Math.cos(cam.pitch * D2R);
+    pos = add(tgt, mul([cp * Math.cos(cam.yaw * D2R), cp * Math.sin(cam.yaw * D2R), Math.sin(cam.pitch * D2R)], cam.dist));
+  }
+  const f = norm(sub(tgt, pos));
+  let r = cross([0, 0, 1], f); if (len(r) < 1e-4) r = [0, 1, 0]; r = norm(r);
+  const u = cross(f, r);
+  return { pos, f, r, u, focal: (cam.mode === 'pov' ? 0.75 : 1.05) * Math.min(W, H) };
+}
+function project(B, p) {
+  const d = sub(p, B.pos), z = dot(d, B.f);
+  if (z < 8) return null;
+  return [W / 2 + dot(d, B.r) / z * B.focal, H / 2 - dot(d, B.u) / z * B.focal, z];
+}
+const LIGHT = norm([-0.4, 0.5, 0.85]);
+function shade(hex, k) {
+  const n = parseInt(hex.slice(1), 16);
+  const c = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(v => Math.round(clamp(v * k, 0, 255)));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+const BOX_FACES = [[0, 1, 3, 2, [-1, 0, 0]], [4, 6, 7, 5, [1, 0, 0]], [0, 4, 5, 1, [0, -1, 0]], [2, 3, 7, 6, [0, 1, 0]], [0, 2, 6, 4, [0, 0, -1]], [1, 5, 7, 3, [0, 0, 1]]];
+function emitFaces(B, boxes, faces, highlight) {
+  for (const b of boxes) {
+    const v = [];
+    for (let i = 0; i < 8; i++) {
+      const c = [b.c[0] + (i & 4 ? .5 : -.5) * b.s[0], b.c[1] + (i & 2 ? .5 : -.5) * b.s[1], b.c[2] + (i & 1 ? .5 : -.5) * b.s[2]];
+      v.push(add(b.f.T, mv(b.f.R, c)));
+    }
+    for (const [a, bb, c, d, n] of BOX_FACES) {
+      const wn = mv(b.f.R, n);
+      const center = mul(add(add(v[a], v[bb]), add(v[c], v[d])), 0.25);
+      if (dot(wn, sub(center, B.pos)) >= 0) continue;
+      const pts = [v[a], v[bb], v[c], v[d]].map(p => project(B, p));
+      if (pts.some(p => !p)) continue;
+      const light = 0.38 + 0.62 * Math.max(0, dot(wn, LIGHT));
+      let color = shade(b.color, light);
+      if (highlight && b.tag === highlight.tag) color = shade(highlight.color, 0.6 + 0.6 * light);
+      faces.push({ pts, depth: (pts[0][2] + pts[1][2] + pts[2][2] + pts[3][2]) / 4, color });
+    }
+  }
+}
+function floorPoly(B, cx, cy, rx_, ry_, n = 28) {
+  const pts = [];
+  for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2; const p = project(B, [cx + Math.cos(a) * rx_, cy + Math.sin(a) * ry_, 0.5]); if (!p) return null; pts.push(p); }
+  return pts;
+}
+function pathPoly(ctx, pts) { ctx.beginPath(); pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); }
+
+let sim = null, playT = 0, playing = false, lastWall = 0;
+function enemyFrame(f, sim) {
+  const g = G[sim.gid];
+  let P = reactionPose(sim.kind, f.t, f, (config[sim.gid].targetBone === 'Head') || (config[sim.gid].targetBone === 'Auto' && g.throwHit));
+  if (f.t < 0 && (sim.scene === 'parry')) { // enemy lunging in to attack
+    const a = smooth((f.t + 0.45) / 0.35);
+    P.spineP = 8 + 18 * a; P.shP[1] = 55 + 60 * a; P.elb[1] = 115 - 90 * a;
+  }
+  if (sim.scene === 'hook' || sim.scene === 'pull') { if (f.t >= 0 && sim.scene === 'pull') { P.spineP = 30; P.shP = [80, 80]; P.elb = [30, 30]; } }
+  const pz = lerp(legHeight(P), 13, f.lying);
+  const R0 = mm(mm(mm(rz(180 + f.yaw), ry(-(f.lying * 90 * f.lieSign) - f.fp)), rx(f.fr)), I3);
+  const root = { R: R0, T: [f.x, f.y, f.z + f.lift + pz] };
+  return { root, P };
+}
+// Clip space -> world: start facing Batman, follow the simulated launch, flips pivot at hip height.
+// Seconds into the clip for simulation time t (only the trimmed part plays).
+const clipTime = (sim, t) => sim.win.start + clamp(t, 0, sim.win.len);
+// Clip space -> world, in the game's order: mirror in the enemy's own frame, then turn, then launch/flip offsets.
+function clipToWorld(sim, f) {
+  const c = sim.clip, ch = sim.choice, fi0 = Math.round(sim.win.start * LIB.fps);
+  const o = [c.p[fi0 * 3] / 10, c.p[fi0 * 3 + 1] / 10];
+  const F = rz(c.facing);
+  const R1 = mm(mm(rz(f.yaw + ch.turn), ry(-f.fp)), rx(f.fr));
+  const base = [f.x, f.y, f.z + f.lift + 100];
+  return { R1, at: q => { const l = mv(F, [q[0] - o[0], q[1] - o[1], q[2] - 100]); if (ch.mirror) l[1] = -l[1]; return add(base, mv(R1, l)); } };
+}
+const CLIP_PARTS = [
+  ['Bip01_Spine', 'Bip01_Spine2', 30, 21, 'shirt'], ['Bip01_Spine2', 'Bip01_Neck', 40, 25, 'jacket', 'chest'],
+  ['Bip01_Neck', 'Bip01_Head', 11, 11, 'skin'], ['Bip01_Head', 'Bip01_HeadNub', 21, 23, 'skin', 'head', 24],
+  ['Bip01_L_Thigh', 'Bip01_R_Thigh', 18, 22, 'pants', null, 30],
+];
+for (const s of 'LR') CLIP_PARTS.push(
+  [`Bip01_${s}_Clavicle`, `Bip01_${s}_UpperArm`, 11, 11, 'jacket'], [`Bip01_${s}_UpperArm`, `Bip01_${s}_Forearm`, 11, 11, 'jacket'],
+  [`Bip01_${s}_Forearm`, `Bip01_${s}_Hand`, 9, 9, 'jacket'], [`Bip01_${s}_Hand`, `Bip01_${s}_Finger2`, 9, 5, 'skin', null, 11],
+  [`Bip01_${s}_Thigh`, `Bip01_${s}_Calf`, 15, 15, 'pants'], [`Bip01_${s}_Calf`, `Bip01_${s}_Foot`, 12, 12, 'pants'],
+  [`Bip01_${s}_Foot`, `Bip01_${s}_Toe0Nub`, 10, 8, 'boot']);
+function buildClipFigure(sim, f, out) {
+  const c = sim.clip, W = clipToWorld(sim, f);
+  const pose = clipPose(c, clipTime(sim, f.t) * LIB.fps);
+  let P = name => W.at(pose[BONE[name]].T);
+  // After an end cut the game blends back to the combat stance: blend toward the idle pose over 0.25 s.
+  const idle = sim.choice.end > 0 && f.t > sim.win.len ? clipData('Stand_Idle_Combat') : null;
+  if (idle) {
+    const b = smooth((f.t - sim.win.len) / 0.25), ip = clipPose(idle, 0);
+    const rEnd = sub(P('Bip01_R_Thigh'), P('Bip01_L_Thigh'));
+    const rIdle = mv(rz(idle.facing), sub(ip[BONE.Bip01_R_Thigh].T, ip[BONE.Bip01_L_Thigh].T));
+    const Ry = rz((Math.atan2(rEnd[1], rEnd[0]) - Math.atan2(rIdle[1], rIdle[0])) / D2R);
+    const pel = P('Bip01_Pelvis'), ipel = ip[BONE.Bip01_Pelvis].T;
+    const clipP = P;
+    P = name => {
+      const q = ip[BONE[name]].T;
+      const local = mv(Ry, mv(rz(idle.facing), [q[0] - ipel[0], q[1] - ipel[1], 0]));
+      const target = [pel[0] + local[0], pel[1] + local[1], f.z + q[2]];
+      const a = clipP(name);
+      return [lerp(a[0], target[0], b), lerp(a[1], target[1], b), lerp(a[2], target[2], b)];
+    };
+  }
+  const side = norm(sub(P('Bip01_R_Thigh'), P('Bip01_L_Thigh')));
+  for (const [a, b, w, d, col, tag, minLen] of CLIP_PARTS) {
+    if (BONE[a] === undefined || BONE[b] === undefined) continue;
+    const A = P(a), Bp = P(b);
+    let x = sub(Bp, A); const l = len(x); if (l < 0.5) continue; x = mul(x, 1 / l);
+    let y = sub(side, mul(x, dot(side, x))); if (len(y) < 1e-3) y = cross([0, 0, 1], x); y = norm(y);
+    const z = cross(x, y);
+    const L = Math.max(l, minLen || 0);
+    const mid = add(A, mul(x, L / 2));
+    out.push({ f: { R: [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]], T: mid }, c: [0, 0, 0], s: [L, w, d], color: ENEMY_COL[col], tag });
+  }
+  return { head: P('Bip01_Head'), chest: P('Bip01_Spine2'), root: P('Bip01') };
+}
+
+function draw() {
+  const B = camBasis();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const grd = ctx.createLinearGradient(0, 0, 0, H); grd.addColorStop(0, '#151922'); grd.addColorStop(1, '#0b0d11');
+  ctx.fillStyle = grd; ctx.fillRect(0, 0, W, H);
+  // floor grid
+  ctx.lineWidth = 1;
+  for (let i = -8; i <= 16; i++) {
+    for (const axis of [0, 1]) {
+      const a = axis ? [i * 50, -600, 0] : [-400, i * 50 - 200, 0], b = axis ? [i * 50, 600, 0] : [1000, i * 50 - 200, 0];
+      const pa = project(B, a), pb = project(B, b);
+      if (!pa || !pb) continue;
+      ctx.strokeStyle = (axis && i === 0) || (!axis && i === 4) ? '#2c3442' : '#1b2029';
+      ctx.beginPath(); ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke();
+    }
+  }
+  if (!sim) return;
+  const fi = clamp(Math.round((playT - sim.t0) / DT), 0, sim.frames.length - 1);
+  const f = sim.frames[fi];
+  const tags = [];
+
+  // floor effects (dust rings)
+  for (const e of sim.events) {
+    const age = f.t - e.t;
+    if (e.type === 'land' && age >= 0 && age < 0.7) {
+      const fe = sim.frames[clamp(Math.round((e.t - sim.t0) / DT), 0, sim.frames.length - 1)];
+      const r = 30 + age * (120 + e.power * 0.25);
+      const poly = floorPoly(B, fe.x, fe.y, r, r);
+      if (poly) { ctx.strokeStyle = `rgba(210,190,150,${0.7 * (1 - age / 0.7)})`; ctx.lineWidth = 2 + e.power / 300; pathPoly(ctx, poly); ctx.stroke(); }
+    }
+  }
+  // shadows
+  for (const [i, s] of [[0, 0, 0], [f.x, f.y, f.z + f.lift]].entries()) {
+    const k = 1 / (1 + s[2] / 150);
+    const poly = floorPoly(B, s[0], s[1], 34 * k + (i === 0 ? 0 : f.lying * 40), 26 * k);
+    if (poly) { ctx.fillStyle = `rgba(0,0,0,${0.45 * k})`; pathPoly(ctx, poly); ctx.fill(); }
+  }
+  // trajectory
+  if ($('optPath').checked) {
+    ctx.setLineDash([4, 5]); ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(242,179,61,.75)';
+    ctx.beginPath(); let started = false;
+    for (let i = 0; i < sim.frames.length; i += 3) {
+      const q = sim.frames[i]; if (q.t < 0) continue;
+      const pz = lerp(PELVIS, 13, q.lying);
+      let wp = [q.x, q.y, q.z + q.lift + pz];
+      if (sim.clip) { const c = sim.clip, fi = clamp(Math.round(clipTime(sim, q.t) * LIB.fps), 0, c.frames - 1); wp = clipToWorld(sim, q).at([c.p[fi * 3] / 10, c.p[fi * 3 + 1] / 10, c.p[fi * 3 + 2] / 10]); }
+      const p = project(B, wp);
+      if (!p) { started = false; continue; }
+      if (!started) { ctx.moveTo(p[0], p[1]); started = true; } else ctx.lineTo(p[0], p[1]);
+    }
+    ctx.stroke(); ctx.setLineDash([]);
+    const last = sim.frames[sim.frames.length - 1];
+    const lp = floorPoly(B, last.x, last.y, 16, 16, 16);
+    if (lp) { ctx.strokeStyle = 'rgba(242,179,61,.6)'; pathPoly(ctx, lp); ctx.stroke(); }
+  }
+
+  // characters
+  const boxes = [];
+  const bp = batmanPose(sim, f.t);
+  const bRoot = { R: rz(0), T: [0, 0, legHeight(bp)] };
+  const bat = buildFigure(bRoot, bp, BAT_COL, boxes, { bat: true });
+  const batBoxCount = boxes.length;
+  const enemyBoxes = [];
+  let en;
+  if (sim.clip) {
+    const pts = buildClipFigure(sim, f, enemyBoxes);
+    const fake = T => ({ R: I3, T });
+    en = { spine: fake(sub(pts.chest, [0, 0, 36])), neck: fake(sub(pts.head, [0, 0, 13])) };
+  } else {
+    const ef = enemyFrame(f, sim);
+    en = buildFigure(ef.root, ef.P, ENEMY_COL, enemyBoxes);
+  }
+  const p = config[sim.gid];
+  const boneTag = p.targetBone === 'Chest' ? 'chest' : p.targetBone === 'Head' ? 'head' : (G[sim.gid].throwHit ? 'head' : 'chest');
+  const hl = f.t > -0.45 && f.t < 0.12 && !['cape', 'hook', 'pull'].includes(sim.scene) ? { tag: boneTag, color: '#ffcc55' } : null;
+  const faces = [];
+  emitFaces(B, boxes, faces, null);
+  emitFaces(B, enemyBoxes, faces, hl);
+  // Batman's cape (two quads hanging behind the shoulders)
+  const capeTop = [add(bat.spine.T, mv(bat.spine.R, [-14, -26, 50])), add(bat.spine.T, mv(bat.spine.R, [-14, 26, 50]))];
+  const flare = sim.gid === 'CapeStun' ? smooth(clamp((f.t + 0.25) / 0.25, 0, 1)) * clamp(1 - (f.t - 0.1) / 0.5, 0, 1) : 0;
+  const capeBot = [[-30 - 10 * flare, -45 - 70 * flare, 14 + 60 * flare], [-30 - 10 * flare, 45 + 70 * flare, 14 + 60 * flare]];
+  const cq = [capeTop[0], capeTop[1], capeBot[1], capeBot[0]].map(q => project(B, q));
+  if (cq.every(Boolean)) faces.push({ pts: cq, depth: (cq[0][2] + cq[2][2]) / 2 + 6, color: '#181a1f' });
+  faces.sort((a, b) => b.depth - a.depth);
+  for (const fc of faces) {
+    ctx.fillStyle = fc.color; pathPoly(ctx, fc.pts); ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.25)'; ctx.lineWidth = 0.6; ctx.stroke();
+  }
+
+  // Batclaw cable
+  if (f.hook) {
+    const a = project(B, bat.hands[1].T), b = project(B, add(en.spine.T, mv(en.spine.R, [0, 0, 36])));
+    if (a && b) { ctx.strokeStyle = '#9fb4c8'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+  }
+  // impact flashes
+  for (const e of sim.events) {
+    const age = f.t - e.t;
+    if (e.type === 'impact' && age >= 0 && age < 0.22) {
+      const at = boneTag === 'head' ? add(en.neck.T, mv(en.neck.R, [0, 0, 13])) : add(en.spine.T, mv(en.spine.R, [0, 0, 38]));
+      const pp = project(B, at); if (!pp) continue;
+      const r = 10 + age * 160, a = 1 - age / 0.22;
+      ctx.save(); ctx.translate(pp[0], pp[1]);
+      ctx.strokeStyle = `rgba(255,220,120,${a})`; ctx.lineWidth = 3;
+      for (let i = 0; i < 10; i++) { const ang = i / 10 * Math.PI * 2; ctx.beginPath(); ctx.moveTo(Math.cos(ang) * r * .4, Math.sin(ang) * r * .4); ctx.lineTo(Math.cos(ang) * r, Math.sin(ang) * r); ctx.stroke(); }
+      ctx.restore();
+    }
+  }
+  // shock sparks / stun stars
+  const head = project(B, add(en.neck.T, mv(en.neck.R, [0, 0, 30])));
+  if (sim.kind === 'shock' && f.t >= 0 && f.t < 1.1 && head) {
+    ctx.strokeStyle = '#7fd8ff'; ctx.lineWidth = 1.6;
+    for (let i = 0; i < 6; i++) {
+      const s = Math.sin(f.t * 97 + i * 13), c = Math.cos(f.t * 71 + i * 7);
+      ctx.beginPath(); ctx.moveTo(head[0] + s * 20, head[1] + 30 + c * 30); ctx.lineTo(head[0] + c * 30, head[1] + 40 + s * 40); ctx.stroke();
+    }
+  }
+  if (sim.kind === 'stun' && f.t >= 0 && head) {
+    ctx.fillStyle = '#ffd35c';
+    for (let i = 0; i < 3; i++) { const a = f.t * 4 + i * 2.1; ctx.beginPath(); ctx.arc(head[0] + Math.cos(a) * 22, head[1] - 6 + Math.sin(a) * 6, 3.5, 0, 7); ctx.fill(); }
+  }
+  // slow-mo vignette
+  if (f.dil < 0.999) {
+    const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.7);
+    vg.addColorStop(0, 'rgba(40,120,170,0)'); vg.addColorStop(1, 'rgba(40,120,170,.28)');
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+    tags.push(['slow', `SLOW-MO ${f.dil.toFixed(2)}×`]);
+  }
+  // HUD tags
+  const hudR = R[sim.rid];
+  tags.unshift(['', sim.clip ? `Real clip: ${sim.clip.name}${sim.choice.mirror ? ' (mirrored)' : ''} · ${sim.side < 0 ? "to Batman's left" : sim.side > 0 ? "to Batman's right" : 'straight'} · plays ${sim.win.start.toFixed(2)}–${sim.win.end.toFixed(2)} s of ${sim.clip.duration.toFixed(2)} s${sim.choice.turn ? ` · turned ${sim.choice.turn}°` : ''} (${sim.clip.set})` : `${hudR ? hudR.label : sim.rid} · ${sim.rid}`]);
+  if (f.z + f.lift > 4 && f.t >= 0) tags.push(['', `airborne ${((f.z + f.lift) / 100).toFixed(2)} m`]);
+  if (sim.events.some(e => e.type === 'ko' && f.t >= e.t)) tags.push(['ko', 'KO']);
+  if (f.getUp >= 0 && f.getUp < 0.9) tags.push(['', 'getting back up']);
+  if (sim.clip && sim.choice.end > 0 && f.t > sim.win.len) tags.push(['', 'clip cut → back to stance']);
+  const pr = config[sim.gid];
+  if (sim.airActive && Math.abs(pr.flipRoll) + Math.abs(pr.flipPitch) > 60 && pr.liftHeight < 30 && sim.scene !== 'launch')
+    tags.push(['warn', 'Big flip with little Lift Height — the body may clip into the floor']);
+  const hud = $('hud'); hud.innerHTML = '';
+  for (const [cls, text] of tags) { const d = document.createElement('span'); d.className = 'tag ' + cls; d.textContent = text; hud.appendChild(d); }
+  if (!scrubbing) $('scrub').value = Math.round((playT - sim.t0) / (sim.frames[sim.frames.length - 1].t - sim.t0) * 1000);
+}
+
+// ───────────────────────────── Playback ─────────────────────────────
+let previewTimer = 0, scrubbing = false;
+function buildSim() {
+  sim = simulate(current, config[current], { finalBlow: $('optKo').checked, chainSlam: true });
+}
+function playPreview() { buildSim(); playT = sim.t0; playing = true; $('btnPlay').textContent = '⏸ Pause'; }
+function schedulePreview() { clearTimeout(previewTimer); previewTimer = setTimeout(playPreview, 120); }
+function tick(now) {
+  const dt = lastWall ? Math.min(0.05, (now - lastWall) / 1000) : 0; lastWall = now;
+  if (sim && playing) {
+    playT += dt * Number($('optSpeed').value);
+    const end = sim.frames[sim.frames.length - 1].t;
+    if (playT > end) {
+      if ($('optLoop').checked) { playT = sim.t0; } else { playT = end; playing = false; $('btnPlay').textContent = '▶ Preview'; }
+    }
+  }
+  draw();
+  requestAnimationFrame(tick);
+}
+function resetCameraForScene() {
+  if (cam.mode === 'pov') return;
+  const s = G[current].scene;
+  cam.target = s === 'hook' || s === 'pull' ? [300, 0, 80] : [190, 0, 85];
+  cam.dist = s === 'hook' || s === 'pull' ? 820 : 520;
+}
+function setCam(mode) {
+  cam.mode = mode === 'pov' ? 'pov' : 'orbit';
+  if (mode === 'side') { cam.yaw = 90; cam.pitch = 8; }
+  if (mode === 'behind') { cam.yaw = 180; cam.pitch = 18; }
+  if (mode === 'front') { cam.yaw = 20; cam.pitch = 12; }
+  if (mode === 'top') { cam.yaw = 180; cam.pitch = 80; }
+  resetCameraForScene();
+}
+
+// ───────────────────────────── Wiring ─────────────────────────────
+let drag = null;
+canvas.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); if (cam.mode === 'pov') cam.mode = 'orbit'; });
+canvas.addEventListener('pointermove', e => {
+  if (!drag) return;
+  cam.yaw -= (e.clientX - drag[0]) * 0.4; cam.pitch = clamp(cam.pitch + (e.clientY - drag[1]) * 0.3, -5, 85);
+  drag = [e.clientX, e.clientY];
+});
+canvas.addEventListener('pointerup', () => { drag = null; });
+canvas.addEventListener('wheel', e => { e.preventDefault(); cam.dist = clamp(cam.dist * Math.exp(e.deltaY * 0.001), 180, 1800); }, { passive: false });
+canvas.addEventListener('dblclick', () => setCam('front'));
+document.querySelectorAll('#camBtns button').forEach(b => b.onclick = () => setCam(b.dataset.cam));
+$('btnPlay').onclick = () => {
+  if (playing) { playing = false; $('btnPlay').textContent = '▶ Preview'; }
+  else { if (!sim || playT >= sim.frames[sim.frames.length - 1].t) playPreview(); else { playing = true; $('btnPlay').textContent = '⏸ Pause'; } }
+};
+$('optKo').onchange = playPreview;
+$('optSide').onchange = playPreview;
+$('scrub').addEventListener('input', () => {
+  if (!sim) return; scrubbing = true; playing = false; $('btnPlay').textContent = '▶ Preview';
+  const end = sim.frames[sim.frames.length - 1].t; playT = sim.t0 + ($('scrub').value / 1000) * (end - sim.t0);
+});
+$('scrub').addEventListener('change', () => { scrubbing = false; });
+$('btnUndo').onclick = undo; $('btnRedo').onclick = redo;
+$('btnSave').onclick = () => save(false);
+$('btnExport').onclick = () => save(true);
+$('btnCopy').onclick = copyJson;
+$('btnOpen').onclick = () => $('fileInput').click();
+$('fileInput').onchange = async e => { const file = e.target.files[0]; if (file) loadFromText(await file.text(), file.name); e.target.value = ''; };
+$('gamePill').onclick = () => { if (!SERVER) return; $('gameRootInput').value = gameInfo ? gameInfo.gameRoot : ''; $('gameDlg').showModal(); };
+$('gameDlgCancel').onclick = () => $('gameDlg').close();
+$('gameDlgOk').onclick = async () => {
+  try { gameInfo = (await api('/api/gameroot', JSON.stringify({ gameRoot: $('gameRootInput').value }))).status; $('gameDlg').close(); updateStatus(); toast('Game folder set'); }
+  catch (e) { toast(e.message, true); }
+};
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type === 'number') return;
+  if (e.ctrlKey && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+  else if (e.ctrlKey && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) { e.preventDefault(); redo(); }
+  else if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(false); }
+  else if (e.key === ' ' && e.target === document.body) { e.preventDefault(); $('btnPlay').click(); }
+});
+window.addEventListener('beforeunload', e => { if (isDirty()) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('resize', resize);
+
+async function init() {
+  resize();
+  if (SERVER) {
+    try {
+      const res = await api('/api/config');
+      config = normalizeConfig(JSON.parse(res.text));
+      savedSnapshot = JSON.stringify(config);
+      gameInfo = res.status;
+    } catch (e) { toast('Could not load the repo JSON: ' + e.message, true); }
+    setInterval(refreshGame, 4000);
+  } else {
+    try { const d = localStorage.getItem('akvr-reaction-draft'); if (d) config = normalizeConfig({ gestures: JSON.parse(d) }); } catch (e) { }
+    savedSnapshot = JSON.stringify(normalizeConfig({ gestures: DEFAULTS }));
+  }
+  renderSidebar(); renderPanel(); updateStatus(); setCam('side'); playPreview();
+  requestAnimationFrame(tick);
+}
+init();
+</script>
+</body>
+</html>

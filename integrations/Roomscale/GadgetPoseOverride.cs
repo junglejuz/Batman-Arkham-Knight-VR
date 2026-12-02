@@ -611,7 +611,7 @@ public sealed unsafe class GadgetPoseOverride : Script
     // GADGETALIGN: each gadget's muzzle socket, chosen once from its mesh's sockets by name (all listed in the log).
     private static readonly string[] s_muzzleWords = ["Muzzle", "Barrel", "Nozzle", "Fire", "Launch", "Shoot", "Tip", "Spray", "Projectile", "Front", "Claw", "Hook"];
     private static readonly Dictionary<string, (string socket, bool mesh2)> s_muzzles = new();
-    private static bool MuzzleRay(RInventoryGadget gadget, out Vector3 start, out Vector3 dir, out string socket)
+    internal static bool MuzzleRay(RInventoryGadget gadget, out Vector3 start, out Vector3 dir, out string socket)
     {
         start = dir = default; socket = "";
         string name = ClassName(gadget);
@@ -1198,9 +1198,16 @@ public sealed unsafe class GadgetPoseOverride : Script
         }
         self.FireProjectile(target);
     }
+    internal static bool SuppressNextHarpoonAimRedirect;
     [Redirect(typeof(RHarpoonGun), nameof(RHarpoonGun.FireHarpoonProjectile))]
     private static void FireHarpoonProjectileAtHand(RHarpoonGun self, int index, Vector3 target)
     {
+        if (SuppressNextHarpoonAimRedirect)
+        {
+            SuppressNextHarpoonAimRedirect = false;
+            self.FireHarpoonProjectile(index, target);
+            return;
+        }
         if (_gadget?.Ptr == self.Ptr && HandAimPoint(out var point))
         {
             Seen("FireHarpoonProjectile", $"{ClassName(self)} #{index} target {V(target)} -> {V(point)}");

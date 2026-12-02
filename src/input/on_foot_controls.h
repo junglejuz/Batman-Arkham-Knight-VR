@@ -56,9 +56,12 @@ public:
                 std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
             if (!valid || (held & bit)) {
                 const float sideways = x * std::cos(yaw) + z * std::sin(yaw);
-                if (valid && (gripReleased_ & bit) && std::abs(sideways) >= .10f &&
-                    y >= -.13f && y <= .20f && x*x + y*y + z*z <= .31f*.31f &&
-                    (!pulseAt_ || now - pulseAt_ >= 350))
+                const float forward = x * std::sin(yaw) - z * std::cos(yaw);
+                // Temple-tap only: beside the ear/cowl temple (never in front of face in boxing guard or during punches!)
+                if (valid && (gripReleased_ & bit) && std::abs(sideways) >= .11f &&
+                    forward >= -.12f && forward <= .08f &&
+                    y >= -.04f && y <= .14f && x*x + y*y + z*z <= .23f*.23f &&
+                    (!pulseAt_ || now - pulseAt_ >= 450))
                     pulseAt_ = now;
                 gripReleased_ &= ~bit;
             } else if (hand.squeeze.value < .45f) {

@@ -34,6 +34,7 @@ internal sealed class CapeStunSweep
     private bool previousMirrored, mirrored, impactPending, soundPending, visualPlaying, haveTargets;
     private long started, previousClothTick;
     private float aimYaw;
+    private int swipeSide; // +1 = left hand sweeping toward Batman's right, -1 = right hand toward his left, 0 = button
 
     internal void Bind(nint module) => visual.Bind(module);
 
@@ -45,6 +46,7 @@ internal sealed class CapeStunSweep
         impactPending = true;
         soundPending = true;
         aimYaw = viewYaw;
+        swipeSide = Math.Sign(swipe);
         bool hasView = HeadsetGaze.TryReadView(out var eye, out float gazeYaw, out var gaze) &&
                        Vector3.DistanceSquared(eye, pawn.Location) < 250f * 250f;
         if (hasView) aimYaw = gazeYaw;
@@ -239,13 +241,19 @@ internal sealed class CapeStunSweep
             // Copy Knight's hit-reaction defaults, including the behaviour class.
             var hit = RBMBehaviour_HitReaction.DefaultObject.HitDmgInfo;
             hit.Attacker = pawn;
-            hit.DamageType = RDmgType_BlockBreakerWeak.StaticClass();
-            hit.DamageAmount = 0f;
-            hit.StunTime = 3.5f;
+            // Reaction class, damage and stun time are tunable in akvr_enemy_reactions.json (CapeStun).
+            var capeReaction = EnemyReactionConfig.Get(ReactionGesture.CapeStun);
+            hit.DamageType = MotionCombat.ResolveDamageType(capeReaction.Reaction) ?? RDmgType_BlockBreakerWeak.StaticClass();
+            hit.DamageAmount = victim.Health > capeReaction.Damage + 1f ? capeReaction.Damage : 0f;
+            hit.StunTime = capeReaction.StunSeconds;
             hit.bCanBeBlocked = false;
             hit.HitReactionHeading = outward;
             target.Attempted = true;
+            var capeVillain = (object)victim as RPawnVillain;
+            if (capeVillain != null) EnemyAnimPlayer.Arm(capeVillain, capeReaction, swipeSide);
             var result = victim.DamagedBy(hit);
+            if (capeVillain != null && result != RPawnCombat.DamageResult.DMG_Hit) EnemyAnimPlayer.Cancel(capeVillain);
+            else if (capeVillain != null) EnemyAnimPlayer.Commit(capeVillain);
             ++attempted;
             if (result == RPawnCombat.DamageResult.DMG_Hit)
             {

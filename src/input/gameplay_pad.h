@@ -49,6 +49,8 @@ public:
     // Smoke Bomb trajectory left on, crash when the other holster was grabbed): after a stow both triggers are sent
     // released for 350 ms and then until the player has let go of them (3 s at most).
     void gadget_stowed(uint64_t now) { stowQuietSince_.store(now ? now : 1); }
+    // Suppress RB (rooftop Grapple) on right-hand A while in combat aiming at an enemy for Combat Batclaw.
+    void set_combat_block_grapple(bool block) { combatBlockGrapple_.store(block, std::memory_order_relaxed); }
     void gadget_pad_diag(int* lt, int* rt, int* hand) const {
         if (lt) *lt = padLeftTrigger_.load(); if (rt) *rt = padRightTrigger_.load(); if (hand) *hand = padGadgetHand_.load();
     }
@@ -97,7 +99,8 @@ public:
             // climb / menu select) and GRAPPLE (RB). Keep both bits in every context.
             for (unsigned i = A; i <= Y; ++i)
                 if (buttons[i]->active && buttons[i]->value) pad.wButtons |= faceMasks_[i];
-            if (!batmobileBattle && buttons[grapnel_.physical]->active && buttons[grapnel_.physical]->value)
+            if (!batmobileBattle && !combatBlockGrapple_.load(std::memory_order_relaxed) &&
+                buttons[grapnel_.physical]->active && buttons[grapnel_.physical]->value)
                 pad.wButtons |= grapnel_.gameButton;
             if (cockpitBattle) pad.sThumbRX = pad.sThumbRY = 0;
             if (buttons[4]->active && buttons[4]->value) pad.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
@@ -207,8 +210,16 @@ public:
                 if (l.squeeze.active || r.squeeze.active) promptButtons |= XINPUT_GAMEPAD_DPAD_UP;
                 if (onFootControls_.detective_pulse(tick)) pad.wButtons |= XINPUT_GAMEPAD_DPAD_UP;
             }
-            if (!onFoot && (freeGrips & 1) && !gripBlocked_[0])
+            if (menuMode) {
+                // The gadget wheel also pauses the game and owns its grip until selection.
+                const int wheelState = wheelState_.load();
+                if (wheelState != 1 && wheelState != 3) {
+                    if (held_[0]) pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+                    if (held_[1]) pad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+                }
+            } else if (!onFoot && (freeGrips & 1) && !gripBlocked_[0]) {
                 pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+            }
             // Arm only the stock glide action during a fall or at a native perch.
             // The right face button still owns the extra grapple bit.
             if (cape.holdGlide)
@@ -390,7 +401,7 @@ private:
         v=v<0?0:(v>1?1:v); return static_cast<BYTE>(std::lround(v*255));
     }
     static_assert(sizeof(XINPUT_GAMEPAD)==12 && std::atomic<uint64_t>::is_always_lock_free);
-    std::atomic<bool> enabled_{false},usable_{false};
+    std::atomic<bool> enabled_{false},usable_{false},combatBlockGrapple_{false};
     std::atomic<int> wheelState_{0}, wheelHand_{1}, gadgetHand_{-1};
     std::atomic<uint64_t> gadgetHandTick_{0}, stowQuietSince_{0}, throwFireSince_{0};
     uint64_t gadgetAimSince_ = 0, gadgetAimUntil_ = 0, gadgetFireUntil_ = 0;   // Present thread only

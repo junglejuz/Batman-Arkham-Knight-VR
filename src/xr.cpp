@@ -3157,7 +3157,7 @@ static ID3D11ShaderResourceView *load_combat_cue_png(const wchar_t *fileName) {
 }
 
 static ID3D11ShaderResourceView *combat_cue_srv(unsigned kind) {
-  static constexpr unsigned kCombatCueCount = 62;
+  static constexpr unsigned kCombatCueCount = 64;
   static ID3D11ShaderResourceView *views[kCombatCueCount]{};
   if (kind >= kCombatCueCount) return nullptr;
   auto &view = views[kind];
@@ -3195,6 +3195,8 @@ static ID3D11ShaderResourceView *combat_cue_srv(unsigned kind) {
     L"counter_ring_0.png", L"counter_ring_1.png", L"counter_ring_2.png", L"counter_ring_3.png",
     L"counter_ring_4.png", L"counter_ring_5.png", L"counter_ring_6.png", L"counter_ring_7.png",
     L"punch_ring_anim.png",
+    L"batclaw_cable.png",
+    L"batclaw_pull_arrow.png",
   };
   if (auto *loaded = load_combat_cue_png(kCueFiles[kind])) {
     view = loaded;

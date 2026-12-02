@@ -63,7 +63,11 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CounterCueGeometry.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CounterCueGeometry.cs'); Name='CounterCueGeometry.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CounterIndicators.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CounterIndicators.cs'); Name='CounterIndicators.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\FreeflowContact.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\FreeflowContact.cs'); Name='FreeflowContact.cs' },
-    @{ Source=(Join-Path $repo 'integrations\Roomscale\MotionCombat.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\MotionCombat.cs'); Name='MotionCombat.cs' }
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\MotionCombat.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\MotionCombat.cs'); Name='MotionCombat.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyAnimPlayer.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyAnimPlayer.cs'); Name='EnemyAnimPlayer.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyAnimProbe.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyAnimProbe.cs'); Name='EnemyAnimProbe.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyReactionConfig.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyReactionConfig.cs'); Name='EnemyReactionConfig.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\akvr_enemy_reactions.json'); Target=(Join-Path $bin 'akvr_enemy_reactions.json'); Name='akvr_enemy_reactions.json' }
 )
 if ($hasWristHologram) {
     $updates += @{ Source=(Join-Path $repo 'integrations\Roomscale\WristHologram.cs'); Target=$wristScript; Name='WristHologram.cs' }

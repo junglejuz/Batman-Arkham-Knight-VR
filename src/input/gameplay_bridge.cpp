@@ -164,6 +164,9 @@ extern "C" __declspec(dllexport) int akvr_gameplay_movement_state(float* right, 
 extern "C" __declspec(dllexport) int akvr_gameplay_movement_intent(float* right, float* forward) {
     return akvr_gameplay_movement_state(right,forward)==static_cast<int>(akvr::input::MovementState::moving);
 }
+extern "C" __declspec(dllexport) void akvr_combat_block_grapple(int block) {
+    pad.set_combat_block_grapple(block != 0);
+}
 extern "C" __declspec(dllexport) int akvr_combat_evade_read(float* right, float* forward, unsigned* stickClicks) {
     CombatEvadeInput sample{};
     const auto now = GetTickCount64();

@@ -68,8 +68,12 @@ public sealed unsafe class MotionCombat : Script
     private const float HitSlideDistance = 105f;     // 1.05m smooth Arkham Shadow knockback slide on taking a hit
     private const float HitSlideMaxSpeedUuPerMs = 0.56f;
     private const float OffscreenHitFaceDeg = 34f;   // Face attacker automatically if hit from outside +-34 deg FOV
+    private const float BatclawMaxRange = 1100f;     // 11m Batclaw hook acquisition range
+    private const float BatclawPullSpeedUuPerMs = 2.8f;
+    private const float BatclawSlowMoScale = 0.28f;  // 1-to-1 Arkham Shadow airborne slow-mo before Hammer-Down Slam!
 
     private enum LeapResult { Moving, Arrived, Blocked }
+    private enum BatclawPhase { None, Hooked, Pulling, MidAirPunch, SlowMoSlam }
 
     private readonly CombatHandMotion[] hands = new CombatHandMotion[2];
     private readonly long[] sampled = new long[2];
@@ -97,14 +101,34 @@ public sealed unsafe class MotionCombat : Script
     private long counterCooldownUntil;
     private long lastTickMs;
 
-    // Evade / Redirect, OpenXR Haptics, and native VR camera yaw snap bridges
+    // Evade / Redirect, OpenXR Haptics, VR button A, and native VR camera yaw snap bridges
     private delegate* unmanaged<float*, float*, uint*, int> _readEvade;
+    private delegate* unmanaged<float*, float*, int> _readButtons;
+    private delegate* unmanaged<int> _readNoEnemyAttacks;
+    private delegate* unmanaged<int, void> _blockGrapple;
     private delegate* unmanaged<uint, float, float, float, void> _haptic;
     private delegate* unmanaged<float, void> _turnYaw;
     private uint prevStickClicks;
+    private bool prevButtonA;
     private Vector3 evadeDir;
     private float evadeRemaining;
     private long evadeCooldownUntil;
+
+    // Arkham Shadow 1-to-1 Batclaw Pull -> Mid-Air Launch Punch -> Slow-Motion Upside-Down Float -> Hammer-Down Slam
+    private BatclawPhase batclawPhase;
+    private RPawnVillain? batclawTarget;
+    private RPawnVillain? batclawFlippedPawn;
+    private Rotator batclawOrigMeshRot;
+    private Vector3 batclawOrigMeshTrans;
+    private RHarpoonGun? batclawGun;
+    private WorldInfo? slowMoWorld;
+    private long batclawPhaseEnds;
+    private long batclawSlowMoStartedAt;
+    private ReactionProfile? batclawLaunchProfile;
+    private long batclawCooldownUntil;
+    private float batclawPullStartDist;
+    private bool batclawRopeStraightened;
+    private readonly float[] batclawMaxX = new float[2];
 
     // Arkham Shadow 1-to-1 player hit reaction (face off-screen attacker + boundary-safe backward slide, zero torso tilt)
     private Vector3 hitSlideDir;
@@ -114,6 +138,16 @@ public sealed unsafe class MotionCombat : Script
     private nint lastHitMovePtr;
     private int lastPlayerHealth;
     private long hitReactionCooldownUntil;
+
+    // Tuner-driven airborne tumble / slow-mo for regular hits (akvr_enemy_reactions.json; Batclaw uses its own phase)
+    private RPawnVillain? tumblePawn;
+    private Rotator tumbleOrigRot;
+    private Vector3 tumbleOrigTrans;
+    private ReactionProfile? tumbleProfile;
+    private long tumbleStartedAt, tumbleEndsAt;
+    private WorldInfo? tumbleWorld;
+    private RBMCombatManager? lastManager;
+    private int reactionConfigGeneration = -1;
 
     // Impact flash animation feedback
     private Vector3 flash;
@@ -147,6 +181,9 @@ public sealed unsafe class MotionCombat : Script
         if (module != 0)
         {
             _readEvade = (delegate* unmanaged<float*, float*, uint*, int>)GetProcAddress(module, "akvr_combat_evade_read");
+            _readButtons = (delegate* unmanaged<float*, float*, int>)GetProcAddress(module, "akvr_batmobile_handle_buttons");
+            _readNoEnemyAttacks = (delegate* unmanaged<int>)GetProcAddress(module, "akvr_combat_no_enemy_attacks");
+            _blockGrapple = (delegate* unmanaged<int, void>)GetProcAddress(module, "akvr_combat_block_grapple");
             _haptic = (delegate* unmanaged<uint, float, float, float, void>)GetProcAddress(module, "akvr_combat_haptic");
             _turnYaw = (delegate* unmanaged<float, void>)GetProcAddress(module, "akvr_combat_turn_yaw_deg");
         }
@@ -176,6 +213,11 @@ public sealed unsafe class MotionCombat : Script
 
     private void Reset()
     {
+        if (_blockGrapple != null) _blockGrapple(0);
+        ClearBatclaw(restoreTime: true);
+        EndAirTumble();
+        EnemyAnimPlayer.Reset();
+        lastManager = null;
         RestoreHiddenMesh();
         owner = 0;
         Array.Clear(hands);
@@ -195,6 +237,7 @@ public sealed unsafe class MotionCombat : Script
         lastPlayerHealth = 0;
         hitReactionCooldownUntil = 0;
         prevStickClicks = 0;
+        prevButtonA = false;
         CounterIndicators.ClearCombatCues();
         IsMidCombo = false;
     }
@@ -216,6 +259,14 @@ public sealed unsafe class MotionCombat : Script
             Debug.Log($"AKVR motion combat script loaded (Arkham Shadow full combo mode v3), enabled={Enabled}");
         }
         if (!Enabled || fault) return;
+        // Hot-reload akvr_enemy_reactions.json (written by tools/EnemyReactionTuner) without restarting the game.
+        EnemyReactionConfig.Poll(Environment.TickCount64);
+        if (EnemyReactionConfig.Generation != reactionConfigGeneration)
+        {
+            reactionConfigGeneration = EnemyReactionConfig.Generation;
+            if (EnemyReactionConfig.LastMessage is { } reactionMessage)
+                Debug.Log($"AKVR enemy reactions: {reactionMessage}");
+        }
         try
         {
             if (Game.GetPlayerController(0) is not RPlayerControllerCombat pc || !pc.IsValid ||
@@ -237,6 +288,13 @@ public sealed unsafe class MotionCombat : Script
             lastTickMs = now;
 
             if (owner != player.Ptr) { Reset(); owner = player.Ptr; }
+
+            // VR Menu testing toggle: prevent all enemies from attacking (they still walk, circle, and react naturally!)
+            if (_readNoEnemyAttacks != null && _readNoEnemyAttacks() != 0)
+                SuppressAllEnemyAttacks(manager, player);
+            lastManager = manager;
+            UpdateAirTumble(now);
+            EnemyAnimPlayer.Tick(now);
 
             // 0. Arkham Shadow 1-to-1 Player Hit Reaction:
             // Intercept RCombatMove_BatmanHit (or combat HP drop) BEFORE its 3rd-person stagger animation can
@@ -396,8 +454,7 @@ public sealed unsafe class MotionCombat : Script
             // Rotating with the right stick or walking with the left stick produces 0.000 m/s fake velocity in HMD-local space!
             bool acted = false;
             int trackedHands = 0;
-            bool expectSwing = currentStep.Prompt is StrikePrompt.SwingLeft or StrikePrompt.SwingRight
-                or StrikePrompt.Uppercut or StrikePrompt.HammerDown;
+            bool expectSwing = CombatHandMotion.IsDirectionalPrompt(currentStep.Prompt);
             bool rapidFlurry = currentStep.Prompt == StrikePrompt.Flurry;
 
             Span<bool> handValid = stackalloc bool[2];
@@ -438,6 +495,7 @@ public sealed unsafe class MotionCombat : Script
                         acted = ExecuteShadowCounter(pc, player, counterTarget, eye, gazeYawDeg, side, now);
                         if (acted)
                         {
+                            ClearBatclaw(restoreTime: true);
                             hands[0].ResetCounterAccumulation();
                             hands[1].ResetCounterAccumulation();
                             leapTarget = null;
@@ -447,16 +505,25 @@ public sealed unsafe class MotionCombat : Script
                 }
             }
 
+            // PASS 1.5 (ARKHAM SHADOW 1-TO-1 BATCLAW PULL -> MID-AIR LAUNCH PUNCH -> SLOW-MO HAMMER-DOWN SLAM):
+            // Activates on Right-Hand Button A ONLY when in combat looking at an enemy AND NOT looking at a rooftop grapple ledge
+            // (so rooftop grapple-launch to glide keeps working with zero conflict!).
+            if (!acted && leapTarget == null)
+            {
+                acted = UpdateBatclawSlam(pc, player, manager, eye, gazeYawDeg, gazeForward,
+                    handValid, handLocal, handWorld, handStroke, dt, now);
+            }
+
             // PASS 2 (INTENTIONAL COMBO HIT ON FOCUSED ENEMY):
-            // Wait a brief inter-beat grace (115ms normal, 45ms for Cape-Stun Beatdown rapid alternating punches!)
-            long promptGraceMs = rapidFlurry ? 45L : 115L;
+            // 75ms inter-hand debounce during countdowns prevents next-frame off-hand sway double-triggers (2 & 1 firing at once),
+            // while still allowing >13 punches/sec with zero per-hand time cooldown!
+            long promptGraceMs = rapidFlurry ? 75L : 115L;
             if (!acted && leapTarget == null && now >= counterCooldownUntil &&
                 now - promptShownAt >= promptGraceMs &&
                 ValidTarget(focus) && currentStep.Prompt != StrikePrompt.None &&
                 !CounterIndicators.Eligible(focus!, player))
             {
-                bool isDirectional = currentStep.Prompt is StrikePrompt.SwingLeft or StrikePrompt.SwingRight
-                    or StrikePrompt.Uppercut or StrikePrompt.HammerDown;
+                bool isDirectional = CombatHandMotion.IsDirectionalPrompt(currentStep.Prompt);
                 Vector3 toFocus = focus!.Location - player.Location;
                 toFocus.Z = 0;
 
@@ -484,6 +551,27 @@ public sealed unsafe class MotionCombat : Script
                             continue;
                         }
 
+                        if (rapidFlurry)
+                        {
+                            // Beatdown (5->4->3->2->1) & Regular 3-Hit Countdown (3->2->1):
+                            // Zero cooldown, works at ANY speed (fast or slow), either hand, strictly 1 hit per punch gesture!
+                            bool beatDirect = HasActivePromptPos &&
+                                Vector3.DistanceSquared(handWorld[(int)side], ActivePromptWorldPos) <= 45f * 45f;
+                            bool beatLoc = beatDirect || !HasActivePromptPos ||
+                                CombatHandMotion.PassesLocationCheck(eye, ActivePromptWorldPos, handWorld[(int)side], currentStep.Prompt);
+                            if (hands[side].TryMatchBeatdownPunch(now, handLocal[(int)side], beatDirect, beatLoc,
+                                out var beatTravel, out float beatSpeed))
+                            {
+                                Vector3 worldTravel = HmdLocalToWorld(beatTravel, gazeForward);
+                                Vector3 swingDir = ComputeSwingDirection(currentStep.Prompt, worldTravel, gazeForward, player, focus);
+                                Debug.Log($"AKVR beatdown punch hand={handLabel} speed={beatSpeed:F2} direct={beatDirect} flurry={currentStep.FlurryRemaining}");
+                                StartLeapOrInstantStrike(pc, player, focus, (int)side, beatSpeed, currentStep, isOpener: false,
+                                    swingDir, handWorld[(int)side], hasHandWorld: true, now);
+                                acted = true;
+                            }
+                            continue;
+                        }
+
                         // Single circle (RequireZoneHand == false): EITHER hand can punch at the circle!
                         // Alternating 3-hit chain (RequireZoneHand == true): Lower-Left (L) -> Mid-Right (R) -> Upper-Left/Head (L)!
                         bool zoneHandAllowed = !currentStep.RequireZoneHand || currentStep.Zone switch
@@ -493,13 +581,12 @@ public sealed unsafe class MotionCombat : Script
                             StrikeZone.Head => side == 0,
                             _ => true,
                         };
-                        float directRadius = rapidFlurry ? 36f : 26f;
                         bool directFistHit = HasActivePromptPos &&
-                            Vector3.DistanceSquared(handWorld[(int)side], ActivePromptWorldPos) <= directRadius * directRadius;
+                            Vector3.DistanceSquared(handWorld[(int)side], ActivePromptWorldPos) <= 34f * 34f;
 
-                        // Direct physical fist-through-circle hit (either hand: alternating OR continuous same-hand during Beatdown!)
+                        // Direct physical fist-through-circle hit
                         if (zoneHandAllowed && directFistHit && handStroke[(int)side] != CombatStroke.Strike &&
-                            hands[side].TryMatchDirectCircleHit(now, Vector3.UnitX, out var directTravel, out float directSpeed, rapidFlurry))
+                            hands[side].TryMatchDirectCircleHit(now, Vector3.UnitX, out var directTravel, out float directSpeed))
                         {
                             Vector3 worldTravel = HmdLocalToWorld(directTravel, gazeForward);
                             Vector3 swingDir = ComputeSwingDirection(currentStep.Prompt, worldTravel, gazeForward, player, focus);
@@ -511,16 +598,16 @@ public sealed unsafe class MotionCombat : Script
                         }
 
                         if (handStroke[(int)side] != CombatStroke.Strike) continue;
+                        // Hit circles are visual guides (just like Arkham Shadow) — never reject a clean forward punch
+                        // because the fist is at chest height instead of eye height or because the circle feels slightly far!
                         bool dirMatched = CombatHandMotion.MatchesPromptTravel(currentStep.Prompt, hands[side].StrokeTravel, Vector3.UnitX, side);
-                        bool locMatched = directFistHit || (HasActivePromptPos &&
-                            CombatHandMotion.PassesLocationCheck(eye, ActivePromptWorldPos, handWorld[(int)side], currentStep.Prompt));
-                        if ((zoneHandAllowed || directFistHit) && dirMatched && (!HasActivePromptPos || locMatched))
+                        if ((zoneHandAllowed || directFistHit) && dirMatched)
                         {
                             PunchDirection dir = CombatHandMotion.ClassifyPunch(hands[side].StrokeTravel, Vector3.UnitX, side);
                             float speed = hands[side].PeakSpeed;
                             Vector3 worldTravel = HmdLocalToWorld(hands[side].StrokeTravel, gazeForward);
                             Vector3 swingDir = ComputeSwingDirection(currentStep.Prompt, worldTravel, gazeForward, player, focus);
-                            Debug.Log($"AKVR punch hand={handLabel} dir={dir} speed={speed:F2} loc={locMatched} matched prompt={currentStep.Prompt} flurry={currentStep.FlurryRemaining}");
+                            Debug.Log($"AKVR punch hand={handLabel} dir={dir} speed={speed:F2} direct={directFistHit} matched prompt={currentStep.Prompt} flurry={currentStep.FlurryRemaining}");
                             StartLeapOrInstantStrike(pc, player, focus, (int)side, speed, currentStep, isOpener: false,
                                 swingDir, handWorld[(int)side], hasHandWorld: true, now);
                             acted = true;
@@ -543,6 +630,7 @@ public sealed unsafe class MotionCombat : Script
                         acted = ExecuteShadowCounter(pc, player, counterTarget, eye, gazeYawDeg, side, now);
                         if (acted)
                         {
+                            ClearBatclaw(restoreTime: true);
                             hands[0].ResetCounterAccumulation();
                             hands[1].ResetCounterAccumulation();
                             leapTarget = null;
@@ -598,10 +686,16 @@ public sealed unsafe class MotionCombat : Script
             IsMidCombo = leapTarget != null || (ValidTarget(focus) && currentStep.Prompt != StrikePrompt.None);
 
             // 5. Publish all Arkham Shadow stereo combat cues.
+            RPawnVillain? cueReticle = (batclawPhase is BatclawPhase.Pulling or BatclawPhase.MidAirPunch && ValidBatclawTarget(batclawTarget))
+                ? batclawTarget
+                : gazeTarget;
+            RPawnVillain? cueStrike = batclawPhase == BatclawPhase.SlowMoSlam
+                ? (ValidBatclawTarget(batclawTarget) ? batclawTarget : null)
+                : (ValidTarget(focus) ? focus : null);
             CounterIndicators.SetCombatCues(
-                gazeTarget,
-                ValidTarget(focus) ? focus : null,
-                ValidTarget(focus) ? currentStep : default,
+                cueReticle,
+                cueStrike,
+                cueStrike != null ? currentStep : default,
                 promptShownAt,
                 flash,
                 flashDir,
@@ -640,8 +734,9 @@ public sealed unsafe class MotionCombat : Script
         leapTarget = target;
         leapStep = step;
         leapIsOpener = isOpener;
-        // Cape-Stunned enemy (> 1.36m) OR far Punch-To (> 2.4m): zip right in front of them and pop the Beatdown/Combo sequence!
-        leapApproachOnly = isOpener && (IsBeatdownEligible(target, now) || delta.LengthSquared() > 240f * 240f);
+        // Always land the initial strike on arrival (for BOTH regular distant enemies AND Cape-Stunned enemies),
+        // then immediately present the Beatdown (5->4->3->2->1) or next regular combo prompt!
+        leapApproachOnly = false;
         leapHand = handSide;
         leapPeakSpeed = peakSpeed;
         leapSwingDir = swingDir;
@@ -663,18 +758,12 @@ public sealed unsafe class MotionCombat : Script
         fwd = fwd.LengthSquared() > 0.001f ? Vector3.Normalize(fwd) : Vector3.UnitX;
         Vector3 right = Vector3.Normalize(new Vector3(-fwd.Y, fwd.X, 0f));
 
-        return prompt switch
+        if (CombatHandMotion.IsDirectionalPrompt(prompt))
         {
-            // SwingLeft (>>): swings left-to-right across the enemy's jaw -> throws enemy to the RIGHT!
-            StrikePrompt.SwingLeft => Vector3.Normalize(fwd * 0.40f + right * 0.92f),
-            // SwingRight (<<): swings right-to-left across the enemy's jaw -> throws enemy to the LEFT!
-            StrikePrompt.SwingRight => Vector3.Normalize(fwd * 0.40f - right * 0.92f),
-            // Uppercut (^^): launches enemy upward and back!
-            StrikePrompt.Uppercut => Vector3.Normalize(fwd * 0.60f + Vector3.UnitZ * 0.80f),
-            // HammerDown (vv): slams enemy downward and forward!
-            StrikePrompt.HammerDown => Vector3.Normalize(fwd * 0.72f - Vector3.UnitZ * 0.69f),
-            _ => strokeTravel.LengthSquared() > 0.002f ? Vector3.Normalize(strokeTravel) : fwd,
-        };
+            var (dirR, dirU) = CombatHandMotion.DirectionalPromptAxis(prompt);
+            return Vector3.Normalize(fwd * 0.45f + right * (dirR * 0.88f) + Vector3.UnitZ * (dirU * 0.78f));
+        }
+        return strokeTravel.LengthSquared() > 0.002f ? Vector3.Normalize(strokeTravel) : fwd;
     }
 
     private static Vector3 ComputeContactPoint(RPawnVillain target, Vector3 handWorldPos, bool hasHandWorld, bool isHead)
@@ -773,29 +862,37 @@ public sealed unsafe class MotionCombat : Script
         }
         bool isFlurry = executedStep.Prompt == StrikePrompt.Flurry;
         bool isFlurryFinisher = isFlurry && executedStep.FlurryRemaining <= 1;
-        bool isSwing = executedStep.Prompt is StrikePrompt.SwingLeft or StrikePrompt.SwingRight;
-        bool isUppercut = executedStep.Prompt == StrikePrompt.Uppercut;
-        bool isHammer = executedStep.Prompt == StrikePrompt.HammerDown;
+        bool isDirectional = CombatHandMotion.IsDirectionalPrompt(executedStep.Prompt);
+        bool isSwing = executedStep.Prompt is StrikePrompt.SwingLeft or StrikePrompt.SwingRight
+            or StrikePrompt.DiagUpRight or StrikePrompt.DiagUpLeft
+            or StrikePrompt.DiagDownRight or StrikePrompt.DiagDownLeft;
+        bool isHammer = executedStep.Prompt is StrikePrompt.HammerDown or StrikePrompt.DiagDownRight or StrikePrompt.DiagDownLeft;
         bool critical = !isOpener && (peakSpeed >= CombatHandMotion.CriticalSpeedThreshold || isHammer);
-        // ALL directional arrow punches (>>, <<, ^^, vv) and Flurry finishers throw the enemy to the floor
+        // ALL directional arrow punches (cardinal + 45-deg diagonal) and Flurry finishers throw the enemy to the floor
         // in the exact direction you swung your fist (1-to-1 with Arkham Shadow!)
-        bool isDirectionalThrow = isSwing || isUppercut || isHammer || isFlurryFinisher;
-        bool isHead = executedStep.Zone == StrikeZone.Head || isSwing || isUppercut || isHammer;
+        bool isDirectionalThrow = isDirectional || isFlurryFinisher;
+        var profile = EnemyReactionConfig.Get(GestureFor(executedStep.Prompt, isFlurryFinisher));
+        bool isHead = profile.TargetBone switch
+        {
+            "Head" => true,
+            "Chest" => false,
+            _ => executedStep.Zone == StrikeZone.Head || isDirectional,
+        };
 
         Vector3 impactPos = ComputeContactPoint(target, handWorldPos, hasHandWorld && !isOpener, isHead);
 
-        // Flurry intermediate hits deal light rapid damage so all 3-5 rapid punches land before the finisher!
-        float damage = isFlurry && !isFlurryFinisher
-            ? 2.5f
-            : (isDirectionalThrow || critical ? 9f : 4.5f);
+        // Base damage per gesture comes from the tuner; regular punches thrown at critical speed deal double
+        // (matches the old 4.5 -> 9 rule). Flurry intermediate hits stay light so every rapid punch lands.
+        float damage = !isDirectionalThrow && !isFlurry && critical ? profile.Damage * 2f : profile.Damage;
 
-        // Protect the enemy from premature KO during multi-circle chains; allow knockdown/KO on directional arrow throws!
-        bool allowKo = isDirectionalThrow || (isOpener && target.Health <= 3);
-        if (isDirectionalThrow && target.Health <= 12)
-            damage = MathF.Max(damage, target.Health + 8f);
+        // Protect the enemy from premature KO during multi-circle chains and on a Cape-Stunned Beatdown opener;
+        // respect the tuner's configured Damage & AllowKo (no forced instant-KO inflation that skips directional swipe animations!).
+        bool stunOpener = isOpener && IsBeatdownEligible(target, now);
+        bool allowKo = !stunOpener && profile.AllowKo && !profile.KeepStanding &&
+            (isDirectionalThrow || (isOpener && target.Health <= 3));
 
-        if (!ApplyHit(pc, player, target, handSide, counter: false, critical, isSwing, isHead,
-            damage, allowKo, isDirectionalThrow, isUppercut, swingDir, impactPos, now, out bool isKo))
+        if (!ApplyHit(pc, player, target, handSide, profile, counter: false, critical, isSwing, isHead,
+            damage, allowKo, isDirectionalThrow, applyLaunch: true, swingDir, impactPos, now, out bool isKo))
             return;
 
         // Drop focus if the enemy was KO'd or thrown to the floor — never show standing prompts on a downed enemy!
@@ -1009,9 +1106,72 @@ public sealed unsafe class MotionCombat : Script
         return best;
     }
 
+    // Whitelisted string -> class lookup for akvr_enemy_reactions.json (EnemyReactionConfig.KnownReactions).
+    internal static Class? ResolveDamageType(string name) => name switch
+    {
+        "RDmgType_BeatDown" => RDmgType_BeatDown.StaticClass(),
+        "RDmgType_BeatDownStart" => RDmgType_BeatDownStart.StaticClass(),
+        "RDmgType_BeatDownEnd" => RDmgType_BeatDownEnd.StaticClass(),
+        "RDmgType_BeatDownCritical" => RDmgType_BeatDownCritical.StaticClass(),
+        "RDmgType_BeatDownCriticalStart" => RDmgType_BeatDownCriticalStart.StaticClass(),
+        "RDmgType_BeatDownCriticalEnd" => RDmgType_BeatDownCriticalEnd.StaticClass(),
+        "RDmgType_Strike" => RDmgType_Strike.StaticClass(),
+        "RDmgType_QuickStrike" => RDmgType_QuickStrike.StaticClass(),
+        "RDmgType_CriticalStrike" => RDmgType_CriticalStrike.StaticClass(),
+        "RDmgType_HeavyStrike" => RDmgType_HeavyStrike.StaticClass(),
+        "RDmgType_MultiStrike" => RDmgType_MultiStrike.StaticClass(),
+        "RDmgType_Counter" => RDmgType_Counter.StaticClass(),
+        "RDmgType_CounterWeak" => RDmgType_CounterWeak.StaticClass(),
+        "RDmgType_CriticalCounter" => RDmgType_CriticalCounter.StaticClass(),
+        "RDmgType_SuperStun" => RDmgType_SuperStun.StaticClass(),
+        "RDmgType_SuperStunFinal" => RDmgType_SuperStunFinal.StaticClass(),
+        "RDmgType_ShockedStumble" => RDmgType_ShockedStumble.StaticClass(),
+        "RDmgType_BlockBreaker" => RDmgType_BlockBreaker.StaticClass(),
+        "RDmgType_BlockBreakerWeak" => RDmgType_BlockBreakerWeak.StaticClass(),
+        "RDmgType_GroupStun" => RDmgType_GroupStun.StaticClass(),
+        "RDmgType_BigHit" => RDmgType_BigHit.StaticClass(),
+        "RDmgType_BigZapHit" => RDmgType_BigZapHit.StaticClass(),
+        "RDmgType_KnockBack" => RDmgType_KnockBack.StaticClass(),
+        "RDmgType_Ragdoll" => RDmgType_Ragdoll.StaticClass(),
+        "RDmgType_AirStrike" => RDmgType_AirStrike.StaticClass(),
+        "RDmgType_AirStrikeEnd" => RDmgType_AirStrikeEnd.StaticClass(),
+        "RDmgType_AirStrikeEndHigh" => RDmgType_AirStrikeEndHigh.StaticClass(),
+        "RDmgType_BatClaw" => RDmgType_BatClaw.StaticClass(),
+        "RDmgType_BatclawPull" => RDmgType_BatclawPull.StaticClass(),
+        "RDmgType_BatClawSlam" => RDmgType_BatClawSlam.StaticClass(),
+        "RDmgType_BatClawSlamSuper" => RDmgType_BatClawSlamSuper.StaticClass(),
+        "RDmgType_ChargeStrike" => RDmgType_ChargeStrike.StaticClass(),
+        "RDmgType_SwingKick" => RDmgType_SwingKick.StaticClass(),
+        "RDmgType_StrikeFloor" => RDmgType_StrikeFloor.StaticClass(),
+        _ => null,
+    };
+
+    private static ReactionGesture GestureFor(StrikePrompt prompt, bool flurryFinisher) => prompt switch
+    {
+        StrikePrompt.Flurry => flurryFinisher ? ReactionGesture.FlurryFinisher : ReactionGesture.FlurryHit,
+        StrikePrompt.SwingLeft => ReactionGesture.SwingLeft,
+        StrikePrompt.SwingRight => ReactionGesture.SwingRight,
+        StrikePrompt.Uppercut => ReactionGesture.Uppercut,
+        StrikePrompt.HammerDown => ReactionGesture.HammerDown,
+        StrikePrompt.DiagUpRight => ReactionGesture.DiagUpRight,
+        StrikePrompt.DiagUpLeft => ReactionGesture.DiagUpLeft,
+        StrikePrompt.DiagDownRight => ReactionGesture.DiagDownRight,
+        StrikePrompt.DiagDownLeft => ReactionGesture.DiagDownLeft,
+        _ => ReactionGesture.Straight,
+    };
+
+    private Class ReactionClass(ReactionProfile p, bool useKo, bool critical)
+    {
+        string name = useKo ? p.KoReaction : p.Reaction;
+        // Automatic Beatdown variants: first hit of a chain starts the beatdown, a critical-speed finisher goes critical.
+        if (!useKo && name == "RDmgType_BeatDown" && comboStep == 0) name = "RDmgType_BeatDownStart";
+        if (useKo && critical && name == "RDmgType_BeatDownEnd") name = "RDmgType_BeatDownCriticalEnd";
+        return ResolveDamageType(name) ?? RDmgType_BeatDown.StaticClass();
+    }
+
     private bool ApplyHit(RPlayerControllerCombat pc, RPawnPlayerBm player, RPawnVillain enemy,
-        int handSide, bool counter, bool critical, bool isSwing, bool isHead, float damage,
-        bool allowKo, bool directionalThrow, bool isUppercut, Vector3 swingDir, Vector3 contact, long now, out bool isKo)
+        int handSide, ReactionProfile profile, bool counter, bool critical, bool isSwing, bool isHead, float damage,
+        bool allowKo, bool directionalThrow, bool applyLaunch, Vector3 swingDir, Vector3 contact, long now, out bool isKo)
     {
         isKo = false;
         if (!ValidTarget(enemy)) return false;
@@ -1020,9 +1180,31 @@ public sealed unsafe class MotionCombat : Script
             : new Vector3(enemy.Location.X - player.Location.X, enemy.Location.Y - player.Location.Y, 0f);
         if (heading.LengthSquared() < 0.001f) heading = Vector3.UnitX;
         heading = Vector3.Normalize(heading);
+        Vector3 side = new(-heading.Y, heading.X, 0f); // right of the swing direction
+
+        // Which way the hit pushes, seen from Batman: picks the tuner's to-left / to-right clip variant.
+        Vector3 toEnemy = new(enemy.Location.X - player.Location.X, enemy.Location.Y - player.Location.Y, 0f);
+        float pushSide = 0f;
+        if (toEnemy.LengthSquared() > 1f)
+        {
+            toEnemy = Vector3.Normalize(toEnemy);
+            pushSide = Vector3.Dot(heading, new Vector3(-toEnemy.Y, toEnemy.X, 0f)); // + = Batman's right
+        }
+        int pushSideIdx = pushSide > 0.35f ? 1 : pushSide < -0.35f ? -1 : 0;
+        bool hasCustomClip = EnemyReactionConfig.AnimationFor(profile, pushSideIdx).IsSet;
 
         // Non-lethal combo protection: keep the enemy standing at >= 1 HP until the combination finisher!
+        // Also: when the user configured a real Arkham Knight clip in akvr_enemy_reactions.json (e.g. arrow swipes,
+        // Beatdown finishers), keep the hit pose-driven (non-ragdoll RDmgType_BeatDown, no instant PhysX ragdoll
+        // takedown) so RAnimNode_Pose.ChangePose ALWAYS runs and plays the tuned animation clip!
+        bool lethalWithClip = false;
+        if (profile.KeepStanding) allowKo = false;
         float effectiveDamage = damage;
+        if (hasCustomClip && allowKo && enemy.Health <= damage)
+        {
+            lethalWithClip = true;
+            allowKo = false;
+        }
         if (!allowKo)
         {
             if (enemy.Health <= 2) enemy.Health = 3;
@@ -1031,41 +1213,18 @@ public sealed unsafe class MotionCombat : Script
 
         var hit = RBMBehaviour_HitReaction.DefaultObject.HitDmgInfo;
         hit.Attacker = player;
-        // CRITICAL: Use Arkham Knight's Beatdown damage types for non-finisher circle hits so the enemy
-        // STAYS STANDING right in front of you during 3-hit chains!
-        // Use RDmgType_KnockBack (with Impulse + bHeavyHit + HitReactionHeading) for directional arrow punches
-        // so the enemy actually gets THROWN TO THE FLOOR in the direction you swung!
-        if (counter)
+        bool useKo = allowKo && (!directionalThrow || enemy.Health <= effectiveDamage);
+        hit.DamageType = hasCustomClip
+            ? (comboStep == 0 ? RDmgType_BeatDownStart.StaticClass() : RDmgType_BeatDown.StaticClass())
+            : ReactionClass(profile, useKo, critical);
+        if (profile.HeavyImpact && !profile.KeepStanding && !hasCustomClip)
         {
-            // Arkham Shadow 1-to-1 parry behavior:
-            // - High-HP enemy (allowKo == false): deflect & stagger STANDING right in front of you so rhythm combo markers appear!
-            // - Low-HP enemy (allowKo == true): full counter knockdown/KO straight to the floor!
-            hit.DamageType = allowKo
-                ? RDmgType_Counter.StaticClass()
-                : RDmgType_BeatDownStart.StaticClass();
-        }
-        else if (directionalThrow)
-        {
-            hit.DamageType = (enemy.Health <= effectiveDamage)
-                ? RDmgType_BeatDownCriticalEnd.StaticClass()
-                : RDmgType_KnockBack.StaticClass();
-            hit.Impulse = new Vector3(heading.X * 580f, heading.Y * 580f, isUppercut ? 380f : 180f);
+            hit.Impulse = heading * profile.ImpulseHorizontal + side * (profile.SideThrow * 1.7f) +
+                Vector3.UnitZ * profile.ImpulseVertical;
             hit.bHeavyHit = true;
             hit.bCritical = true;
             hit.bWillKnockOverOtherPawns = true;
-            hit.BoneName = new FName(isHead ? "Bip01-Head" : "Bip01-Spine2");
-        }
-        else if (allowKo)
-        {
-            hit.DamageType = critical
-                ? RDmgType_BeatDownCriticalEnd.StaticClass()
-                : RDmgType_BeatDownEnd.StaticClass();
-        }
-        else
-        {
-            hit.DamageType = comboStep == 0
-                ? RDmgType_BeatDownStart.StaticClass()
-                : RDmgType_BeatDown.StaticClass();
+            hit.BoneName = new FName(isHead ? "Bip01_Head" : "Bip01_Spine2");
         }
         hit.DamageAmount = effectiveDamage;
         hit.bCanBeBlocked = false;
@@ -1073,22 +1232,33 @@ public sealed unsafe class MotionCombat : Script
         hit.HitReactionHeading = heading;
 
         int comboBefore = pc.GetComboLength();
+        // Arm the tuner's real clip before the hit so the game's own hit-reaction ChangePose can carry it.
+        EnemyAnimPlayer.Arm(enemy, profile, pushSideIdx, lethalWithClip ? player : null);
         var result = enemy.DamagedBy(hit);
         string handLabel = handSide == 0 ? "L" : "R";
-        Debug.Log($"AKVR tracked {(counter ? "counter" : critical ? "CRITICAL strike" : "strike")} hand={handLabel} dmg={damage:F1} throw={directionalThrow} target={enemy.Ptr} result={result}");
+        Debug.Log($"AKVR tracked {(counter ? "counter" : critical ? "CRITICAL strike" : "strike")} hand={handLabel} dmg={damage:F1} throw={directionalThrow} clip={hasCustomClip} reaction={(useKo ? profile.KoReaction : profile.Reaction)} target={enemy.Ptr} result={result}");
 
         bool landed = result == RPawnCombat.DamageResult.DMG_Hit || result == RPawnCombat.DamageResult.DMG_KO;
-        if (!landed) return false;
+        if (!landed) { EnemyAnimPlayer.Cancel(enemy); return false; }
+        EnemyAnimPlayer.Commit(enemy);
 
-        isKo = result == RPawnCombat.DamageResult.DMG_KO;
+        isKo = result == RPawnCombat.DamageResult.DMG_KO || lethalWithClip;
 
-        // Directional Throw-to-the-Floor: launch the enemy in the exact direction you swung your fist!
-        if (!counter && directionalThrow)
+        // Launch: push along the swing, sideways throw, and lift/slam (tuner values; 0 = leave the native reaction alone).
+        if (applyLaunch && !profile.KeepStanding &&
+            (profile.PushPower != 0f || profile.SideThrow != 0f || profile.LiftPower != 0f))
         {
-            float horizImpulse = isUppercut ? 220f : 340f;
-            float upImpulse = isUppercut ? 240f : 110f;
-            enemy.Velocity = new Vector3(heading.X * horizImpulse, heading.Y * horizImpulse, upImpulse);
+            try
+            {
+                enemy.Velocity = heading * profile.PushPower + side * profile.SideThrow +
+                    Vector3.UnitZ * profile.LiftPower;
+            }
+            catch (Exception) { }
         }
+        if (applyLaunch && !profile.KeepStanding && profile.HasAirEffect)
+            StartAirTumble(enemy, profile, now);
+        if (profile.DeferOthers && lastManager is { IsValid: true } deferManager)
+            DeferOtherEnemyAttacks(deferManager, player, enemy);
 
         try
         {
@@ -1119,7 +1289,7 @@ public sealed unsafe class MotionCombat : Script
                     Yaw = MathF.Atan2(heading.Y, heading.X) * (180f / MathF.PI),
                     Roll = 0f
                 };
-                var bone = new FName(isHead ? "Bip01-Head" : "Bip01-Spine2");
+                var bone = new FName(isHead ? "Bip01_Head" : "Bip01_Spine2");
                 player.SpawnHitParticles(enemy, bone, dirRot, impactPs, handSide == 0, default, default);
             }
         }
@@ -1226,6 +1396,8 @@ public sealed unsafe class MotionCombat : Script
         // Arkham Shadow 1-to-1: parrying a healthy enemy (> 8 HP) staggers them STANDING so rhythm combo indicators appear;
         // parrying a low-HP enemy (<= 8 HP) knocks them cleanly to the floor!
         bool counterKnockdown = best.Health <= 8;
+        var parryProfile = EnemyReactionConfig.Get(counterKnockdown ? ReactionGesture.ParryKnockdown : ReactionGesture.ParryStagger);
+        bool parryHead = parryProfile.TargetBone == "Head";
 
         bool countered = false;
         bool isKo = false;
@@ -1239,16 +1411,16 @@ public sealed unsafe class MotionCombat : Script
                 entry.bCountered = true;
                 villains[i] = entry;
                 group.IncCountered();
-                countered = ApplyHit(pc, player, best, handSide, counter: true, critical: false, isSwing: false, isHead: false,
-                    6f, allowKo: counterKnockdown, directionalThrow: false, isUppercut: false, counterDir, best.Location + Vector3.UnitZ * 26f, now, out isKo);
+                countered = ApplyHit(pc, player, best, handSide, parryProfile, counter: true, critical: false, isSwing: false, isHead: parryHead,
+                    parryProfile.Damage, allowKo: counterKnockdown && parryProfile.AllowKo, directionalThrow: false, applyLaunch: true, counterDir, best.Location + Vector3.UnitZ * 26f, now, out isKo);
                 break;
             }
         }
         else if (move is RCombatMove_VillainAttack attack)
         {
             attack.MoveCountered();
-            ApplyHit(pc, player, best, handSide, counter: true, critical: false, isSwing: false, isHead: false,
-                6f, allowKo: counterKnockdown, directionalThrow: false, isUppercut: false, counterDir, best.Location + Vector3.UnitZ * 26f, now, out isKo);
+            ApplyHit(pc, player, best, handSide, parryProfile, counter: true, critical: false, isSwing: false, isHead: parryHead,
+                parryProfile.Damage, allowKo: counterKnockdown && parryProfile.AllowKo, directionalThrow: false, applyLaunch: true, counterDir, best.Location + Vector3.UnitZ * 26f, now, out isKo);
             countered = true;
         }
 
@@ -1365,7 +1537,8 @@ public sealed unsafe class MotionCombat : Script
         hitReactionCooldownUntil = now + 260;
         hitSlideLockUntil = now + 420;
 
-        // Interrupt any active combo/leap just like Arkham Shadow when taking a hit.
+        // Interrupt any active combo/leap/Batclaw just like Arkham Shadow when taking a hit.
+        ClearBatclaw(restoreTime: true);
         leapTarget = null;
         focus = null;
         currentStep = default;
@@ -1512,5 +1685,805 @@ public sealed unsafe class MotionCombat : Script
             remaining -= chunk;
         }
         return true;
+    }
+
+    // ==================== ARKHAM SHADOW 1-TO-1 BATCLAW SLAM ====================
+    // Input: Right-Hand Button A (ONLY when in combat with a valid enemy target AND NOT looking at a rooftop grapple ledge,
+    // so rooftop Grapple Launch -> Glide stays 100% conflict-free!).
+    // Sequence:
+    //  1. Hooked      -> Native RHarpoonGun fires + attaches cable, glowing 3D Pull-Back arrow appears on enemy.
+    //  2. Pulling     -> Player yanks hand back toward chest -> enemy flies through the air straight to Batman.
+    //  3. MidAirPunch -> Player punches incoming enemy -> launches enemy UP into the air + triggers 0.28x Slow-Motion!
+    //  4. SlowMoSlam  -> Glowing Hammer-Down (vv) arrow appears -> downward slam restores 1.0x time & slams enemy into floor!
+    private bool UpdateBatclawSlam(RPlayerControllerCombat pc, RPawnPlayerBm player, RBMCombatManager manager,
+        Vector3 eye, float gazeYawDeg, Vector3 gazeForward,
+        ReadOnlySpan<bool> handValid, ReadOnlySpan<Vector3> handLocal, ReadOnlySpan<Vector3> handWorld,
+        ReadOnlySpan<CombatStroke> handStroke, long dtMs, long now)
+    {
+        bool buttonA = ReadRightButtonA();
+        bool risingA = buttonA && !prevButtonA;
+        prevButtonA = buttonA;
+
+        // Suppress rooftop RB Grapple on button A while in combat looking at an enemy or mid-Batclaw
+        // (whenever you look up at a rooftop grapple ledge, rooftopGrappleActive is true -> RB Grapple works normally!).
+        bool rooftopGrappleActive = player.GrappleGun is { IsValid: true, bShowingGrappleIcon: true };
+        bool combatBatclawReady = batclawPhase != BatclawPhase.None || (!rooftopGrappleActive && gazeTarget != null);
+        if (_blockGrapple != null) _blockGrapple(combatBatclawReady ? 1 : 0);
+
+        // If idle, check for Right-Hand A trigger (strictly gated against rooftop grapple-launch icon!).
+        if (batclawPhase == BatclawPhase.None)
+        {
+            if (risingA && now >= batclawCooldownUntil && now >= counterCooldownUntil)
+            {
+                if (!rooftopGrappleActive)
+                {
+                    var target = FindBatclawTarget(player, manager, eye, gazeForward);
+                    if (target != null)
+                    {
+                        StartBatclawHook(pc, player, target, gazeForward, handValid, handLocal, now);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Safety abort if target died/vanished or phase timed out (ALWAYS restores TimeDilation = 1.0f!).
+        if (!ValidBatclawTarget(batclawTarget) || now >= batclawPhaseEnds)
+        {
+            ClearBatclaw(restoreTime: true);
+            focus = null;
+            currentStep = default;
+            comboStep = 0;
+            inBeatdown = false;
+            return false;
+        }
+
+        var victim = batclawTarget!;
+        Vector3 rightMuzzle = handValid[1]
+            ? handWorld[1] + gazeForward * 14f
+            : eye + gazeForward * 35f - Vector3.UnitZ * 18f;
+        if (batclawGun is { IsValid: true } activeGun)
+        {
+            if (GadgetPoseOverride.MuzzleRay(activeGun, out var mPos, out _, out _))
+            {
+                rightMuzzle = mPos;
+            }
+            else if (activeGun.Mesh is { IsValid: true } gmPos)
+            {
+                try { rightMuzzle = gmPos.GetPosition(); } catch (Exception) { }
+            }
+        }
+        Vector3 victimChest = victim.Location + Vector3.UnitZ * 24f;
+        if (victim.Mesh is { IsValid: true } vChestMesh)
+        {
+            try
+            {
+                Vector3 boneLoc = vChestMesh.GetBoneLocation(new FName("Bip01_Spine2"), 0);
+                if (float.IsFinite(boneLoc.X) && boneLoc.LengthSquared() > 1f)
+                    victimChest = boneLoc;
+            }
+            catch (Exception) { }
+        }
+
+        switch (batclawPhase)
+        {
+            case BatclawPhase.Hooked:
+            {
+                focus = null;
+                currentStep = default;
+                // Keep the real 3D Batclaw gun mesh + NATIVE UE3 HarpoonRope[0] locked from claw muzzle -> enemy chest!
+                if (batclawGun is { IsValid: true } heldGun)
+                {
+                    try
+                    {
+                        if (heldGun.Mesh is { IsValid: true, HiddenGame: true } gm) gm.SetHidden(false);
+                        if (heldGun.Mesh2 is { IsValid: true, HiddenGame: true } gm2) gm2.SetHidden(false);
+                        UpdateNativeBatclawRope(heldGun, player, victim, rightMuzzle, victimChest);
+                    }
+                    catch (Exception) { }
+                }
+                // Pure native UE3 rope ONLY (no fallback texture cable) + flat cyan Pull-Back arrow on top of Batclaw barrel!
+                CounterIndicators.SetBatclawVisual(true, showPullOnHand: true, rightMuzzle, victimChest, drawFallbackCable: false);
+
+                // Detect pull-back yank with right hand (or left hand) toward Batman's chest!
+                for (int side = 1; side >= 0; --side)
+                {
+                    if (!handValid[side]) continue;
+                    if (hands[side].TryMatchPullBack(now, handLocal[side], ref batclawMaxX[side], out float pullSpeed))
+                    {
+                        BeginBatclawPull(pc, player, victim, pullSpeed, now);
+                        return true;
+                    }
+                }
+                return true;
+            }
+
+            case BatclawPhase.Pulling:
+            {
+                focus = null;
+                currentStep = default;
+                if (EnemyReactionConfig.Get(ReactionGesture.BatclawPull).DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
+                // Keep the native 3D UE3 steel rope taut & reeling in while the enemy is pulled toward Batman!
+                if (batclawGun is { IsValid: true } pullingGun)
+                {
+                    try { UpdateNativeBatclawRope(pullingGun, player, victim, rightMuzzle, victimChest); }
+                    catch (Exception) { }
+                }
+                // Hide the cyan Pull-Back arrow on yank; never show any fallback texture cable!
+                CounterIndicators.SetBatclawVisual(false, showPullOnHand: false, default, default, drawFallbackCable: false);
+
+                // Allow throwing the punch IMMEDIATELY while the enemy is being pulled toward us!
+                for (int side = 0; side < 2; ++side)
+                {
+                    if (!handValid[side]) continue;
+                    bool punched = handStroke[side] == CombatStroke.Strike ||
+                        hands[side].TryMatchDirectCircleHit(now, Vector3.UnitX, out _, out _) ||
+                        hands[side].TryMatchDirectionalArrow(now, StrikePrompt.Uppercut, Vector3.UnitX, out _, out _);
+                    if (punched)
+                    {
+                        ExecuteBatclawTeleportLaunch(pc, player, manager, victim, side, gazeYawDeg, gazeForward, handWorld[side], now);
+                        return true;
+                    }
+                }
+
+                // 1-to-1 Arkham Shadow: pull the enemy only SLIGHTLY forward (~1.2m yank) so they stay at medium range
+                // with the Punch-To Reticle ready, then your punch teleports Batman right to them for the Slow-Mo Slam!
+                Vector3 toPlayer = player.Location - victim.Location;
+                toPlayer.Z = 0f;
+                float dist = toPlayer.Length();
+                float minStop = MathF.Max(140f, player.GetCollisionRadius() + victim.GetCollisionRadius() + 45f);
+                float stopDist = MathF.Max(minStop, batclawPullStartDist - 125f);
+
+                if (dist <= stopDist + 14f)
+                {
+                    EnterBatclawMidAirPunch(pc, player, victim, gazeYawDeg, now);
+                    return true;
+                }
+
+                Vector3 dir = toPlayer / dist;
+                float stepHoriz = MathF.Min(dist - stopDist, dtMs * BatclawPullSpeedUuPerMs);
+                Vector3 before = victim.Location;
+                victim.Move(new Vector3(dir.X * stepHoriz, dir.Y * stepHoriz, 0f));
+                float moved = MathF.Sqrt(HorizontalDistSq(before, victim.Location));
+                if (moved < 2f)
+                    EnterBatclawMidAirPunch(pc, player, victim, gazeYawDeg, now);
+                return true;
+            }
+
+            case BatclawPhase.MidAirPunch:
+            {
+                // Enemy has been pulled forward with the Arkham Shadow Punch-To Reticle on their chest!
+                // Throwing a punch teleports Batman right to them, flips them floating upside-down in mid-air, and triggers Slow-Mo!
+                focus = null;
+                currentStep = default;
+                if (EnemyReactionConfig.Get(ReactionGesture.BatclawPull).DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
+                CounterIndicators.SetBatclawVisual(false, false, default, default);
+                for (int side = 0; side < 2; ++side)
+                {
+                    if (!handValid[side]) continue;
+                    bool punched = handStroke[side] == CombatStroke.Strike ||
+                        hands[side].TryMatchDirectCircleHit(now, Vector3.UnitX, out _, out _) ||
+                        hands[side].TryMatchDirectionalArrow(now, StrikePrompt.Uppercut, Vector3.UnitX, out _, out _);
+                    if (punched)
+                    {
+                        ExecuteBatclawTeleportLaunch(pc, player, manager, victim, side, gazeYawDeg, gazeForward, handWorld[side], now);
+                        return true;
+                    }
+                }
+                return true;
+            }
+
+            case BatclawPhase.SlowMoSlam:
+            {
+                focus = victim;
+                comboEnds = now + 1500;
+                currentStep = new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head);
+                CounterIndicators.SetBatclawVisual(false, false, default, default);
+                // Keep other enemies circling naturally WITHOUT attacking or interrupting the slow-mo Hammer-Down Slam!
+                var launchTuning = batclawLaunchProfile ?? EnemyReactionConfig.Get(ReactionGesture.BatclawLaunch);
+                if (launchTuning.DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
+                // Keep slow-motion active & smoothly hold the enemy FLOATING UPSIDE-DOWN in mid-air (1-to-1 Arkham Shadow!)
+                if (player.WorldInfo is { IsValid: true } wi)
+                {
+                    slowMoWorld = wi;
+                    wi.TimeDilation = launchTuning.SlowMo;
+                }
+                UpdateUpsideDownFloat(victim, now);
+                for (int side = 0; side < 2; ++side)
+                {
+                    if (!handValid[side]) continue;
+                    // Downward Hammer-Down slam gesture (vv)!
+                    if (hands[side].TryMatchDirectionalArrow(now, StrikePrompt.HammerDown, Vector3.UnitX, out _, out float slamSpeed))
+                    {
+                        ExecuteBatclawSlowMoSlam(pc, player, victim, side, slamSpeed, gazeForward, handWorld[side], now);
+                        return true;
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void StartBatclawHook(RPlayerControllerCombat pc, RPawnPlayerBm player, RPawnVillain target,
+        Vector3 gazeForward, ReadOnlySpan<bool> handValid, ReadOnlySpan<Vector3> handLocal, long now)
+    {
+        batclawPhase = BatclawPhase.Hooked;
+        batclawTarget = target;
+        batclawRopeStraightened = false;
+        batclawPhaseEnds = now + 2600;
+        batclawMaxX[0] = handValid[0] ? handLocal[0].X : 0f;
+        batclawMaxX[1] = handValid[1] ? handLocal[1].X : 0f;
+
+        focus = null;
+        inBeatdown = false;
+        comboStep = 1;
+        currentStep = default;
+        promptShownAt = now;
+        comboEnds = now + 2600;
+
+        // Equip native 3D RHarpoonGun right into Batman's right hand (using calibrated HandPose + explicit SetHidden(false)
+        // so the real 3D Batclaw gun mesh is 100% solid & visible!) + fire native sound!
+        batclawGun = FindHarpoonGun(player);
+        Vector3 chestPos = target.Location + Vector3.UnitZ * 24f;
+        if (batclawGun is { IsValid: true } gun)
+        {
+            try
+            {
+                GadgetPoseOverride.HolsterHold(player, gun, 1);
+                if (player.Mesh is { IsValid: true } pm && gun.Mesh is { IsValid: true } gm &&
+                    GadgetPoseOverride.HandPose(gun, 1, out string handBone, out var loc, out var q))
+                {
+                    pm.DetachComponent(gm);
+                    pm.AttachComponent(gm, new FName(handBone), loc, GadgetPoseOverride.ToRotator(q), Vector3.One);
+                    gm.SetHidden(false);
+                }
+                else
+                {
+                    gun.AttachToHand(new FName("Bip01_R_Hand"));
+                    if (gun.Mesh is { IsValid: true } gmFallback) gmFallback.SetHidden(false);
+                }
+                if (gun.Mesh2 is { IsValid: true } gm2) gm2.SetHidden(false);
+                gun.SetHidden(false);
+                gun.HarpoonTarget = target;
+                gun.HarpoonTargetPos_0 = chestPos;
+                gun.PlayFireSound();
+                gun.ReSpawnProjectile();
+                // Prevent GadgetPoseOverride from redirecting FireHarpoonProjectile onto a random wall/surface!
+                GadgetPoseOverride.SuppressNextHarpoonAimRedirect = true;
+                gun.FireHarpoonProjectile(0, chestPos);
+            }
+            catch (Exception) { }
+        }
+        else if (player.StrikeWoosh is { IsValid: true } woosh)
+        {
+            player.StartAudioEvent(woosh);
+        }
+
+        // Square the enemy straight toward Batman before playing the hook reaction so they never flinch sideways!
+        Vector3 hookToPlayer = new(player.Location.X - target.Location.X, player.Location.Y - target.Location.Y, 0f);
+        if (hookToPlayer.LengthSquared() > 1f)
+        {
+            hookToPlayer = Vector3.Normalize(hookToPlayer);
+            FaceActorToward(target, hookToPlayer);
+        }
+        else hookToPlayer = Vector3.UnitX;
+
+        // Apply non-lethal standing chest-hooked recoil (RDmgType_ShockedStumble — distinct grabbed animation, never trips!).
+        ApplyBatclawDamage(player, target, EnemyReactionConfig.Get(ReactionGesture.BatclawHook), hookToPlayer);
+
+        PulseHaptic(2u, 0.85f, 0.14f, 140f);
+        Debug.Log($"AKVR Batclaw HOOKED target={target.Ptr} dist={MathF.Sqrt(HorizontalDistSq(player.Location, target.Location)):F0}uu");
+    }
+
+    private void BeginBatclawPull(RPlayerControllerCombat pc, RPawnPlayerBm player, RPawnVillain victim, float pullSpeed, long now)
+    {
+        batclawPhase = BatclawPhase.Pulling;
+        batclawPhaseEnds = now + 700;
+        batclawPullStartDist = MathF.Sqrt(HorizontalDistSq(player.Location, victim.Location));
+
+        // Keep the Batclaw gun + native UE3 rope visible while reeling the enemy in (stowed on arrival or punch)!
+        if (batclawGun is { IsValid: true } gun)
+        {
+            try
+            {
+                if (gun.ClawReleaseSound is { IsValid: true } snd) player.StartAudioEvent(snd);
+            }
+            catch (Exception) { }
+        }
+        else if (player.StrikeWoosh is { IsValid: true } woosh)
+        {
+            player.StartAudioEvent(woosh);
+        }
+
+        // Square the enemy straight toward Batman BEFORE playing the BatclawPull animation so the pull
+        // animation plays directly TOWARD us instead of sideways!
+        Vector3 towardPlayer = player.Location - victim.Location;
+        towardPlayer.Z = 0f;
+        if (towardPlayer.LengthSquared() > 1f)
+        {
+            towardPlayer = Vector3.Normalize(towardPlayer);
+            FaceActorToward(victim, towardPlayer);
+        }
+        else towardPlayer = Vector3.UnitX;
+        ApplyBatclawDamage(player, victim, EnemyReactionConfig.Get(ReactionGesture.BatclawPull), towardPlayer);
+
+        PulseHaptic(2u, 1.0f, 0.22f, 95f);
+        Debug.Log($"AKVR Batclaw PULL yanked speed={pullSpeed:F2}m/s dist={batclawPullStartDist:F0}uu");
+    }
+
+    private void EnterBatclawMidAirPunch(RPlayerControllerCombat pc, RPawnPlayerBm player, RPawnVillain victim,
+        float gazeYawDeg, long now)
+    {
+        StowBatclawGunOnly();
+        batclawPhase = BatclawPhase.MidAirPunch;
+        batclawPhaseEnds = now + 1600;
+        FaceTargetYaw(pc, player, victim, gazeYawDeg, minDeltaDeg: 18f);
+        focus = null;
+        currentStep = default;
+        promptShownAt = now;
+        comboEnds = now + 1600;
+        Debug.Log("AKVR Batclaw enemy pulled -> Punch-To Reticle ready for Teleport Launch!");
+    }
+
+    private void ExecuteBatclawTeleportLaunch(RPlayerControllerCombat pc, RPawnPlayerBm player, RBMCombatManager manager,
+        RPawnVillain victim, int handSide, float gazeYawDeg, Vector3 gazeForward, Vector3 handWorldPos, long now)
+    {
+        StowBatclawGunOnly();
+        CounterIndicators.SetBatclawVisual(false, false, default, default);
+        var launch = EnemyReactionConfig.Get(ReactionGesture.BatclawLaunch);
+        batclawLaunchProfile = launch;
+        if (launch.DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
+
+        // 1-to-1 Arkham Shadow: Batman TELEPORTS right up to the pulled enemy and faces them cleanly!
+        TeleportToStandoff(player, victim);
+        FaceTargetYaw(pc, player, victim, gazeYawDeg, minDeltaDeg: 8f);
+
+        Vector3 fwd = victim.Location - player.Location;
+        fwd.Z = 0f;
+        fwd = fwd.LengthSquared() > 1f ? Vector3.Normalize(fwd) : Vector3.UnitX;
+        Vector3 launchDir = Vector3.Normalize(fwd * 0.35f + Vector3.UnitZ * 0.94f);
+
+        // Non-lethal AIRBORNE launch punch (RDmgType_AirStrike) so the enemy's limbs flail while floating upside-down!
+        bool launchHead = launch.TargetBone != "Chest";
+        ApplyHit(pc, player, victim, handSide, launch, counter: false, critical: false, isSwing: false, isHead: launchHead,
+            launch.Damage, allowKo: launch.AllowKo && !launch.KeepStanding, directionalThrow: true, applyLaunch: false, launchDir,
+            ComputeContactPoint(victim, handWorldPos, hasHandWorld: true, isHead: launchHead), now, out _);
+
+        // Save mesh transform so we can smoothly flip the enemy UPSIDE-DOWN in mid-air and cleanly restore on impact!
+        if (victim.Mesh is { IsValid: true } vMesh)
+        {
+            batclawFlippedPawn = victim;
+            batclawOrigMeshRot = vMesh.Rotation;
+            batclawOrigMeshTrans = vMesh.Translation;
+        }
+        batclawSlowMoStartedAt = now;
+
+        // Lift & suspend the enemy FLOATING UPSIDE-DOWN IN MID-AIR right in front of Batman in 0.25x slow-motion!
+        try
+        {
+            victim.Move(Vector3.UnitZ * 42f);
+            victim.SetPhysics(Actor.EPhysics.PHYS_Falling);
+            Vector3 launchSide = new(-fwd.Y, fwd.X, 0f);
+            victim.Velocity = fwd * launch.PushPower + launchSide * launch.SideThrow + Vector3.UnitZ * launch.LiftPower;
+        }
+        catch (Exception) { }
+
+        if (player.WorldInfo is { IsValid: true } wi)
+        {
+            slowMoWorld = wi;
+            wi.TimeDilation = launch.SlowMo;
+        }
+        long floatMs = Math.Max(300L, (long)launch.FloatMs);
+        batclawPhase = BatclawPhase.SlowMoSlam;
+        batclawPhaseEnds = now + floatMs;
+        focus = victim;
+        currentStep = new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head);
+        promptShownAt = now;
+        comboEnds = now + floatMs;
+        Debug.Log("AKVR Batclaw teleport-launch landed -> enemy floating UPSIDE-DOWN in SLOW-MO -> HAMMER-DOWN SLAM!");
+    }
+
+    private void UpdateUpsideDownFloat(RPawnVillain victim, long now)
+    {
+        try
+        {
+            var launch = batclawLaunchProfile ?? EnemyReactionConfig.Get(ReactionGesture.BatclawLaunch);
+            float t = Math.Clamp((now - batclawSlowMoStartedAt) / MathF.Max(30f, launch.FlipMs), 0f, 1f);
+            float ease = 1f - (1f - t) * (1f - t);
+            if (victim.Mesh is { IsValid: true } vMesh && batclawFlippedPawn?.Ptr == victim.Ptr)
+            {
+                var r = batclawOrigMeshRot;
+                r.Roll += launch.FlipRoll * ease;
+                r.Pitch += launch.FlipPitch * ease;
+                vMesh.SetRotation(r);
+                // Keep upside-down torso suspended right at chest/head height in front of Batman!
+                vMesh.SetTranslation(batclawOrigMeshTrans + Vector3.UnitZ * (launch.LiftHeight * ease));
+            }
+            // Gentle slow-mo buoyancy so the enemy stays floating suspended in mid-air until slammed down!
+            if (victim.Physics == Actor.EPhysics.PHYS_Falling && victim.Velocity.Z < 15f)
+                victim.Velocity = new Vector3(victim.Velocity.X * 0.85f, victim.Velocity.Y * 0.85f, 22f);
+        }
+        catch (Exception) { }
+    }
+
+    // Tuner airborne effect for regular hits (e.g. an Uppercut given a flip or slow-mo in akvr_enemy_reactions.json):
+    // lifts/rotates the victim mesh, optionally slows world time, then restores everything after FloatMs.
+    private void StartAirTumble(RPawnVillain victim, ReactionProfile profile, long now)
+    {
+        if (batclawPhase != BatclawPhase.None) return; // the Batclaw launch owns mesh flip + slow-mo
+        EndAirTumble();
+        tumblePawn = victim;
+        tumbleProfile = profile;
+        tumbleStartedAt = now;
+        tumbleEndsAt = now + Math.Max((long)profile.FlipMs, (long)profile.FloatMs) + 60;
+        if (victim.Mesh is { IsValid: true } mesh)
+        {
+            tumbleOrigRot = mesh.Rotation;
+            tumbleOrigTrans = mesh.Translation;
+        }
+        else tumblePawn = null;
+        if (profile.SlowMo < 0.999f && victim.WorldInfo is { IsValid: true } wi)
+        {
+            try { wi.TimeDilation = profile.SlowMo; tumbleWorld = wi; } catch (Exception) { }
+        }
+    }
+
+    private void UpdateAirTumble(long now)
+    {
+        if (tumbleProfile is not { } p) return;
+        if (now >= tumbleEndsAt || tumblePawn is not { IsValid: true, Mesh: { IsValid: true } mesh })
+        {
+            EndAirTumble();
+            return;
+        }
+        try
+        {
+            float t = Math.Clamp((now - tumbleStartedAt) / MathF.Max(30f, p.FlipMs), 0f, 1f);
+            float ease = 1f - (1f - t) * (1f - t);
+            var r = tumbleOrigRot;
+            r.Roll += p.FlipRoll * ease;
+            r.Pitch += p.FlipPitch * ease;
+            mesh.SetRotation(r);
+            mesh.SetTranslation(tumbleOrigTrans + Vector3.UnitZ * (p.LiftHeight * ease));
+            if (p.FloatMs > 0f && tumblePawn.Physics == Actor.EPhysics.PHYS_Falling && tumblePawn.Velocity.Z < 15f)
+                tumblePawn.Velocity = new Vector3(tumblePawn.Velocity.X * 0.85f, tumblePawn.Velocity.Y * 0.85f, 22f);
+        }
+        catch (Exception) { }
+    }
+
+    private void EndAirTumble()
+    {
+        if (tumblePawn is { IsValid: true, Mesh: { IsValid: true } mesh })
+        {
+            try
+            {
+                mesh.SetRotation(tumbleOrigRot);
+                mesh.SetTranslation(tumbleOrigTrans);
+            }
+            catch (Exception) { }
+        }
+        if (tumbleWorld is { IsValid: true } wi && batclawPhase != BatclawPhase.SlowMoSlam)
+        {
+            try { wi.TimeDilation = 1.0f; } catch (Exception) { }
+        }
+        tumblePawn = null;
+        tumbleProfile = null;
+        tumbleWorld = null;
+        tumbleStartedAt = tumbleEndsAt = 0;
+    }
+
+    // Non-freezing AI attack deferral during Batclaw Pull -> Launch -> Slow-Mo Slam:
+    // Other enemies keep circling, breathing, and moving naturally, but do NOT start attacks or interrupt the slam!
+    private static void DeferOtherEnemyAttacks(RBMCombatManager manager, RPawnPlayerBm player, RPawnVillain victim)
+    {
+        try
+        {
+            manager.DelayNextAttack(1.8f);
+            var list = manager.UniqueCombatantList;
+            for (int i = 0; i < list.Count; ++i)
+            {
+                var enemy = list[i].Pawn;
+                if (enemy is not { IsValid: true } || enemy.Ptr == victim.Ptr) continue;
+                if (enemy.CombatMove is RCombatMove_VillainAttack { IsValid: true } atk && atk.Target == player)
+                {
+                    try { atk.ExitMove(); } catch (Exception) { }
+                }
+            }
+        }
+        catch (Exception) { }
+    }
+
+    // VR Menu testing toggle ("Combat testing: prevent enemies from attacking"):
+    // Keeps all enemies moving, circling, and reacting to your strikes naturally while blocking all enemy attacks!
+    private static void SuppressAllEnemyAttacks(RBMCombatManager manager, RPawnPlayerBm player)
+    {
+        try
+        {
+            manager.DelayNextAttack(2.5f);
+            var list = manager.UniqueCombatantList;
+            for (int i = 0; i < list.Count; ++i)
+            {
+                var enemy = list[i].Pawn;
+                if (enemy is not { IsValid: true }) continue;
+                if (enemy.CombatMove is RCombatMove_VillainAttack { IsValid: true } atk && atk.Target == player)
+                {
+                    try { atk.ExitMove(); } catch (Exception) { }
+                }
+                else if (enemy.CombatMove is RCombatMove_VillainSimultaneousAttack { IsValid: true } group)
+                {
+                    try { group.ExitMove(); } catch (Exception) { }
+                }
+            }
+        }
+        catch (Exception) { }
+    }
+
+    private void ExecuteBatclawSlowMoSlam(RPlayerControllerCombat pc, RPawnPlayerBm player, RPawnVillain victim,
+        int handSide, float slamSpeed, Vector3 gazeForward, Vector3 handWorldPos, long now)
+    {
+        // Restore 1.0x time immediately on impact!
+        ClearBatclaw(restoreTime: true);
+        batclawCooldownUntil = now + 900;
+
+        Vector3 fwd = new(gazeForward.X, gazeForward.Y, 0f);
+        fwd = fwd.LengthSquared() > 0.001f ? Vector3.Normalize(fwd) : Vector3.UnitX;
+        Vector3 slamDir = Vector3.Normalize(fwd * 0.45f - Vector3.UnitZ * 0.89f);
+
+        // Restore walking physics just before ApplyHit if needed so DamagedBy accepts the finisher cleanly!
+        try
+        {
+            if (victim.Physics == Actor.EPhysics.PHYS_Falling)
+                victim.SetPhysics(Actor.EPhysics.PHYS_Walking);
+        }
+        catch (Exception) { }
+
+        // Massive Batclaw Slam finisher (RDmgType_BatClawSlamSuper) -> slams the floating enemy straight down into the pavement!
+        var slam = EnemyReactionConfig.Get(ReactionGesture.BatclawSlowMoSlam);
+        bool slamHead = slam.TargetBone != "Chest";
+        ApplyHit(pc, player, victim, handSide, slam, counter: false, critical: true, isSwing: false, isHead: slamHead,
+            slam.Damage, allowKo: slam.AllowKo && !slam.KeepStanding, directionalThrow: true, applyLaunch: true, slamDir,
+            ComputeContactPoint(victim, handWorldPos, hasHandWorld: true, isHead: slamHead), now, out _);
+        PulseHaptic(3u, 1.0f, 0.65f, 70f);
+
+        focus = null;
+        currentStep = default;
+        comboStep = 0;
+        inBeatdown = false;
+        Debug.Log($"AKVR Batclaw SLOW-MO SLAM FINISHER landed speed={slamSpeed:F2}m/s!");
+    }
+
+    // Non-lethal Batclaw hook / pull reaction (always keeps the enemy alive for the follow-up launch).
+    private static void ApplyBatclawDamage(RPawnPlayerBm player, RPawnVillain enemy, ReactionProfile profile, Vector3 heading)
+    {
+        try
+        {
+            if (enemy.Health <= 2) enemy.Health = 3;
+            var hit = RBMBehaviour_HitReaction.DefaultObject.HitDmgInfo;
+            hit.Attacker = player;
+            hit.DamageType = ResolveDamageType(profile.Reaction) ?? RDmgType_SuperStun.StaticClass();
+            hit.DamageAmount = MathF.Min(profile.Damage, MathF.Max(1f, enemy.Health - 2f));
+            hit.bCanBeBlocked = false;
+            hit.bIgnoreBatmanAttackMove = true;
+            hit.HitReactionHeading = heading;
+            EnemyAnimPlayer.Arm(enemy, profile, 0);
+            enemy.DamagedBy(hit);
+            EnemyAnimPlayer.Commit(enemy);
+            // Pull velocity: PushPower travels along heading (toward Batman for the pull).
+            if (!profile.KeepStanding && (profile.PushPower != 0f || profile.SideThrow != 0f || profile.LiftPower != 0f))
+            {
+                Vector3 side = new(-heading.Y, heading.X, 0f);
+                enemy.Velocity = heading * profile.PushPower + side * profile.SideThrow + Vector3.UnitZ * profile.LiftPower;
+            }
+        }
+        catch (Exception) { }
+    }
+
+    private bool ValidBatclawTarget(RPawnVillain? enemy) =>
+        enemy is { IsValid: true, bDeleteMe: false, Health: > 0, bHostile: true,
+            bIsValidCombatant: true, bCanBeHitInCombat: true } &&
+        (batclawPhase == BatclawPhase.SlowMoSlam
+            ? (enemy.Physics == Actor.EPhysics.PHYS_Walking || enemy.Physics == Actor.EPhysics.PHYS_Falling)
+            : (enemy.Physics == Actor.EPhysics.PHYS_Walking &&
+               !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable()));
+
+    private void ClearBatclaw(bool restoreTime)
+    {
+        CounterIndicators.SetBatclawVisual(false, false, default, default);
+        if (batclawFlippedPawn is { IsValid: true, Mesh: { IsValid: true } fMesh })
+        {
+            try
+            {
+                fMesh.SetRotation(batclawOrigMeshRot);
+                fMesh.SetTranslation(batclawOrigMeshTrans);
+            }
+            catch (Exception) { }
+        }
+        batclawFlippedPawn = null;
+        batclawLaunchProfile = null;
+        if (restoreTime && slowMoWorld is { IsValid: true } wi)
+        {
+            try { wi.TimeDilation = 1.0f; } catch (Exception) { }
+        }
+        slowMoWorld = null;
+        if (batclawGun is { IsValid: true } gun)
+        {
+            try
+            {
+                HideNativeBatclawRope(gun);
+                gun.TurnOffProjectiles();
+                gun.AttachToBelt();
+            }
+            catch (Exception) { }
+            GadgetPoseOverride.HolsterRelease("batclaw cleared");
+        }
+        batclawGun = null;
+        batclawTarget = null;
+        batclawPhase = BatclawPhase.None;
+        batclawPhaseEnds = 0;
+    }
+
+    private bool UpdateNativeBatclawRope(RHarpoonGun gun, RPawnPlayerBm player, RPawnVillain victim,
+        Vector3 muzzleWorld, Vector3 victimChest)
+    {
+        try
+        {
+            var ropes = gun.HarpoonRope;
+            if (ropes.Count <= 0) return false;
+            // Hide any secondary multi-prong ropes (1, 2) so only ONE clean taut native cable connects muzzle -> enemy chest!
+            for (int i = 1; i < ropes.Count; ++i)
+            {
+                if (ropes[i] is { IsValid: true } extra)
+                {
+                    try { extra.DetachRopeEnd1(); } catch (Exception) { }
+                    try { extra.DetachRopeEnd2(); } catch (Exception) { }
+                    extra.SetHidden(true);
+                }
+            }
+            var rope = ropes[0];
+            if (rope is not { IsValid: true }) return false;
+            rope.SetHidden(false);
+
+            // Pin the 3-prong claw projectile right onto the enemy's chest & mark bFixed=true to stop flight curve!
+            try
+            {
+                var projs = gun.Projectile;
+                if (projs.Count > 0 && projs[0] is { IsValid: true } proj0)
+                {
+                    proj0.bFixed = true;
+                    proj0.WiggleSize = 0f;
+                    proj0.WiggleOffset = 0f;
+                    proj0.WigglePeriod = 0f;
+                    proj0.FireSpeed = 0f;
+                    proj0.SetLocation(victimChest);
+                    proj0.Velocity = default;
+                }
+                for (int i = 1; i < projs.Count; ++i)
+                {
+                    if (projs[i] is { IsValid: true } extraProj) extraProj.Hide(true);
+                }
+            }
+            catch (Exception) { }
+
+            // Rebuild the rope spline straight once after FireHarpoonProjectile so zero leftover lateral curve remains!
+            float span = MathF.Max(Vector3.Distance(muzzleWorld, victimChest), 20f);
+            rope.SetNoCollisions();
+            rope.bEnableRopeSpooling = false;
+            rope.SpoolEffectStength = 0f;
+            rope.RopeSphereWeight = 0f;
+            rope.AutoRopeLengthSlackRatio = 0f;
+            rope.AutoRopeLengthMinLength = 10f;
+            rope.AutoRopeLengthMaxLength = span;
+            rope.RopeLength = span;
+            rope.RopeSectionLength = span;
+            rope.AttachRopeEnd1WorldSpace(player, muzzleWorld, default, player.Mesh, 0f);
+            rope.AttachRopeEnd2WorldSpace(victim, victimChest, default, victim.Mesh, 0f);
+            if (!batclawRopeStraightened || !rope.GetIsRopeInitialised())
+            {
+                try { rope.FinaliseRope(); } catch (Exception) { }
+                rope.InitialiseRope();
+                batclawRopeStraightened = true;
+            }
+            rope.SetGradualRopeLengthChange(span, (RRopeComponentBase.ERopeLengthChangeType)0, 0.01f);
+            rope.UpdateRope();
+            return true;
+        }
+        catch (Exception) { return false; }
+    }
+
+    private static void FaceActorToward(RPawnVillain villain, Vector3 dir2D)
+    {
+        try
+        {
+            float yawRad = MathF.Atan2(dir2D.Y, dir2D.X);
+            float yawDeg = yawRad * (180f / MathF.PI);
+            villain.SetYawRadians(yawRad);
+            var desired = villain.DesiredRotation;
+            desired.Yaw = yawDeg;
+            desired.Pitch = 0f;
+            desired.Roll = 0f;
+            villain.DesiredRotation = desired;
+        }
+        catch (Exception) { }
+    }
+
+    private void StowBatclawGunOnly()
+    {
+        if (batclawGun is { IsValid: true } gun)
+        {
+            try
+            {
+                HideNativeBatclawRope(gun);
+                gun.TurnOffProjectiles();
+                gun.AttachToBelt();
+            }
+            catch (Exception) { }
+            GadgetPoseOverride.HolsterRelease("batclaw stowed");
+        }
+        batclawGun = null;
+    }
+
+    private static void HideNativeBatclawRope(RHarpoonGun gun)
+    {
+        try
+        {
+            var ropes = gun.HarpoonRope;
+            for (int i = 0; i < ropes.Count; ++i)
+            {
+                var rope = ropes[i];
+                if (rope is not { IsValid: true }) continue;
+                try { rope.DetachRopeEnd1(); } catch (Exception) { }
+                try { rope.DetachRopeEnd2(); } catch (Exception) { }
+                rope.SetHidden(true);
+            }
+        }
+        catch (Exception) { }
+    }
+
+    private bool ReadRightButtonA()
+    {
+        if (_readButtons == null) return false;
+        float lh = 0f, rh = 0f;
+        int mask = _readButtons(&lh, &rh);
+        return mask >= 0 && (mask & 4) != 0;
+    }
+
+    private static RHarpoonGun? FindHarpoonGun(RPawnPlayerBm player)
+    {
+        try
+        {
+            if (player.InvManager is not { IsValid: true } invMgr) return null;
+            var cur = invMgr.InventoryChain;
+            for (int guard = 0; guard < 64 && cur is { IsValid: true }; ++guard)
+            {
+                if (cur is RHarpoonGun gun) return gun;
+                cur = cur._Inventory;
+            }
+        }
+        catch (Exception) { }
+        return null;
+    }
+
+    private static RPawnVillain? FindBatclawTarget(RPawnPlayerBm player, RBMCombatManager manager,
+        Vector3 eye, Vector3 gazeForward)
+    {
+        var list = manager.UniqueCombatantList;
+        RPawnVillain? best = null;
+        float bestScore = float.PositiveInfinity;
+        for (int i = 0; i < list.Count; ++i)
+        {
+            var enemy = list[i].Pawn;
+            if (!ValidTarget(enemy)) continue;
+            float distSq = HorizontalDistSq(player.Location, enemy!.Location);
+            if (distSq < 140f * 140f || distSq > BatclawMaxRange * BatclawMaxRange) continue;
+            Vector3 chest = enemy.Location + Vector3.UnitZ * 20f;
+            float score = FreeflowContact.ScoreGazeTarget(eye, gazeForward, chest, BatclawMaxRange, MaxLockOnAngleDeg);
+            if (score >= bestScore) continue;
+            if (!player.FastTrace(chest, eye)) continue;
+            bestScore = score;
+            best = enemy;
+        }
+        return best;
     }
 }

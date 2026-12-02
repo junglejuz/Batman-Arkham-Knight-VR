@@ -36,7 +36,7 @@ internal sealed class BatmobileHandles
     private const float Mk2WheelLock = MathF.PI / 6f;
     private const float StockSteeringDeadzone = .30f; // XboxTypeS_LeftX -> aStrafe in BmInput.ini
     private const string Mk2Mesh = "Batmobile_MK2_Mesh.Mesh.Batmobile_MK2_Skin";
-    private enum Stage { None, Right, ConfirmRight, Left, ConfirmLeft, Switch, ConfirmSwitch }
+    private enum Stage { None, Right, ConfirmRight, Left, ConfirmLeft, Switch, ConfirmSwitch, Roof, ConfirmRoof }
     internal bool ExitPending => _ejectUntil != 0 && Environment.TickCount64 < _ejectUntil;
     internal uint FreeGestureHands { get; private set; }
     private readonly long[] _gestureResumeAt = new long[2];
@@ -84,6 +84,12 @@ internal sealed class BatmobileHandles
     private uint _switchNear;
     private int _previousSwitchInput = -1;
     private uint _switchGeneration;
+    private bool _roofOpenWanted;
+    private nint _roofVehicle;
+    private uint _roofNear;
+    private int _previousRoofInput = -1;
+    private uint _roofGeneration;
+    internal bool ShouldKeepRoofOpen(nint vehicle) => _roofVehicle == vehicle && _roofOpenWanted;
     private ulong _lastDepthFrame = ulong.MaxValue;
     private long _battleRequest;
     private bool _ejectAfterBattle;
@@ -159,6 +165,8 @@ internal sealed class BatmobileHandles
     internal void Reset()
     {
         ClearBattle();
+        _roofOpenWanted = false;
+        _roofVehicle = 0;
         ResetCockpitInputs();
     }
 
@@ -172,6 +180,7 @@ internal sealed class BatmobileHandles
         _stage = Stage.None;
         _ejectUntil = 0;
         ResetBattleSwitch();
+        ResetRoofSwitch();
         ResetHands();
     }
 
@@ -452,6 +461,67 @@ internal sealed class BatmobileHandles
         return near;
     }
 
+    private void ResetRoofSwitch()
+    {
+        _roofNear = 0;
+        _previousRoofInput = -1;
+        _roofGeneration = 0;
+    }
+
+    private uint UpdateRoofSwitch(RPlayerController controller, RVehicleBatmobileBase car,
+        ReadOnlySpan<Vector3> positions, ReadOnlySpan<bool> valid, ReadOnlySpan<float> scales, uint generation)
+    {
+        if (_stage != Stage.None || _vehicle != car.Ptr || _meshKey == null ||
+            !_profiles.TryGetValue(RoofSwitchKey, out var roofSwitch) || (_panel!() & 3) != 0 ||
+            controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor } ||
+            generation == 0)
+        {
+            ResetRoofSwitch();
+            return 0;
+        }
+        if (generation != _roofGeneration)
+        {
+            ResetRoofSwitch();
+            _roofGeneration = generation;
+        }
+        int raw = _buttons!(out _, out _);
+        if (raw < 0) { ResetRoofSwitch(); return 0; }
+        uint near = 0;
+        var inverse = Quaternion.Conjugate(Basis(car));
+        for (int hand = 0; hand < 2; hand++)
+        {
+            uint bit = 1u << hand;
+            if (!valid[hand] || (raw & (16 << hand)) == 0 || _hands[hand].Slot >= 0) continue;
+            var local = Vector3.Transform(positions[hand] - car.Location, inverse);
+            float radius = .08f * scales[hand];
+            if (Vector3.DistanceSquared(local, roofSwitch.Left.Position) <= radius * radius) near |= bit;
+        }
+        bool activate = (near & _roofNear & (uint)(raw & ~_previousRoofInput)) != 0;
+        _previousRoofInput = raw;
+        _roofNear = near;
+        if (activate)
+            ToggleRoof(car);
+        return near;
+    }
+
+    private void ToggleRoof(RVehicleBatmobileBase car)
+    {
+        _roofVehicle = car.Ptr;
+        _roofOpenWanted = !_roofOpenWanted;
+        if (_roofOpenWanted)
+        {
+            car.PlayCockpitOpen();
+            Feedback("Batmobile roof opened");
+        }
+        else
+        {
+            car.PlayCockpitClose();
+            Feedback("Batmobile roof closed");
+        }
+        Debug.Log($"AKVR Batmobile roof toggled: wanted={_roofOpenWanted}, isOpen={car.IsCockpitOpen()}, " +
+            $"bCockpitOpen={car.bCockpitOpen}, animSeq={car.CockpitAnimNode?.AnimSeqName}.");
+    }
+
     private void StopWheel()
     {
         if (_wheelHands != 0)
@@ -469,6 +539,7 @@ internal sealed class BatmobileHandles
         if (generation == 0 || (right != 0 && generation != right) || generation == _trackingGeneration) return;
         _trackingGeneration = generation;
         ResetBattleSwitch();
+        ResetRoofSwitch();
         ResetHands();
         if (!ExitPending) return;
         _input?.Invoke(4);
@@ -509,10 +580,16 @@ internal sealed class BatmobileHandles
             _draft = default;
             ResetHands();
         }
+        if (request == 5)
+        {
+            _stage = Stage.Roof;
+            _draft = default;
+            ResetHands();
+        }
         bool calibrated = _profiles.TryGetValue(_meshKey!, out Pair pair);
         Pair wheel = default;
         bool wheelCalibrated = !CockpitBattle && _wheelInput != null && _profiles.TryGetValue(WheelKey, out wheel);
-        bool switchCalibration = _stage is Stage.Switch or Stage.ConfirmSwitch;
+        bool switchCalibration = _stage is Stage.Switch or Stage.ConfirmSwitch or Stage.Roof or Stage.ConfirmRoof;
         bool ownsGrips = calibrated || wheelCalibrated;
         bool menu = (_panel!() & 3) != 0;
         int input = _buttons!(out float leftHeight, out float rightHeight);
@@ -521,6 +598,7 @@ internal sealed class BatmobileHandles
         {
             _input(_stage == Stage.None ? (ownsGrips ? 4 : 0) : 3);
             _switchNear = 0;
+            _roofNear = 0;
             _ejectUntil = 0;
             ResetHands();
             return;
@@ -550,7 +628,11 @@ internal sealed class BatmobileHandles
             CalibrateSwitch(pressed);
             return;
         }
-        pressed &= ~(int)UpdateBattleSwitch(controller, car, positions, valid, scales, _trackingGeneration);
+        uint battleNear = UpdateBattleSwitch(controller, car, positions, valid, scales, _trackingGeneration);
+        uint roofNear = UpdateRoofSwitch(controller, car, positions, valid, scales, _trackingGeneration);
+        if ((battleNear | roofNear) != 0 && _battleInput != null)
+            _battleInput(1, battleNear | roofNear);
+        pressed &= ~(int)(battleNear | roofNear);
         if (_battleRequest != 0) return;
         if (_stage == Stage.None && !ownsGrips) return;
         if (tracked != 3)
@@ -725,26 +807,28 @@ internal sealed class BatmobileHandles
 
     private string WheelKey => "wheel:" + _meshKey;
     private string SwitchKey => "battle:" + _meshKey;
+    private string RoofSwitchKey => "roof:" + _meshKey;
 
     private void CalibrateSwitch(int pressed)
     {
-        if (_stage == Stage.ConfirmSwitch && (pressed & 8) != 0)
+        bool roof = _stage is Stage.Roof or Stage.ConfirmRoof;
+        if (_stage is Stage.ConfirmSwitch or Stage.ConfirmRoof && (pressed & 8) != 0)
         {
-            _stage = Stage.Switch;
+            _stage = roof ? Stage.Roof : Stage.Switch;
             return;
         }
         if ((pressed & 3) == 0) return;
-        if (_stage == Stage.Switch)
+        if (_stage is Stage.Switch or Stage.Roof)
         {
             Grip point = _live[(pressed & 1) != 0 ? 0 : 1];
             _draft = new Pair(point, point);
-            _stage = Stage.ConfirmSwitch;
+            _stage = roof ? Stage.ConfirmRoof : Stage.ConfirmSwitch;
         }
-        else if (Save(SwitchKey, _draft))
+        else if (Save(roof ? RoofSwitchKey : SwitchKey, _draft))
         {
             _stage = Stage.None;
             ResetHands();
-            Feedback("Batmobile Battle Mode switch saved");
+            Feedback(roof ? "Batmobile roof switch saved" : "Batmobile Battle Mode switch saved");
         }
     }
 
@@ -957,6 +1041,8 @@ internal sealed class BatmobileHandles
             Stage.ConfirmLeft => "Squeeze left grip again to save. B to retry.",
             Stage.Switch => "Reach the Battle Mode switch. Squeeze either grip.",
             Stage.ConfirmSwitch => "Squeeze again to save the switch. B to retry.",
+            Stage.Roof => "Reach the Batmobile roof switch. Squeeze either grip.",
+            Stage.ConfirmRoof => "Squeeze again to save the roof switch. B to retry.",
             _ => null
         };
         if (Environment.TickCount64 < _statusUntil) prompt = _status;
@@ -976,8 +1062,9 @@ internal sealed class BatmobileHandles
             if (_stage is Stage.ConfirmRight or Stage.Left or Stage.ConfirmLeft)
                 Cross(_draft.Right.Position);
             if (_stage == Stage.ConfirmLeft) Cross(_draft.Left.Position);
-            if (_stage == Stage.ConfirmSwitch) Cross(_draft.Left.Position);
+            if (_stage is Stage.ConfirmSwitch or Stage.ConfirmRoof) Cross(_draft.Left.Position);
             if (_stage == Stage.None && marker && _profiles.TryGetValue(SwitchKey, out var dash)) Cross(dash.Left.Position);
+            if (_stage == Stage.None && marker && _profiles.TryGetValue(RoofSwitchKey, out var roofMarker)) Cross(roofMarker.Left.Position);
             if (_stage == Stage.None && marker && _meshKey != null && _profiles.TryGetValue(_meshKey, out var saved))
             {
                 Cross(saved.Left.Position);

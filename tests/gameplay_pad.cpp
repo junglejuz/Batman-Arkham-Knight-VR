@@ -542,6 +542,32 @@ int main() {
     CHECK((state.Gamepad.wButtons & (XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB)) ==
         (XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB));
 
+    {
+        GameplayPad menuPad(true);
+        InputSnapshot menuInput{};
+        menuInput.ready = menuInput.focused = true;
+        auto menuButtons = [&](uint64_t tick) {
+            menuPad.publish(menuInput, tick, false, false, 0, 0, false, 0, false,
+                false, 0, 0, false, {}, 0, 0, 0, true);
+            XINPUT_STATE result{};
+            CHECK(menuPad.read(0, &result, tick) == ERROR_SUCCESS);
+            return result.Gamepad.wButtons;
+        };
+        menuInput.hands[0].squeeze = {.8f, true};
+        CHECK(menuButtons(380) == XINPUT_GAMEPAD_LEFT_SHOULDER);
+        menuInput.hands[1].squeeze = {.8f, true};
+        CHECK(menuButtons(381) == shoulders);
+        menuInput.hands[0].squeeze.value = .4f;
+        menuInput.hands[1].squeeze.value = .5f;
+        CHECK(menuButtons(382) == XINPUT_GAMEPAD_RIGHT_SHOULDER);
+        menuPad.request_wheel(1);
+        CHECK(menuButtons(383) == XINPUT_GAMEPAD_DPAD_DOWN);
+        menuInput.hands[1].squeeze.value = .4f;
+        CHECK(menuButtons(384) == XINPUT_GAMEPAD_A);
+        menuInput.hands[1].squeeze.active = false;
+        CHECK(menuButtons(485) == 0);
+    }
+
     // Focused checks for the L3 run latch and right-A (A + grapple).
     {
         GameplayPad toggle(true);
