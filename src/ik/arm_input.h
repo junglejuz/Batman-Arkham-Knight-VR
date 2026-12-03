@@ -66,6 +66,9 @@ void akvr_hand_gestures_invalidate();
 inline constexpr float akvr_wrist_side_bend_limit = 25.f;
 float akvr_wrist_side_bend(unsigned side);
 void akvr_wrist_side_bend_set(unsigned side, float degrees);
+inline constexpr float akvr_close_elbow_swivel_limit = 45.f;
+float akvr_close_elbow_swivel(unsigned side);
+void akvr_close_elbow_swivel_set(unsigned side, float degrees);
 float akvr_arm_forearm_twist(unsigned side);
 void akvr_arm_forearm_twist_set(unsigned side, float degrees);
 float akvr_arm_upper_roll(unsigned side);
@@ -73,6 +76,7 @@ void akvr_arm_upper_roll_set(unsigned side, float degrees);
 void akvr_arm_ik_drive_enable(bool value);
 void akvr_arm_ik_recenter();
 void akvr_arm_ik_publish_cockpit(const akvr::ik::CockpitArmView&);
+bool akvr_arm_ik_latest_cockpit(akvr::ik::CockpitArmView& out);
 bool akvr_arm_ik_cockpit_current(uint64_t finalize);
 int akvr_arm_ik_read_cockpit_grip(unsigned side, uintptr_t driver, uintptr_t vehicle, uint64_t finalize,
     akvr::ik::Vec3 vehicleLocation, akvr::ik::Quat vehicleBasis, akvr::ik::CalibratedGripPoseV3*,

@@ -74,6 +74,10 @@ struct HeadTrackState
 };
 bool           akvr_head_install();    // build the epilogue additive stub (lazy, idempotent)
 void           akvr_head_toggle();     // on/off; auto-recenters on enable, disables freecam
+void           akvr_batmobile_recenter_enabled_set(bool enabled);
+bool           akvr_batmobile_recenter_enabled();
+unsigned       akvr_batmobile_recenter_remaining();
+void           akvr_batmobile_recenter_warning_drawn();
 void           akvr_head_recenter();   // set the current head pose as the zero reference
 void           akvr_head_update();     // call each Present: pose -> delta -> cave int32 slots
 HeadTrackState akvr_head_state();

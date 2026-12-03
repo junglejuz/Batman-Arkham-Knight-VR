@@ -828,15 +828,17 @@ namespace {
         // regeneration note below for why this key is in the list at all.
         { "MaxFPS=",                   "120"   , true },
         { "DefaultMaxFPS=",            "120"   , true },
+        // HALFRESFX 2026-12-02 (player: cannon smoke indoors dropped 72 -> ~56 fps): the game draws particles into its own
+        // half-resolution buffer (NVParticleDownsampling) only while the picture is at most NVHalfResParticlesMaxResX x
+        // NVHalfResParticlesMaxResY = 2560 x 1600. Each VR eye is taller (e.g. 1904 x 2080), so VR never got it and every
+        // smoke card was shaded at full size, twice. Raised to 4096 x 4096: same cannon test 69 fps (mostly 65-73) with more
+        // smoke on screen, GPU 90% -> 83%; the look is the game's own one at 1600p and below (player: "Looks right").
+        { "NVHalfResParticlesMaxResX=", "4096" , false },
+        { "NVHalfResParticlesMaxResY=", "4096" , false },
     };
 
     int  g_dxgi11 = -1;     // DXGI11: 0 off, 1 game calls only, 2 every call: see hooks.cpp install_creation_hooks. -1 (default) = SVRAUTO
     int g_comfortChanged = -1;      // -1 = not attempted, else lines flipped
-    // THREADLAG 2026-12-01: akvr_settings.ini threadlag=1 writes OneFrameThreadLag=True (the game thread may run one
-    // frame ahead of the render thread = the two overlap instead of taking turns). Default 0 = False, as THREADSYNC
-    // chose for marker / rain alignment. Under engine stereo both eyes come from one frame and are submitted with
-    // their stamped pose, so this is an A/B switch to test in the headset, not a default.
-    bool g_threadLag = false;
 
     // Is geo-11 installed alongside us? `d3dxdm.ini` is its stereo config and
     // nothing else ships that name, so its presence in Binaries\Win64 is a
@@ -939,9 +941,6 @@ namespace {
             // targets". It crashed twice with the test tools on, not since they are off (FIX_CHANGES 6).
             if (force && g_geo11 && windowKey && !g_engH)
                 force = nullptr;
-            static const ConfigForce kLagOn = { "OneFrameThreadLag=", "True", false };   // THREADLAG
-            if (force && g_threadLag && strcmp(force->key, "OneFrameThreadLag=") == 0)
-                force = &kLagOn;
             // DOFON 2026-10-06 - JJ: choosing "on" again changed nothing: dofoff=0 only stopped forcing False, so the file
             // kept the False an earlier start had written (his "on" comparison runs were really off). On = the game's own
             // values back: True in [SystemSettings] and the quality buckets 2-5 (stock; bucket 1, Mobile and Flash are
@@ -3039,7 +3038,7 @@ namespace {
         char buf[4096]; DWORD got = 0;
         {
             static char all[65536]; DWORD n = 0;
-            if (ReadFile(h, all, sizeof(all) - 1, &n, nullptr) && n) { all[n] = 0; g_dxgi11 = read_int(all, "dxgi11", -1); g_dlssMode = read_int(all, "dlss", 0); g_threadLag = read_int(all, "threadlag", 0) != 0; }   // DLSS D1: the whole file (buf below is only 4 KB); THREADLAG
+            if (ReadFile(h, all, sizeof(all) - 1, &n, nullptr) && n) { all[n] = 0; g_dxgi11 = read_int(all, "dxgi11", -1); g_dlssMode = read_int(all, "dlss", 0); }   // DLSS D1: the whole file (buf below is only 4 KB)
             SetFilePointer(h, 0, nullptr, FILE_BEGIN);
         }
         if (ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr) && got)
@@ -3290,7 +3289,6 @@ bool        akvr_early_enabled()    { return g_enabled; }
 int         akvr_early_width()      { return render_w(); }
 int         akvr_early_height()     { return render_h(); }
 bool        akvr_early_geo11()      { return g_geo11; }
-bool        akvr_early_thread_lag() { return g_threadLag; }   // THREADLAG: hooks.cpp writes it back on save
 // SVRAUTO 2026-10-09 / DXGI11-CAPTURE 2026-11-29: enable the game-only DXGI 1.1
 // factory upgrade automatically in engine stereo (-akn) regardless of OpenXR
 // runtime. Both SteamVR and external OpenXR capture/mirror layers (such as

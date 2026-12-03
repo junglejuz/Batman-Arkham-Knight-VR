@@ -16,10 +16,10 @@
 #include "hud_attachments.h"
 bool akvr_radial_wheel_open();
 bool akvr_camera_sample_arm_bones(hud_attachments::RigPose& out);
-bool akvr_early_thread_lag();   // THREADLAG3: earlyres.cpp, akvr_settings.ini threadlag=
 #include "xr.h"           // akvr_xr_head_deg / akvr_xr_session_running (M4a-3)
 #include "gamepad.h"      // SWINGEASE: right stick in use
 #include "input/gameplay_bridge.h"
+#include "input/cockpit_recenter.h"
 #include "input/batarang_aim.h"
 #include "input/gadget_aim.h"
 #include "akn_link.h"
@@ -634,6 +634,22 @@ namespace
     std::atomic<bool> g_fpActive{false};
     std::atomic<ULONGLONG> g_fpActiveAt{0};
     std::atomic<bool> g_fpGrappling{false};
+    // CHALLENGEFP: pre-fight combat challenges stay 3rd-person with head visible, then smoothly
+    // glide into 1st-person (hiding head + engaging IK) when fighting begins.
+    std::atomic<int> g_fpChallengeDefer{0};
+    std::atomic<ULONGLONG> g_fpChallengeDeferTick{0};
+    std::atomic<bool> g_fpHeadHideAllowed{true};
+    std::atomic<bool> g_worldResetRequested{false};
+    float g_fpBlend = 1.0f;
+    bool g_fpBlendActive = false;
+    LARGE_INTEGER g_fpBlendLast{};
+    bool fp_challenge_deferred()
+    {
+        if (g_fpChallengeDefer.load(std::memory_order_acquire) == 0) return false;
+        const ULONGLONG tick = g_fpChallengeDeferTick.load(std::memory_order_acquire);
+        const ULONGLONG now = GetTickCount64();
+        return tick != 0 && now >= tick && (now - tick) < 500;
+    }
     // GADGETFP: the aim read-back ends first-person gameplay only when Batman is not on foot in first person.
     bool aim_blocks_fp() { return g_rbHead && !(g_fpAimOnFoot.load() && g_fpActive.load()); }
     std::atomic<ULONGLONG> g_fpLevelAt{0};
@@ -727,60 +743,13 @@ namespace
         const char* sp = strchr(full, ' '); const size_t n = sp ? (size_t)(sp - full) : strlen(full), m = strlen(cls);
         return n >= m && _strnicmp(full + n - m, cls, m) == 0;
     }
-    // FPCLASSES 2026-12-01: the skeleton / pawn searches name raw pointers through the engine (GetFullName). Some of those
-    // pointers are the render thread's own objects; with threadlag=1 the render thread changes them at the same moment and
-    // the engine faulted (crash recorder 12:07:37, 12:11:08). So the answers are remembered: normal sessions (threadlag=0)
-    // note which classes (vtable offsets in the exe) were skeletons / pawns in akvr_captures\fp_classes.txt, and with
-    // threadlag=1 objects are recognised from that list only - no engine naming of unknown pointers. threadlag=0 searches
-    // exactly as before (it only also writes the list).
-    constexpr int kFpCls = 32;
-    uint32_t g_fpSkelVt[kFpCls] = {}, g_fpPawnVt[kFpCls] = {};
-    int g_fpSkelN = 0, g_fpPawnN = 0;
-    bool g_fpClsLoaded = false;
-    void fp_cls_path(wchar_t* p)
-    {
-        GetModuleFileNameW(nullptr, p, MAX_PATH);
-        if (wchar_t* sl = wcsrchr(p, L'\\')) { sl[1] = 0; wcscat_s(p, MAX_PATH, L"akvr_captures\\fp_classes.txt"); } else p[0] = 0;
-    }
-    void fp_cls_load()
-    {
-        if (g_fpClsLoaded) return;
-        g_fpClsLoaded = true;
-        wchar_t p[MAX_PATH]; fp_cls_path(p);
-        FILE* f = nullptr; if (!p[0] || _wfopen_s(&f, p, L"r") != 0 || !f) return;
-        char line[64]; unsigned v = 0;
-        while (fgets(line, sizeof(line), f))
-        {
-            if (sscanf_s(line, "skel %x", &v) == 1 && g_fpSkelN < kFpCls) g_fpSkelVt[g_fpSkelN++] = v;
-            else if (sscanf_s(line, "pawn %x", &v) == 1 && g_fpPawnN < kFpCls) g_fpPawnVt[g_fpPawnN++] = v;
-        }
-        fclose(f);
-    }
-    bool fp_cls_has(const uint32_t* list, int n, uint32_t v) { for (int i = 0; i < n; ++i) if (list[i] == v) return true; return false; }
-    void fp_cls_learn(bool skel, uint32_t v)   // remember a class confirmed by name (normal sessions only)
-    {
-        uint32_t* list = skel ? g_fpSkelVt : g_fpPawnVt; int& n = skel ? g_fpSkelN : g_fpPawnN;
-        if (fp_cls_has(list, n, v) || n >= kFpCls) return;
-        list[n++] = v;
-        wchar_t p[MAX_PATH]; fp_cls_path(p);
-        FILE* f = nullptr; if (!p[0] || _wfopen_s(&f, p, L"a") != 0 || !f) return;
-        fprintf(f, "%s %x\n", skel ? "skel" : "pawn", v);
-        fclose(f);
-    }
     bool fp_is_skel(uintptr_t q)
     {
         uintptr_t vt = 0;
         if (q < 0x10000 || q > 0x7FFFFFFFFFFFULL || (q & 3) || !fp_rd(q, vt)) return false;
         if (vt == g_fpExe + 0x1BDCBA0 || vt == g_fpExe + 0x1BDD310) return true;
-        if (!fp_in_exe(vt)) return false;
-        fp_cls_load();
-        const uint32_t off = (uint32_t)(vt - g_fpExe);
-        if (fp_cls_has(g_fpSkelVt, g_fpSkelN, off)) return true;   // FPCLASSES
-        if (akvr_early_thread_lag()) return false;                   // FPCLASSES: never name unknown pointers with the lag
         char nm[160];   // FPFIX2: any class named ...SkeletalMeshComponent (Rocksteady's own native subclasses too)
-        const bool skel = fp_fullname(q, nm, sizeof(nm)) && fp_class_is(nm, "SkeletalMeshComponent");
-        if (skel) fp_cls_learn(true, off);
-        return skel;
+        return fp_in_exe(vt) && fp_fullname(q, nm, sizeof(nm)) && fp_class_is(nm, "SkeletalMeshComponent");
     }
     bool fp_bone_named(uintptr_t mesh, uint64_t name, float out[3])
     {
@@ -844,16 +813,9 @@ namespace
             uintptr_t p = 0, vt = 0;
             if (!fp_rd(pc + off, p) || p < 0x10000 || p > 0x7FFFFFFFFFFFULL || (p & 3) || p == pc) continue;
             if (!fp_rd(p, vt) || !fp_in_exe(vt)) continue;
-            fp_cls_load();
-            const uint32_t voff = (uint32_t)(vt - g_fpExe);
-            const bool known = fp_cls_has(g_fpPawnVt, g_fpPawnN, voff);   // FPCLASSES
-            if (!known)
-            {
-                if (akvr_early_thread_lag()) continue;   // FPCLASSES: never name unknown pointers with the lag
-                char nm[160];
-                if (!fp_fullname(p, nm, sizeof(nm)) || !strstr(nm, "Pawn")) continue;   // only pawns (by class name)
-            }
-            for (int o2 = 0x40; o2 < 0x1000; o2 += 4) { uintptr_t b = 0; if (fp_rd(p + o2, b) && b == pc) { g_fpPawnOff = off; if (!known) fp_cls_learn(false, voff); return p; } }
+            char nm[160];
+            if (!fp_fullname(p, nm, sizeof(nm)) || !strstr(nm, "Pawn")) continue;   // only pawns (by class name)
+            for (int o2 = 0x40; o2 < 0x1000; o2 += 4) { uintptr_t b = 0; if (fp_rd(p + o2, b) && b == pc) { g_fpPawnOff = off; return p; } }
         }
         return 0;
     }
@@ -861,11 +823,6 @@ namespace
     // FPFIX: one report per new actor - what it holds (pointer fields with the game's vtables, skeleton candidates, bones)
     void fp_report(uintptr_t actor, const char* what)
     {
-        // THREADLAG3 2026-12-01: this diagnostic asks the engine to name every object any field of the actor points at.
-        // Some are the render thread's own objects. With threadlag=1 the render thread works on them at the same moment,
-        // and the probe crashed the game at the start of gameplay (crash recorder 12:07:37: fp_report -> GetFullName ->
-        // engine fault). Diagnostics only, so it is skipped with the lag; threadlag=0 = as before.
-        if (akvr_early_thread_lag()) return;
         static uintptr_t s_done[8] = {}; static int s_n = 0;
         for (int i = 0; i < s_n; ++i) if (s_done[i] == actor) return;
         if (s_n < 8) s_done[s_n++] = actor; else return;
@@ -1059,7 +1016,7 @@ namespace
         constexpr uint32_t kCinematic = 1u << 16;
         constexpr uint32_t kIsGrappling = 1u << 20;
         constexpr uint32_t kIsGliding = 1u << 21;
-        constexpr uint8_t kWalking = 1, kFalling = 2;
+        constexpr uint8_t kWalking = 1, kFalling = 2, kFlying = 4;
         const uintptr_t pawn = g_fpActor, pc = g_fpPc;
         uintptr_t controlled = 0, owner = 0, pawnClass = 0, controllerClass = 0;
         if (!pc || !pawn || !fp_rd(pc + kControllerPawn, controlled) || controlled != pawn ||
@@ -1115,7 +1072,8 @@ namespace
             const bool keepGadgetIk = akvr_gadget_keep_ik_active();
             const bool allowedMove = !specialMove || keepGadgetIk || isGrappling || fp_gadget_move(specialMove);
             if (!isGrappling && !poseAttached &&
-                ((physics != kWalking && !keepGadgetIk && !(physics == kFalling && g_fpRemoveLocomotionBob.load())) ||
+                ((physics != kWalking && !keepGadgetIk &&
+                  !((physics == kFalling || physics == kFlying) && g_fpRemoveLocomotionBob.load())) ||
                  !allowedMove)) return false;
             const float* location = (const float*)(pawn + kPawnLocation);
             const float* velocity = (const float*)(pawn + kVelocity);
@@ -1442,6 +1400,67 @@ namespace
             ray.generation == akvr_xr_head_tracking_generation() && now >= ray.tick && now - ray.tick <= 100;
     }
 
+    void cockpit_driving_player_move_inner(uintptr_t controller, float dt, const BattleCamera& battle, const CockpitDriver& driver, float turn)
+    {
+        constexpr uintptr_t worldInfoOff = 0x9C, rotation = 0xD0, pawn = 0x29C, gameInfoOff = 0x5AC;
+        constexpr uintptr_t simObj = 0x6A4, gameFlagsOff = 0xAE0, batmobileFlags = 0x11DC, yawOffset = 0x1910;
+        constexpr uintptr_t transformationTurnFactor = 0x39C;
+        constexpr uint32_t splitscreenCaptureMode = 0x80000000u;
+        constexpr uint32_t forceBattleModeMovement = 0x80u;
+        const auto vehicle = driver.vehicle;
+        __try {
+            if (*(const uintptr_t*)(controller + pawn) != vehicle) {
+                clear_forced_battle_movement();
+                g_drivingPlayerMove(controller, dt);
+                return;
+            }
+            const auto sim = *(const uintptr_t*)(vehicle + simObj);
+            const float turnFactor = sim ? *(const float*)(sim + transformationTurnFactor) : 0.f;
+            if (!std::isfinite(turnFactor) || turnFactor <= 0.f || turnFactor > 179.f) {
+                clear_forced_battle_movement();
+                g_drivingPlayerMove(controller, dt);
+                return;
+            }
+            if (g_forcedBattleMoveVehicle && g_forcedBattleMoveVehicle != vehicle)
+                clear_forced_battle_movement();
+            if (std::fabs(turn) > 0.f) {
+                *(uint32_t*)(vehicle + batmobileFlags) |= forceBattleModeMovement;
+                g_forcedBattleMoveVehicle = vehicle;
+            } else if (g_forcedBattleMoveVehicle == vehicle) {
+                clear_forced_battle_movement();
+            }
+            const auto worldInfo = *(const uintptr_t*)(controller + worldInfoOff);
+            const auto gameInfo = worldInfo ? *(const uintptr_t*)(worldInfo + gameInfoOff) : 0;
+            uint32_t savedGameFlags = 0;
+            if (gameInfo) {
+                savedGameFlags = *(const uint32_t*)(gameInfo + gameFlagsOff);
+                *(uint32_t*)(gameInfo + gameFlagsOff) = savedGameFlags | splitscreenCaptureMode;
+            }
+            struct Rotation { int32_t pitch, yaw, roll; };
+            auto& controllerRotation = *(Rotation*)(controller + rotation);
+            auto& cameraRotation = *(Rotation*)(battle.camera + OFF_PITCH);
+            auto& offset = *(int32_t*)(vehicle + yawOffset);
+            const Rotation savedController = controllerRotation, savedCamera = cameraRotation;
+            const int32_t savedOffset = offset;
+            const Rotation drivingBasis{0, *(const int32_t*)(vehicle + rotation + sizeof(int32_t)), 0};
+            controllerRotation = cameraRotation = drivingBasis;
+            offset = -static_cast<int32_t>(std::lround(turn * turnFactor / ROT2DEG));
+            g_drivingPlayerMove(controller, dt);
+            offset = savedOffset;
+            // Keep controller yaw aligned with the Batmobile chassis while in Cockpit Battle Mode
+            // so Battle Mode dodge, thruster FX, and exit transitions never use a stale background yaw.
+            controllerRotation = {savedController.pitch, drivingBasis.yaw, savedController.roll};
+            cameraRotation = savedCamera;
+            if (gameInfo)
+                *(uint32_t*)(gameInfo + gameFlagsOff) = savedGameFlags;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_forcedBattleMoveVehicle = 0;
+            g_cockpitDriver.publish({});
+            g_drivingPlayerMove(controller, dt);
+        }
+    }
+
     void cockpit_driving_player_move(uintptr_t controller, float dt)
     {
         BattleCamera battle{};
@@ -1454,67 +1473,7 @@ namespace
             g_drivingPlayerMove(controller, dt);
             return;
         }
-
-        // Reflected Actor.WorldInfo (0x9C), Actor.Rotation (0xD0), Controller.Pawn (0x29C),
-        // WorldInfo.Game (0x5AC), RGameInfo.bSplitscreenCaptureMode (0xAE0 bit 31),
-        // SVehicle.SimObj (0x6A4), RVehicleBatmobileBase.bForceBattleModeMovement (0x11DC bit 7),
-        // RVehicleBatmobileBase.BattleModeYawOffset (0x1910), and
-        // RVehicleSimBatmobile.TransformationTurnFactor (0x39C).
-        // Setting bSplitscreenCaptureMode during DrivingPlayerMove takes the game's
-        // chassis-relative movement branch (projecting aForward/aStrafe by vehicle->Rotation
-        // instead of the background game camera axes). Setting bForceBattleModeMovement while
-        // turning sets sim->BattleModeMoving so UpdateVehicle applies yaw torque even when
-        // stationary (AbsoluteMoveDirection == 0).
-        constexpr uintptr_t worldInfoOff = 0x9C, rotation = 0xD0, pawn = 0x29C, gameInfoOff = 0x5AC;
-        constexpr uintptr_t simObj = 0x6A4, gameFlagsOff = 0xAE0, batmobileFlags = 0x11DC, yawOffset = 0x1910;
-        constexpr uintptr_t transformationTurnFactor = 0x39C;
-        constexpr uint32_t splitscreenCaptureMode = 0x80000000u;
-        constexpr uint32_t forceBattleModeMovement = 0x80u;
-        const auto vehicle = driver.vehicle;
-        if (*(const uintptr_t*)(controller + pawn) != vehicle) {
-            clear_forced_battle_movement();
-            g_drivingPlayerMove(controller, dt);
-            return;
-        }
-        const auto sim = *(const uintptr_t*)(vehicle + simObj);
-        const float turnFactor = sim ? *(const float*)(sim + transformationTurnFactor) : 0.f;
-        if (!std::isfinite(turnFactor) || turnFactor <= 0.f || turnFactor > 179.f) {
-            clear_forced_battle_movement();
-            g_drivingPlayerMove(controller, dt);
-            return;
-        }
-        if (g_forcedBattleMoveVehicle && g_forcedBattleMoveVehicle != vehicle)
-            clear_forced_battle_movement();
-        if (std::fabs(turn) > 0.f) {
-            *(uint32_t*)(vehicle + batmobileFlags) |= forceBattleModeMovement;
-            g_forcedBattleMoveVehicle = vehicle;
-        } else if (g_forcedBattleMoveVehicle == vehicle) {
-            clear_forced_battle_movement();
-        }
-        const auto worldInfo = *(const uintptr_t*)(controller + worldInfoOff);
-        const auto gameInfo = worldInfo ? *(const uintptr_t*)(worldInfo + gameInfoOff) : 0;
-        uint32_t savedGameFlags = 0;
-        if (gameInfo) {
-            savedGameFlags = *(const uint32_t*)(gameInfo + gameFlagsOff);
-            *(uint32_t*)(gameInfo + gameFlagsOff) = savedGameFlags | splitscreenCaptureMode;
-        }
-        struct Rotation { int32_t pitch, yaw, roll; };
-        auto& controllerRotation = *(Rotation*)(controller + rotation);
-        auto& cameraRotation = *(Rotation*)(battle.camera + OFF_PITCH);
-        auto& offset = *(int32_t*)(vehicle + yawOffset);
-        const Rotation savedController = controllerRotation, savedCamera = cameraRotation;
-        const int32_t savedOffset = offset;
-        const Rotation drivingBasis{0, *(const int32_t*)(vehicle + rotation + sizeof(int32_t)), 0};
-        controllerRotation = cameraRotation = drivingBasis;
-        offset = -static_cast<int32_t>(std::lround(turn * turnFactor / ROT2DEG));
-        g_drivingPlayerMove(controller, dt);
-        offset = savedOffset;
-        // Keep controller yaw aligned with the Batmobile chassis while in Cockpit Battle Mode
-        // so Battle Mode dodge, thruster FX, and exit transitions never use a stale background yaw.
-        controllerRotation = {savedController.pitch, drivingBasis.yaw, savedController.roll};
-        cameraRotation = savedCamera;
-        if (gameInfo)
-            *(uint32_t*)(gameInfo + gameFlagsOff) = savedGameFlags;
+        cockpit_driving_player_move_inner(controller, dt, battle, driver, turn);
     }
 
     void install_cockpit_driving()
@@ -1585,6 +1544,20 @@ namespace
     {
         __try
         {
+            if (g_worldResetRequested.exchange(false, std::memory_order_acq_rel))
+            {
+                g_fpTarget = 0; g_fpMesh = 0; g_fpMeshOff = -1; g_fpActor = 0; g_fpMeshVt = 0; g_fpPc = 0;
+                g_fpScanAt = 0; g_fpOffOk = false;
+                g_fpBobMesh = 0; g_fpBobPawn = 0; g_fpBobController = 0;
+                g_fpBobPawnClass = 0; g_fpBobControllerClass = 0; g_fpBobVerified = false;
+                g_fpYawPawn = 0; g_fpYawMesh = 0; g_fpYawCamera = 0;
+                g_fpLocomotionBob.reset(); g_fpCrouchBlend.reset();
+                g_fpGrappling.store(false); g_fpActive.store(false); g_fpActiveAt.store(0); g_fpLevelAt.store(0);
+                g_fpHeadHideAllowed.store(true);
+                g_fpBlend = 1.0f; g_fpBlendActive = false; g_fpBlendLast.QuadPart = 0;
+                g_forcedBattleMoveVehicle = 0;
+                clear_fp_view_yaw();
+            }
             copy_fix(cam);      // AIMHEAD: the get in / out copy of the head taken off
             tilt_smooth(cam);   // SWINGEASE (its own switch; replaced TILTSMOOTH)
             if (g_exOn) exact_head(cam);   // DIVEFIX: the head onto the camera as it will be shown
@@ -1594,29 +1567,95 @@ namespace
             {   // FIRSTPERSON: the camera at Batman's head (CAMRESTORE takes it off again for the game, like CAMSMOOTH's part)
                 float e[3];
                 bool level = false;
-                const bool fp = g_fpOn && fp_eye(cam, e, p, level);
-                if (!fp) {
+                const bool deferred = fp_challenge_deferred();
+                const bool pullingOut = deferred && g_fpOn && g_fpActive.load() && g_fpBlend > 0.0f;
+                const bool wantEye = (!deferred || pullingOut) && g_fpOn;
+                const bool haveEye = wantEye && fp_eye(cam, e, p, level);
+                if (deferred && !haveEye) {
+                    g_fpBlend = 0.0f;
+                    g_fpBlendActive = true;
+                    g_fpBlendLast.QuadPart = 0;
+                    g_fpHeadHideAllowed.store(false, std::memory_order_release);
+                }
+                if (!haveEye) {
                     g_fpGrappling.store(false);
                     g_fpLocomotionBob.interrupt();
                     clear_fp_view_yaw();
+                    if (!deferred) {
+                        g_fpBlend = 1.0f;
+                        g_fpBlendActive = false;
+                        g_fpBlendLast.QuadPart = 0;
+                        g_fpHeadHideAllowed.store(true, std::memory_order_release);
+                    }
                 }
                 if (g_charWanted) { float hh[3], oo[3]; const bool ok = fp_body(hh, oo, p); if (ok) { for (int i = 0; i < 3; ++i) { g_charPos[i] = oo[i]; g_charHead[i] = hh[i]; } } g_charOk = ok ? 1 : 0; }   // CHARPOS
-                g_fpActive = fp;
-                g_fpActiveAt.store(fp?GetTickCount64():0);
-                g_fpLevelAt.store(level ? GetTickCount64() : 0);
-                if (fp)
+                if (haveEye)
                 {
-                    if (level) exact_head(cam, true);
+                    float s = 1.0f;
+                    bool hideHeadNow = true;
+                    bool ikReadyNow = true;
+                    if (deferred) {
+                        g_fpBlendActive = true;
+                        LARGE_INTEGER qn, qf; QueryPerformanceCounter(&qn); QueryPerformanceFrequency(&qf);
+                        const float bdt = g_fpBlendLast.QuadPart
+                            ? std::clamp((float)((double)(qn.QuadPart - g_fpBlendLast.QuadPart) / (double)qf.QuadPart), 0.0f, 0.1f)
+                            : 0.016f;
+                        g_fpBlendLast = qn;
+                        constexpr float kFpExitSeconds = 0.45f;
+                        g_fpBlend = (std::max)(0.0f, g_fpBlend - bdt / kFpExitSeconds);
+                        if (g_fpBlend <= 0.0f) {
+                            g_fpBlendLast.QuadPart = 0;
+                            g_fpHeadHideAllowed.store(false, std::memory_order_release);
+                            g_fpGrappling.store(false);
+                            g_fpLocomotionBob.interrupt();
+                            clear_fp_view_yaw();
+                            g_fpActive = false;
+                            g_fpActiveAt.store(0);
+                            g_fpLevelAt.store(0);
+                            goto done_fp_block;
+                        }
+                        s = g_fpBlend * g_fpBlend * (3.0f - 2.0f * g_fpBlend);
+                        hideHeadNow = s >= 0.72f;
+                        ikReadyNow = s >= 0.85f;
+                    } else if (g_fpBlendActive) {
+                        LARGE_INTEGER qn, qf; QueryPerformanceCounter(&qn); QueryPerformanceFrequency(&qf);
+                        const float bdt = g_fpBlendLast.QuadPart
+                            ? std::clamp((float)((double)(qn.QuadPart - g_fpBlendLast.QuadPart) / (double)qf.QuadPart), 0.0f, 0.1f)
+                            : 0.016f;
+                        g_fpBlendLast = qn;
+                        constexpr float kFpGlideSeconds = 0.55f;
+                        g_fpBlend = (std::min)(1.0f, g_fpBlend + bdt / kFpGlideSeconds);
+                        s = g_fpBlend * g_fpBlend * (3.0f - 2.0f * g_fpBlend);
+                        hideHeadNow = s >= 0.72f;
+                        ikReadyNow = s >= 0.85f;
+                        if (g_fpBlend >= 1.0f) {
+                            g_fpBlendActive = false;
+                            g_fpBlendLast.QuadPart = 0;
+                        }
+                    }
+                    g_fpHeadHideAllowed.store(hideHeadNow, std::memory_order_release);
+                    g_fpActive = true;
+                    g_fpActiveAt.store(GetTickCount64());
+                    g_fpLevelAt.store((level && ikReadyNow) ? GetTickCount64() : 0);
+                    if (level && s >= 0.5f) exact_head(cam, true);
                     const auto correction=akvr_roomscale_camera_correction();
                     e[0]-=correction.x; e[1]-=correction.z;
-                    for (int i = 0; i < 3; ++i) { P[i] = e[i]; g_smoothApplied[i] = e[i] - p[i]; }
-                    if (level && cam == cam_base() && g_fpPc && g_fpActor)
+                    for (int i = 0; i < 3; ++i) {
+                        const float blended = s < 1.0f ? (p[i] + (e[i] - p[i]) * s) : e[i];
+                        P[i] = blended;
+                        g_smoothApplied[i] = blended - p[i];
+                    }
+                    if (level && ikReadyNow && cam == cam_base() && g_fpPc && g_fpActor)
                         g_lastFpWheelView.publish({cam, g_fpPc, g_fpActor, GetTickCount64(),
                             camera_view_yaw(), {e[0], e[1], e[2]}});
-                    publish_arm_view(e);
+                    if (ikReadyNow) publish_arm_view(e);
                     g_smHave = false;
                     return;
                 }
+                g_fpActive = false;
+                g_fpActiveAt.store(0);
+                g_fpLevelAt.store(0);
+                done_fp_block:;
             }
             if (!g_camSmooth || !(p[0] == p[0])) { g_smHave = false; return; }
             if (!g_smHave)
@@ -3338,6 +3377,12 @@ void akvr_head_update()
 // The history cache stays untracked; CAMRESTORE still returns the pure base to
 // gameplay after rendering. This is deliberately restricted to the live camera.
 namespace {
+akvr::input::CockpitRecenter g_cockpitRecenter;
+std::atomic<bool> g_cockpitRecenterEnabled{true};
+struct CockpitRecenterNotice { unsigned ms; uint64_t tick; };
+akvr::AtomicSnapshot<CockpitRecenterNotice> g_cockpitRecenterNotice;
+std::atomic<uint64_t> g_cockpitWarningDrawn{0};
+
 bool script_camera_live(uintptr_t cam)
 {
     return cam && cam == cam_base() && g_htOn && g_bYaw && g_dPosX &&
@@ -3346,7 +3391,7 @@ bool script_camera_live(uintptr_t cam)
 
 int script_camera_finalize(uintptr_t cam, bool nativeRotation,
     float vehiclePitch, float vehicleYaw, float vehicleRoll, const late_camera::Vec* animatedHead,
-    akvr::ik::CockpitArmView* cockpit = nullptr)
+    akvr::ik::CockpitArmView* cockpit = nullptr, float animatedHeadBias = 1.f)
 {
     if (!script_camera_live(cam)
         || !std::isfinite(vehiclePitch) || !std::isfinite(vehicleYaw) || !std::isfinite(vehicleRoll)
@@ -3376,12 +3421,27 @@ int script_camera_finalize(uintptr_t cam, bool nativeRotation,
         if(nativeRotation) inputForPose.rotation={*g_bPitch,*g_bYaw,*g_bRoll};
         if (animatedHead) {
             const float yaw = vehicleYaw * DEG2RAD;
-            const float unitsPerCm = g_posScale / 100.0f;
+            const float unitsPerCm = g_posScale * .01f * animatedHeadBias;
             inputForPose.position = late_camera::add(*animatedHead, {
                 cosf(yaw) * g_fpFwdCm * unitsPerCm,
                 sinf(yaw) * g_fpFwdCm * unitsPerCm,
                 g_fpUpCm * unitsPerCm});
-            inputForPose.rotation = {0, vehicle.yaw, 0};
+            inputForPose.rotation = {0, vehicle.yaw, vehicle.roll};
+        }
+        if (cockpit && g_cockpitRecenterEnabled.load() && g_posScale > 1.f) {
+            const auto now = GetTickCount64();
+            const bool live = akvr_xr_head_pos_valid() && !akvr_gamepad_menu() &&
+                !akvr_xr_pause_live() && !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected();
+            const auto drawn = g_cockpitWarningDrawn.load();
+            const auto correction = g_cockpitRecenter.sample(cockpit->vehicle,g_directHeadRecenter.load(),now,
+                head.lean.x/g_posScale,head.lean.y/g_posScale,live,drawn && now >= drawn && now-drawn < 200);
+            head.lean.x = correction.forward*g_posScale;
+            head.lean.y = correction.right*g_posScale;
+            g_cockpitRecenterNotice.publish({correction.remainingMs,now});
+            if (correction.recentered) akvr_xr_mode_note("Batmobile auto-recenter complete");
+        } else {
+            g_cockpitRecenter.leave();
+            g_cockpitRecenterNotice.publish({});
         }
         const auto driving = late_camera::driving(inputForPose,vehicle,head,nativeRotation);
         const auto& after = driving.tracked;
@@ -3438,6 +3498,26 @@ int script_camera_finalize(uintptr_t cam, bool nativeRotation,
         return 1;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
+}
+
+extern "C" __declspec(dllexport) void akvr_batmobile_recenter_leave()
+{
+    g_cockpitRecenter.leave();
+    g_cockpitRecenterNotice.publish({});
+    g_cockpitWarningDrawn.store(0);
+}
+
+void akvr_batmobile_recenter_warning_drawn() { g_cockpitWarningDrawn.store(GetTickCount64()); }
+
+void akvr_batmobile_recenter_enabled_set(bool enabled) { g_cockpitRecenterEnabled.store(enabled); }
+bool akvr_batmobile_recenter_enabled() { return g_cockpitRecenterEnabled.load(); }
+unsigned akvr_batmobile_recenter_remaining()
+{
+    const auto now = GetTickCount64();
+    CockpitRecenterNotice notice{};
+    return g_cockpitRecenterEnabled.load() && g_cockpitRecenterNotice.read(notice) &&
+        notice.tick && now >= notice.tick && now-notice.tick < 100 && !akvr_gamepad_menu() &&
+        !akvr_xr_pause_live() && !akvr_xr_screen_frozen() ? notice.ms : 0u;
 }
 
 extern "C" __declspec(dllexport) int akvr_script_camera_finalize(void* camera, int flags,
@@ -3671,6 +3751,33 @@ extern "C" __declspec(dllexport) int akvr_batmobile_animation_eye(void* camera,
     akvr_arm_ik_publish_cockpit({});
     const late_camera::Vec head{x, y, z};
     return script_camera_finalize(reinterpret_cast<uintptr_t>(camera), false, 0.0f, yaw, 0.0f, &head);
+}
+
+extern "C" __declspec(dllexport) int akvr_batmobile_boarding_eye(void* camera,
+    float x, float y, float z, float entryYaw, float chassisYaw, float pitch, float roll, float seatBlend)
+{
+    if (!akvr_batmobile_first_person(camera) || !std::isfinite(entryYaw) || !std::isfinite(chassisYaw) ||
+        !std::isfinite(seatBlend)) return 0;
+    akvr_arm_ik_publish_cockpit({});
+    const late_camera::Vec eye{x,y,z};
+    // Keep lean referenced to the same heading as the seated view as the boarding path settles.
+    const float yaw = entryYaw + std::remainder(chassisYaw-entryYaw,360.f)*std::clamp(seatBlend,0.f,1.f);
+    return script_camera_finalize(reinterpret_cast<uintptr_t>(camera),false,pitch,yaw,roll,&eye,nullptr,
+                                  1.f-std::clamp(seatBlend,0.f,1.f));
+}
+
+namespace { std::atomic<uint64_t> g_batmobileHeadHideAt{0}; }
+
+extern "C" __declspec(dllexport) void akvr_batmobile_head_hide_report(int active)
+{
+    g_batmobileHeadHideAt.store(active ? GetTickCount64() : 0);
+}
+
+extern "C" __declspec(dllexport) int akvr_batmobile_head_hide_active()
+{
+    const auto tick = g_batmobileHeadHideAt.load(), now = GetTickCount64();
+    return tick && now >= tick && now-tick < 100 &&
+        akvr_batmobile_first_person(reinterpret_cast<void*>(cam_base()));
 }
 
 volatile LONG g_charWanted = 0, g_charOk = 0; volatile float g_charPos[3] = {}, g_charHead[3] = {};   // CHARPOS
@@ -4038,12 +4145,39 @@ bool  akvr_fp_level_view() {
 extern "C" __declspec(dllexport) int akvr_fp_tracked_prompts() { return akvr_fp_level_view() ? 1 : 0; }
 extern "C" __declspec(dllexport) int akvr_fp_head_hide_active()
 {
+    if (!g_fpHeadHideAllowed.load(std::memory_order_acquire)) return 0;
     if (g_fpOn && akvr_camera_fp_wheel_held()) return 1;
     const auto tick = g_fpActiveAt.load(), now = GetTickCount64();
     const bool wheel = akvr_radial_wheel_open();
     return g_fpActive.load() && tick && now >= tick && (now - tick < 100 || wheel) && g_htOn &&
         !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected() &&
         !pause_blocks_fp() && !akvr_xr_screen_frozen() ? 1 : 0;
+}
+extern "C" __declspec(dllexport) void akvr_fp_challenge_defer(int defer)
+{
+    if (defer) {
+        g_fpChallengeDeferTick.store(GetTickCount64(), std::memory_order_release);
+        g_fpChallengeDefer.store(1, std::memory_order_release);
+    } else {
+        g_fpChallengeDefer.store(0, std::memory_order_release);
+        g_fpChallengeDeferTick.store(0, std::memory_order_release);
+    }
+}
+extern "C" __declspec(dllexport) void akvr_world_reset()
+{
+    g_fpChallengeDefer.store(0, std::memory_order_release);
+    g_fpChallengeDeferTick.store(0, std::memory_order_release);
+    g_fpHeadHideAllowed.store(true, std::memory_order_release);
+    g_fpTorsoAnchor.publish({});
+    g_lastFpWheelView.publish({});
+    g_battleCamera.publish({});
+    g_battleRay.publish({});
+    g_battleDepth.publish({});
+    g_cockpitDriver.publish({});
+    g_fpActive.store(false);
+    g_fpActiveAt.store(0);
+    g_fpLevelAt.store(0);
+    g_worldResetRequested.store(true, std::memory_order_release);
 }
 extern "C" __declspec(dllexport) int akvr_fp_traversal_observe(uintptr_t pawn)
 {

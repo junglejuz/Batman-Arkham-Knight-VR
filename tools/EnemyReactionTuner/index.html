@@ -108,6 +108,7 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
     <h1>AKVR <span>Enemy Reaction Tuner</span></h1>
     <span class="pill" id="statusPill">Loading…</span>
     <span class="pill" id="gamePill" title="Game folder status">Game: ?</span>
+    <button id="btnShadowClips" type="button">Shadow Clips</button>
     <div class="spacer"></div>
     <button id="btnUndo" title="Undo (Ctrl+Z)">↶ Undo</button>
     <button id="btnRedo" title="Redo (Ctrl+Y)">↷ Redo</button>
@@ -143,6 +144,16 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
   </main>
 </div>
 <div id="toast"></div>
+<dialog id="shadowClipsDlg">
+  <h3 style="margin-top:0">Shadow enemy animations</h3>
+  <input id="shadowClipSearch" type="search" placeholder="Search clip name or family" aria-label="Search Shadow animations">
+  <select id="shadowClipList" size="10" aria-label="Shadow enemy animations" style="width:100%;margin-top:8px"></select>
+  <p id="shadowClipStatus" role="status"></p>
+  <p style="text-align:right;margin-bottom:0">
+    <button id="shadowClipClose" type="button">Close</button>
+    <button id="shadowClipPlay" class="primary" type="button">Preview clip</button>
+  </p>
+</dialog>
 <dialog id="gameDlg">
   <h3 style="margin-top:0">Game folder</h3>
   <p style="color:var(--dim)">The folder that contains <code>Binaries\Win64\BatmanAK.exe</code>.</p>
@@ -159,7 +170,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BeatDown",
       "koReaction": "RDmgType_BeatDownEnd",
       "targetBone": "Auto",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 4.5,
@@ -184,7 +197,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BeatDown",
       "koReaction": "RDmgType_BeatDownEnd",
       "targetBone": "Auto",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 2.5,
@@ -209,7 +224,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BatClawSlam",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Auto",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -234,7 +251,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BigHit",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -259,7 +278,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BigHit",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -284,7 +305,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_AirStrike",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -309,7 +332,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BatClawSlam",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -334,7 +359,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_AirStrike",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -359,7 +386,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_AirStrike",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -384,7 +413,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BigHit",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -409,7 +440,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BigHit",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 9,
@@ -434,7 +467,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BeatDownStart",
       "koReaction": "RDmgType_Counter",
       "targetBone": "Auto",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 6,
@@ -459,7 +494,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_Counter",
       "koReaction": "RDmgType_Counter",
       "targetBone": "Auto",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 6,
@@ -484,7 +521,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BlockBreakerWeak",
       "koReaction": "RDmgType_BlockBreakerWeak",
       "targetBone": "Auto",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 0,
@@ -509,7 +548,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_ShockedStumble",
       "koReaction": "RDmgType_ShockedStumble",
       "targetBone": "Auto",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 1,
@@ -534,7 +575,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_SuperStun",
       "koReaction": "RDmgType_SuperStun",
       "targetBone": "Auto",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 2,
@@ -559,7 +602,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_AirStrike",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 4.5,
@@ -584,7 +629,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
       "reaction": "RDmgType_BatClawSlam",
       "koReaction": "RDmgType_BeatDownCriticalEnd",
       "targetBone": "Head",
+      "startAnimation": "",
       "animation": "",
+      "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 18,
@@ -617,7 +664,7 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
 const TOKEN = '__AKVR_TOKEN__';
 const SERVER = location.protocol.startsWith('http') && !TOKEN.startsWith('__');
 const DEFAULTS = JSON.parse(document.getElementById('akvr-defaults').textContent).gestures;
-const FIELD_ORDER = ['reaction', 'koReaction', 'targetBone', 'animation', 'animationToLeft', 'animationToRight', 'damage', 'pushPower', 'sideThrow', 'liftPower',
+const FIELD_ORDER = ['reaction', 'koReaction', 'targetBone', 'startAnimation', 'animation', 'endAnimation', 'animationToLeft', 'animationToRight', 'damage', 'pushPower', 'sideThrow', 'liftPower',
   'impulseHorizontal', 'impulseVertical', 'liftHeight', 'floatMs', 'slowMo', 'flipPitch', 'flipRoll', 'flipMs',
   'stunSeconds', 'keepStanding', 'allowKo', 'heavyImpact', 'deferOthers'];
 // Same hard limits as EnemyReactionConfig.Overlay (values outside are clamped by the game anyway).
@@ -664,7 +711,7 @@ const REACTIONS = [
 ];
 const R = Object.fromEntries(REACTIONS.map(r => [r.id, r]));
 
-const ALL_HIT = ['reaction', 'koReaction', 'targetBone', 'animation', 'animationToLeft', 'animationToRight', 'damage', 'pushPower', 'sideThrow', 'liftPower',
+const ALL_HIT = ['reaction', 'koReaction', 'targetBone', 'startAnimation', 'animation', 'endAnimation', 'animationToLeft', 'animationToRight', 'damage', 'pushPower', 'sideThrow', 'liftPower',
   'impulseHorizontal', 'impulseVertical', 'liftHeight', 'floatMs', 'slowMo', 'flipPitch', 'flipRoll', 'flipMs',
   'keepStanding', 'allowKo', 'heavyImpact', 'deferOthers'];
 const without = (list, ...drop) => list.filter(f => !drop.includes(f));
@@ -689,7 +736,12 @@ const GESTURES = [
   { id: 'BatclawLaunch', group: 'Batclaw', name: 'Batclaw Launch', glyph: '⤒', desc: 'Teleport punch → upside-down slow-mo float', dir: [1, 0], scene: 'launch', throwHit: true, uses: ALL_HIT },
   { id: 'BatclawSlowMoSlam', group: 'Batclaw', name: 'Batclaw Slow-Mo Slam', glyph: '⤓', desc: 'Downward hammer slam finisher from slow-mo', dir: [1, 0], scene: 'slam', throwHit: true, uses: ALL_HIT },
 ];
-for (const g of GESTURES) if (g.uses.includes('animation') && !g.uses.includes('animationToLeft')) g.uses.push('animationToLeft', 'animationToRight');
+for (const g of GESTURES) {
+  if (g.uses.includes('animation')) {
+    for (const extra of ['startAnimation', 'endAnimation', 'animationToLeft', 'animationToRight'])
+      if (!g.uses.includes(extra)) g.uses.push(extra);
+  }
+}
 const G = Object.fromEntries(GESTURES.map(g => [g.id, g]));
 
 const ms = v => (v / 100).toFixed(1) + ' m/s';
@@ -720,6 +772,7 @@ const clone = o => JSON.parse(JSON.stringify(o));
 let config = clone(DEFAULTS);
 let savedSnapshot = JSON.stringify(config);
 let current = 'Straight';
+let libraryPreview = null;
 const undoStack = [], redoStack = [];
 let gameInfo = null;
 
@@ -729,7 +782,7 @@ function normalizeProfile(src, fallback) {
     let v = src && f in src ? src[f] : fallback[f];
     if (f === 'reaction' || f === 'koReaction') v = R[v] ? v : fallback[f];
     else if (f === 'targetBone') v = ['Auto', 'Head', 'Chest'].includes(v) ? v : fallback[f];
-    else if (f.startsWith('animation')) v = normalizeClip(v, fallback[f]);
+    else if (f.startsWith('animation') || f === 'startAnimation' || f === 'endAnimation') v = normalizeClip(v, fallback[f]);
     else if (typeof fallback[f] === 'boolean') v = typeof v === 'boolean' ? v : fallback[f];
     else {
       v = typeof v === 'number' && isFinite(v) ? v : fallback[f];
@@ -765,6 +818,7 @@ function sameProfile(a, b) { return JSON.stringify(normalizeProfile(a, b)) === J
 function setField(field, value, commit) {
   if (commit) pushUndo();
   config[current][field] = value;
+  if (autoMirrorPair && MIRROR_PAIR[current]) mirrorToOpposite(current);
   afterChange(false);
 }
 function afterChange(rebuildPanel) {
@@ -792,7 +846,7 @@ function renderSidebar() {
     el.innerHTML = `<div class="glyph">${g.glyph}</div><div><div class="nm"></div><div class="ds"></div></div><div class="mod" title="Changed from default"></div>`;
     el.querySelector('.nm').textContent = g.name;
     el.querySelector('.ds').textContent = g.desc;
-    el.onclick = () => { current = g.id; renderSidebar(); renderPanel(); resetCameraForScene(); playPreview(); };
+    el.onclick = () => { libraryPreview = null; current = g.id; renderSidebar(); renderPanel(); resetCameraForScene(); playPreview(); };
     nav.appendChild(el);
   }
 }
@@ -929,38 +983,147 @@ function renderPanel() {
 }
 
 let clipSlot = 'animation';
-const SLOTS = [['animation', 'Main'], ['animationToLeft', "← To left"], ['animationToRight', 'To right →']];
+let autoMirrorPair = true;
+const MIRROR_PAIR = {
+  SwingLeft: 'SwingRight', SwingRight: 'SwingLeft',
+  DiagUpRight: 'DiagUpLeft', DiagUpLeft: 'DiagUpRight',
+  DiagDownRight: 'DiagDownLeft', DiagDownLeft: 'DiagDownRight',
+};
+function mirrorClipValue(val) {
+  const ch = clipOf(val);
+  if (ch.clip.startsWith('AKVR_Shadow_')) return packClip(ch);
+  return packClip({
+    clip: ch.clip,
+    mirror: ch.clip ? !ch.mirror : false,
+    start: ch.start,
+    end: ch.end,
+    turn: ch.turn ? -ch.turn : 0,
+    pitch: ch.pitch || 0,
+    roll: ch.roll ? -ch.roll : 0,
+    offsetX: ch.offsetX || 0,
+    offsetY: ch.offsetY ? -ch.offsetY : 0,
+    offsetZ: ch.offsetZ || 0,
+    inPlace: !!ch.inPlace,
+  });
+}
+function mirrorToOpposite(srcId) {
+  const dstId = MIRROR_PAIR[srcId];
+  if (!dstId) return;
+  const s = config[srcId], d = config[dstId];
+  d.startAnimation = mirrorClipValue(s.startAnimation);
+  d.animation = mirrorClipValue(s.animation);
+  d.endAnimation = mirrorClipValue(s.endAnimation);
+  // Clear stale directional overrides on paired arrows so Main is ALWAYS 1-to-1 with in-game!
+  s.animationToLeft = ''; s.animationToRight = '';
+  d.animationToLeft = ''; d.animationToRight = '';
+  d.reaction = s.reaction;
+  d.koReaction = s.koReaction;
+  d.targetBone = s.targetBone;
+  d.damage = s.damage;
+  d.pushPower = s.pushPower;
+  d.sideThrow = s.sideThrow ? -s.sideThrow : 0;
+  d.liftPower = s.liftPower;
+  d.impulseHorizontal = s.impulseHorizontal;
+  d.impulseVertical = s.impulseVertical;
+  d.liftHeight = s.liftHeight;
+  d.floatMs = s.floatMs;
+  d.slowMo = s.slowMo;
+  d.flipPitch = s.flipPitch;
+  d.flipRoll = s.flipRoll ? -s.flipRoll : 0;
+  d.flipMs = s.flipMs;
+  d.keepStanding = s.keepStanding;
+  d.allowKo = s.allowKo;
+  d.heavyImpact = s.heavyImpact;
+  d.deferOthers = s.deferOthers;
+}
+const STAGE_SLOTS = [
+  ['startAnimation', 'Before hit'],
+  ['animation', 'On hit'],
+  ['endAnimation', 'After hit'],
+];
+const CAPE_SLOTS = [
+  ['startAnimation', 'Before'],
+  ['animation', 'Main'],
+  ['endAnimation', 'After'],
+  ['animationToLeft', '← Left'],
+  ['animationToRight', 'Right →'],
+];
 function animationPicker() {
+  const oppId = MIRROR_PAIR[current] || null;
+  const slots = current === 'CapeStun' ? CAPE_SLOTS : STAGE_SLOTS;
+  if (!slots.some(s => s[0] === clipSlot)) clipSlot = 'animation';
   const wrap = document.createElement('div');
   wrap.className = 'ctl'; wrap.dataset.field = 'animation';
   const total = Object.keys(CLIPS).length;
   wrap.innerHTML = `<div class="row"><span class="lbl">Real Animation</span><span class="val"></span></div>
     <div class="seg slotTabs"></div>
+    <div class="mirrorPairBar" style="display:none;margin:6px 0;padding:6px 8px;border-radius:6px;background:rgba(68,216,255,0.08);border:1px solid rgba(68,216,255,0.22)">
+      <div class="row" style="gap:8px;align-items:center">
+        <label class="tog" style="margin:0;flex:1"><input type="checkbox" class="autoMirrorCb"><span class="autoMirrorLbl"></span></label>
+        <button class="mirrorNowBtn" type="button"></button>
+      </div>
+    </div>
     <div class="animrow"><input type="search" class="animSearch"><button class="prev" title="Previous clip">◀</button><button class="next" title="Next clip">▶</button></div>
     <select class="animList" size="9"></select>
     <label class="tog" style="margin-top:4px"><input type="checkbox" class="animMirror"><span>Mirror (play it toward the opposite side)</span></label>
+    <label class="tog" style="margin-top:4px"><input type="checkbox" class="animInPlace"><span>Keep in place (lock root position — no sliding/teleporting)</span></label>
     <div class="clipEdit">
       <div class="row" style="margin-top:8px"><span class="lbl">Part to play</span><span class="val winVal"></span></div>
       <div class="sl"><input type="range" class="winStart"><span class="tiny">start</span></div>
       <div class="sl"><input type="range" class="winEnd"><span class="tiny">end</span></div>
-      <div class="hint">Cut off a wind-up at the start or an ending that doesn't fit. After an end cut the enemy blends back to its combat stance.</div>
+      <div class="hint">Cut off a wind-up at the start or an ending that doesn't fit. After an end cut the enemy blends back to its combat stance (or into After hit).</div>
       <div class="row" style="margin-top:8px"><span class="lbl">Turn before playing</span><span class="val turnVal"></span></div>
       <div class="sl"><input type="range" class="turn" min="-180" max="180" step="1"><button class="aim" title="Turn the enemy so this clip's travel goes the way this hit should send them">Aim along hit</button></div>
       <div class="hint">Rotates the enemy as the clip starts, so a clip that drifts sideways can travel toward you (Batclaw pull) or along your swing.</div>
+      <div class="row" style="margin-top:8px"><span class="lbl">Clip tilt &amp; position offset</span><button class="resetPose aim" type="button" title="Reset pitch, roll, and XYZ position offsets to 0">↺ Reset</button></div>
+      <div class="sl"><input type="range" class="clipPitch" min="-180" max="180" step="1"><span class="tiny pitchVal">pitch</span></div>
+      <div class="sl"><input type="range" class="clipRoll" min="-180" max="180" step="1"><span class="tiny rollVal">roll</span></div>
+      <div class="sl"><input type="range" class="clipOffX" min="-150" max="150" step="1"><span class="tiny offXVal">fwd</span></div>
+      <div class="sl"><input type="range" class="clipOffY" min="-150" max="150" step="1"><span class="tiny offYVal">side</span></div>
+      <div class="sl"><input type="range" class="clipOffZ" min="-120" max="150" step="1"><span class="tiny offZVal">up</span></div>
+      <div class="hint">Fine-tune body tilt (pitch/roll) and 3D position (forward/side/up in cm) for custom slams or airborne floats.</div>
     </div>
     <div class="hint mainHint"></div>`;
   const search = wrap.querySelector('.animSearch'), list = wrap.querySelector('.animList');
   const hint = wrap.querySelector('.mainHint'), val = wrap.querySelector('.val');
-  const mirror = wrap.querySelector('.animMirror'), edit = wrap.querySelector('.clipEdit');
+  const mirror = wrap.querySelector('.animMirror'), inPlace = wrap.querySelector('.animInPlace'), edit = wrap.querySelector('.clipEdit');
   const ws = wrap.querySelector('.winStart'), we = wrap.querySelector('.winEnd'), turn = wrap.querySelector('.turn');
+  const cp = wrap.querySelector('.clipPitch'), cr = wrap.querySelector('.clipRoll');
+  const ox = wrap.querySelector('.clipOffX'), oy = wrap.querySelector('.clipOffY'), oz = wrap.querySelector('.clipOffZ');
   const tabs = wrap.querySelector('.slotTabs');
-  for (const [field, label] of SLOTS) {
-    const b = document.createElement('button'); b.textContent = label; b.className = field === clipSlot ? 'on' : '';
-    b.title = field === 'animation' ? 'Clip for this gesture' : field === 'animationToLeft'
-      ? "Optional: clip when the hit pushes the enemy toward Batman's left (cape: right hand sweeping left)"
-      : "Optional: clip when the hit pushes the enemy toward Batman's right (cape: left hand sweeping right)";
-    b.onclick = () => { clipSlot = field; $('optSide').value = field === 'animationToLeft' ? '-1' : field === 'animationToRight' ? '1' : '0'; renderPanel(); playPreview(); };
+  const pairBar = wrap.querySelector('.mirrorPairBar');
+  for (const [field, label] of slots) {
+    const hasClip = !!clipOf(config[current][field]).clip;
+    const b = document.createElement('button');
+    b.textContent = label + (hasClip ? ' ●' : '');
+    b.className = field === clipSlot ? 'on' : '';
+    b.title = field === 'startAnimation'
+      ? 'Optional: pose/animation played BEFORE you hit the indicator while waiting for this gesture'
+      : field === 'endAnimation'
+      ? 'Optional: follow-up animation played right AFTER the On hit clip finishes'
+      : field === 'animation'
+      ? 'Main hit reaction played when this gesture lands'
+      : field === 'animationToLeft'
+      ? "Optional: clip when the hit pushes the enemy toward Batman's left"
+      : "Optional: clip when the hit pushes the enemy toward Batman's right";
+    b.onclick = () => {
+      clipSlot = field;
+      $('optSide').value = field === 'animationToLeft' ? '-1' : field === 'animationToRight' ? '1' : '0';
+      renderPanel(); playPreview();
+    };
     tabs.appendChild(b);
+  }
+  if (oppId) {
+    pairBar.style.display = '';
+    const opp = G[oppId];
+    const cb = pairBar.querySelector('.autoMirrorCb');
+    cb.checked = autoMirrorPair;
+    pairBar.querySelector('.autoMirrorLbl').textContent = `Auto-mirror changes to ${opp.glyph} ${opp.name}`;
+    cb.onchange = () => { autoMirrorPair = cb.checked; if (autoMirrorPair) { pushUndo(); mirrorToOpposite(current); afterChange(false); } };
+    const mBtn = pairBar.querySelector('.mirrorNowBtn');
+    mBtn.textContent = `⇄ Mirror → ${opp.glyph}`;
+    mBtn.title = `Copy and mirror Before/On/After clips onto ${opp.name} right now`;
+    mBtn.onclick = () => { pushUndo(); mirrorToOpposite(current); afterChange(false); };
   }
   if (!LIB) {
     for (const el of [search, list, mirror, ws, we, turn]) el.disabled = true;
@@ -971,23 +1134,39 @@ function animationPicker() {
   const cur = () => clipOf(config[current][clipSlot]);
   let dragging = false;
   const store = (changes, commit) => {
+    libraryPreview = null;
     if (commit) pushUndo(); else if (!dragging) { pushUndo(); dragging = true; }
     config[current][clipSlot] = packClip(Object.assign(cur(), changes));
+    if (oppId && autoMirrorPair) mirrorToOpposite(current);
     afterChange(false); show();
+    // Refresh tab dot badges so user sees immediately which stages have clips assigned.
+    tabs.querySelectorAll('button').forEach((btn, idx) => {
+      const [f, lbl] = slots[idx];
+      btn.textContent = lbl + (clipOf(config[current][f]).clip ? ' ●' : '');
+    });
   };
-  for (const el of [ws, we, turn]) el.addEventListener('change', () => { dragging = false; });
+  for (const el of [ws, we, turn, cp, cr, ox, oy, oz]) el.addEventListener('change', () => { dragging = false; });
   search.placeholder = `Search ${total} clips: Strike_End, Counter, Electrocute, BatClaw…`;
-  hint.textContent = clipSlot === 'animation'
+  const defaultHint = clipSlot === 'startAnimation'
+    ? 'Optional pre-hit pose/animation played on the enemy BEFORE you strike the indicator (while the prompt is up).'
+    : clipSlot === 'endAnimation'
+    ? 'Optional follow-up animation played right AFTER the On hit clip finishes (or hits its end trim).'
+    : clipSlot === 'animation'
     ? "Plays a real Arkham Knight clip on the enemy when this hit lands. Most reactions drift toward Batman's left; Mirror flips them."
-    : "Optional direction variant. Leave it on “same as Main” to use the main clip for this side too.";
+    : 'Optional direction variant. Leave it on “same as Main” to use the main clip for this side too.';
   const fill = () => {
     const q = search.value.trim().toLowerCase();
     list.innerHTML = '';
     const none = document.createElement('option'); none.value = '';
-    none.textContent = clipSlot === 'animation' ? "— Game's own reaction (no custom clip) —" : '— same as Main —';
+    none.textContent = clipSlot === 'startAnimation' ? '— None (normal combat stance before hit) —'
+      : clipSlot === 'endAnimation' ? '— None (no follow-up animation) —'
+      : clipSlot === 'animation' ? "— Game's own reaction (no custom clip) —"
+      : '— same as Main —';
     list.appendChild(none);
     for (const set of LIB.sets) {
-      const clips = set.clips.filter(c => !q || c.name.toLowerCase().includes(q) || set.label.toLowerCase().includes(q));
+      const clips = set.clips.filter(c =>
+        (!c.imported || !['startAnimation', 'endAnimation'].includes(clipSlot)) &&
+        (!q || c.name.toLowerCase().includes(q) || set.label.toLowerCase().includes(q)));
       if (!clips.length) continue;
       const og = document.createElement('optgroup'); og.label = `${set.label} · ${set.set}`;
       for (const c of clips) { const o = document.createElement('option'); o.value = c.name; o.textContent = `${c.name}  (${c.duration.toFixed(1)} s)`; og.appendChild(o); }
@@ -997,25 +1176,37 @@ function animationPicker() {
   };
   const show = () => {
     const ch = cur(), c = CLIPS[ch.clip];
-    val.textContent = ch.clip ? (c ? `${c.duration.toFixed(2)} s${ch.mirror ? ' · mirrored' : ''}` : 'not in library') : (clipSlot === 'animation' ? 'game default' : 'same as Main');
-    mirror.checked = ch.mirror; mirror.disabled = !ch.clip;
+    val.textContent = ch.clip ? (c ? `${c.duration.toFixed(2)} s${ch.mirror ? ' · mirrored' : ''}` : 'not in library')
+      : (clipSlot === 'startAnimation' || clipSlot === 'endAnimation' ? 'none' : clipSlot === 'animation' ? 'game default' : 'same as Main');
+    mirror.checked = ch.mirror; mirror.disabled = !ch.clip || !!c?.imported;
+    inPlace.checked = !!ch.inPlace; inPlace.disabled = !ch.clip;
+    for (const el of [turn, cp, cr, ox, oy, oz, ...wrap.querySelectorAll('.aim')]) el.disabled = !!c?.imported;
+    if (c?.imported) hint.textContent = 'Imported Shadow hit pose. Trim and horizontal lock are supported.';
+    else hint.textContent = defaultHint;
     edit.style.display = c ? '' : 'none';
     if (!c) return;
     const dur = c.duration;
     for (const el of [ws, we]) { el.min = 0; el.max = dur.toFixed(2); el.step = 0.01; }
     const w = clipWindow(c, ch);
     ws.value = w.start; we.value = w.end; turn.value = ch.turn;
+    cp.value = ch.pitch; cr.value = ch.roll; ox.value = ch.offsetX; oy.value = ch.offsetY; oz.value = ch.offsetZ;
     wrap.querySelector('.winVal').textContent = `${w.start.toFixed(2)} → ${w.end.toFixed(2)} s of ${dur.toFixed(2)} s (${w.len.toFixed(2)} s)`;
     wrap.querySelector('.turnVal').textContent = ch.turn ? `${ch.turn > 0 ? '+' : ''}${ch.turn}°` : 'none';
+    wrap.querySelector('.pitchVal').textContent = ch.pitch ? `P ${ch.pitch}°` : 'pitch';
+    wrap.querySelector('.rollVal').textContent = ch.roll ? `R ${ch.roll}°` : 'roll';
+    wrap.querySelector('.offXVal').textContent = ch.offsetX ? `X ${ch.offsetX}` : 'fwd';
+    wrap.querySelector('.offYVal').textContent = ch.offsetY ? `Y ${ch.offsetY}` : 'side';
+    wrap.querySelector('.offZVal').textContent = ch.offsetZ ? `Z ${ch.offsetZ}` : 'up';
   };
   const choose = v => {
     const ch = cur();
     if (v === ch.clip) return;
-    store({ clip: v, mirror: v ? mirror.checked : false, start: 0, end: 0, turn: 0 }, true);
+    store({ clip: v, mirror: v && !CLIPS[v]?.imported ? mirror.checked : false, inPlace: false, start: 0, end: 0, turn: 0, pitch: 0, roll: 0, offsetX: 0, offsetY: 0, offsetZ: 0 }, true);
   };
   search.addEventListener('input', fill);
   list.addEventListener('change', () => choose(list.value));
   mirror.addEventListener('change', () => store({ mirror: mirror.checked }, true));
+  inPlace.addEventListener('change', () => store({ inPlace: inPlace.checked }, true));
   ws.addEventListener('input', () => {
     const c = CLIPS[cur().clip]; const w = clipWindow(c, cur());
     store({ start: Math.min(Number(ws.value), w.end - 0.05) }, false);
@@ -1025,6 +1216,12 @@ function animationPicker() {
     store({ end: v >= c.duration - 0.005 ? 0 : Math.max(v, cur().start + 0.05) }, false);
   });
   turn.addEventListener('input', () => store({ turn: Number(turn.value) }, false));
+  cp.addEventListener('input', () => store({ pitch: Number(cp.value) }, false));
+  cr.addEventListener('input', () => store({ roll: Number(cr.value) }, false));
+  ox.addEventListener('input', () => store({ offsetX: Number(ox.value) }, false));
+  oy.addEventListener('input', () => store({ offsetY: Number(oy.value) }, false));
+  oz.addEventListener('input', () => store({ offsetZ: Number(oz.value) }, false));
+  wrap.querySelector('.resetPose').onclick = () => store({ pitch: 0, roll: 0, offsetX: 0, offsetY: 0, offsetZ: 0 }, true);
   wrap.querySelector('.aim').onclick = () => {
     const ch = cur(), c = clipData(ch.clip); if (!c) return;
     const side = clipSlot === 'animationToLeft' ? -1 : clipSlot === 'animationToRight' ? 1 : previewSide(G[current]);
@@ -1076,10 +1273,10 @@ function applyPreset(kind) {
     reaction: 'RDmgType_KnockBack', koReaction: 'RDmgType_BeatDownCriticalEnd', targetBone: p.targetBone === 'Auto' ? 'Chest' : p.targetBone,
     pushPower: 560, sideThrow: 0, liftPower: 260, impulseHorizontal: 900, impulseVertical: 500,
     liftHeight: 0, floatMs: 0, slowMo: 1, flipPitch: 0, flipRoll: 0,
-    keepStanding: false, allowKo: true, heavyImpact: true, animation: '', animationToLeft: '', animationToRight: '' });
+    keepStanding: false, allowKo: true, heavyImpact: true, startAnimation: '', animation: '', endAnimation: '', animationToLeft: '', animationToRight: '' });
   else if (kind === 'stagger') Object.assign(p, {
     reaction: 'RDmgType_SuperStun', pushPower: 0, sideThrow: 0, liftPower: 0, liftHeight: 0, floatMs: 0, slowMo: 1,
-    flipPitch: 0, flipRoll: 0, keepStanding: true, allowKo: false, heavyImpact: false, animation: '', animationToLeft: '', animationToRight: '' });
+    flipPitch: 0, flipRoll: 0, keepStanding: true, allowKo: false, heavyImpact: false, startAnimation: '', animation: '', endAnimation: '', animationToLeft: '', animationToRight: '' });
   if (current === 'CapeStun' && kind !== 'default') p.reaction = kind === 'heavy' ? 'RDmgType_BlockBreaker' : 'RDmgType_BlockBreakerWeak';
   afterChange(true);
   toast(kind === 'default' ? `${G[current].name} reset to default` : `Applied preset to ${G[current].name}`);
@@ -1176,6 +1373,47 @@ const child = (f, offset, rot) => ({ R: rot ? mm(f.R, rot) : f.R, T: add(f.T, mv
 
 // ───────────────────────────── Real animation library
 const LIB = window.AKVR_ANIM_LIBRARY || null;
+function decodeImportedTracks(library, data) {
+    if (!library) return;
+    const { Name, Rate, Bones, Frames } = data;
+    if (typeof Name !== 'string' || !/^AKVR_Shadow_[A-Za-z0-9_]+$/.test(Name) ||
+        Rate !== library.fps || !Array.isArray(Bones) || Bones.length < library.bones.length || Bones.length > 512 ||
+        new Set(Bones).size !== Bones.length || Bones[0] !== library.bones[0]?.name ||
+        !Array.isArray(Frames) || Frames.length < 2 || Frames.length > 2401) return;
+    const nameToTrack = new Map(Bones.map((name, i) => [name, i]));
+    const previewTracks = library.bones.map(bone => nameToTrack.get(bone.name));
+    if (previewTracks.some(track => track === undefined)) return;
+    const r = new Int16Array(Frames.length * previewTracks.length * 4);
+    const p = new Int16Array(Frames.length * 3);
+    for (const [frameIndex, frame] of Frames.entries()) {
+      if (!Array.isArray(frame) || frame.length !== Bones.length * 7 || !frame.every(Number.isFinite)) return;
+      for (let i = 0; i < 3; i++) {
+        if (Math.abs(frame[i] * 10) > 32767) return;
+        p[frameIndex * 3 + i] = Math.round(frame[i] * 10);
+      }
+      for (let bone = 0; bone < previewTracks.length; bone++) {
+        const q = frame.slice(previewTracks[bone] * 7 + 3, previewTracks[bone] * 7 + 7);
+        const length = Math.hypot(...q);
+        if (Math.abs(length - 1) > 0.002) return;
+        for (let i = 0; i < 4; i++) r[(frameIndex * previewTracks.length + bone) * 4 + i] = Math.round(32767 * q[i] / length);
+      }
+    }
+    return {name: Name, frames: Frames.length, duration: (Frames.length - 1) / Rate, r, p, imported: true};
+}
+function addImportedTracks(library, encoded) {
+  if (!library || !encoded || encoded.startsWith('__')) return;
+  try {
+    const clip = decodeImportedTracks(library, JSON.parse(atob(encoded)));
+    if (!clip) return;
+    let group = library.sets.find(set => set.set === 'AKVR_Shadow');
+    if (!group) {
+      group = {set: 'AKVR_Shadow', label: 'Shadow imports', clips: []};
+      library.sets.push(group);
+    }
+    if (!group.clips.some(entry => entry.name === clip.name)) group.clips.push(clip);
+  } catch (error) { console.warn('Could not read imported animation tracks', error); }
+}
+for (const payload of '__AKVR_IMPORTED_TRACKS_B64__'.split('.')) addImportedTracks(LIB, payload);
 const CLIPS = {};
 if (LIB) for (const set of LIB.sets) for (const c of set.clips) CLIPS[c.name] = Object.assign(c, { set: set.set, label: set.label });
 const BONE = LIB ? Object.fromEntries(LIB.bones.map((b, i) => [b.name, i])) : {};
@@ -1204,16 +1442,27 @@ function clipPose(c, fi) {
 // Clip slot value: '' | 'Clip' | 'Clip:M' | {clip, mirror, start, end, turn}. clipOf() returns the object form.
 const CLIP_NAME = /^[A-Za-z0-9_]{1,96}$/;
 function clipOf(v) {
-  if (v && typeof v === 'object') return { clip: v.clip || '', mirror: !!v.mirror, start: +v.start || 0, end: +v.end || 0, turn: +v.turn || 0 };
+  if (v && typeof v === 'object') return {
+    clip: v.clip || '', mirror: !!v.mirror, inPlace: !!v.inPlace, start: +v.start || 0, end: +v.end || 0, turn: +v.turn || 0,
+    pitch: +v.pitch || 0, roll: +v.roll || 0, offsetX: +v.offsetX || 0, offsetY: +v.offsetY || 0, offsetZ: +v.offsetZ || 0,
+  };
   const s = v || '', m = s.endsWith(':M');
-  return { clip: m ? s.slice(0, -2) : s, mirror: m, start: 0, end: 0, turn: 0 };
+  return { clip: m ? s.slice(0, -2) : s, mirror: m, inPlace: false, start: 0, end: 0, turn: 0, pitch: 0, roll: 0, offsetX: 0, offsetY: 0, offsetZ: 0 };
 }
-// Stored form: plain string unless trimmed/turned (same rule as EnemyReactionConfig's writer).
+// Stored form: plain string unless trimmed/turned/offset/inPlace (same rule as EnemyReactionConfig's writer).
 function packClip(c) {
   if (!c.clip) return '';
-  if (!c.start && !c.end && !c.turn) return c.clip + (c.mirror ? ':M' : '');
+  const hasPose = !!(c.pitch || c.roll || c.offsetX || c.offsetY || c.offsetZ || c.inPlace);
+  if (!c.start && !c.end && !c.turn && !hasPose) return c.clip + (c.mirror ? ':M' : '');
   const r3 = v => Math.round(v * 1000) / 1000;
-  return { clip: c.clip, mirror: !!c.mirror, start: r3(c.start), end: r3(c.end), turn: Math.round(c.turn) };
+  const out = { clip: c.clip, mirror: !!c.mirror, start: r3(c.start), end: r3(c.end), turn: Math.round(c.turn) };
+  if (c.pitch) out.pitch = Math.round(c.pitch);
+  if (c.roll) out.roll = Math.round(c.roll);
+  if (c.offsetX) out.offsetX = Math.round(c.offsetX);
+  if (c.offsetY) out.offsetY = Math.round(c.offsetY);
+  if (c.offsetZ) out.offsetZ = Math.round(c.offsetZ);
+  if (c.inPlace) out.inPlace = true;
+  return out;
 }
 function normalizeClip(v, fallback) {
   if (v === '' || v == null) return '';
@@ -1223,6 +1472,8 @@ function normalizeClip(v, fallback) {
   if (c.clip.endsWith(':M')) { c.clip = c.clip.slice(0, -2); c.mirror = true; }
   if (!CLIP_NAME.test(c.clip)) return fallback;
   c.start = clamp(c.start, 0, 30); c.end = clamp(c.end, 0, 30); c.turn = clamp(c.turn, -180, 180);
+  c.pitch = clamp(c.pitch, -180, 180); c.roll = clamp(c.roll, -180, 180);
+  c.offsetX = clamp(c.offsetX, -200, 200); c.offsetY = clamp(c.offsetY, -200, 200); c.offsetZ = clamp(c.offsetZ, -150, 200);
   if (c.end > 0 && c.end <= c.start) c.end = 0;
   return packClip(c);
 }
@@ -1238,15 +1489,18 @@ function previewSide(g) {
   return d[1] > 0.35 ? 1 : d[1] < -0.35 ? -1 : 0;
 }
 function clipData(name) {
-  const c = name && CLIPS[name];
+  const c = typeof name === 'object' ? name : name && CLIPS[name];
   if (!c) return null;
   if (!c.r) {
     c.r = decodeI16(c.rot); c.p = decodeI16(c.root);
-    // Turn each clip so the thug starts facing Batman (world -x), whatever direction it was authored in.
-    const pose = clipPose(c, 0);
-    const right = sub(pose[BONE.Bip01_R_Thigh].T, pose[BONE.Bip01_L_Thigh].T);
-    const fwd = [right[1], -right[0]];
-    c.facing = 180 - Math.atan2(fwd[1], fwd[0]) / D2R;
+  }
+  if (!Number.isFinite(c.facing)) {
+    // Align each clip's frame-0 Bip01 root yaw to Stand_Idle_Combat (+131.5 deg -> world -X = 90 deg),
+    // matching UE3's RAnimNode_Pose root-motion alignment for both TG_HitReaction (+131.5 deg, like BatClaw_React_01)
+    // and 180-deg-authored paired sets (TG_BM_Beatdown, TG_BM_Counter, etc., at -50..-96 deg).
+    const qx = c.r[0] / 32767, qy = c.r[1] / 32767, qz = c.r[2] / 32767, qw = c.r[3] / 32767;
+    const bip01Yaw0 = Math.atan2(2 * (qx * qy + qw * qz), 1 - 2 * (qy * qy + qz * qz)) / D2R;
+    c.facing = 90 + (131.5 - bip01Yaw0);
   }
   return c;
 }
@@ -1303,9 +1557,15 @@ function simulate(gid, p, opt) {
   let kind = (R[rid] || R['RDmgType_BeatDown']).kind;
   if (p.keepStanding && DOWN_KINDS.has(kind)) kind = 'stumble';
   const pushSide = previewSide(g);
+  const startChoice = clipOf(g.uses.includes('startAnimation') ? p.startAnimation : '');
+  const startClip = clipData(startChoice.clip);
+  const startWin = startClip ? clipWindow(startClip, startChoice) : null;
   const choice = clipOf(g.uses.includes('animation') ? clipSpecFor(p, pushSide) : '');
-  const clip = clipData(choice.clip);
+  const clip = clipData(opt.importClip || choice.clip);
   const win = clip ? clipWindow(clip, choice) : null;
+  const endChoice = clipOf(g.uses.includes('endAnimation') ? p.endAnimation : '');
+  const endClip = clipData(endChoice.clip);
+  const endWin = endClip ? clipWindow(endClip, endChoice) : null;
   if (clip) kind = 'clip';
   const launchUsed = g.uses.includes('pushPower') && (!p.keepStanding || scene === 'launch');
   const airUsed = g.uses.includes('liftHeight') && (!p.keepStanding || scene === 'launch');
@@ -1315,13 +1575,14 @@ function simulate(gid, p, opt) {
   const st = { x: STANDOFF, y: 0, z: 0, vx: 0, vy: 0, vz: 0, lift: 0, fp: 0, fr: 0, lying: 0, lieSign: 1, spin: 0,
     falling: false, down: false, landedAt: -1, restAt: -1, getUpAt: -1, ko: false, hookT: -1, pullT: -1 };
   const frames = [], events = [];
-  let t0 = -0.45, tEnd = 3.2;
+  let t0 = startWin ? -Math.max(0.45, Math.min(startWin.len, 4.0)) : -0.45, tEnd = 3.2;
   if (scene === 'hook') { st.x = 620; tEnd = 2.2; }
   if (scene === 'pull') { st.x = 620; tEnd = 2.4; }
   if (scene === 'cape') { st.x = 115; tEnd = Math.min(4.5, 1.2 + p.stunSeconds); }
   if (scene === 'launch') { st.x = 150; tEnd = Math.max(2.5, p.floatMs / 1000 + 2.2); }
-  if (scene === 'slam') { t0 = -0.9; tEnd = 2.8; }
-  if (clip) tEnd = Math.max(tEnd, win.len + (choice.end > 0 ? 1.1 : 0.8));
+  if (scene === 'slam') { t0 = Math.min(t0, -0.9); tEnd = 2.8; }
+  const mainEndT = win ? win.len : 0;
+  if (clip) tEnd = Math.max(tEnd, mainEndT + (endWin ? endWin.len + 0.8 : (choice.end > 0 ? 1.1 : 0.8)));
   const launchProfile = config.BatclawLaunch;
 
   // Air effect window (real time): generic hits restore after max(flip, float) + 60 ms; launch hangs for floatMs.
@@ -1346,18 +1607,18 @@ function simulate(gid, p, opt) {
     if (t >= 0 && !impactDone) {
       impactDone = true;
       events.push({ t: 0, type: 'impact' });
-      if (scene === 'launch') { st.x = STANDOFF; st.z += 42; }
+      if (scene === 'launch') { st.x = STANDOFF; if (!clip) st.z += 42; }
       if (scene === 'slam') { st.lift = 0; st.fp = 0; st.fr = 0; events.push({ t: 0, type: 'timeRestore' }); }
       if (scene === 'hook') { st.hookT = 0; }
       if (scene === 'pull') { st.pullT = 0; }
       const any = p.pushPower || p.sideThrow || p.liftPower;
-      if (launchUsed && any) {
+      if (launchUsed && any && !(scene === 'launch' && clip)) {
         st.vx = h[0] * p.pushPower + side[0] * p.sideThrow; st.vy = h[1] * p.pushPower + side[1] * p.sideThrow; st.vz = p.liftPower;
       } else if (scene !== 'hook' && scene !== 'pull') {
         const core = CORE_KINDS[kind];
         st.vx = h[0] * core.shove; st.vy = h[1] * core.shove; st.vz = core.hop;
       }
-      if (scene === 'launch' || scene === 'slam' || st.vz > 0) st.falling = true;
+      if ((scene === 'launch' && !clip) || scene === 'slam' || st.vz > 0) st.falling = true;
       st.spin = clamp(h[1] * 70 + p.sideThrow * 0.12, -220, 220) * (DOWN_KINDS.has(kind) || ko.endsKo ? 1 : 0.25);
       if (DOWN_KINDS.has(kind) || ko.endsKo) { st.down = true; st.lieSign = (kind === 'slam' && p.liftPower < -200) ? -1 : 1; }
       if (ko.endsKo) st.ko = true;
@@ -1427,7 +1688,8 @@ function simulate(gid, p, opt) {
       lieSign: st.lieSign, yaw: st.yaw, dil, down: st.down, getUp: st.getUpAt > 0 ? t - st.getUpAt : -1,
       hook: (scene === 'hook' || scene === 'pull') && t > -0.25 && (scene === 'hook' || st.pullT < 0 || t < 0.25) });
   }
-  return { frames, events, kind, rid, ko, scene, gid, h, airEnd, airActive, t0, clip, choice, win, side: pushSide };
+  return { frames, events, kind, rid, ko, scene, gid, h, airEnd, airActive, t0,
+    startClip, startChoice, startWin, clip, choice, win, endClip, endChoice, endWin, side: pushSide };
 }
 
 // ───────────────────────────── Pose library ─────────────────────────────
@@ -1629,18 +1891,42 @@ function enemyFrame(f, sim) {
   const root = { R: R0, T: [f.x, f.y, f.z + f.lift + pz] };
   return { root, P };
 }
-// Clip space -> world: start facing Batman, follow the simulated launch, flips pivot at hip height.
-// Seconds into the clip for simulation time t (only the trimmed part plays).
-const clipTime = (sim, t) => sim.win.start + clamp(t, 0, sim.win.len);
-// Clip space -> world, in the game's order: mirror in the enemy's own frame, then turn, then launch/flip offsets.
-function clipToWorld(sim, f) {
-  const c = sim.clip, ch = sim.choice, fi0 = Math.round(sim.win.start * LIB.fps);
-  const o = [c.p[fi0 * 3] / 10, c.p[fi0 * 3 + 1] / 10];
+// Pick which clip stage is active at time t: Before hit (t < 0), On hit (0..win.len), After hit (t > win.len).
+function activeClipStage(sim, t) {
+  if (t < 0 && sim.startClip && sim.startWin) {
+    const localT = clamp(t - sim.t0, 0, sim.startWin.len);
+    return { stage: 'Before hit', clip: sim.startClip, choice: sim.startChoice, win: sim.startWin, localT, blendOut: false };
+  }
+  if (t >= 0 && sim.clip && sim.win) {
+    if (sim.endClip && sim.endWin && t > sim.win.len) {
+      const et = t - sim.win.len;
+      return { stage: 'After hit', clip: sim.endClip, choice: sim.endChoice, win: sim.endWin, localT: clamp(et, 0, sim.endWin.len), blendOut: sim.endChoice.end > 0 && et > sim.endWin.len, over: et - sim.endWin.len };
+    }
+    return { stage: 'On hit', clip: sim.clip, choice: sim.choice, win: sim.win, localT: clamp(t, 0, sim.win.len), blendOut: sim.choice.end > 0 && t > sim.win.len, over: t - sim.win.len };
+  }
+  return null;
+}
+// Clip space -> world, in the game's order: mirror in the enemy's own frame, then turn, then per-clip tilt/position + launch/flip offsets.
+function stageToWorld(st, f) {
+  const c = st.clip, ch = st.choice;
+  const fiRef = ch.inPlace
+    ? clamp(Math.round((st.win.start + (st.localT || 0)) * LIB.fps), 0, c.frames - 1)
+    : clamp(Math.round(st.win.start * LIB.fps), 0, c.frames - 1);
+  const o = [c.p[fiRef * 3] / 10, c.p[fiRef * 3 + 1] / 10];
   const F = rz(c.facing);
-  const R1 = mm(mm(rz(f.yaw + ch.turn), ry(-f.fp)), rx(f.fr));
-  const base = [f.x, f.y, f.z + f.lift + 100];
+  const e = smooth(clamp((st.localT || 0) / 0.14, 0, 1));
+  const R1 = mm(mm(rz(f.yaw + ch.turn), ry(-(f.fp + (ch.pitch || 0) * e))), rx(f.fr + (ch.roll || 0) * e));
+  const base = [f.x + (ch.offsetX || 0) * e, f.y + (ch.offsetY || 0) * e, f.z + f.lift + (ch.offsetZ || 0) * e + 100];
   return { R1, at: q => { const l = mv(F, [q[0] - o[0], q[1] - o[1], q[2] - 100]); if (ch.mirror) l[1] = -l[1]; return add(base, mv(R1, l)); } };
 }
+function clipToWorld(sim, f) {
+  const st = activeClipStage(sim, f.t) || { clip: sim.clip, choice: sim.choice, win: sim.win };
+  return stageToWorld(st, f);
+}
+const clipTime = (sim, t) => {
+  const st = activeClipStage(sim, t);
+  return st ? st.win.start + st.localT : (sim.win ? sim.win.start + clamp(t, 0, sim.win.len) : 0);
+};
 const CLIP_PARTS = [
   ['Bip01_Spine', 'Bip01_Spine2', 30, 21, 'shirt'], ['Bip01_Spine2', 'Bip01_Neck', 40, 25, 'jacket', 'chest'],
   ['Bip01_Neck', 'Bip01_Head', 11, 11, 'skin'], ['Bip01_Head', 'Bip01_HeadNub', 21, 23, 'skin', 'head', 24],
@@ -1651,14 +1937,26 @@ for (const s of 'LR') CLIP_PARTS.push(
   [`Bip01_${s}_Forearm`, `Bip01_${s}_Hand`, 9, 9, 'jacket'], [`Bip01_${s}_Hand`, `Bip01_${s}_Finger2`, 9, 5, 'skin', null, 11],
   [`Bip01_${s}_Thigh`, `Bip01_${s}_Calf`, 15, 15, 'pants'], [`Bip01_${s}_Calf`, `Bip01_${s}_Foot`, 12, 12, 'pants'],
   [`Bip01_${s}_Foot`, `Bip01_${s}_Toe0Nub`, 10, 8, 'boot']);
-function buildClipFigure(sim, f, out) {
-  const c = sim.clip, W = clipToWorld(sim, f);
-  const pose = clipPose(c, clipTime(sim, f.t) * LIB.fps);
+function buildClipFigure(sim, st, f, out) {
+  const c = st.clip, W = stageToWorld(st, f);
+  const pose = clipPose(c, (st.win.start + st.localT) * LIB.fps);
   let P = name => W.at(pose[BONE[name]].T);
+  // Smoothly cross-fade the first 0.20 s of After hit from the last frame of On hit (matching TransitionForceBlend in-game).
+  if (st.stage === 'After hit' && sim.clip && sim.win && st.localT < 0.20) {
+    const prevSt = { stage: 'On hit', clip: sim.clip, choice: sim.choice, win: sim.win, localT: sim.win.len };
+    const prevW = stageToWorld(prevSt, f);
+    const prevPose = clipPose(sim.clip, (sim.win.start + sim.win.len) * LIB.fps);
+    const b = smooth(st.localT / 0.20);
+    const curP = P;
+    P = name => {
+      const a = prevW.at(prevPose[BONE[name]].T), q = curP(name);
+      return [lerp(a[0], q[0], b), lerp(a[1], q[1], b), lerp(a[2], q[2], b)];
+    };
+  }
   // After an end cut the game blends back to the combat stance: blend toward the idle pose over 0.25 s.
-  const idle = sim.choice.end > 0 && f.t > sim.win.len ? clipData('Stand_Idle_Combat') : null;
+  const idle = st.blendOut ? clipData('Stand_Idle_Combat') : null;
   if (idle) {
-    const b = smooth((f.t - sim.win.len) / 0.25), ip = clipPose(idle, 0);
+    const b = smooth((st.over || 0) / 0.25), ip = clipPose(idle, 0);
     const rEnd = sub(P('Bip01_R_Thigh'), P('Bip01_L_Thigh'));
     const rIdle = mv(rz(idle.facing), sub(ip[BONE.Bip01_R_Thigh].T, ip[BONE.Bip01_L_Thigh].T));
     const Ry = rz((Math.atan2(rEnd[1], rEnd[0]) - Math.atan2(rIdle[1], rIdle[0])) / D2R);
@@ -1750,8 +2048,9 @@ function draw() {
   const batBoxCount = boxes.length;
   const enemyBoxes = [];
   let en;
-  if (sim.clip) {
-    const pts = buildClipFigure(sim, f, enemyBoxes);
+  const stage = activeClipStage(sim, f.t);
+  if (stage) {
+    const pts = buildClipFigure(sim, stage, f, enemyBoxes);
     const fake = T => ({ R: I3, T });
     en = { spine: fake(sub(pts.chest, [0, 0, 36])), neck: fake(sub(pts.head, [0, 0, 13])) };
   } else {
@@ -1816,7 +2115,9 @@ function draw() {
   }
   // HUD tags
   const hudR = R[sim.rid];
-  tags.unshift(['', sim.clip ? `Real clip: ${sim.clip.name}${sim.choice.mirror ? ' (mirrored)' : ''} · ${sim.side < 0 ? "to Batman's left" : sim.side > 0 ? "to Batman's right" : 'straight'} · plays ${sim.win.start.toFixed(2)}–${sim.win.end.toFixed(2)} s of ${sim.clip.duration.toFixed(2)} s${sim.choice.turn ? ` · turned ${sim.choice.turn}°` : ''} (${sim.clip.set})` : `${hudR ? hudR.label : sim.rid} · ${sim.rid}`]);
+  tags.unshift(['', stage
+    ? `${stage.stage}: ${stage.clip.name}${stage.choice.mirror ? ' (mirrored)' : ''} · plays ${stage.win.start.toFixed(2)}–${stage.win.end.toFixed(2)} s of ${stage.clip.duration.toFixed(2)} s${stage.choice.turn ? ` · turned ${stage.choice.turn}°` : ''} (${stage.clip.set})`
+    : `${hudR ? hudR.label : sim.rid} · ${sim.rid}`]);
   if (f.z + f.lift > 4 && f.t >= 0) tags.push(['', `airborne ${((f.z + f.lift) / 100).toFixed(2)} m`]);
   if (sim.events.some(e => e.type === 'ko' && f.t >= e.t)) tags.push(['ko', 'KO']);
   if (f.getUp >= 0 && f.getUp < 0.9) tags.push(['', 'getting back up']);
@@ -1832,7 +2133,12 @@ function draw() {
 // ───────────────────────────── Playback ─────────────────────────────
 let previewTimer = 0, scrubbing = false;
 function buildSim() {
-  sim = simulate(current, config[current], { finalBlow: $('optKo').checked, chainSlam: true });
+  if (libraryPreview) {
+    const base = { ...DEFAULTS.Straight, animation:'', animationToLeft:'', animationToRight:'', startAnimation:'', endAnimation:'' };
+    sim = simulate('Straight', base, { finalBlow:false, chainSlam:false, importClip:libraryPreview });
+  } else {
+    sim = simulate(current, config[current], { finalBlow: $('optKo').checked, chainSlam: false });
+  }
 }
 function playPreview() { buildSim(); playT = sim.t0; playing = true; $('btnPlay').textContent = '⏸ Pause'; }
 function schedulePreview() { clearTimeout(previewTimer); previewTimer = setTimeout(playPreview, 120); }
@@ -1878,6 +2184,81 @@ document.querySelectorAll('#camBtns button').forEach(b => b.onclick = () => setC
 $('btnPlay').onclick = () => {
   if (playing) { playing = false; $('btnPlay').textContent = '▶ Preview'; }
   else { if (!sim || playT >= sim.frames[sim.frames.length - 1].t) playPreview(); else { playing = true; $('btnPlay').textContent = '⏸ Pause'; } }
+};
+
+const shadowLibrary = { installed: [], research: [] };
+function fillShadowClips() {
+  const list = $('shadowClipList');
+  const selected = list.value;
+  const query = $('shadowClipSearch').value.trim().toLowerCase();
+  list.replaceChildren();
+  for (const [kind, label] of [['installed','Installed clips'],['research','Research previews']]) {
+    const group = document.createElement('optgroup');
+    group.label = label;
+    for (const entry of shadowLibrary[kind]) {
+      if (query && ![entry.name, entry.label, entry.family].some(value => value?.toLowerCase().includes(query))) continue;
+      const option = document.createElement('option');
+      option.value = kind + '/' + entry.name;
+      option.textContent = entry.label;
+      group.append(option);
+    }
+    if (group.children.length) list.append(group);
+  }
+  if (selected) list.value = selected;
+  if (!list.value && list.options.length) list.selectedIndex = 0;
+  $('shadowClipPlay').disabled = !list.value;
+}
+async function openShadowClips() {
+  const names = new Map([
+    ['BsAi_Knockout_Uppercut_01','Enforcer uppercut'],
+    ['BsAi_030_Kdwn','Basic goon knockdown'],
+    ['BsAi_ReDirect_Forward','Standard redirect'],
+    ['BsAi_ReDirect_Forward_Aerial','Aerial redirect'],
+    ['BsAi_React_CapeStun_01','Cape stun reaction'],
+    ['BsAi_Combo_BeatDown_Chest','Beatdown chest reaction'],
+    ['BsAi_Combo_BeatDown_Head','Beatdown head reaction'],
+    ['BsAi_AR_React_Batclaw_Fail','Batclaw failed pull reaction'],
+    ['BsAi_Bld_Counters_SlashDown_PushBack','Downward blade counter pushback'],
+    ['BsAi_Bld_Counters_SlashRight_PushBack','Rightward blade counter pushback'],
+  ]);
+  shadowLibrary.installed = Object.values(CLIPS).filter(c => c.imported).map(c => {
+    const id = c.name.slice('AKVR_Shadow_'.length);
+    return {name:c.name, label:names.get(id) || id};
+  });
+  shadowLibrary.research = [];
+  const status = $('shadowClipStatus');
+  $('shadowClipsDlg').showModal();
+  $('shadowClipSearch').value = '';
+  status.textContent = SERVER ? 'Loading research clips…' : 'Open the tuner server to browse the local animation bank.';
+  fillShadowClips();
+  if (!SERVER) return;
+  try {
+    const result = await api('/api/research-clips');
+    const installed = new Set(shadowLibrary.installed.map(entry => entry.name));
+    shadowLibrary.research = result.clips.filter(entry => !installed.has(entry.name));
+    status.textContent = `${shadowLibrary.installed.length} installed · ${shadowLibrary.research.length} research previews`;
+  } catch {
+    status.textContent = `${shadowLibrary.installed.length} installed. This server needs a restart to show the research previews.`;
+  }
+  fillShadowClips();
+}
+$('btnShadowClips').onclick = openShadowClips;
+$('shadowClipClose').onclick = () => $('shadowClipsDlg').close();
+$('shadowClipSearch').oninput = fillShadowClips;
+$('shadowClipPlay').onclick = async () => {
+  const [kind, name] = $('shadowClipList').value.split('/');
+  if (!name) return;
+  $('shadowClipPlay').disabled = true;
+  try {
+    const clip = kind === 'installed' ? CLIPS[name] :
+      decodeImportedTracks(LIB, await api('/api/research-clip?name=' + encodeURIComponent(name)));
+    if (!clip) throw new Error('Clip does not match the preview skeleton.');
+    if (!$('shadowClipsDlg').open) return;
+    libraryPreview = clip;
+    $('shadowClipsDlg').close();
+    playPreview();
+  } catch (error) { $('shadowClipStatus').textContent = error.message; }
+  finally { $('shadowClipPlay').disabled = !$('shadowClipList').value; }
 };
 $('optKo').onchange = playPreview;
 $('optSide').onchange = playPreview;

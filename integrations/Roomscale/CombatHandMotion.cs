@@ -111,11 +111,11 @@ internal struct CombatHandMotion
         float runAlong = runRight * dirRight + runUp * dirUp;
         float screenSpeed = MathF.Sqrt(velRight * velRight + velUp * velUp);
 
-        // Deliberate swipe in the exact arrow direction (>= 1.15 m/s along arrow over >= 0.09m, within ~56 deg cone).
-        bool matched = velAlong >= 1.15f &&
-            runAlong >= 0.09f &&
-            velAlong >= screenSpeed * 0.55f &&
-            velAlong >= MathF.Abs(velFwd) * 0.45f;
+        // Deliberate swipe in the exact arrow direction (>= 0.85 m/s along arrow over >= 7.5cm, allows natural forward punch-through).
+        bool matched = velAlong >= 0.85f &&
+            runAlong >= 0.075f &&
+            velAlong >= screenSpeed * 0.50f &&
+            velAlong >= MathF.Abs(velFwd) * 0.30f;
         if (!matched) return false;
 
         matchedTravel = directionalRun;
@@ -124,20 +124,22 @@ internal struct CombatHandMotion
         return true;
     }
 
-    // Direct physical fist-through-circle hit for regular single/chain circles (deliberate forward punch >= 0.85 m/s).
+    // Direct physical forward punch detector for regular circles & Punch-To teleport openers.
+    // Uses monotonic forward travel (`directionalRun.X >= 5.5cm`) instead of brittle `armed` guard pauses so quick jabs NEVER miss!
     internal bool TryMatchDirectCircleHit(long now, Vector3 gazeForward, out Vector3 travel, out float speed)
     {
         travel = default;
         speed = 0f;
-        if (!armed || !FistHeld || previousTick == 0) return false;
+        if (!FistHeld || previousTick == 0) return false;
         if (lastTriggerTick != 0 && now - lastTriggerTick < NormalCooldownMs) return false;
 
         Vector2 fwd = new(gazeForward.X, gazeForward.Y);
         if (fwd.LengthSquared() < .0001f) return false;
         fwd = Vector2.Normalize(fwd);
         float velFwd = lastVelocity.X * fwd.X + lastVelocity.Y * fwd.Y;
+        float runFwd = directionalRun.X * fwd.X + directionalRun.Y * fwd.Y;
         float speed3D = lastVelocity.Length();
-        if (velFwd < 0.85f || velFwd < speed3D * 0.55f) return false;
+        if (velFwd < 0.72f || runFwd < 0.055f || velFwd < speed3D * 0.45f) return false;
 
         travel = directionalRun.LengthSquared() > 0.001f ? directionalRun : lastVelocity * 0.10f;
         speed = MathF.Max(speed3D, velFwd);
@@ -232,9 +234,9 @@ internal struct CombatHandMotion
         LastPlanarSpeed = planarSpeed;
         LastRadius = radius;
 
-        // Arkham Shadow UpdateFistHeld: grip closed with 0.20s release grace window.
-        if (grip >= .65f) fistHeldUntil = now + FistReleaseGraceMs;
-        FistHeld = grip >= .65f || now <= fistHeldUntil;
+        // Arkham Shadow UpdateFistHeld: grip closed with 0.20s release grace window (0.50 threshold so natural fists never drop mid-punch).
+        if (grip >= .50f) fistHeldUntil = now + FistReleaseGraceMs;
+        FistHeld = grip >= .50f || now <= fistHeldUntil;
 
         previousTick = now;
         previous = hand;

@@ -43,6 +43,17 @@ ComPtr<ID3D11UnorderedAccessView> bounds_uav;
 ComPtr<ID3D11PixelShader> card_shader, highlight_shader;
 ComPtr<ID3D11PixelShader> masked_card_shader, masked_highlight_shader, masked_restore_shader;
 ComPtr<ID3D11Buffer> mask_buffer;
+ComPtr<ID3D11VertexShader> visor_vs;
+ComPtr<ID3D11PixelShader> visor_ps;
+ComPtr<ID3D11Buffer> visor_vs_cb, visor_ps_cb;
+ComPtr<ID3D11ShaderResourceView> visor_srv;
+float visor_tex_aspect = 2048.0f / 216.0f;
+struct VisorDraw {
+    bool active = false;
+    float verts[2][34 * 4]{};
+    float params[8]{};
+};
+VisorDraw visor_draw{};
 ComPtr<ID3D11BlendState> restore_blend;
 ComPtr<ID3DDeviceContextState> render_state;
 bool built = false;
@@ -181,6 +192,120 @@ bool build() {
     mask_desc.Usage = D3D11_USAGE_DEFAULT;
     mask_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (FAILED(device->CreateBuffer(&mask_desc, nullptr, mask_buffer.ReleaseAndGetAddressOf()))) return false;
+
+    // Arkham Shadow-style Top Visor HUD Frame (headset-attached PNG asset loaded via WIC,
+    // matching the exact format used by akvr_assets\combat\*.png hit markers).
+    constexpr char visor_hlsl[] = R"(
+        cbuffer VisorVS : register(b0) { float4 pts[34]; };
+        void vs_main(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0) {
+            pos = pts[id];
+            uv = float2((float)(id >> 1) / 16.0, (float)(id & 1));
+        }
+        Texture2D<float4> visorTex : register(t0);
+        SamplerState visorSS : register(s0);
+        cbuffer VisorPS : register(b0) {
+            float4 params0; // x=opacity, y=glow/brightness, z=thickness(unused for PNG), w=variant (0=clean, 1=dim, 2=alert)
+            float4 params1; // x=accents
+        };
+        float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            float4 tex = visorTex.Sample(visorSS, uv);
+            if (tex.a < 0.002) discard;
+            // WIC loads GUID_WICPixelFormat32bppPRGBA (premultiplied alpha).
+            float3 rgb = tex.rgb;
+            float a = tex.a;
+            int variant = (int)(params0.w + 0.5);
+            if (variant == 1) {
+                // Dim / Stealth
+                float lum = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+                rgb = lerp(rgb, float3(lum * 0.85, lum * 0.96, lum * 1.02), 0.72) * 0.58;
+                a *= 0.65;
+            } else if (variant == 2) {
+                // Alert / Damage
+                float lum = max(rgb.r, max(rgb.g, rgb.b));
+                rgb = float3(lum * 1.15, lum * 0.18, lum * 0.15);
+            }
+            float gain = max(params0.y, 0.05);
+            float op = saturate(params0.x);
+            rgb *= gain * op;
+            a = saturate(a * op);
+            if (a < 0.002) discard;
+            return float4(rgb, a);
+        }
+    )";
+    if (!shader_code(visor_hlsl, sizeof(visor_hlsl) - 1, "vs_main", "vs_5_0") ||
+        FAILED(device->CreateVertexShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, visor_vs.ReleaseAndGetAddressOf())) ||
+        !shader_code(visor_hlsl, sizeof(visor_hlsl) - 1, "ps_main", "ps_5_0") ||
+        FAILED(device->CreatePixelShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, visor_ps.ReleaseAndGetAddressOf()))) return false;
+    D3D11_BUFFER_DESC vcb{};
+    vcb.ByteWidth = 34 * 4 * sizeof(float);
+    vcb.Usage = D3D11_USAGE_DEFAULT;
+    vcb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_BUFFER_DESC pcb{};
+    pcb.ByteWidth = 8 * sizeof(float);
+    pcb.Usage = D3D11_USAGE_DEFAULT;
+    pcb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(device->CreateBuffer(&vcb, nullptr, visor_vs_cb.ReleaseAndGetAddressOf())) ||
+        FAILED(device->CreateBuffer(&pcb, nullptr, visor_ps_cb.ReleaseAndGetAddressOf()))) return false;
+    // Load akvr_assets\hud\visor_frame.png via WIC (same pipeline as combat hit markers).
+    visor_srv.Reset();
+    {
+        HMODULE self = nullptr;
+        wchar_t modulePath[MAX_PATH]{};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&build), &self) &&
+            GetModuleFileNameW(self, modulePath, MAX_PATH)) {
+            std::wstring dir(modulePath);
+            const auto slash = dir.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) dir.resize(slash + 1);
+            const std::wstring candidates[] = {
+                dir + L"akvr_assets\\hud\\visor_frame.png",
+                dir + L"assets\\hud\\visor_frame.png",
+            };
+            const std::wstring* found = nullptr;
+            for (const auto& c : candidates) {
+                if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) { found = &c; break; }
+            }
+            if (found) {
+                const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                const bool needUninit = SUCCEEDED(comHr);
+                {
+                    ComPtr<IWICImagingFactory> factory;
+                    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+                        ComPtr<IWICBitmapDecoder> decoder;
+                        ComPtr<IWICBitmapFrameDecode> frame;
+                        ComPtr<IWICFormatConverter> converter;
+                        UINT w = 0, h = 0;
+                        if (SUCCEEDED(factory->CreateDecoderFromFilename(found->c_str(), nullptr, GENERIC_READ,
+                                                                         WICDecodeMetadataCacheOnLoad, &decoder)) &&
+                            SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+                            SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 4096 && h <= 2048 &&
+                            SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+                            SUCCEEDED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPRGBA,
+                                                            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                            std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
+                            if (SUCCEEDED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(rgba.size()), rgba.data()))) {
+                                D3D11_TEXTURE2D_DESC tdesc{};
+                                tdesc.Width = w;
+                                tdesc.Height = h;
+                                tdesc.MipLevels = tdesc.ArraySize = 1;
+                                tdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                                tdesc.SampleDesc.Count = 1;
+                                tdesc.Usage = D3D11_USAGE_IMMUTABLE;
+                                tdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                                D3D11_SUBRESOURCE_DATA tdata{ rgba.data(), w * 4, 0 };
+                                ComPtr<ID3D11Texture2D> tex;
+                                if (SUCCEEDED(device->CreateTexture2D(&tdesc, &tdata, tex.GetAddressOf())) &&
+                                    SUCCEEDED(device->CreateShaderResourceView(tex.Get(), nullptr, visor_srv.ReleaseAndGetAddressOf()))) {
+                                    visor_tex_aspect = static_cast<float>(w) / static_cast<float>(h);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (needUninit) CoUninitialize();
+            }
+        }
+    }
 
     D3D11_BUFFER_DESC buffer{};
     buffer.ByteWidth = sizeof(LayoutStats);
@@ -463,8 +588,69 @@ bool restore_sheet(ID3D11Texture2D* sheet, CaptureView& view, ComPtr<ID3D11Rende
     return true;
 }
 
+void project_visor(bool stereo_gameplay, const XrPosef& head) {
+    visor_draw.active = false;
+    if (!visor_srv) return;
+    const auto v = visor_frame();
+    if (!v.enabled) return;
+    if (!stereo_gameplay && !v.show_in_menus && !visor_frame_editing()) return;
+    const float depth_m = (std::max)(v.position[2] * 0.01f, 0.15f);
+    const float width = depth_m * 1.48f * v.scale * v.width_scale;
+    const float height = (depth_m * 1.48f * v.scale) / (std::max)(visor_tex_aspect, 1.0f);
+    const XrVector3f moved = quat_rotate(head.orientation, {
+        v.position[0] * 0.01f,
+        v.position[1] * 0.01f,
+        -depth_m
+    });
+    const XrVector3f center{ head.position.x + moved.x, head.position.y + moved.y, head.position.z + moved.z };
+    Adjustment adj{};
+    adj.rotation[0] = v.rotation[0];
+    adj.rotation[1] = v.rotation[1];
+    adj.rotation[2] = v.rotation[2];
+    const XrQuaternionf orientation = hud_qmul(head.orientation, adjust_rotation(adj));
+    const float curve = (std::clamp)(v.curvature, 0.0f, 1.0f);
+    const float radius = curve > 0.001f ? (depth_m / (0.15f + 0.85f * curve)) : 0.0f;
+    for (int e = 0; e < 2; ++e) {
+        XrPosef eye{};
+        XrFovf fov{};
+        hie_eye_view(e, head, eye, fov);
+        const float l = tanf(fov.angleLeft), r = tanf(fov.angleRight), u = tanf(fov.angleUp), d = tanf(fov.angleDown);
+        for (int col = 0; col <= 16; ++col) {
+            const float t = static_cast<float>(col) / 16.0f - 0.5f;
+            float lx = t * width;
+            float lz = 0.0f;
+            if (radius > 0.001f) {
+                const float theta = lx / radius;
+                lx = radius * sinf(theta);
+                lz = radius * (1.0f - cosf(theta));
+            }
+            for (int row = 0; row < 2; ++row) {
+                const float ly = (row == 0 ? 0.5f : -0.5f) * height;
+                const XrVector3f offset = quat_rotate(orientation, { lx, ly, lz });
+                const XrVector3f pt{ center.x + offset.x, center.y + offset.y, center.z + offset.z };
+                const XrVector3f ev = quat_rotate(hie_conj(eye.orientation),
+                    { pt.x - eye.position.x, pt.y - eye.position.y, pt.z - eye.position.z });
+                float* clip = visor_draw.verts[e] + (col * 2 + row) * 4;
+                clip[0] = (2.0f * ev.x + (r + l) * ev.z) / (r - l);
+                clip[1] = (2.0f * ev.y + (u + d) * ev.z) / (u - d);
+                clip[3] = -ev.z;
+                if (!(clip[3] > 0.001f) || !std::isfinite(clip[0]) || !std::isfinite(clip[1]) || !std::isfinite(clip[3]))
+                    return;
+                clip[2] = 0.5f * clip[3];
+            }
+        }
+    }
+    visor_draw.params[0] = v.opacity;
+    visor_draw.params[1] = v.glow;
+    visor_draw.params[2] = v.thickness;
+    visor_draw.params[3] = static_cast<float>(v.variant);
+    visor_draw.params[4] = v.accents ? 1.0f : 0.0f;
+    visor_draw.params[5] = visor_draw.params[6] = visor_draw.params[7] = 0.0f;
+    visor_draw.active = true;
+}
+
 void draw_eye(int eye, const float* flat) {
-    bool any = false;
+    bool any = visor_draw.active && visor_vs && visor_ps;
     for (const auto& card : cards) any |= card.view != nullptr;
     if (!any) return;
     ComPtr<ID3D11VertexShader> old_vs;
@@ -476,6 +662,19 @@ void draw_eye(int eye, const float* flat) {
     g_ctx->PSGetShaderResources(0, 1, old_view.GetAddressOf());
     g_ctx->VSGetConstantBuffers(0, 1, old_buffer.GetAddressOf());
     g_ctx->PSGetConstantBuffers(0, 1, old_ps_buffer.GetAddressOf());   // PIECES: bind_mask uses b0
+    if (visor_draw.active && visor_vs && visor_ps && visor_vs_cb && visor_ps_cb && visor_srv) {
+        ID3D11Buffer* vcb = visor_vs_cb.Get();
+        ID3D11Buffer* pcb = visor_ps_cb.Get();
+        ID3D11ShaderResourceView* srv = visor_srv.Get();
+        g_ctx->VSSetShader(visor_vs.Get(), nullptr, 0);
+        g_ctx->PSSetShader(visor_ps.Get(), nullptr, 0);
+        g_ctx->VSSetConstantBuffers(0, 1, &vcb);
+        g_ctx->PSSetConstantBuffers(0, 1, &pcb);
+        g_ctx->PSSetShaderResources(0, 1, &srv);
+        g_ctx->UpdateSubresource(vcb, 0, nullptr, visor_draw.verts[eye], 0, 0);
+        g_ctx->UpdateSubresource(pcb, 0, nullptr, visor_draw.params, 0, 0);
+        g_ctx->Draw(34, 0);
+    }
     for (const auto& card : cards) {
         if (!card.view) continue;
         if (card.masked) bind_mask(card.mask);
@@ -505,6 +704,8 @@ bool has_detached_card() {
 
 void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet = false) {
     for (auto& card : cards) { card.view = nullptr; card.masked = false; }
+    visor_draw.active = false;
+    if (build()) project_visor(stereo_gameplay, head);
     const bool requested_routes = any_routes();
     if (!requested_routes && !had_routes) { set_frame_available(false); return; }
     had_routes = requested_routes;

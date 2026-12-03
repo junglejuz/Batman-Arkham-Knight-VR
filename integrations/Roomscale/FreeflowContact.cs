@@ -68,14 +68,10 @@ internal static class FreeflowContact
         return angleError * 4.0f + distNorm * 0.25f;
     }
 
-    // Full 6-pattern Arkham Shadow combo library + Cape Stun 5-hit Beatdown Flurry:
-    // - Stunned (Beatdown): 5 -> 4 -> 3 -> 2 -> 1 rapid alternating punches (14.7s)
-    // - Pattern 0 (Hook -> Chest -> Hook -> HammerDown): 1.3s -> 2.0s -> 2.7s + 36.0s
-    // - Pattern 1 (Head Circle -> Right Hook -> Chest -> Uppercut): 32.0s -> 32.7s -> 33.3s
-    // - Pattern 2 (3-Hit Rapid Flurry -> HammerDown): 6.7s -> 7.3s, 10.0s -> 10.7s
-    // - Pattern 3 (Multi-Zone Chain Left -> Head -> Right -> Uppercut with preview ring): 24.0s
-    // - Pattern 4 (Left-Right-Left Hook Flurry -> HammerDown)
-    // - Pattern 5 (Chest -> Uppercut -> HammerDown Critical Finisher)
+    internal const int PatternCount = 10;
+
+    // Full 10-pattern Arkham Shadow combo library + Cape Stun 5-hit Beatdown Flurry.
+    // Every directional arrow finisher is reachable on phase 1 (or after a 3-circle chain) before focus drops on throw.
     internal static ComboPromptStep NextComboStep(int comboStep, int lastHand, bool enemyStunned, int pattern = 0)
     {
         if (enemyStunned)
@@ -85,10 +81,10 @@ internal static class FreeflowContact
         }
 
         int phase = ((comboStep - 1) % 4 + 4) % 4;
-        int p = ((pattern % 6) + 6) % 6;
+        int p = ((pattern % PatternCount) + PatternCount) % PatternCount;
         return p switch
         {
-            // Pattern 0: Chest Circle -> Diagonal Up-Left (↖) -> Diagonal Down-Right (↘) -> HammerDown (vv)
+            // Pattern 0: Chest Circle -> Diagonal Up-Left (↖)
             0 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
@@ -96,7 +92,7 @@ internal static class FreeflowContact
                 2 => new ComboPromptStep(StrikePrompt.DiagDownRight, StrikeZone.LeftChest),
                 _ => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
             },
-            // Pattern 1: Head Circle -> Diagonal Up-Right (↗) -> Left Hook (<<) -> Uppercut (^^)
+            // Pattern 1: Head Circle -> Diagonal Up-Right (↗)
             1 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Head),
@@ -105,7 +101,6 @@ internal static class FreeflowContact
                 _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
             },
             // Pattern 2: Regular 3-Hit Countdown Sequence (3 -> 2 -> 1 -> Explosive Finisher) — no stun needed!
-            // (Full 5 -> 4 -> 3 -> 2 -> 1 Beatdown remains exclusive to Cape-Stunned enemies!)
             2 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 3),
@@ -113,15 +108,15 @@ internal static class FreeflowContact
                 2 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 1),
                 _ => new ComboPromptStep(StrikePrompt.DiagDownLeft, StrikeZone.Head),
             },
-            // Pattern 3: 3-Hit Alternating Circle Chain (Left -> Right -> Head) with dual preview rings -> Diagonal Up-Right (↗)
+            // Pattern 3: 3-Hit Alternating Circle Chain (Left -> Right -> Head) with dual preview rings -> Uppercut (^^)
             3 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.LeftChest, 0, true, StrikeZone.RightChest, true, StrikeZone.Head, RequireZoneHand: true),
                 1 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.RightChest, 0, true, StrikeZone.Head, false, StrikeZone.Chest, RequireZoneHand: true),
                 2 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Head, 0, false, StrikeZone.Chest, false, StrikeZone.Chest, RequireZoneHand: false),
-                _ => new ComboPromptStep(StrikePrompt.DiagUpRight, StrikeZone.Head),
+                _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
             },
-            // Pattern 4: Chest Circle -> Right Hook (>>) -> Diagonal Down-Left (↙) -> Uppercut (^^)
+            // Pattern 4: Chest Circle -> Right Hook (>>)
             4 => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
@@ -129,15 +124,45 @@ internal static class FreeflowContact
                 2 => new ComboPromptStep(StrikePrompt.DiagDownLeft, StrikeZone.RightChest),
                 _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
             },
-            // Pattern 5: Chest Circle -> Opposite Diagonal Up-Hook (↖ / ↗) -> Diagonal Down-Hook -> HammerDown (vv)
+            // Pattern 5: Chest Circle -> Left Hook (<<)
+            5 => phase switch
+            {
+                0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
+                1 => new ComboPromptStep(StrikePrompt.SwingRight, StrikeZone.RightChest),
+                2 => new ComboPromptStep(StrikePrompt.DiagDownRight, StrikeZone.LeftChest),
+                _ => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
+            },
+            // Pattern 6: Head Circle -> Uppercut (^^)
+            6 => phase switch
+            {
+                0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Head),
+                1 => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
+                2 => new ComboPromptStep(StrikePrompt.SwingLeft, StrikeZone.LeftChest),
+                _ => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
+            },
+            // Pattern 7: Head Circle -> Hammer Down (vv)
+            7 => phase switch
+            {
+                0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Head),
+                1 => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
+                2 => new ComboPromptStep(StrikePrompt.SwingRight, StrikeZone.RightChest),
+                _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
+            },
+            // Pattern 8: Chest Circle -> Diagonal Down-Right (↘)
+            8 => phase switch
+            {
+                0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
+                1 => new ComboPromptStep(StrikePrompt.DiagDownRight, StrikeZone.LeftChest),
+                2 => new ComboPromptStep(StrikePrompt.DiagUpLeft, StrikeZone.RightChest),
+                _ => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
+            },
+            // Pattern 9: Chest Circle -> Diagonal Down-Left (↙)
             _ => phase switch
             {
                 0 => new ComboPromptStep(StrikePrompt.Straight, StrikeZone.Chest),
-                1 => new ComboPromptStep(lastHand == 0 ? StrikePrompt.DiagUpLeft : StrikePrompt.DiagUpRight,
-                                         lastHand == 0 ? StrikeZone.RightChest : StrikeZone.LeftChest),
-                2 => new ComboPromptStep(lastHand == 0 ? StrikePrompt.DiagDownRight : StrikePrompt.DiagDownLeft,
-                                         lastHand == 0 ? StrikeZone.LeftChest : StrikeZone.RightChest),
-                _ => new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head),
+                1 => new ComboPromptStep(StrikePrompt.DiagDownLeft, StrikeZone.RightChest),
+                2 => new ComboPromptStep(StrikePrompt.DiagUpRight, StrikeZone.LeftChest),
+                _ => new ComboPromptStep(StrikePrompt.Uppercut, StrikeZone.Head),
             },
         };
     }
@@ -157,7 +182,7 @@ internal static class FreeflowContact
     }
 
     // Arkham Shadow non-repeating authored combo selector (placement.md 0x1f109b0-0x1f10a90).
-    internal static int PickNextPattern(int previousIndex, int count = 6)
+    internal static int PickNextPattern(int previousIndex, int count = PatternCount)
     {
         if (count <= 1) return 0;
         if (previousIndex < 0 || previousIndex >= count)
@@ -185,5 +210,45 @@ internal static class FreeflowContact
         if (msSinceHit < 0 || msSinceHit >= HitPulseMs) return 1f;
         float t = msSinceHit / HitPulseMs;
         return 1f + 0.22f * MathF.Sin(t * MathF.PI);
+    }
+
+    // Arkham Shadow 1-to-1 Aerial Redirect Vault:
+    //  Stage 1 [0.00..0.16]: fast ground dash INTO the enemy (horizT 0->0.5 = start->rampPos, Z = 0).
+    //  Stage 2 [0.16..0.44]: springboard launch HIGH off the enemy's shoulders (Z 0->peakHeight 2.60m, 180-deg turn).
+    //  Stage 3 [0.44..0.84]: near-paused slow-mo apex hang (0.15x world time, Z drifts 2.60m->1.85m, mid-air punch window).
+    //  Stage 4 [0.84..1.00]: clean landing behind the enemy if no mid-air punch happened (Z 1.85m->0).
+    internal static (float HorizT, float LiftZ, float TurnT) SampleAerialVault(float u, float peakHeight = 260f)
+    {
+        u = Math.Clamp(u, 0f, 1f);
+        float horizT, liftZ;
+        if (u < 0.16f)
+        {
+            float t = u / 0.16f;
+            horizT = 0.50f * (t * t * (3f - 2f * t));
+            liftZ = 0f;
+        }
+        else if (u < 0.44f)
+        {
+            float t = (u - 0.16f) / 0.28f;
+            float s = t * t * (3f - 2f * t);
+            horizT = 0.50f + 0.38f * s;
+            liftZ = peakHeight * MathF.Sin(t * (MathF.PI * 0.5f));
+        }
+        else if (u < 0.84f)
+        {
+            float t = (u - 0.44f) / 0.40f;
+            horizT = 0.88f + 0.08f * t;
+            liftZ = peakHeight * (1f - 0.28f * t * t);
+        }
+        else
+        {
+            float t = (u - 0.84f) / 0.16f;
+            float s = t * t * (3f - 2f * t);
+            horizT = 0.96f + 0.04f * s;
+            liftZ = peakHeight * 0.72f * (1f - s);
+        }
+        float turnU = Math.Clamp((u - 0.22f) / 0.24f, 0f, 1f);
+        float turnT = turnU * turnU * (3f - 2f * turnU);
+        return (horizT, liftZ, turnT);
     }
 }

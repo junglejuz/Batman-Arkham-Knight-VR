@@ -42,9 +42,21 @@ public sealed unsafe class RoomscaleScript : Script
     private Version? _firstPersonGameplay;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadHeadPose(out float heading);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadMovementIntent(out float right, out float forward);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void FlagReport(int value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void WorldReset();
     private ReadHeadPose? _readHeadPose;
     private ReadHeadPose? _readViewBaseYaw;
     private ReadMovementIntent? _readMovementIntent;
+    private FlagReport? _reportFrontend;
+    private FlagReport? _reportChallengeDefer;
+    private WorldReset? _worldReset;
+    private bool _challengeCombatStarted;
+    private IntPtr _challengePawnPtr;
+    private Vector3 _challengeSpawnPos;
+    private bool _challengeHaveSpawn;
+    private bool _lastChallengeDefer;
+    private int _challengeRound = -1;
+    private long _challengeOutOfCombatSince;
     private float? _movementFacing;
     private long _lastGroundedBodyAt;
     private bool _fpCoverDisabled;
@@ -131,13 +143,199 @@ public sealed unsafe class RoomscaleScript : Script
         BmSDK.Framework.Debug.Log($"AKVR body trace {_bodyTraceCount}: actor={actor:F2} meshWorld={mesh:F2} query={request} target={target:F2} result={result} transition={transition} clip={clip} progress={progress:F2} animOff={anim?.ForceAnimatedAutomaticTransitionsOff} lock={pawn.bLockDesiredRotation} controller={_controller?.Rotation.Yaw:F2} syncHeading={syncHeading}");
     }
 
+    private void ResetChallengeState()
+    {
+        _challengeCombatStarted = false;
+        _challengePawnPtr = IntPtr.Zero;
+        _challengeHaveSpawn = false;
+        _lastChallengeDefer = false;
+        _challengeRound = -1;
+        _challengeOutOfCombatSince = 0;
+    }
+
+    private static int CountLivingHostiles(RBMCombatManager? manager)
+    {
+        if (manager is not { IsValid: true }) return -1;
+        try
+        {
+            var list = manager.UniqueCombatantList;
+            int count = 0;
+            for (int i = 0; i < list.Count; ++i)
+            {
+                var enemy = list[i].Pawn;
+                if (enemy is RPawnVillain { IsValid: true, bDeleteMe: false, Health: > 0, bHostile: true } v &&
+                    !v.IsIncapacitated())
+                    ++count;
+            }
+            return count;
+        }
+        catch (Exception) { return -1; }
+    }
+
+    private void UpdateWorldAndChallengeState(RPlayerController? controller, RPawnPlayer? pawn)
+    {
+        try
+        {
+            var world = Game.GetWorldInfo();
+            if (world is not { IsValid: true } || world.Game is not RGameInfo { IsValid: true } game)
+                return;
+
+            if (game.IsFrontend())
+            {
+                _reportFrontend?.Invoke(1);
+                if (_lastChallengeDefer) _reportChallengeDefer?.Invoke(0);
+                ResetChallengeState();
+                return;
+            }
+
+            _reportFrontend?.Invoke(0);
+
+            bool isCombatChallenge = false;
+            int currentRound = -1;
+            if (game.IsChallengeMode() && game.ChallengeManager is { IsValid: true } cm)
+            {
+                int cid = cm.GetCurrentChallengeId();
+                var group = cm.GetFrontendGroupByID(cid);
+                isCombatChallenge = group == RGameInfo.EChallengeFrontendGroup.ECFrontendGroup_Combat &&
+                    pawn is { IsValid: true, DrivenVehicle: null };
+                if (isCombatChallenge) currentRound = cm.GetCurrentRound();
+            }
+
+            if (!isCombatChallenge)
+            {
+                if (_lastChallengeDefer || _challengeCombatStarted)
+                {
+                    _reportChallengeDefer?.Invoke(0);
+                    ResetChallengeState();
+                }
+                return;
+            }
+
+            if (pawn!.Ptr != _challengePawnPtr || (_challengeRound >= 0 && currentRound != _challengeRound))
+            {
+                if (_challengeRound >= 0 && currentRound != _challengeRound)
+                    BmSDK.Framework.Debug.Log($"AKVR combat challenge: round {_challengeRound}->{currentRound}, returning to third person with head visible");
+                _challengePawnPtr = pawn.Ptr;
+                _challengeRound = currentRound;
+                _challengeCombatStarted = false;
+                _challengeHaveSpawn = false;
+                _challengeOutOfCombatSince = 0;
+            }
+            else if (_challengeRound < 0)
+            {
+                _challengeRound = currentRound;
+            }
+
+            if (controller is not { IsValid: true } || controller.bCinematicMode)
+            {
+                _challengeCombatStarted = false;
+                _challengeHaveSpawn = false;
+                _challengeOutOfCombatSince = 0;
+                _reportChallengeDefer?.Invoke(1);
+                _lastChallengeDefer = true;
+                return;
+            }
+
+            bool inCombat = controller is RPlayerControllerCombat pc && pc.IsInCombat();
+            bool combatActive = pawn.CombatMove != null || MotionCombat.IsMidCombo;
+            bool enemyEngaged = pawn.CombatManager is { IsValid: true } mgr &&
+                (mgr.bPlayerIsTargetted || mgr.GetNumAttackers() > 0);
+            int hostiles = CountLivingHostiles(pawn.CombatManager);
+            long now = Environment.TickCount64;
+
+            if (!_challengeCombatStarted)
+            {
+                if (!_challengeHaveSpawn)
+                {
+                    _challengeSpawnPos = pawn.Location;
+                    _challengeHaveSpawn = true;
+                }
+
+                bool movedToFight = hostiles != 0 &&
+                    (Vector3.DistanceSquared(pawn.Location, _challengeSpawnPos) > 60f * 60f ||
+                     pawn.Velocity.LengthSquared() > 25f * 25f);
+
+                if (inCombat || combatActive || enemyEngaged || movedToFight)
+                {
+                    _challengeCombatStarted = true;
+                    _challengeOutOfCombatSince = 0;
+                    _reportChallengeDefer?.Invoke(0);
+                    _lastChallengeDefer = false;
+                    BmSDK.Framework.Debug.Log($"AKVR combat challenge: round {currentRound} fight started, transitioning smoothly to first person");
+                }
+                else
+                {
+                    if (hostiles == 0) _challengeSpawnPos = pawn.Location;
+                    _reportChallengeDefer?.Invoke(1);
+                    _lastChallengeDefer = true;
+                }
+            }
+            else
+            {
+                if (!inCombat && !combatActive && !enemyEngaged && hostiles == 0)
+                {
+                    if (_challengeOutOfCombatSince == 0) _challengeOutOfCombatSince = now;
+                    else if (now - _challengeOutOfCombatSince >= 600)
+                    {
+                        _challengeCombatStarted = false;
+                        _challengeHaveSpawn = false;
+                        _challengeOutOfCombatSince = 0;
+                        _reportChallengeDefer?.Invoke(1);
+                        _lastChallengeDefer = true;
+                        BmSDK.Framework.Debug.Log($"AKVR combat challenge: round {currentRound} ended, returning to third person with head visible");
+                        return;
+                    }
+                }
+                else
+                {
+                    _challengeOutOfCombatSince = 0;
+                }
+
+                if (_lastChallengeDefer)
+                {
+                    _reportChallengeDefer?.Invoke(0);
+                    _lastChallengeDefer = false;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Transient world/menu load state; retry next tick without faulting roomscale.
+        }
+    }
+
     // Lifecycle notifications are advisory: some worlds never deliver entry.
     // Possessed pawn and native camera gates determine movement eligibility.
-    public override void OnLoad() { ClearCape(); _controller=null; _fault=false; }
+    public override void OnLoad() { ClearCape(); ResetChallengeState(); _controller=null; _fault=false; }
 
-    public override void OnEnterMenu() { ClearCape(); BodyTick(null,false); _controller=null; }
-    public override void OnEnterGame() { ClearCape(); BodyTick(null,false); _controller=null; _fault=false; }
-    public override void OnUnload() { ClearCape(); BodyTick(null,false); _prepare?.Invoke(IntPtr.Zero,0,0,0,0,out _,out _); }
+    public override void OnEnterMenu()
+    {
+        ClearCape();
+        BodyTick(null,false);
+        _controller=null;
+        ResetChallengeState();
+        _reportChallengeDefer?.Invoke(0);
+        _worldReset?.Invoke();
+        _reportFrontend?.Invoke(1);
+    }
+    public override void OnEnterGame()
+    {
+        ClearCape();
+        BodyTick(null,false);
+        _controller=null;
+        _fault=false;
+        ResetChallengeState();
+        _reportChallengeDefer?.Invoke(0);
+        _worldReset?.Invoke();
+    }
+    public override void OnUnload()
+    {
+        ClearCape();
+        BodyTick(null,false);
+        ResetChallengeState();
+        _reportChallengeDefer?.Invoke(0);
+        _prepare?.Invoke(IntPtr.Zero,0,0,0,0,out _,out _);
+    }
     private void Resolve()
     {
         if(_prepare!=null || Environment.TickCount64<_nextResolve) return;
@@ -159,6 +357,15 @@ public sealed unsafe class RoomscaleScript : Script
             var movementIntent=GetProcAddress(module,"akvr_gameplay_movement_intent");
             if(movementIntent!=IntPtr.Zero)
                 _readMovementIntent=Marshal.GetDelegateForFunctionPointer<ReadMovementIntent>(movementIntent);
+            var frontendReport=GetProcAddress(module,"akvr_xr_frontend_report");
+            if(frontendReport!=IntPtr.Zero)
+                _reportFrontend=Marshal.GetDelegateForFunctionPointer<FlagReport>(frontendReport);
+            var challengeDefer=GetProcAddress(module,"akvr_fp_challenge_defer");
+            if(challengeDefer!=IntPtr.Zero)
+                _reportChallengeDefer=Marshal.GetDelegateForFunctionPointer<FlagReport>(challengeDefer);
+            var worldReset=GetProcAddress(module,"akvr_world_reset");
+            if(worldReset!=IntPtr.Zero)
+                _worldReset=Marshal.GetDelegateForFunctionPointer<WorldReset>(worldReset);
             var bodyVersion=GetProcAddress(module,"akvr_body_follow_api_version");
             var query=GetProcAddress(module,"akvr_body_follow_query");
             var bodyReport=GetProcAddress(module,"akvr_body_follow_report");
@@ -281,6 +488,8 @@ public sealed unsafe class RoomscaleScript : Script
                      move.GetType().Name.Contains("Grapple", StringComparison.OrdinalIgnoreCase));
                 if (pawn.bGliding)
                     mode = CapePawnMode.Gliding;
+                else if (MotionCombat.IsAerialVaulting)
+                    mode = CapePawnMode.OnFoot;
                 else if (physics is Actor.EPhysics.PHYS_Falling or Actor.EPhysics.PHYS_Flying || launchMove)
                     mode = CapePawnMode.CanGlide;
                 else if (!pawn.IsGrappling && !controller.bCapeGlideDisabled) {
@@ -461,7 +670,7 @@ public sealed unsafe class RoomscaleScript : Script
         if(_bodyQuery==null) return;
         try {
             if(_motorPawn!=pawn) { _motorPawn=pawn; _motorVelocity=0; ResetStickTurn(); }
-            if(!allowed || pawn==null) { ResetStickTurn(); _bodyQuery(IntPtr.Zero,0,0,out _,out _); _bodyObserve?.Invoke(IntPtr.Zero,0,0,0); _motorVelocity=0; return; }
+            if(!allowed || pawn==null || MotionCombat.IsStabilizingBody) { ResetStickTurn(); _bodyQuery(IntPtr.Zero,0,0,out _,out _); _bodyObserve?.Invoke(IntPtr.Zero,0,0,0); _motorVelocity=0; return; }
             int actual=(int)MathF.Round(pawn.Rotation.Yaw*(65536f/360f));
             int request=_bodyQuery(pawn.Ptr,1,actual,out int desired,out float dt);
             if(request==0) { ResetStickTurn(); _bodyObserve?.Invoke(IntPtr.Zero,0,0,0); _motorVelocity=0; return; }
@@ -473,9 +682,13 @@ public sealed unsafe class RoomscaleScript : Script
             // an outward facing; allow the HMD +-35 deg deadzone to steer yaw
             // unless rotation is hard-locked.
             bool hitReaction = pawn is RPawnPlayerCombat bm && bm.CombatMove is RCombatMove_BatmanHit;
-            bool scriptedFacing=hitReaction
+            bool inFirstPerson = _firstPersonGameplay?.Invoke() == 1;
+            // In first-person gameplay, NEVER yield torso yaw to UE3's FaceAtRequest or bDesiredRotationSet
+            // (which backward-walk and combat transitions use to spin Batman 180 deg to face the camera!).
+            // Only yield for hard-locked scripted moves (bLockDesiredRotation).
+            bool scriptedFacing = hitReaction
                 ? false
-                : (onRailing
+                : (onRailing || inFirstPerson
                     ? pawn.bLockDesiredRotation
                     : (pawn.bLockDesiredRotation || pawn.bDesiredRotationSet || current.Active));
             const int MatchStickYaw = 3;
@@ -483,6 +696,7 @@ public sealed unsafe class RoomscaleScript : Script
             bool syncHeading=false;
             bool movingView=false;
             bool settleFacing=false;
+            bool deliberateTurn=false;
             float viewHeading=0;
             float controlYaw=0;
             bool groundedCrouch=pawn.Physics==Actor.EPhysics.PHYS_Walking &&
@@ -497,7 +711,7 @@ public sealed unsafe class RoomscaleScript : Script
                 Vector3 movement=pawn.Velocity;
                 float speedSquared=movement.X*movement.X+movement.Y*movement.Y;
                 bool travelIntent=HasTravelIntent();
-                bool deliberateTurn=request==MatchStickYaw ||
+                deliberateTurn=request==MatchStickYaw ||
                     (controller.PlayerInput is RPlayerInput { IsValid:true } input && MathF.Abs(input.aRawRHJoyRight)>.08f);
                 bool ordinary=!groundedCrouch && !onRailing && !controller.bAimGadgetPressed && !controller.bAimingWithBatarang;
                 if (!ordinary || travelIntent || deliberateTurn) _stopFacingUntil=0;
@@ -523,7 +737,7 @@ public sealed unsafe class RoomscaleScript : Script
                     if (settleFacing) {
                         _movementFacing=null;
                         _standingFacing=_appliedStandingFacing;
-                    } else if (releasing && !_movementFacing.HasValue) _standingFacing = pawn.Rotation.Yaw;
+                    } else if (releasing && !_movementFacing.HasValue) _standingFacing = _appliedStandingFacing ?? pawn.Rotation.Yaw;
                 }
                 if(_movementFacing.HasValue) _standingFacing=_movementFacing.Value;
                 else {
@@ -560,7 +774,9 @@ public sealed unsafe class RoomscaleScript : Script
             }
             bool transition=anim.IsInAnyAutomaticTransition(RAnimUtil.EFuzziness.FUZZ_Exact,out _);
             _bodyObserve?.Invoke(pawn.Ptr,pawn.Rotation.Yaw,transition?1:0,anim.ForceAnimatedAutomaticTransitionsOff?1:0);
-            if(scriptedFacing || (!onRailing && transition)) {
+            // In first-person gameplay, do NOT yield to UE3 automatic turn transitions (e.g. backward-walk 180 turn
+            // or vault-landing Combat stance transition) — otherwise UE3 spins the torso to face the camera!
+            if(scriptedFacing || (!onRailing && !inFirstPerson && transition)) {
                 if (onRailing && now >= _nextRailBodyLog) {
                     _nextRailBodyLog = now + 500;
                     BmSDK.Framework.Debug.Log($"AKVR rail body yielded: req={request} lock={pawn.bLockDesiredRotation} desiredSet={pawn.bDesiredRotationSet} faceAt={current.Active} trans={transition} actor={pawn.Rotation.Yaw:F1} ctrl={_controller?.Rotation.Yaw:F1}");
@@ -570,6 +786,17 @@ public sealed unsafe class RoomscaleScript : Script
             }
             float goal=syncHeading ? controlYaw : desired*(360f/65536f);
             if (movingView) goal=MathF.IEEERemainder(viewHeading,360f);
+            // Hard anti-camera-face safeguard in first-person: preserves the full +-35 deg head deadzone,
+            // while guaranteeing Batman's torso can NEVER remain flipped > 55 deg away from the headset!
+            if (inFirstPerson && !onRailing && _readHeadPose != null && _readHeadPose(out float liveHead) == 1 && float.IsFinite(liveHead))
+            {
+                float headErr = AngleDelta(goal, liveHead);
+                if (MathF.Abs(headErr) > 55f)
+                {
+                    goal = MathF.IEEERemainder(liveHead + MathF.Sign(headErr) * 35f, 360f);
+                    _standingFacing = goal;
+                }
+            }
             if(!movingView && !syncHeading && request==2 && desired==actual) {
                 _motorVelocity=0;
                 return;
@@ -586,6 +813,15 @@ public sealed unsafe class RoomscaleScript : Script
                 _crouchFacing = BodyFacingPolicy.Track(_crouchFacing ?? before, goal, dt);
                 next = _crouchFacing.Value;
             }
+            else if (matchHeading && inFirstPerson && !onRailing)
+            {
+                // Integrate from our own applied standing heading (not UE3's pawn.Rotation.Yaw,
+                // which backward-walk PhysicsRotation corrupts every frame before OnTick!).
+                // Always smooth through BodyFacingPolicy.Track so stick turns stay responsive
+                // without passing raw 1-frame HMD jitter into the torso/hands.
+                float startHeading = _appliedStandingFacing ?? before;
+                next = BodyFacingPolicy.Track(startHeading, goal, dt);
+            }
             else
             {
                 next = matchHeading
@@ -593,13 +829,14 @@ public sealed unsafe class RoomscaleScript : Script
                     : BodyFacingPolicy.Step(before, goal, dt, ref _motorVelocity);
             }
             int result=0;
-            if(MathF.Abs(AngleDelta(next,before))>.0001f) {
+            if(MathF.Abs(AngleDelta(next,before))>.0001f || (inFirstPerson && matchHeading && !onRailing)) {
                 pawn.SetYawRadians(next*(MathF.PI/180));
-                if (groundedCrouch && !onRailing) {
-                    // Align DesiredRotation with the smoothed crouch heading so
-                    // UE3 PhysicsRotation does not pull backward between ticks.
+                if ((groundedCrouch || (inFirstPerson && matchHeading)) && !onRailing) {
+                    // Align DesiredRotation (in degrees in BmSDK) with the smoothed heading so UE3's
+                    // PhysicsRotation NEVER pulls the body 180 deg backward when walking backward or landing!
+                    pawn.bDesiredRotationSet = false;
                     var desiredRot = pawn.DesiredRotation;
-                    desiredRot.Yaw = (int)MathF.Round(next * (65536f / 360f));
+                    desiredRot.Yaw = next;
                     pawn.DesiredRotation = desiredRot;
                 }
                 float after=pawn.Rotation.Yaw;
@@ -636,9 +873,11 @@ public sealed unsafe class RoomscaleScript : Script
         if(_controller==null || !_controller.IsValid) {
             try { _controller=Game.GetPlayerController(0); }
             catch(Exception) {
+                UpdateWorldAndChallengeState(null, null);
                 ClearCape(); _controller=null; BodyTick(null,false); State(3); _prepare(IntPtr.Zero,0,0,0,0,out _,out _); return;
             }
         }
+        UpdateWorldAndChallengeState(_controller, _controller?.Pawn as RPawnPlayer);
         ObserveCape();
         if(_fault) { BodyTick(null,false); State(2); _prepare(IntPtr.Zero,0,0,0,0,out _,out _); return; }
         try {
@@ -663,7 +902,22 @@ public sealed unsafe class RoomscaleScript : Script
                 pawn.Physics==Actor.EPhysics.PHYS_Falling && pawn.Velocity.Z is <=0f and >=-250f &&
                 !pawn.IsGrappling && !pawn.IsLineLaunching && !pawn.bGliding &&
                 _controller?.CurrentHidePoint==null && _traversalPose==null && TryViewBaseYaw(out _);
-            if (!shallowDrop) BodyTick(pawn, gate==0 && _traversalPose!="railing balance");
+            bool hitReactionGate = gate == 8 && pawn is RPawnPlayerCombat bmHit &&
+                (bmHit.CombatMove is RCombatMove_BatmanHit || bmHit.RemovingCombatMove is RCombatMove_BatmanHit);
+            if (MotionCombat.IsAerialVaulting && pawn is { IsValid: true })
+            {
+                // MotionCombat drives yaw in 1-to-1 lockstep with the camera during the Aerial Vault.
+                // Keep _bodyObserve & _standingFacing fed so C++ akvr_body_follow_anchor NEVER drops
+                // and landing resumes seamlessly from the exact vault yaw with zero snap!
+                _standingFacing = pawn.Rotation.Yaw;
+                _appliedStandingFacing = pawn.Rotation.Yaw;
+                _movementFacing = null;
+                _bodyObserve?.Invoke(pawn.Ptr, pawn.Rotation.Yaw, 0, 1);
+            }
+            else if (!shallowDrop)
+            {
+                BodyTick(pawn, (gate==0 || hitReactionGate) && _traversalPose!="railing balance");
+            }
             PublishLocomotion(pawn,gate==0);
             if(gate!=0) { _prepare(IntPtr.Zero,0,0,0,0,out _,out _); return; }
             var before=pawn!.Location;

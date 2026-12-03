@@ -33,14 +33,25 @@ internal enum ReactionGesture
 }
 
 // One gesture's enemy reaction. Units: Unreal units (100 uu = 1 m), uu/s, degrees, milliseconds.
-// One real-clip slot: which clip, mirrored or not, the part to play (Start..End seconds, End 0 = to the end) and
-// how far to turn the enemy first (deg, + = clockwise seen from above) so the clip's travel goes the intended way.
-// JSON: "Clip_Name", "Clip_Name:M", or {"clip": "...", "mirror": true, "start": 0.2, "end": 1.4, "turn": -35}.
-internal sealed record ClipChoice(string Clip, bool Mirror = false, float Start = 0f, float End = 0f, float Turn = 0f)
+// One real-clip slot: which clip, mirrored or not, the part to play (Start..End seconds, End 0 = to the end),
+// how far to turn/tilt the enemy (Turn yaw, Pitch, Roll in deg), and optional 3D position offset (OffsetX/Y/Z in cm/uu).
+internal sealed record ClipChoice(
+    string Clip,
+    bool Mirror = false,
+    float Start = 0f,
+    float End = 0f,
+    float Turn = 0f,
+    float Pitch = 0f,
+    float Roll = 0f,
+    float OffsetX = 0f,
+    float OffsetY = 0f,
+    float OffsetZ = 0f,
+    bool InPlace = false)
 {
     internal static readonly ClipChoice None = new("");
     internal bool IsSet => Clip.Length > 0;
-    internal bool IsSimple => Start == 0f && End == 0f && Turn == 0f;
+    internal bool HasTransform => Pitch != 0f || Roll != 0f || OffsetX != 0f || OffsetY != 0f || OffsetZ != 0f;
+    internal bool IsSimple => Start == 0f && End == 0f && Turn == 0f && !HasTransform && !InPlace;
     internal string Spec => Clip + (Mirror ? ":M" : "");
     public override string ToString() => IsSimple ? Spec : $"{Spec} [{Start:0.##}-{(End > 0 ? End.ToString("0.##") : "end")}s turn {Turn:0}]";
 }
@@ -50,7 +61,9 @@ internal sealed class ReactionProfile
     public string Reaction = "RDmgType_BeatDown";        // hit-reaction class played while the enemy survives
     public string KoReaction = "RDmgType_BeatDownEnd";   // class used when the hit knocks the enemy out
     public string TargetBone = "Auto";                   // Auto | Head | Chest
+    public ClipChoice StartAnimation = ClipChoice.None;   // optional pose/clip played BEFORE the hit while the indicator is up
     public ClipChoice Animation = ClipChoice.None;        // real Arkham Knight clip played on the enemy (None = native)
+    public ClipChoice EndAnimation = ClipChoice.None;     // optional follow-up clip played right AFTER Animation finishes
     public ClipChoice AnimationToLeft = ClipChoice.None;  // clip when the hit pushes toward Batman's left (None = Animation)
     public ClipChoice AnimationToRight = ClipChoice.None; // clip when the hit pushes toward Batman's right (None = Animation)
     internal string Gesture = "";                        // JSON key, for logs (not serialized)
@@ -148,17 +161,23 @@ internal static class EnemyReactionConfig
         else if (v.ValueKind == JsonValueKind.Object)
         {
             string clip = "";
-            bool mirror = false, ok = true;
-            float start = 0f, end = 0f, turn = 0f;
+            bool mirror = false, inPlace = false, ok = true;
+            float start = 0f, end = 0f, turn = 0f, pitch = 0f, roll = 0f, offsetX = 0f, offsetY = 0f, offsetZ = 0f;
             foreach (var f in v.EnumerateObject())
             {
                 switch (f.Name.ToLowerInvariant())
                 {
                     case "clip": clip = f.Value.ValueKind == JsonValueKind.String ? f.Value.GetString() ?? "" : "\u0001"; break;
                     case "mirror": mirror = ReadBool(f.Value, false, gesture, $"{name}.mirror", warnings); break;
+                    case "inplace": inPlace = ReadBool(f.Value, false, gesture, $"{name}.inPlace", warnings); break;
                     case "start": start = ReadFloat(f.Value, 0f, 0f, 30f, gesture, $"{name}.start", warnings); break;
                     case "end": end = ReadFloat(f.Value, 0f, 0f, 30f, gesture, $"{name}.end", warnings); break;
                     case "turn": turn = ReadFloat(f.Value, 0f, -180f, 180f, gesture, $"{name}.turn", warnings); break;
+                    case "pitch": pitch = ReadFloat(f.Value, 0f, -180f, 180f, gesture, $"{name}.pitch", warnings); break;
+                    case "roll": roll = ReadFloat(f.Value, 0f, -180f, 180f, gesture, $"{name}.roll", warnings); break;
+                    case "offsetx": offsetX = ReadFloat(f.Value, 0f, -200f, 200f, gesture, $"{name}.offsetX", warnings); break;
+                    case "offsety": offsetY = ReadFloat(f.Value, 0f, -200f, 200f, gesture, $"{name}.offsetY", warnings); break;
+                    case "offsetz": offsetZ = ReadFloat(f.Value, 0f, -150f, 200f, gesture, $"{name}.offsetZ", warnings); break;
                     default: warnings.Add($"{gesture}.{name}.{f.Name} is not a known clip setting"); break;
                 }
             }
@@ -169,7 +188,7 @@ internal static class EnemyReactionConfig
                 warnings.Add($"{gesture}.{name}.end must be after start (or 0 = to the end)");
                 end = 0f;
             }
-            if (ok) return clip.Length == 0 ? ClipChoice.None : new ClipChoice(clip, mirror, start, end, turn);
+            if (ok) return clip.Length == 0 ? ClipChoice.None : new ClipChoice(clip, mirror, start, end, turn, pitch, roll, offsetX, offsetY, offsetZ, inPlace);
         }
         warnings.Add($"{gesture}.{name} must be an animation name (letters, digits, _, optional :M), a clip object, or empty");
         return fallback;
@@ -184,6 +203,12 @@ internal static class EnemyReactionConfig
         w.WriteNumber("start", c.Start);
         w.WriteNumber("end", c.End);
         w.WriteNumber("turn", c.Turn);
+        if (c.Pitch != 0f) w.WriteNumber("pitch", c.Pitch);
+        if (c.Roll != 0f) w.WriteNumber("roll", c.Roll);
+        if (c.OffsetX != 0f) w.WriteNumber("offsetX", c.OffsetX);
+        if (c.OffsetY != 0f) w.WriteNumber("offsetY", c.OffsetY);
+        if (c.OffsetZ != 0f) w.WriteNumber("offsetZ", c.OffsetZ);
+        if (c.InPlace) w.WriteBoolean("inPlace", true);
         w.WriteEndObject();
     }
 
@@ -349,7 +374,9 @@ internal static class EnemyReactionConfig
                 case "allowko": p.AllowKo = ReadBool(v, p.AllowKo, gesture, prop.Name, warnings); break;
                 case "heavyimpact": p.HeavyImpact = ReadBool(v, p.HeavyImpact, gesture, prop.Name, warnings); break;
                 case "deferothers": p.DeferOthers = ReadBool(v, p.DeferOthers, gesture, prop.Name, warnings); break;
+                case "startanimation": p.StartAnimation = ReadClip(v, p.StartAnimation, gesture, prop.Name, warnings); break;
                 case "animation": p.Animation = ReadClip(v, p.Animation, gesture, prop.Name, warnings); break;
+                case "endanimation": p.EndAnimation = ReadClip(v, p.EndAnimation, gesture, prop.Name, warnings); break;
                 case "animationtoleft": p.AnimationToLeft = ReadClip(v, p.AnimationToLeft, gesture, prop.Name, warnings); break;
                 case "animationtoright": p.AnimationToRight = ReadClip(v, p.AnimationToRight, gesture, prop.Name, warnings); break;
                 case "label": case "notes": break; // free text written by the tuner
@@ -407,7 +434,9 @@ internal static class EnemyReactionConfig
                 w.WriteString("reaction", p.Reaction);
                 w.WriteString("koReaction", p.KoReaction);
                 w.WriteString("targetBone", p.TargetBone);
+                WriteClip(w, "startAnimation", p.StartAnimation);
                 WriteClip(w, "animation", p.Animation);
+                WriteClip(w, "endAnimation", p.EndAnimation);
                 WriteClip(w, "animationToLeft", p.AnimationToLeft);
                 WriteClip(w, "animationToRight", p.AnimationToRight);
                 w.WriteNumber("damage", p.Damage);
@@ -437,7 +466,8 @@ internal static class EnemyReactionConfig
 
     internal static bool SameValues(ReactionProfile a, ReactionProfile b) =>
         a.Reaction == b.Reaction && a.KoReaction == b.KoReaction && a.TargetBone == b.TargetBone &&
-        a.Animation == b.Animation && a.AnimationToLeft == b.AnimationToLeft && a.AnimationToRight == b.AnimationToRight &&
+        a.StartAnimation == b.StartAnimation && a.Animation == b.Animation && a.EndAnimation == b.EndAnimation &&
+        a.AnimationToLeft == b.AnimationToLeft && a.AnimationToRight == b.AnimationToRight &&
         a.Damage == b.Damage && a.PushPower == b.PushPower && a.SideThrow == b.SideThrow &&
         a.LiftPower == b.LiftPower && a.ImpulseHorizontal == b.ImpulseHorizontal &&
         a.ImpulseVertical == b.ImpulseVertical && a.LiftHeight == b.LiftHeight && a.FloatMs == b.FloatMs &&

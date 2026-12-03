@@ -58,6 +58,8 @@ bool name_dirty = false;
 bool solo = false;              // SOLO: diagnostic only, never saved
 int selected_parts = 0;         // PARTS: subtree size of the selection, for the coverage line
 BatmobileRaycastOffset raycast_offset{};
+VisorFrameSettings visor_settings{};
+std::atomic<bool> visor_panel_open{false};
 
 bool raycast_offset_is_default(const BatmobileRaycastOffset& o) {
     return o.right_deg == 0.0f && o.up_deg == 0.0f && o.depth_m == 0.0f && o.scale == 1.0f;
@@ -556,6 +558,37 @@ void load_line(const char* line) {
         }
         return;
     }
+    if (strncmp(line, "visorhud=", 9) == 0) {
+        VisorFrameSettings v{};
+        int en = 1, var = 0, acc = 1, menus = 0;
+        if (sscanf_s(line + 9, "%d:%d:%f:%f:%f:%f:%f:%f:%f:%f:%f:%f:%f:%f:%d:%d",
+                &en, &var,
+                &v.position[0], &v.position[1], &v.position[2],
+                &v.rotation[0], &v.rotation[1], &v.rotation[2],
+                &v.scale, &v.width_scale, &v.curvature,
+                &v.opacity, &v.glow, &v.thickness,
+                &acc, &menus) == 16) {
+            v.enabled = en != 0;
+            v.variant = std::clamp(var, 0, 2);
+            v.position[0] = std::clamp(v.position[0], -80.0f, 80.0f);
+            v.position[1] = std::clamp(v.position[1], -80.0f, 80.0f);
+            v.position[2] = std::clamp(v.position[2], 15.0f, 250.0f);
+            v.rotation[0] = std::clamp(v.rotation[0], -60.0f, 60.0f);
+            v.rotation[1] = std::clamp(v.rotation[1], -60.0f, 60.0f);
+            v.rotation[2] = std::clamp(v.rotation[2], -60.0f, 60.0f);
+            v.scale = std::clamp(v.scale, 0.20f, 3.0f);
+            v.width_scale = std::clamp(v.width_scale, 0.40f, 2.0f);
+            v.curvature = std::clamp(v.curvature, 0.0f, 1.0f);
+            v.opacity = std::clamp(v.opacity, 0.05f, 1.0f);
+            v.glow = std::clamp(v.glow, 0.0f, 2.0f);
+            v.thickness = std::clamp(v.thickness, 0.40f, 2.5f);
+            v.accents = acc != 0;
+            v.show_in_menus = menus != 0;
+            std::lock_guard lock(state_lock);
+            visor_settings = v;
+        }
+        return;
+    }
     int active = 0, anchor = 0;
     Adjustment a;
     if (sscanf_s(line, "hudattach=%95[^:]%*[:]%d:%d:%f:%f:%f:%f:%f:%f:%f", key, static_cast<unsigned>(sizeof(key)),
@@ -598,6 +631,13 @@ void save(FILE* file) {
         fprintf(file, "hudraycast=%.6g:%.6g:%.6g:%.6g\n",
             raycast_offset.right_deg, raycast_offset.up_deg, raycast_offset.depth_m, raycast_offset.scale);
     }
+    fprintf(file, "visorhud=%d:%d:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%d:%d\n",
+        visor_settings.enabled ? 1 : 0, visor_settings.variant,
+        visor_settings.position[0], visor_settings.position[1], visor_settings.position[2],
+        visor_settings.rotation[0], visor_settings.rotation[1], visor_settings.rotation[2],
+        visor_settings.scale, visor_settings.width_scale, visor_settings.curvature,
+        visor_settings.opacity, visor_settings.glow, visor_settings.thickness,
+        visor_settings.accents ? 1 : 0, visor_settings.show_in_menus ? 1 : 0);
 }
 
 int route_keys(RouteKey (&output)[slot_count]) {
@@ -768,6 +808,57 @@ void set_batmobile_raycast_offset(const BatmobileRaycastOffset& offset) {
 bool batmobile_raycast_panel() {
     std::lock_guard lock(state_lock);
     return draw_raycast_offset_controls_locked();
+}
+
+VisorFrameSettings visor_frame() {
+    std::lock_guard lock(state_lock);
+    return visor_settings;
+}
+void set_visor_frame(const VisorFrameSettings& settings) {
+    std::lock_guard lock(state_lock);
+    visor_settings = settings;
+}
+bool visor_frame_editing() {
+    return visor_panel_open.load(std::memory_order_relaxed);
+}
+bool visor_frame_panel() {
+    std::lock_guard lock(state_lock);
+    bool changed = false;
+    ImGui::PushID("visor_hud_frame");
+    const bool open = ImGui::TreeNodeEx("Visor HUD Frame (Arkham Shadow)", ImGuiTreeNodeFlags_Framed);
+    visor_panel_open.store(open, std::memory_order_relaxed);
+    if (open) {
+        changed |= ImGui::Checkbox("Enable Visor Frame (Headset-attached)", &visor_settings.enabled);
+        if (visor_settings.enabled) {
+            static constexpr const char* kVariants[] = { "Default (Clean)", "Dim / Stealth", "Alert / Damage" };
+            changed |= ImGui::Combo("Style Variant", &visor_settings.variant, kVariants, 3);
+            ImGui::SeparatorText("Position & Depth (cm)");
+            changed |= ImGui::SliderFloat("Horizontal (X)", &visor_settings.position[0], -40.0f, 40.0f, "%.1f cm");
+            changed |= ImGui::SliderFloat("Vertical (Y)",   &visor_settings.position[1], -40.0f, 40.0f, "%.1f cm");
+            changed |= ImGui::SliderFloat("Depth (Z)",      &visor_settings.position[2],  25.0f, 150.0f, "%.1f cm");
+            ImGui::SeparatorText("Orientation (deg)");
+            changed |= ImGui::SliderFloat("Pitch", &visor_settings.rotation[0], -45.0f, 45.0f, "%.1f deg");
+            changed |= ImGui::SliderFloat("Yaw",   &visor_settings.rotation[1], -45.0f, 45.0f, "%.1f deg");
+            changed |= ImGui::SliderFloat("Roll",  &visor_settings.rotation[2], -45.0f, 45.0f, "%.1f deg");
+            ImGui::SeparatorText("Scale & Shape");
+            changed |= ImGui::SliderFloat("Scale",       &visor_settings.scale,       0.30f, 2.50f, "%.2fx");
+            changed |= ImGui::SliderFloat("Width Scale", &visor_settings.width_scale, 0.50f, 1.80f, "%.2fx");
+            changed |= ImGui::SliderFloat("Curvature",   &visor_settings.curvature,   0.00f, 1.00f, "%.2f");
+            ImGui::SeparatorText("Appearance");
+            changed |= ImGui::SliderFloat("Opacity",        &visor_settings.opacity,   0.05f, 1.00f, "%.2f");
+            changed |= ImGui::SliderFloat("Glow",           &visor_settings.glow,      0.00f, 2.00f, "%.2f");
+            changed |= ImGui::SliderFloat("Line Thickness", &visor_settings.thickness, 0.50f, 2.00f, "%.2fx");
+            changed |= ImGui::Checkbox("Center Plateau Accents (L3)", &visor_settings.accents);
+            changed |= ImGui::Checkbox("Show in Menus", &visor_settings.show_in_menus);
+            if (ImGui::Button("Reset Visor Defaults")) {
+                visor_settings = VisorFrameSettings{};
+                changed = true;
+            }
+        }
+        ImGui::TreePop();
+    }
+    ImGui::PopID();
+    return changed;
 }
 
 void set_rig_sampler(RigSampler sampler) {

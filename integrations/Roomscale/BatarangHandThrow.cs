@@ -561,18 +561,33 @@ public sealed unsafe class BatarangHandThrow : Script
         string result;
         try
         {
-            batarang.AimLocation = launch;
-            batarang.AimDirection = dir;
-            _selfSpawn = true;
-            projectile = batarang.SpawnBatarangProjectile(batarang.BatarangProjectileClass, launch, dir, aimPoint,
-                target!, default, 0f, false, left, true, true);
-            _selfSpawn = false;
-            if (projectile is { IsValid: true })
+            if (pc is not { IsValid: true } || pawn is not { IsValid: true } || batarang is not { IsValid: true })
             {
-                batarang.ThrowBatarangCommon(projectile);
-                result = "thrown";
+                result = "aborted: invalid actor";
             }
-            else result = "spawn failed";
+            else if (batarang.BatarangProjectileClass is not { IsValid: true } projClass)
+            {
+                result = "aborted: missing projectile class";
+            }
+            else if (!Finite(launch) || !Finite(dir) || !Finite(aimPoint) || dir.LengthSquared() < 0.01f)
+            {
+                result = "aborted: non-finite aim";
+            }
+            else
+            {
+                batarang.AimLocation = launch;
+                batarang.AimDirection = dir;
+                _selfSpawn = true;
+                projectile = batarang.SpawnBatarangProjectile(projClass, launch, dir, aimPoint,
+                    target is { IsValid: true } ? target : null!, default, 0f, false, left, true, true);
+                _selfSpawn = false;
+                if (projectile is { IsValid: true })
+                {
+                    batarang.ThrowBatarangCommon(projectile);
+                    result = "thrown";
+                }
+                else result = "spawn failed";
+            }
         }
         catch (Exception e) { result = "error " + e.GetType().Name + ": " + e.Message; }
         finally { _selfSpawn = false; }
@@ -688,6 +703,7 @@ public sealed unsafe class BatarangHandThrow : Script
         try
         {
             var world = Game.GetWorldInfo();
+            if (world is not { IsValid: true }) return false;
             int guard = 0;
             for (var p = world.PawnList; p is { IsValid: true } && guard < 512; p = p.NextPawn, guard++)
             {
@@ -698,6 +714,7 @@ public sealed unsafe class BatarangHandThrow : Script
                 if (!Finite(point) || point == Vector3.Zero) point = villain.Location;
                 Vector3 offset = point - eye;
                 float distance = offset.Length();
+                if (!float.IsFinite(distance) || distance < 1e-3f || units <= 1e-3f) continue;
                 float meters = distance / units;
                 if (meters < MinAimDistance || meters > FocusRangeMeters) continue;
                 float cos = Vector3.Dot(offset / distance, gaze);
@@ -784,7 +801,10 @@ public sealed unsafe class BatarangHandThrow : Script
             {
                 string dir = Path.Combine(BinariesDirectory(), "akn");
                 Directory.CreateDirectory(dir);
-                _log = new StreamWriter(new FileStream(Path.Combine(dir, "batarang_hand_throw.log"), FileMode.Create,
+                string logPath = Path.Combine(dir, "batarang_hand_throw.log");
+                string prevPath = Path.Combine(dir, "batarang_hand_throw.prev.log");
+                try { if (File.Exists(logPath)) File.Copy(logPath, prevPath, overwrite: true); } catch { }
+                _log = new StreamWriter(new FileStream(logPath, FileMode.Create,
                     FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false)) { AutoFlush = true };
                 _start = Environment.TickCount64;
                 _log.WriteLine($"AKVR batarang hand throw {DateTime.Now:yyyy-MM-dd HH:mm:ss}");

@@ -12,6 +12,16 @@
 
 // xr.cpp, each frame: the headset and right-hand aim poses in tracking space (OpenXR), with the same
 // reference yaw, base yaw (radians) and units per metre the arm IK uses.
+struct CockpitSwitchCue {
+    float corners[4][3], rear[3], glow;
+};
+enum { CockpitSwitchCount = 2, CockpitSwitchOffsetCount = 6 };
+void akvr_cockpit_switch_offset(unsigned kind, float out[CockpitSwitchOffsetCount]);
+void akvr_cockpit_switch_offset_set(unsigned kind, const float offset[CockpitSwitchOffsetCount]);
+void akvr_cockpit_switch_preview(unsigned kind);
+bool akvr_cockpit_switch_quad(unsigned kind, CockpitSwitchCue& cue, bool menuOpen);
+void akvr_cockpit_switch_tracking(const float head[3], bool valid,
+    float referenceYaw, float baseYaw, float units);
 void akvr_gadget_publish_xr(const float head[3], const float aimPosition[3], const float aimRotation[4], bool valid,
     float referenceYaw, float baseYaw, float unitsPerMeter);
 // Fresh hand target (world point) for the current gadget, if it aims with the hand.

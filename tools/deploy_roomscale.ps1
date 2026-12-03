@@ -66,6 +66,8 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\MotionCombat.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\MotionCombat.cs'); Name='MotionCombat.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyAnimPlayer.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyAnimPlayer.cs'); Name='EnemyAnimPlayer.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyAnimProbe.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyAnimProbe.cs'); Name='EnemyAnimProbe.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\ExternalAnimationTracks.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ExternalAnimationTracks.cs'); Name='ExternalAnimationTracks.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\ImportedPosePreview.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ImportedPosePreview.cs'); Name='ImportedPosePreview.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyReactionConfig.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyReactionConfig.cs'); Name='EnemyReactionConfig.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\akvr_enemy_reactions.json'); Target=(Join-Path $bin 'akvr_enemy_reactions.json'); Name='akvr_enemy_reactions.json' }
 )
@@ -76,6 +78,12 @@ $combatAssetsDir = Join-Path $repo 'assets\combat'
 if (Test-Path -LiteralPath $combatAssetsDir -PathType Container) {
     foreach ($asset in Get-ChildItem -LiteralPath $combatAssetsDir -Filter '*.png' -File) {
         $updates += @{ Source=$asset.FullName; Target=(Join-Path $bin "akvr_assets\combat\$($asset.Name)"); Name="combat-$($asset.Name)" }
+    }
+}
+$hudAssetsDir = Join-Path $repo 'assets\hud'
+if (Test-Path -LiteralPath $hudAssetsDir -PathType Container) {
+    foreach ($asset in Get-ChildItem -LiteralPath $hudAssetsDir -Filter '*.png' -File) {
+        $updates += @{ Source=$asset.FullName; Target=(Join-Path $bin "akvr_assets\hud\$($asset.Name)"); Name="hud-$($asset.Name)" }
     }
 }
 if (!$hasLegacyBatmobile) {

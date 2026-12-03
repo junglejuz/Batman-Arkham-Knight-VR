@@ -216,6 +216,7 @@ internal sealed class DirectHeadTracking
         _control = null;
         _neutral = null;
         _nextBind = 0;
+        _fault = false;
         _reportedUnready = false;
     }
 }

@@ -16,11 +16,22 @@ extern "C" int akvr_shader_save(unsigned long long h, const wchar_t* path);   //
 
 static volatile LONG g_batmobileCockpitMarkers = 0;
 static volatile LONG g_batmobileHideRoof = 0;
+static volatile LONG g_batmobileAutoHideRoof = 0, g_batmobileAnimateRoof = 0;
+extern "C" __declspec(dllexport) int akvr_batmobile_roof_options()
+{
+    return (InterlockedCompareExchange(&g_batmobileAutoHideRoof, 0, 0) ? 1 : 0) |
+           (InterlockedCompareExchange(&g_batmobileAnimateRoof, 0, 0) ? 2 : 0);
+}
 static volatile LONG g_battleMonitorPreview = 0;
 static volatile LONG g_combatNoEnemyAttacks = 0;
+static volatile LONG g_combatForceGesture = 0;
 extern "C" __declspec(dllexport) int akvr_combat_no_enemy_attacks()
 {
     return InterlockedCompareExchange(&g_combatNoEnemyAttacks, 0, 0) != 0;
+}
+extern "C" __declspec(dllexport) int akvr_combat_force_gesture()
+{
+    return (int)InterlockedCompareExchange(&g_combatForceGesture, 0, 0);
 }
 extern "C" __declspec(dllexport) int akvr_battle_monitor_preview()
 {
@@ -56,6 +67,20 @@ extern "C" __declspec(dllexport) int akvr_batmobile_hide_roof()
 
 #include "kiero/kiero.h"
 #include "camera.h"
+#include <atomic>
+
+static std::atomic<bool> g_batmobileHideDriverHead{true};
+static std::atomic<float> g_batmobileSeatCm[3]{};
+
+extern "C" __declspec(dllexport) int akvr_batmobile_seat_adjust(float* forward, float* right, float* up)
+{
+    const float units = akvr_head_pos_scale() * .01f;
+    if (forward) *forward = g_batmobileSeatCm[0].load() * units;
+    if (right) *right = g_batmobileSeatCm[1].load() * units;
+    if (up) *up = g_batmobileSeatCm[2].load() * units;
+    return g_batmobileHideDriverHead.load() ? 1 : 0;
+}
+
 #include "xr.h"
 #include "input/openxr_input.h"
 #include "core/input_log.h"
@@ -101,7 +126,6 @@ bool        akvr_early_enabled();
 int         akvr_early_width();     // derived â€” no setter, it can't drift from the size
 int         akvr_early_height();
 bool        akvr_early_geo11();   // geo-11 is installed next to us (d3dxdm.ini present)
-bool        akvr_early_thread_lag();   // THREADLAG: read at start-up by earlyres.cpp (applies at the next launch)
 const wchar_t* akvr_gamepad_hook_diag();   // gamepad.cpp: which XInput the panel chord reads (AKN)
 const char* akvr_xr_share_probe();   // xr.cpp: SHAREPROBE
 bool        akvr_early_dxgi11();
@@ -468,14 +492,6 @@ namespace
     bool     g_keepFocus    = true;
     bool     g_desktopMirror = true;
     int      g_desktopMirrorRate = 30;
-    // GAMEPRESENT 2026-12-01: once the desktop mirror owns the screen the game's own window is hidden, but the game
-    // still presented it every frame. game_present_rate= 0 (every frame, as before) | 60 | 30 | 15 presents per second
-    // while the mirror has the screen; the headset, input and the mirror window are not affected (they run in hkPresent).
-    int      g_gamePresentRate = 0;
-    volatile LONG c_gamePresentSkipped = 0;
-    // HIDDENMASK 2026-12-01: hiddenmask=1 asks the headset runtime for its lens-corner mask at start-up (xr.cpp); AKN then
-    // marks those pixels as already drawn in each eye's depth. 0 (default) = never requested. Applies at the next launch.
-    bool     g_hiddenMask = false;
     // Declared this high because BOTH the window-proc size-ceiling override and
     // the per-frame client resync below need it.
     bool g_showAdvanced = false;    // TIDY3: advancedpanel=1 in the settings file shows Advanced
@@ -1188,6 +1204,7 @@ namespace
         fprintf(f, "armik_drive=%d\n",akvr_arm_ik_drive_enabled()?1:0);
         fprintf(f, "hand_gestures=%d\n",akvr_hand_gestures_enabled()?1:0);
         fprintf(f, "wrist_side_bend_deg=%.1f,%.1f\n", akvr_wrist_side_bend(0), akvr_wrist_side_bend(1));
+        fprintf(f, "close_elbow_swivel_deg=%.1f,%.1f\n", akvr_close_elbow_swivel(0), akvr_close_elbow_swivel(1));
         fprintf(f, "arm_forearm_twist_deg=%.1f,%.1f\n", akvr_arm_forearm_twist(0), akvr_arm_forearm_twist(1));
         fprintf(f, "arm_upper_roll_deg=%.1f,%.1f\n", akvr_arm_upper_roll(0), akvr_arm_upper_roll(1));
         akvr::ik::ArmCalibration armCalibration{};
@@ -1294,9 +1311,6 @@ namespace
         fprintf(f, "vpfill=%d\n",   g_vpFill ? 1 : 0);
         fprintf(f, "windowed=%d\n", g_forceWindowed ? 1 : 0);
         fprintf(f, "desktop_mirror=%d\ndesktop_mirror_rate=%d\n", g_desktopMirror ? 1 : 0, g_desktopMirrorRate);
-        fprintf(f, "game_present_rate=%d\n", g_gamePresentRate);   // GAMEPRESENT
-        fprintf(f, "threadlag=%d\n", akvr_early_thread_lag() ? 1 : 0);   // THREADLAG (earlyres.cpp reads it at start-up)
-        fprintf(f, "hiddenmask=%d\n", g_hiddenMask ? 1 : 0);   // HIDDENMASK
         fprintf(f, "squareview=%d\n", akvr_xr_square_present() ? 1 : 0);
         // bigres â€” read by earlyres.cpp at DLL load, long before this file's loader
         // runs, so it has its own tiny parser. Written here so the panel's slider
@@ -1311,6 +1325,19 @@ namespace
         fprintf(f, "monorender=%d\n",   g_monoRendering ? 1 : 0);
         fprintf(f, "first_person=%d\n", akvr_fp() ? 1 : 0);   // FIRSTPERSON
         fprintf(f, "batmobile_hide_roof=%d\n", akvr_batmobile_hide_roof() ? 1 : 0);
+        fprintf(f, "batmobile_auto_recenter=%d\n", akvr_batmobile_recenter_enabled() ? 1 : 0);
+        const int roofOptions = akvr_batmobile_roof_options();
+        fprintf(f, "batmobile_auto_hide_roof=%d\nbatmobile_animate_roof=%d\n",
+                (roofOptions & 1) != 0, (roofOptions & 2) != 0);
+        for (unsigned kind = 0; kind < CockpitSwitchCount; ++kind) {
+            float offset[CockpitSwitchOffsetCount]{};
+            akvr_cockpit_switch_offset(kind,offset);
+            fprintf(f, "batmobile_switch_offset_%u=%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+                    kind,offset[0],offset[1],offset[2],offset[3],offset[4],offset[5]);
+        }
+        fprintf(f, "batmobile_hide_driver_head=%d\nbatmobile_seat_cm=%.2f,%.2f,%.2f\n",
+                g_batmobileHideDriverHead.load() ? 1 : 0,
+                g_batmobileSeatCm[0].load(),g_batmobileSeatCm[1].load(),g_batmobileSeatCm[2].load());
         fprintf(f, "fp_forward_cm=%.1f\n", akvr_fp_fwd());
         fprintf(f, "fp_up_cm=%.1f\n", akvr_fp_up());
         fprintf(f, "fp_crouch_forward_cm=%.1f\n", akvr_fp_crouch_fwd());
@@ -1395,7 +1422,7 @@ namespace
             if (sscanf(line, "forearm_beam=%d", &iv) == 1)
                 akvr::forearm::set_beam_enabled(iv != 0);
             // 2026-10-06: newer keys as separate checks (the else-if chain below hit MSVC's nesting limit, C1061)
-            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0) hud_attachments::load_line(line);
+            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0 || strncmp(line, "visorhud=", 9) == 0) hud_attachments::load_line(line);
             if (sscanf_s(line, "headset_gaze=%d", &iv) == 1 && iv >= 0 &&
                 (iv & ~(AKVR_GAZE_HEAD | AKVR_GAZE_GRAPPLE | AKVR_GAZE_TRACE | AKVR_GAZE_DIRECT_HEAD)) == 0) {
                 akvr_gaze_set(AKVR_GAZE_HEAD, (iv & AKVR_GAZE_HEAD) != 0);
@@ -1407,14 +1434,25 @@ namespace
             if (sscanf(line, "desktop_mirror=%d", &iv) == 1) g_desktopMirror = (iv != 0);
             if (sscanf(line, "desktop_mirror_rate=%d", &iv) == 1)
                 g_desktopMirrorRate = (iv == 0 || iv == 60) ? iv : 30;
-            if (sscanf(line, "game_present_rate=%d", &iv) == 1)   // GAMEPRESENT
-                g_gamePresentRate = (iv == 60 || iv == 30 || iv == 15) ? iv : 0;
-            if (sscanf(line, "hiddenmask=%d", &iv) == 1) g_hiddenMask = iv != 0;   // HIDDENMASK
             if (sscanf(line, "afwmode=%d", &iv) == 1) g_afwModeSet = iv >= 1 && iv <= 3 ? iv : 3;   // AFW
             if (sscanf(line, "afw=%d", &iv) == 1) g_afwSet = iv ? 1 : 0;
             if (sscanf(line, "monorender=%d", &iv) == 1) g_monoRendering = iv != 0;
             if (sscanf(line, "first_person=%d", &iv) == 1) akvr_fp_set(iv != 0);   // FIRSTPERSON
             if (sscanf(line, "batmobile_hide_roof=%d", &iv) == 1) InterlockedExchange(&g_batmobileHideRoof, iv != 0 ? 1 : 0);
+            if (sscanf(line, "batmobile_auto_recenter=%d", &iv) == 1) akvr_batmobile_recenter_enabled_set(iv != 0);
+            if (sscanf(line, "batmobile_auto_hide_roof=%d", &iv) == 1) InterlockedExchange(&g_batmobileAutoHideRoof, iv != 0 ? 1 : 0);
+            if (sscanf(line, "batmobile_animate_roof=%d", &iv) == 1) InterlockedExchange(&g_batmobileAnimateRoof, iv != 0 ? 1 : 0);
+            unsigned switchKind;
+            float switchOffset[CockpitSwitchOffsetCount]{};
+            const int switchFields = sscanf(line, "batmobile_switch_offset_%u=%f,%f,%f,%f,%f,%f", &switchKind,
+                &switchOffset[0], &switchOffset[1], &switchOffset[2], &switchOffset[3], &switchOffset[4], &switchOffset[5]);
+            if (switchFields == 4 || switchFields == 7)
+                akvr_cockpit_switch_offset_set(switchKind,switchOffset);
+            if (sscanf(line, "batmobile_hide_driver_head=%d", &iv) == 1) g_batmobileHideDriverHead.store(iv != 0);
+            float seat[3]{};
+            if (sscanf(line, "batmobile_seat_cm=%f,%f,%f", &seat[0], &seat[1], &seat[2]) == 3)
+                for (int axis = 0; axis < 3; ++axis)
+                    g_batmobileSeatCm[axis].store(std::isfinite(seat[axis]) ? std::clamp(seat[axis],-45.f,45.f) : 0.f);
             if (sscanf(line, "fp_forward_cm=%f", &v) == 1) akvr_fp_fwd_set(v);
             if (sscanf(line, "fp_up_cm=%f", &v) == 1) akvr_fp_up_set(v);
             if (sscanf(line, "fp_crouch_forward_cm=%f", &v) == 1) akvr_fp_crouch_fwd_set(v);
@@ -1457,6 +1495,11 @@ namespace
             if (sscanf(line, "wrist_side_bend_deg=%f,%f", &leftBend, &rightBend) == 2) {
                 akvr_wrist_side_bend_set(0, leftBend);
                 akvr_wrist_side_bend_set(1, rightBend);
+            }
+            float leftSwivel, rightSwivel;
+            if (sscanf(line, "close_elbow_swivel_deg=%f,%f", &leftSwivel, &rightSwivel) == 2) {
+                akvr_close_elbow_swivel_set(0, leftSwivel);
+                akvr_close_elbow_swivel_set(1, rightSwivel);
             }
             float leftTwist, rightTwist;
             if (sscanf(line, "arm_forearm_twist_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
@@ -2389,6 +2432,8 @@ namespace
     // Hogwarts-Legacy-style named HUD Widgets panel backed by BmSDK RHudModule discovery.
     void draw_hud_module_widgets()
     {
+        if (hud_attachments::visor_frame_panel()) settings_save();
+        ImGui::Separator();
         const int n = akvr_hud_module_count();
         if (n <= 0)
         {
@@ -2800,6 +2845,42 @@ namespace
                 // vertex in 3D (MKGS, JJ "perfect"); AKN commands mkeye / mkrec stay for tests.
             }
         }
+        ImGui::SetNextItemOpen(false, ImGuiCond_Once);
+        if (ImGui::CollapsingHeader("COMBAT TESTING"))
+        {
+            bool noEnemyAtk = InterlockedCompareExchange(&g_combatNoEnemyAttacks, 0, 0) != 0;
+            if (ImGui::Checkbox("Prevent enemies from attacking", &noEnemyAtk))
+                InterlockedExchange(&g_combatNoEnemyAttacks, noEnemyAtk ? 1 : 0);
+
+            static const char* kForceGestures[] = {
+                "Normal (Off)",
+                "Straight (Circle)",
+                "Flurry (3-2-1)",
+                "Beatdown (5-4-3-2-1)",
+                "Swing Left (>>)",
+                "Swing Right (<<)",
+                "Uppercut (^^)",
+                "Hammer Down (vv)",
+                "Diagonal Up-Right",
+                "Diagonal Up-Left",
+                "Diagonal Down-Right",
+                "Diagonal Down-Left",
+            };
+            int forced = (int)InterlockedCompareExchange(&g_combatForceGesture, 0, 0);
+            if (forced < 0 || forced >= (int)(sizeof(kForceGestures) / sizeof(kForceGestures[0]))) forced = 0;
+            if (ImGui::Combo("Force combat gesture", &forced, kForceGestures, (int)(sizeof(kForceGestures) / sizeof(kForceGestures[0]))))
+                InterlockedExchange(&g_combatForceGesture, forced);
+
+            if (noEnemyAtk || forced != 0)
+            {
+                if (ImGui::Button("Reset combat testing to Normal"))
+                {
+                    InterlockedExchange(&g_combatNoEnemyAttacks, 0);
+                    InterlockedExchange(&g_combatForceGesture, 0);
+                }
+            }
+            ImGui::TextDisabled("When both are off / Normal, combat behaves as normal.");
+        }
         ImGui::SetNextItemOpen(false, ImGuiCond_Once); if (ImGui::CollapsingHeader("VIEW"))
         {
             // VIEWTIDY 2026-10-19 (JJ: "we need to clean up these options in the view menu. It's starting to get a bit messy"): grouped,
@@ -2822,11 +2903,6 @@ namespace
                 bool fp = akvr_fp();
                 // FPFIX 2026-10-11 (JJ: fix first person before the release): back on the panel while it is being fixed
                 if (ImGui::Checkbox("first person  (or click both sticks twice quickly)", &fp)) { akvr_fp_set(fp); settings_save(); }
-                {
-                    bool noEnemyAtk = InterlockedCompareExchange(&g_combatNoEnemyAttacks, 0, 0) != 0;
-                    if (ImGui::Checkbox("Combat testing: prevent enemies from attacking", &noEnemyAtk))
-                        InterlockedExchange(&g_combatNoEnemyAttacks, noEnemyAtk ? 1 : 0);
-                }
                 if (fp)
                 {
                     if (akn_query("akn_cowl_test_state") >= 0) {
@@ -3060,6 +3136,68 @@ namespace
             bool aih = akvr_cam_aim_head();
             if (ImGui::Checkbox("aim with your head while holding the left trigger", &aih)) { akvr_cam_aim_head_set(aih); settings_save(); }
             if (akvr_cam_aim_head_now()) { ImGui::SameLine(); ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "AIMING"); }
+
+            static bool s_cockpitSettingsDirty = false;
+            if (ImGui::TreeNode("First-person cockpit camera")) {
+                bool autoRecenter = akvr_batmobile_recenter_enabled();
+                if (ImGui::Checkbox("Auto-recenter when too far from seat", &autoRecenter)) {
+                    akvr_batmobile_recenter_enabled_set(autoRecenter);
+                    s_cockpitSettingsDirty = true;
+                }
+                bool hideHead = g_batmobileHideDriverHead.load();
+                if (ImGui::Checkbox("Hide driver head", &hideHead)) {
+                    g_batmobileHideDriverHead.store(hideHead);
+                    s_cockpitSettingsDirty = true;
+                }
+                float seat[]{g_batmobileSeatCm[0].load(),g_batmobileSeatCm[1].load(),g_batmobileSeatCm[2].load()};
+                bool moved = SliderStep("Camera forward / back", &seat[0], -45.f, 45.f, "%.1f cm");
+                moved |= SliderStep("Camera left / right", &seat[1], -45.f, 45.f, "%.1f cm");
+                moved |= SliderStep("Camera down / up", &seat[2], -45.f, 45.f, "%.1f cm");
+                if (ImGui::Button("Reset cockpit camera position")) {
+                    seat[0] = seat[1] = seat[2] = 0.f;
+                    moved = true;
+                }
+                if (moved) {
+                    for (int axis = 0; axis < 3; ++axis) g_batmobileSeatCm[axis].store(seat[axis]);
+                    s_cockpitSettingsDirty = true;
+                }
+                ImGui::TreePop();
+            }
+            if (s_cockpitSettingsDirty && !ImGui::IsAnyItemActive()) {
+                settings_save();
+                s_cockpitSettingsDirty = false;
+            }
+            static bool s_switchOffsetsDirty = false;
+            if (ImGui::TreeNode("Cockpit indicator positions"))
+            {
+                static int kind = 0;
+                static bool preview = true;
+                ImGui::Combo("Indicator", &kind, "Battle Mode\0Roof\0");
+                ImGui::Checkbox("Preview at switch", &preview);
+                if (preview && akvr_gamepad_menu()) akvr_cockpit_switch_preview(static_cast<unsigned>(kind));
+                ImGui::TextDisabled("Preview appears in first-person with a calibrated switch.");
+                float offset[CockpitSwitchOffsetCount]{};
+                akvr_cockpit_switch_offset(kind,offset);
+                bool changed = SliderStep("Forward / back", &offset[0], -30.f, 30.f, "%.1f cm");
+                changed |= SliderStep("Left / right", &offset[1], -30.f, 30.f, "%.1f cm");
+                changed |= SliderStep("Down / up", &offset[2], -30.f, 30.f, "%.1f cm");
+                changed |= SliderStep("Tilt", &offset[3], -180.f, 180.f, "%.0f deg");
+                changed |= SliderStep("Turn", &offset[4], -180.f, 180.f, "%.0f deg");
+                changed |= SliderStep("Roll", &offset[5], -180.f, 180.f, "%.0f deg");
+                if (ImGui::Button("Reset selected indicator")) {
+                    for (auto &axis : offset) axis = 0.f;
+                    changed = true;
+                }
+                if (changed) {
+                    akvr_cockpit_switch_offset_set(kind,offset);
+                    s_switchOffsetsDirty = true;
+                }
+                ImGui::TreePop();
+            }
+            if (s_switchOffsetsDirty && !ImGui::IsAnyItemActive()) {
+                settings_save();
+                s_switchOffsetsDirty = false;
+            }
 
             ImGui::SeparatorText("Size and picture");   // VIEWTIDY
             if (akvr_engine_stereo())
@@ -3732,6 +3870,17 @@ namespace
                     settings_save();
                 }
             }
+            constexpr float elbowSwivelLimit = akvr_close_elbow_swivel_limit;
+            for (unsigned side = 0; side < 2; ++side) {
+                float swivel = akvr_close_elbow_swivel(side);
+                if (SliderStep(side == 0 ? "Left elbow swivel (deg)" : "Right elbow swivel (deg)",
+                        &swivel, -elbowSwivelLimit, elbowSwivelLimit, "%+.0f")) {
+                    akvr_close_elbow_swivel_set(side, swivel);
+                    settings_save();
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("On foot, positive flares and negative tucks the elbow with hands in front. Close the menu to check the pose.");
+            }
             bool gestures = akvr_hand_gestures_enabled();
             if (ImGui::Checkbox("Hand Gestures", &gestures)) {
                 akvr_hand_gestures_enable(gestures);
@@ -3973,6 +4122,16 @@ namespace
             bool markers = akvr_batmobile_cockpit_markers() != 0;
             if (ImGui::Checkbox("Batmobile cockpit markers", &markers))
                 InterlockedExchange(&g_batmobileCockpitMarkers, markers ? 1 : 0);
+            const int roofOptions = akvr_batmobile_roof_options();
+            bool autoRoof = (roofOptions & 1) != 0, animateRoof = (roofOptions & 2) != 0;
+            if (ImGui::Checkbox("Auto-hide roof in Battle Mode", &autoRoof)) {
+                InterlockedExchange(&g_batmobileAutoHideRoof, autoRoof ? 1 : 0);
+                settings_save();
+            }
+            if (ImGui::Checkbox("Animate full roof hide", &animateRoof)) {
+                InterlockedExchange(&g_batmobileAnimateRoof, animateRoof ? 1 : 0);
+                settings_save();
+            }
             bool hideRoof = akvr_batmobile_hide_roof() != 0;
             if (ImGui::Checkbox("Hide Batmobile roof", &hideRoof)) {
                 InterlockedExchange(&g_batmobileHideRoof, hideRoof ? 1 : 0);
@@ -4222,8 +4381,6 @@ namespace
             fprintf(f, "   %s\n", akvr_far_rain_diag());    // FARRAIN
             // PANELTIDY5 2026-10-11: the rain probe, near rain, rain writer and draw-kind lines removed.
             fprintf(f, "   native capture timing: %s Present (comparison test)\n", g_nativeAfterPresent ? "AFTER" : "BEFORE");
-            fprintf(f, "   game window presents: rate %d/s while the mirror has the screen (0 = every frame), skipped so far %ld\n",
-                    g_gamePresentRate, (long)c_gamePresentSkipped);   // GAMEPRESENT
             {
                 int div = 1; double hz = 0.0; long late = 0, frames = 0;
                 akvr_xr_fps_lock_info(div, hz, late, frames);
@@ -5118,19 +5275,7 @@ namespace
             akvr_camera_finalize_count(), submitGameplay, deferNativeSubmit, xrBeginMs, akvr_xr_wait_ms(),
             akvr_xr_pose_delay_used());
         const double presentStart = akvr_probe_clock_ms();
-        // GAMEPRESENT: while the mirror has the screen the game window is hidden; present it only on a fixed time grid
-        // (due times on the clock, not every Nth frame; restart the grid after falling a period behind). Never a test call.
-        bool presentNow = true;
-        if (g_gamePresentRate > 0 && !(flags & DXGI_PRESENT_TEST) && !deferNativeSubmit && akvr::desktop::handed_off())
-        {
-            static double s_due = 0.0;
-            const double period = 1000.0 / g_gamePresentRate;
-            if (presentStart < s_due) presentNow = false;
-            else s_due = (presentStart - s_due > period) ? presentStart + period : s_due + period;
-        }
-        HRESULT result = S_OK;
-        if (presentNow) result = oPresent(swapChain, 0, flags);
-        else InterlockedIncrement(&c_gamePresentSkipped);
+        const HRESULT result = oPresent(swapChain, 0, flags);
         const double presentMs = akvr_probe_clock_ms() - presentStart;
         if (deferNativeSubmit)
         {
@@ -5928,8 +6073,6 @@ void akvr_stop()
     akvr_camera_shutdown();
     if (!akvr_early_geo11()) kiero::shutdown();   // never initialised on the geo-11 path
 }
-
-bool akvr_hiddenmask_setting() { return g_hiddenMask; }   // HIDDENMASK: read by xr.cpp before the OpenXR instance
 
 extern "C" __declspec(dllexport) int akvr_native_settings_get(int setting)
 {

@@ -23,8 +23,8 @@ public sealed class ArmIkProbe : Script
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] private static extern IntPtr GetModuleHandleW(string name);
     [DllImport("kernel32.dll",CharSet=CharSet.Ansi,ExactSpelling=true)] private static extern IntPtr GetProcAddress(IntPtr module,string name);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Active();
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate float ReadWristSideBend(uint side);
-    private ReadWristSideBend? _readWristSideBend;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate float ReadArmTuningDegrees(uint side);
+    private ReadArmTuningDegrees? _readWristSideBend, _readCloseElbowSwivel;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void Report(uint mask);
     [StructLayout(LayoutKind.Sequential,Pack=4)] private struct Rig { public Vector3 shoulder,elbow,hand,head,pole; }
     [StructLayout(LayoutKind.Sequential,Pack=4)] private struct Evaluation { public Vector3 shoulder,elbow,hand; public Quaternion orientation; public uint clamped; }
@@ -41,6 +41,9 @@ public sealed class ArmIkProbe : Script
     private delegate void BeforeRegistration(nint mesh, nint tree);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int SetRegistrationCallback(nint callback);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void ResetRegistrationWorld();
+    private ResetRegistrationWorld? _resetRegistrationWorld;
     private const string LeftLimbName = "AkvrLeftLimbRegistration";
     private const string RightLimbName = "AkvrRightLimbRegistration";
     private static readonly string[] ShoulderControlNames = ["AkvrLeftClavicle", "AkvrRightClavicle"];
@@ -188,6 +191,8 @@ public sealed class ArmIkProbe : Script
     private ReadHeadHeading? _readHeadHeading;
     private Active? _readFirstPersonLevel;
     private nint _armVehicle;
+    private bool _airborneSmooth;
+    private long _airborneSmoothUntil;
     private PublishLimbPose? _publishLimbPose;
     private PublishLimbPoseV2? _publishLimbPoseV2;
     private MatchEffector? _matchEffector;
@@ -207,6 +212,7 @@ public sealed class ArmIkProbe : Script
         public long StartTick, LastTick, NextLog, PositionChangedAt;
         public float MinReach, MaxReach;
         public Vector3 ClavicleShift;
+        public Vector3 StableClavicleShift;
         public Vector3 ShoulderExtension;
         public Vector3 WristDorsalAxis;
         public uint Generation;
@@ -261,20 +267,51 @@ public sealed class ArmIkProbe : Script
         }
         _setRegistrationCallback = setter;
         _registrationCallback = handle;
+        var resetEntry = GetProcAddress(module, "akvr_arm_registration_reset_world");
+        if (resetEntry != IntPtr.Zero)
+            _resetRegistrationWorld = Marshal.GetDelegateForFunctionPointer<ResetRegistrationWorld>(resetEntry);
         BmSDK.Framework.Debug.Log("AKVR IK inactive arm registration callback bound");
+    }
+
+    private void ResetForWorldChange(string reason, bool clearFaults)
+    {
+        ClearHudRig();
+        _batmobileHandles.Reset();
+        _battleMonitor.Reset();
+        _handContact.Reset();
+        _worldPropGrab.ReleaseAll();
+        _characterContact.ReleaseAll();
+        ReleaseArms(reason);
+        _fingerRig.Unbind();
+        ReleaseTorso();
+        _registeredTorso = null;
+        _registeredPelvis = null;
+        Array.Clear(_registeredLimbs);
+        Array.Clear(_registeredShoulders);
+        Array.Clear(_registeredFeet);
+        _standingSpine = null;
+        _verifiedTree = null;
+        _lastRegistrationTree = null;
+        _nextRegistrationCheck = 0;
+        _armVehicle = 0;
+        _airborneSmooth = false;
+        _airborneSmoothUntil = 0;
+        _mesh = null;
+        _runtimeTree = null;
+        _mask = 0;
+        _driveFault = false;
+        if (clearFaults) _fault = false;
+        _resetRegistrationWorld?.Invoke();
     }
 
     public override void OnUnload()
     {
-        ClearHudRig();
-        _batmobileHandles.Reset();
+        ResetForWorldChange("script unloaded", clearFaults: true);
         if (BatmobileHandles.Active == _batmobileHandles) BatmobileHandles.Active = null;
-        ReleaseArms("script unloaded");
-        _fingerRig.Unbind();
-        ReleaseTorso();
         if (_setRegistrationCallback?.Invoke(0) != 1)
             return;
         _setRegistrationCallback = null;
+        _resetRegistrationWorld = null;
         _registrationCallback.Free();
     }
 
@@ -450,7 +487,10 @@ public sealed class ArmIkProbe : Script
             _evaluate=Marshal.GetDelegateForFunctionPointer<Evaluate>(evaluate);
             var wristSideBend = GetProcAddress(module, "akvr_wrist_side_bend_deg");
             if (wristSideBend != IntPtr.Zero)
-                _readWristSideBend = Marshal.GetDelegateForFunctionPointer<ReadWristSideBend>(wristSideBend);
+                _readWristSideBend = Marshal.GetDelegateForFunctionPointer<ReadArmTuningDegrees>(wristSideBend);
+            var closeElbowSwivel = GetProcAddress(module, "akvr_close_elbow_swivel_deg");
+            if (closeElbowSwivel != 0)
+                _readCloseElbowSwivel = Marshal.GetDelegateForFunctionPointer<ReadArmTuningDegrees>(closeElbowSwivel);
             _fingerRig.Resolve(module);
             ResolveHudRig(module);
             var torsoAnchor = GetProcAddress(module, "akvr_fp_torso_pose");
@@ -1137,7 +1177,8 @@ public sealed class ArmIkProbe : Script
         bool blockedPhysics = lowPose
             ? (pawn.Physics is Actor.EPhysics.PHYS_Driving or Actor.EPhysics.PHYS_Ladder or Actor.EPhysics.PHYS_Shimmying ||
                pawn.CombatMove != null)
-            : (pawn.Physics is not (Actor.EPhysics.PHYS_Walking or Actor.EPhysics.PHYS_Falling));
+            : (pawn.Physics is not (Actor.EPhysics.PHYS_Walking or Actor.EPhysics.PHYS_Falling) &&
+               !(pawn.Physics == Actor.EPhysics.PHYS_Flying && MotionCombat.IsAerialVaulting));
         if ((!GadgetPoseOverride.KeepIkActive && (blockedPhysics || pawn.CurrentSpecialMove != null)) ||
             (GadgetPoseOverride.KeepIkActive && pawn.CurrentSpecialMove is { } torsoMove &&
                 !GadgetPoseOverride.IsGadgetSpecialMove(torsoMove)))
@@ -1258,12 +1299,23 @@ public sealed class ArmIkProbe : Script
         }
         float poseHeading = MathF.Atan2(meshForward.Y, meshForward.X);
         Vector3 velocity = pawn.Velocity;
-        bool keepIkHold = GadgetPoseOverride.KeepIkBodyHold;
+        bool keepIkHold = GadgetPoseOverride.KeepIkBodyHold || MotionCombat.IsStabilizingBody;
         bool walking = pawn.Physics == Actor.EPhysics.PHYS_Walking;
+        bool falling = pawn.Physics == Actor.EPhysics.PHYS_Falling;
         bool shallowDrop = IsShallowDescent(pawn);
-        float torsoHeading = keepIkHold
-            ? heading
-            : (walking || shallowDrop ? LocomotionTorsoHeading(heading, poseHeading) : poseHeading);
+        // Use the live anchor heading directly while grounded/falling/vaulting, and always
+        // keep the first-person torso aligned with the headset's facing direction (within
+        // +-35 deg natural neck range, or locked directly while stabilizing after a vault)
+        // so the body can never rotate around to face the camera!
+        float torsoHeading = (keepIkHold || walking || falling || shallowDrop) ? heading : poseHeading;
+        if (_readHeadHeading != null && _readHeadHeading(out float liveHeadDeg) == 1 && float.IsFinite(liveHeadDeg))
+        {
+            float headRad = liveHeadDeg * (MathF.PI / 180f);
+            float diff = MathF.IEEERemainder(torsoHeading - headRad, 2f * MathF.PI);
+            float maxLag = MotionCombat.IsStabilizingBody ? 0f : (35f * MathF.PI / 180f);
+            if (MathF.Abs(diff) > maxLag)
+                torsoHeading = headRad + MathF.CopySign(maxLag, diff);
+        }
         Quaternion headingDelta = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, torsoHeading - heading);
         target = pawnOrigin + Vector3.Transform(target - pawnOrigin, headingDelta);
         Quaternion inverse = Quaternion.Conjugate(rotation);
@@ -1314,7 +1366,9 @@ public sealed class ArmIkProbe : Script
         float targetWeight = (walking || shallowDrop) && float.IsFinite(horizontalSpeed)
             ? Math.Clamp((horizontalSpeed - 10f) / 90f, 0f, 1f) : 0f;
         float elapsed = _footPlantAt == 0 ? 0f : (testNow - _footPlantAt) * .001f;
-        float decay = MathF.Exp(-Math.Clamp(elapsed, 0f, .05f) / .08f);
+        // Ease upper-body tilt & shoulder stabilization down smoothly over ~220ms when stopping
+        // from locomotion so the hands never visibly jump at stop-stride.
+        float decay = MathF.Exp(-Math.Clamp(elapsed, 0f, .05f) / .22f);
         float locomotionWeight = walking || shallowDrop
             ? targetWeight + MathF.Max(0f, _locomotionUpperBodyWeight - targetWeight) * decay : 0f;
         if (locomotionWeight < .001f) locomotionWeight = 0f;
@@ -1598,10 +1652,14 @@ public sealed class ArmIkProbe : Script
             (pawn.CurrentSpecialMove is not { } km || GadgetPoseOverride.IsGadgetSpecialMove(km));
         bool glideIk = !seated && pawn is { IsValid: true } && pawn.bGliding &&
             !pawn.IsLineLaunching && !controller.bInGlideKickPose;
+        bool inAir = !seated && pawn is { IsValid: true } &&
+            (pawn.Physics == Actor.EPhysics.PHYS_Falling || MotionCombat.IsAerialVaulting);
+        if (inAir) _airborneSmoothUntil = now + 350;
+        _airborneSmooth = inAir || (!seated && now < _airborneSmoothUntil);
         if (pawn == null || !pawn.IsValid || pawn.Health <= 0 || controller.bCinematicMode ||
             // GADGETKEEPIK: per-gadget choice between keeping tracked IK arms (even during PHYS_Custom special moves)
             // or handing off to the native trigger animation.
-            (!seated && !keepGadgetIk && !glideIk && ((!nativeCrouch && pawn.Physics != Actor.EPhysics.PHYS_Walking) ||
+            (!seated && !keepGadgetIk && !glideIk && !MotionCombat.IsAerialVaulting && ((!nativeCrouch && pawn.Physics != Actor.EPhysics.PHYS_Walking) ||
                 pawn.CurrentSpecialMove != null)) ||
             pawn.Mesh is not { } mesh || !mesh.IsValid || !mesh.bEnableSkeletalMeshSkelControls ||
             mesh.Animations is not AnimTree tree || tree != _verifiedTree)
@@ -1659,8 +1717,13 @@ public sealed class ArmIkProbe : Script
             {
                 Vector3 carry = pawnLocation - viewGrip.PawnLocation;
                 grips[side] = viewGrip.Grip;
-                grips[side].Position += carry;
-                float maxCarry = glideIk ? 450f : 150f;
+                // During falling/aerial vault/landing, mesh.LocalToWorldBoneAtom (component)
+                // is still at viewGrip.PawnLocation while pawn.Location has already stepped
+                // downward. Adding carry here injects a fake per-frame -dZ offset between
+                // shoulder and hand in component space, causing vertical arm shakiness.
+                if (!_airborneSmooth)
+                    grips[side].Position += carry;
+                float maxCarry = (glideIk || _airborneSmooth) ? 600f : 150f;
                 gripValid[(int)side] = IsFinite(carry) && carry.LengthSquared() <= maxCarry * maxCarry;
                 if (logViewSync)
                 {
@@ -2077,7 +2140,9 @@ public sealed class ArmIkProbe : Script
             float blend = 1f - MathF.Exp(-(now - binding.LastTick) / 70f);
             binding.ShoulderExtension = Vector3.Lerp(binding.ShoulderExtension,
                 Vector3.Transform(shift, inverse) / component.Scale, blend);
-            binding.ClavicleShift = Vector3.Transform(stableShift, inverse) / component.Scale + binding.ShoulderExtension;
+            Vector3 targetStableShift = Vector3.Transform(stableShift, inverse) / component.Scale;
+            binding.StableClavicleShift = Vector3.Lerp(binding.StableClavicleShift, targetStableShift, blend);
+            binding.ClavicleShift = binding.StableClavicleShift + binding.ShoulderExtension;
             shoulderControl.BoneTranslation = binding.ClavicleShift;
             shoulderControl.StrengthTarget = 1f;
             shoulderControl.ControlStrength = 1f;
@@ -2091,6 +2156,10 @@ public sealed class ArmIkProbe : Script
             return;
         }
 
+        float elbowSwivel = _readCloseElbowSwivel?.Invoke((uint)side) ?? 0f;
+        float appliedElbowSwivel = _armVehicle == 0 && !glideIk
+            ? elbowSwivel * (1f - capeArmWeight)
+            : 0f;
         if (now >= binding.NextLog)
         {
             float orientationError = MathF.Acos(Math.Clamp(MathF.Abs(Quaternion.Dot(wristRotation, binding.LastWrist)), 0f, 1f)) * 114.59156f;
@@ -2101,11 +2170,13 @@ public sealed class ArmIkProbe : Script
             BmSDK.Framework.Debug.Log($"AKVR arm IK pose: side={side} wristError={wristError} " +
                 $"rotationErrorDeg={orientationError} requestedReach={requestedReach} maxReach={binding.MaxReach} " +
                 $"reachShortfall={MathF.Max(0, distance - binding.MaxReach)} clavicleShift={binding.ClavicleShift.Length() * component.Scale} cameraAnchored={cameraAnchored} " +
+                $"elbowSwivelDeg={elbowSwivel:F1} appliedElbowSwivelDeg={appliedElbowSwivel:F1} " +
                 $"shoulderLocal={shoulderInBody} shoulder={shoulder} elbow={elbow} wrist={wrist}");
             binding.NextLog = now + 500;
         }
         bool smoothGlide = glideIk && binding.ComponentTargets;
-        float glideSmooth = smoothGlide ? 1f - MathF.Exp(-Math.Clamp(now - binding.LastTick, 1f, 50f) / 45f) : 1f;
+        float dtArmMs = Math.Clamp(now - binding.LastTick, 1f, 50f);
+        float glideSmooth = smoothGlide ? 1f - MathF.Exp(-dtArmMs / 45f) : 1f;
         Vector3 nextTargetWorld = shoulder + displacement * (Math.Clamp(distance, binding.MinReach, binding.MaxReach) / distance);
         Quaternion nextWrist = Quaternion.Slerp(binding.StartWrist, desiredWrist,
             Math.Clamp((now - binding.StartTick) / 250f, 0f, 1f));
@@ -2128,13 +2199,31 @@ public sealed class ArmIkProbe : Script
             ? Quaternion.Normalize(rotation * _pelvisRotation)
             : rotation;
         Vector3 nextPoleWorld = shoulder + Vector3.Transform(steeredPole, poleRotation);
+        if (appliedElbowSwivel != 0f)
+        {
+            // The bend radius already shrinks as the arm straightens.
+            float angle = (side == 0 ? -appliedElbowSwivel : appliedElbowSwivel) * (MathF.PI / 180f);
+            nextPoleWorld = shoulder + Vector3.Transform(nextPoleWorld - shoulder,
+                Quaternion.CreateFromAxisAngle(displacement / distance, angle));
+        }
         nextPoleWorld.Z -= 20f * capeArmWeight;
         if (binding.ComponentTargets)
         {
             Vector3 nextTargetComp = ComponentPosition(nextTargetWorld, component, inverse);
             Vector3 nextPoleComp = ComponentPosition(nextPoleWorld, component, inverse);
-            binding.LastTarget = smoothGlide ? Vector3.Lerp(binding.LastTarget, nextTargetComp, glideSmooth) : nextTargetComp;
-            binding.LastPole = smoothGlide ? Vector3.Lerp(binding.LastPole, nextPoleComp, glideSmooth) : nextPoleComp;
+            float moveSmooth = glideSmooth;
+            if (!smoothGlide && _armVehicle == 0 && (_airborneSmooth || _locomotionUpperBodyWeight > 0.05f))
+            {
+                // Suppress 1-frame camera-vs-mesh vertical/phase jitter during falling, aerial vaults,
+                // and locomotion, while bypassing immediately on fast hand swings (punches) for zero latency.
+                float compDelta = Vector3.Distance(nextTargetComp, binding.LastTarget) * component.Scale;
+                float punchBypass = Math.Clamp((compDelta - 2.5f) / 3.5f, 0f, 1f);
+                float tauMs = _airborneSmooth ? 28f : (24f * _locomotionUpperBodyWeight);
+                float dampAlpha = 1f - MathF.Exp(-dtArmMs / tauMs);
+                moveSmooth = MathF.Max(dampAlpha, punchBypass);
+            }
+            binding.LastTarget = moveSmooth < 0.999f ? Vector3.Lerp(binding.LastTarget, nextTargetComp, moveSmooth) : nextTargetComp;
+            binding.LastPole = moveSmooth < 0.999f ? Vector3.Lerp(binding.LastPole, nextPoleComp, moveSmooth) : nextPoleComp;
         }
         else
         {
@@ -2221,7 +2310,8 @@ public sealed class ArmIkProbe : Script
     }
 
     private bool UsesStepRebase(ArmBinding binding) =>
-        _publishLimbPoseV2 != null && _armVehicle == 0 && !binding.GlideMode && binding.ComponentTargets && binding.CameraAnchored;
+        _publishLimbPoseV2 != null && _armVehicle == 0 && !binding.GlideMode && !_airborneSmooth &&
+        binding.ComponentTargets && binding.CameraAnchored;
 
     private bool EffectorMatches(ArmBinding binding) =>
         UsesStepRebase(binding) && _matchEffector != null
@@ -2404,8 +2494,8 @@ public sealed class ArmIkProbe : Script
             $"effector={control.EffectorLocation} wristPosition={position} {pose}");
     }
 
-    public override void OnEnterGame() { _batmobileHandles.Reset(); _battleMonitor.Reset(); ClearHudRig(); ReleaseArms("world changed"); _fingerRig.Unbind(); ReleaseTorso(); _registeredTorso=null; _standingSpine=null; _verifiedTree=null; Array.Clear(_registeredLimbs); _mesh=null; _runtimeTree=null; _fault=false; }
-    public override void OnEnterMenu() { ClearHudRig(); ReleaseArms("menu entered"); _fingerRig.Unbind(); ReleaseTorso(); _registeredTorso=null; _standingSpine=null; _verifiedTree=null; Array.Clear(_registeredLimbs); _mesh=null; _runtimeTree=null; _mask=0; }
+    public override void OnEnterGame() => ResetForWorldChange("world changed", clearFaults: true);
+    public override void OnEnterMenu() => ResetForWorldChange("menu entered", clearFaults: false);
     private readonly BatmobileBattleMonitor _battleMonitor = new();
 
     private void CaptureArmStop()
@@ -2508,7 +2598,7 @@ public sealed class ArmIkProbe : Script
         try {
             var controller=Game.GetPlayerController(0);
             var pawn=controller.Pawn as RPawnPlayer;
-            if(pawn==null || !pawn.IsValid || controller.bCinematicMode || pawn.Health<=0 || pawn.Physics!=Actor.EPhysics.PHYS_Walking || pawn.CurrentSpecialMove!=null) { _report!(0); return; }
+            if(pawn==null || !pawn.IsValid || controller.bCinematicMode || pawn.Health<=0 || (pawn.Physics!=Actor.EPhysics.PHYS_Walking && !MotionCombat.IsAerialVaulting) || pawn.CurrentSpecialMove!=null) { _report!(0); return; }
             var mesh=pawn.Mesh;
             if(mesh==null || !mesh.IsValid || mesh.IsClassDefaultObject) { _report!(0); return; }
             if(_mesh!=mesh || !_mesh.IsValid || _runtimeTree!=mesh.Animations) {

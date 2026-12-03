@@ -54,7 +54,7 @@ public sealed unsafe class CapeGrab : Script
     private bool _enabled, _faulted;
 
     public override void OnEnterMenu() => EndSession();
-    public override void OnEnterGame() => EndSession();
+    public override void OnEnterGame() { _faulted = false; EndSession(); }
     public override void OnUnload() => EndSession();
 
     public override void OnTick()

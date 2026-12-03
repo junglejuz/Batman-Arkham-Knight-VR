@@ -58,6 +58,16 @@ internal sealed class BatmobileHandles
     private string? _status;
     private long _statusUntil;
     private ReadButtons? _buttons;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void SwitchCue(uint kind, nint car, float x, float y, float z, float glow);
+    private SwitchCue? _switchCue;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void SwitchPreviewAnchor(uint kind, nint car, float x, float y, float z);
+    private SwitchPreviewAnchor? _switchPreviewAnchor;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void HapticPulse(uint hands, float amplitude, float seconds, float frequency);
+    private HapticPulse? _switchHaptic;
+    private uint _battleTouch, _roofTouch;
     private ReadPanel? _panel;
     private Wizard? _wizard;
     private SetInput? _input;
@@ -90,6 +100,7 @@ internal sealed class BatmobileHandles
     private int _previousRoofInput = -1;
     private uint _roofGeneration;
     internal bool ShouldKeepRoofOpen(nint vehicle) => _roofVehicle == vehicle && _roofOpenWanted;
+    internal bool RoofPreference(nint vehicle, bool fallback) => _roofVehicle == vehicle ? _roofOpenWanted : fallback;
     private ulong _lastDepthFrame = ulong.MaxValue;
     private long _battleRequest;
     private bool _ejectAfterBattle;
@@ -129,6 +140,9 @@ internal sealed class BatmobileHandles
             var module = GetModuleHandleW(name);
             if (module == 0) continue;
             _buttons = Export<ReadButtons>(module, "akvr_batmobile_handle_buttons");
+            _switchCue = Export<SwitchCue>(module, "akvr_batmobile_switch_cue");
+            _switchPreviewAnchor = Export<SwitchPreviewAnchor>(module, "akvr_batmobile_switch_preview_anchor");
+            _switchHaptic = Export<HapticPulse>(module, "akvr_combat_haptic");
             _panel = Export<ReadPanel>(module, "akvr_panel_state");
             _wizard = Export<Wizard>(module, "akvr_batmobile_handle_wizard");
             _showMarkers = Export<ReadMarkerSetting>(module, "akvr_batmobile_cockpit_markers");
@@ -301,9 +315,9 @@ internal sealed class BatmobileHandles
         RequestBattle(controller, BattleView.Exterior, "right-stick click");
     }
 
-    private void RequestBattle(RPlayerController controller, BattleView view, string source)
+    private bool RequestBattle(RPlayerController controller, BattleView view, string source)
     {
-        if (_battleRequest != 0 || ExitPending) return;
+        if (_battleRequest != 0 || ExitPending) return false;
         if (_battleMode && _battleView != view)
         {
             _battleView = view;
@@ -313,7 +327,7 @@ internal sealed class BatmobileHandles
             ResetHands();
             _input?.Invoke(0);
             Debug.Log($"AKVR Batmobile Battle Mode view: {view}, source={source}");
-            return;
+            return true;
         }
         _battleRequest = Environment.TickCount64;
         _requestedView = view;
@@ -323,6 +337,7 @@ internal sealed class BatmobileHandles
         using var reply = controller.ConsoleCommand(command);
         if (!string.IsNullOrWhiteSpace(reply.ToString()))
             Debug.Log("AKVR Batmobile Battle Mode command: " + reply);
+        return true;
     }
 
     private static bool IsFinite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
@@ -405,6 +420,8 @@ internal sealed class BatmobileHandles
 
     private void ResetHands()
     {
+        _switchCue?.Invoke(0, 0, 0, 0, 0, 0);
+        _switchCue?.Invoke(1, 0, 0, 0, 0, 0);
         FreeGestureHands = 0;
         Array.Clear(_gestureResumeAt);
         StopWheel();
@@ -417,9 +434,21 @@ internal sealed class BatmobileHandles
         _singleAt = 0;
     }
 
+    private void UpdateFreeGestureHands(uint tracked, long now)
+    {
+        FreeGestureHands = 0;
+        if (_blocked || ExitPending) return;
+        // Reserving a grip edge for a switch has no effect on tracked finger curls.
+        for (int hand = 0; hand < 2; ++hand)
+            if ((tracked & (1u << hand)) != 0 && _hands[hand].Slot < 0 &&
+                _hands[hand].ReleasedAt == 0 && now >= _gestureResumeAt[hand])
+                FreeGestureHands |= 1u << hand;
+    }
+
     private void ResetBattleSwitch()
     {
-        _switchNear = 0;
+        _switchCue?.Invoke(0, 0, 0, 0, 0, 0);
+        _switchNear = _battleTouch = 0;
         _previousSwitchInput = -1;
         _switchGeneration = 0;
     }
@@ -442,28 +471,21 @@ internal sealed class BatmobileHandles
         }
         int raw = _buttons!(out _, out _);
         if (raw < 0) { ResetBattleSwitch(); return 0; }
-        uint near = 0;
-        var inverse = Quaternion.Conjugate(Basis(car));
-        for (int hand = 0; hand < 2; hand++)
-        {
-            uint bit = 1u << hand;
-            if (!valid[hand] || (raw & (16 << hand)) == 0 || _hands[hand].Slot >= 0) continue;
-            var local = Vector3.Transform(positions[hand] - car.Location, inverse);
-            float radius = .08f * scales[hand];
-            if (Vector3.DistanceSquared(local, dash.Left.Position) <= radius * radius) near |= bit;
-        }
-        bool activate = (near & _switchNear & (uint)(raw & ~_previousSwitchInput)) != 0;
+        uint near = SwitchProximity(0, car, dash.Left.Position, positions, valid, scales, raw, out uint touching);
+        uint activated = near & _switchNear & (uint)(raw & ~_previousSwitchInput);
+        UpdateSwitchTouch(ref _battleTouch, near, touching, raw);
         _previousSwitchInput = raw;
         _switchNear = near;
         _battleInput?.Invoke(1, near);
-        if (activate)
-            RequestBattle(controller, BattleView.Cockpit, "dash switch");
+        if (activated != 0 && RequestBattle(controller, BattleView.Cockpit, "dash switch"))
+            _switchHaptic?.Invoke(activated, .24f, .026f, 0f);
         return near;
     }
 
     private void ResetRoofSwitch()
     {
-        _roofNear = 0;
+        _switchCue?.Invoke(1, 0, 0, 0, 0, 0);
+        _roofNear = _roofTouch = 0;
         _previousRoofInput = -1;
         _roofGeneration = 0;
     }
@@ -486,37 +508,87 @@ internal sealed class BatmobileHandles
         }
         int raw = _buttons!(out _, out _);
         if (raw < 0) { ResetRoofSwitch(); return 0; }
+        uint near = SwitchProximity(1, car, roofSwitch.Left.Position, positions, valid, scales, raw, out uint touching);
+        uint activated = near & _roofNear & (uint)(raw & ~_previousRoofInput);
+        UpdateSwitchTouch(ref _roofTouch, near, touching, raw);
+        _previousRoofInput = raw;
+        _roofNear = near;
+        if (activated != 0)
+        {
+            ToggleRoof(car);
+            _switchHaptic?.Invoke(activated, .24f, .026f, 0f);
+        }
+        return near;
+    }
+
+    internal void PublishSwitchPreviewAnchors(RVehicleBatmobileBase car)
+    {
+        if (_switchPreviewAnchor == null || _panel == null || (_panel() & 2) == 0 ||
+            _stage != Stage.None || ExitPending) return;
+        var mesh = car.BatmobileViewMesh?.SkeletalMesh;
+        if (mesh?.IsValid != true) mesh = car.Mesh?.SkeletalMesh;
+        if (mesh?.IsValid != true) return;
+        string? key = _meshIdentity == mesh.Ptr ? _meshKey : mesh.GetPathName();
+        if (string.IsNullOrEmpty(key)) return;
+        for (uint kind = 0; kind < 2; ++kind)
+        {
+            if (_profiles.TryGetValue(SwitchProfileKey(kind,key),out var profile))
+            {
+                var point = profile.Left.Position;
+                _switchPreviewAnchor(kind,car.Ptr,point.X,point.Y,point.Z);
+            }
+            else _switchPreviewAnchor(kind,0,0,0,0);
+        }
+    }
+
+    private uint SwitchProximity(uint kind, RVehicleBatmobileBase car, Vector3 point,
+        ReadOnlySpan<Vector3> positions, ReadOnlySpan<bool> valid, ReadOnlySpan<float> scales, int raw,
+        out uint touching)
+    {
         uint near = 0;
+        touching = 0;
+        float glow = 0;
         var inverse = Quaternion.Conjugate(Basis(car));
         for (int hand = 0; hand < 2; hand++)
         {
-            uint bit = 1u << hand;
             if (!valid[hand] || (raw & (16 << hand)) == 0 || _hands[hand].Slot >= 0) continue;
-            var local = Vector3.Transform(positions[hand] - car.Location, inverse);
             float radius = .08f * scales[hand];
-            if (Vector3.DistanceSquared(local, roofSwitch.Left.Position) <= radius * radius) near |= bit;
+            if (!(radius > 0f)) continue;
+            var local = Vector3.Transform(positions[hand] - car.Location, inverse);
+            float distance = Vector3.Distance(local, point);
+            if (distance <= radius) near |= 1u << hand;
+            if (distance <= radius * 1.18f) touching |= 1u << hand;
+            if (distance < radius * 1.65f)
+                glow = MathF.Max(glow, Math.Clamp((1.65f - distance / radius) / .65f, .04f, 1f));
         }
-        bool activate = (near & _roofNear & (uint)(raw & ~_previousRoofInput)) != 0;
-        _previousRoofInput = raw;
-        _roofNear = near;
-        if (activate)
-            ToggleRoof(car);
+        _switchCue?.Invoke(kind, glow > 0 ? car.Ptr : 0, point.X, point.Y, point.Z, glow);
         return near;
+    }
+
+    private void UpdateSwitchTouch(ref uint latch, uint near, uint touching, int raw)
+    {
+        // A slightly larger release radius prevents extra taps at the boundary.
+        uint entered = near & ~latch & ~(uint)raw;
+        latch = (latch & touching) | entered;
+        if (entered != 0) _switchHaptic?.Invoke(entered, .13f, .018f, 0f);
     }
 
     private void ToggleRoof(RVehicleBatmobileBase car)
     {
         _roofVehicle = car.Ptr;
         _roofOpenWanted = !_roofOpenWanted;
+        if (AKVRRoomscale.BatmobileCameraNative.HideRoof() ||
+            ((AKVRRoomscale.BatmobileCameraNative.RoofOptions() & 1) != 0 && car.IsInBattleMode()))
+        {
+            return;
+        }
         if (_roofOpenWanted)
         {
             car.PlayCockpitOpen();
-            Feedback("Batmobile roof opened");
         }
         else
         {
             car.PlayCockpitClose();
-            Feedback("Batmobile roof closed");
         }
         Debug.Log($"AKVR Batmobile roof toggled: wanted={_roofOpenWanted}, isOpen={car.IsCockpitOpen()}, " +
             $"bCockpitOpen={car.bCockpitOpen}, animSeq={car.CockpitAnimNode?.AnimSeqName}.");
@@ -597,8 +669,8 @@ internal sealed class BatmobileHandles
         if (menu || input < 0)
         {
             _input(_stage == Stage.None ? (ownsGrips ? 4 : 0) : 3);
-            _switchNear = 0;
-            _roofNear = 0;
+            ResetBattleSwitch();
+            ResetRoofSwitch();
             _ejectUntil = 0;
             ResetHands();
             return;
@@ -621,6 +693,7 @@ internal sealed class BatmobileHandles
         if (!_armed)
         {
             _armed = (input & 15) == 0;
+            if (_stage == Stage.None) UpdateFreeGestureHands(tracked, Environment.TickCount64);
             return;
         }
         if (switchCalibration)
@@ -633,6 +706,7 @@ internal sealed class BatmobileHandles
         if ((battleNear | roofNear) != 0 && _battleInput != null)
             _battleInput(1, battleNear | roofNear);
         pressed &= ~(int)(battleNear | roofNear);
+        if (_stage == Stage.None) UpdateFreeGestureHands(tracked, Environment.TickCount64);
         if (_battleRequest != 0) return;
         if (_stage == Stage.None && !ownsGrips) return;
         if (tracked != 3)
@@ -640,6 +714,7 @@ internal sealed class BatmobileHandles
             _input(_stage == Stage.None ? 4 : 3);
             _ejectUntil = 0;
             ResetHands();
+            if (_stage == Stage.None) UpdateFreeGestureHands(tracked, Environment.TickCount64);
             return;
         }
         if (_stage != Stage.None)
@@ -755,12 +830,8 @@ internal sealed class BatmobileHandles
                 nativePose[hand] = false;
             }
         }
+        UpdateFreeGestureHands(tracked, now);
         if (_blocked) return;
-        if (_battleRequest == 0)
-            for (int hand = 0; hand < 2; ++hand)
-                if (_hands[hand].Slot < 0 && _hands[hand].ReleasedAt == 0 && now >= _gestureResumeAt[hand] &&
-                    (_switchNear & (1u << hand)) == 0)
-                    FreeGestureHands |= 1u << hand;
         bool both = _hands[0].Slot is >= 0 and < WheelSlot && _hands[1].Slot is >= 0 and < WheelSlot;
         _dual |= both;
         bool pulled = _hands[0].Pulled || _hands[1].Pulled;
@@ -806,8 +877,9 @@ internal sealed class BatmobileHandles
     }
 
     private string WheelKey => "wheel:" + _meshKey;
-    private string SwitchKey => "battle:" + _meshKey;
-    private string RoofSwitchKey => "roof:" + _meshKey;
+    private static string SwitchProfileKey(uint kind, string? mesh) => (kind == 0 ? "battle:" : "roof:") + mesh;
+    private string SwitchKey => SwitchProfileKey(0,_meshKey);
+    private string RoofSwitchKey => SwitchProfileKey(1,_meshKey);
 
     private void CalibrateSwitch(int pressed)
     {
@@ -964,7 +1036,7 @@ internal sealed class BatmobileHandles
         Debug.Log(message);
     }
 
-    private static Quaternion Basis(RVehicleBatmobileBase car)
+    internal static Quaternion Basis(RVehicleBatmobileBase car)
     {
         var r = car.Rotation;
         const float radians = MathF.PI / 180;

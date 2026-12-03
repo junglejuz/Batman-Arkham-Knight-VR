@@ -152,7 +152,7 @@ public sealed unsafe class CounterIndicators : Script
         {
             if (_controller is not { IsValid: true, bCinematicMode: false, Pawn: RPawnPlayerBm player } ||
                 _controller.IsPaused() || !player.IsValid || player.Health <= 0 ||
-                player.Physics != Actor.EPhysics.PHYS_Walking ||
+                (player.Physics != Actor.EPhysics.PHYS_Walking && !MotionCombat.IsAerialVaulting) ||
                 player.CombatManager is not { IsValid: true } manager)
             { Clear(); return; }
 

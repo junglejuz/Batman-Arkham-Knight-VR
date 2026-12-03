@@ -95,6 +95,7 @@ bool        akvr_xr_menu_scene();                  // MENUSIDE5: the menu scene 
 int         akvr_xr_menu_phase();                  // AUDIOSYNC: 0 = start-up, 1 = main menu, 2 = after it
 void        akvr_xr_set_screen_hold(bool on);      // ENTRYHOLD: floating screen keeps its last picture
 void        akvr_xr_set_anamorphic(bool on);       // this frame's 3D went through projVR (present at its shape)
+void akvr_xr_mode_note(const char* what);
 const char* akvr_xr_mode_log();                   // timeline of mode changes since launch
 void        akvr_xr_set_camera_pos(bool ok, float x, float y, float z);  // game camera, for main-menu recognition
 float       akvr_xr_eye_v_offset();                // FULLVIEW off-centre vertical shift (NDC) for the projection

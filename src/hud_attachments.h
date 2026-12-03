@@ -280,6 +280,25 @@ BatmobileRaycastOffset batmobile_raycast_offset();
 void set_batmobile_raycast_offset(const BatmobileRaycastOffset& offset);
 bool batmobile_raycast_panel();
 
+struct VisorFrameSettings {
+    bool enabled = true;
+    int variant = 0;            // 0 = Default (Clean), 1 = Dim / Stealth, 2 = Alert / Damage
+    float position[3] = { 0.0f, 18.0f, 65.0f };   // cm: X (right), Y (up), Z (depth forward)
+    float rotation[3] = { 8.0f, 0.0f, 0.0f };     // deg: Pitch, Yaw, Roll
+    float scale = 1.0f;
+    float width_scale = 1.0f;
+    float curvature = 0.35f;    // 0 = flat, 1 = curved helmet wrap
+    float opacity = 0.90f;
+    float glow = 1.0f;
+    float thickness = 1.0f;
+    bool accents = true;        // L3 center plateau / trim accents
+    bool show_in_menus = false;
+};
+VisorFrameSettings visor_frame();
+void set_visor_frame(const VisorFrameSettings& settings);
+bool visor_frame_panel();
+bool visor_frame_editing();
+
 } // namespace hud_attachments
 
 // Copies protected status and identity from the existing discovered HUD tree.

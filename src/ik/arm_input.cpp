@@ -26,6 +26,7 @@ std::atomic<bool> drive{false};
 std::atomic<bool> handGestures{false};
 std::atomic<uint32_t> fingerEpoch{0};
 std::atomic<float> wristSideBend[2]{};
+std::atomic<float> closeElbowSwivel[2]{};
 std::atomic<float> forearmTwist[2]{};
 std::atomic<float> upperRoll[2]{};
 std::atomic<uint32_t> generation{0};
@@ -90,6 +91,14 @@ void akvr_wrist_side_bend_set(unsigned side, float degrees) {
 }
 extern "C" __declspec(dllexport) float akvr_wrist_side_bend_deg(unsigned side) {
     return akvr_wrist_side_bend(side);
+}
+float akvr_close_elbow_swivel(unsigned side) { return side < 2 ? closeElbowSwivel[side].load() : 0.f; }
+void akvr_close_elbow_swivel_set(unsigned side, float degrees) {
+    if (side < 2 && std::isfinite(degrees))
+        closeElbowSwivel[side].store(std::clamp(degrees, -akvr_close_elbow_swivel_limit, akvr_close_elbow_swivel_limit));
+}
+extern "C" __declspec(dllexport) float akvr_close_elbow_swivel_deg(unsigned side) {
+    return akvr_close_elbow_swivel(side);
 }
 float akvr_arm_forearm_twist(unsigned side) { return side < 2 ? forearmTwist[side].load() : 0.f; }
 void akvr_arm_forearm_twist_set(unsigned side, float degrees) {
@@ -322,6 +331,15 @@ static bool read_cockpit(uint64_t finalize, CockpitSample& sample) {
     return cockpitView.read(sample) && sample.view.driver && sample.view.vehicle &&
         sample.view.finalize == finalize && sample.generation == generation.load() &&
         now >= sample.tick && now - sample.tick <= 80;
+}
+
+bool akvr_arm_ik_latest_cockpit(akvr::ik::CockpitArmView& out) {
+    CockpitSample sample{};
+    const auto now = GetTickCount64();
+    if (!cockpitView.read(sample) || !sample.view.driver || !sample.view.vehicle ||
+        sample.generation != generation.load() || now < sample.tick || now - sample.tick > 80) return false;
+    out = sample.view;
+    return true;
 }
 
 bool akvr_arm_ik_cockpit_current(uint64_t finalize) {

@@ -66,9 +66,10 @@ internal static class BatmobileCameraState
 
     private static FName? _headBone;
 
-    internal static bool TryApplyEye(R3rdPersonCamera camera, RPawnPlayerBm batman,
-        bool departing, ref Vector3? lastHeadOffset)
+    internal static bool TryGetAnimatedHead(RPawnPlayerBm batman, bool departing,
+        ref Vector3? lastHeadOffset, out Vector3 position)
     {
+        position = default;
         var mesh = batman.Mesh;
         var root = batman.Location;
         if (mesh?.IsValid == true)
@@ -81,7 +82,8 @@ internal static class BatmobileCameraState
                 if (float.IsFinite(distance) && distance > 1f && distance <= 400f * 400f)
                 {
                     lastHeadOffset = head - root;
-                    return BatmobileCameraNative.AnimationEye(camera.Ptr, head, batman.Rotation.Yaw);
+                    position = head;
+                    return true;
                 }
             }
         }
@@ -90,8 +92,9 @@ internal static class BatmobileCameraState
         float eyeHeight = batman.BaseEyeHeight;
         var offset = lastHeadOffset ??
             (eyeHeight is >= 10f and <= 200f ? new Vector3(0, 0, eyeHeight) : (Vector3?)null);
-        return offset is { } fallback &&
-            BatmobileCameraNative.AnimationEye(camera.Ptr, root + fallback, batman.Rotation.Yaw);
+        if (offset is not { } fallback) return false;
+        position = root + fallback;
+        return true;
     }
 }
 

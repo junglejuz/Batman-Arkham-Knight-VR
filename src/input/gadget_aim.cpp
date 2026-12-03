@@ -3,7 +3,10 @@
 #include "roomscale_solver.h"
 #include "../core/atomic_snapshot.h"
 #include "../ik/arm_input.h"
+#include "../ik/limb_orientation.h"
 #include <windows.h>
+#include <mmsystem.h>
+#include <array>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -209,6 +212,174 @@ extern "C" __declspec(dllexport) int akvr_forearm_beam_enabled()
 
 // GADGETSTOW (docs/GADGET_HOLSTERS.md step 7): the holster where the held gadget can be put back, published by the
 // holster script while the holding hand is over it; drawn by xr.cpp as a blue ring at that depth.
+namespace {
+struct SwitchPoint { uintptr_t car; float local[3], glow; uint64_t tick; };
+akvr::AtomicSnapshot<SwitchPoint> switchPoints[CockpitSwitchCount], switchPreviewAnchors[CockpitSwitchCount];
+struct SwitchOffset { float values[CockpitSwitchOffsetCount]; };
+akvr::AtomicSnapshot<SwitchOffset> switchOffsets[CockpitSwitchCount];
+std::atomic<uint64_t> switchPreviewAt[CockpitSwitchCount]{};
+akvr::AtomicSnapshot<XrAim> cockpitTracking;
+}
+
+void akvr_cockpit_switch_tracking(const float head[3], bool valid,
+    float referenceYaw, float baseYaw, float units)
+{
+    XrAim pose{};
+    if (valid && std::isfinite(referenceYaw) && std::isfinite(baseYaw) && std::isfinite(units) && units > 1.f) {
+        std::memcpy(pose.head, head, sizeof(pose.head));
+        pose.referenceYaw = referenceYaw;
+        pose.baseYaw = baseYaw;
+        pose.units = units;
+        pose.tick = GetTickCount64();
+    }
+    cockpitTracking.publish(pose);
+}
+
+extern "C" __declspec(dllexport) void akvr_batmobile_switch_cue(
+    unsigned kind, uintptr_t car, float x, float y, float z, float glow)
+{
+    if (kind >= 2) return;
+    switchPoints[kind].publish({car, {x,y,z}, glow, car && glow > 0.f ? GetTickCount64() : 0});
+}
+
+extern "C" __declspec(dllexport) void akvr_batmobile_switch_preview_anchor(
+    unsigned kind, uintptr_t car, float x, float y, float z)
+{
+    if (kind < CockpitSwitchCount)
+        switchPreviewAnchors[kind].publish({car,{x,y,z},1.f,car ? GetTickCount64() : 0});
+}
+
+void akvr_cockpit_switch_offset(unsigned kind, float out[CockpitSwitchOffsetCount])
+{
+    SwitchOffset value{};
+    if (kind < CockpitSwitchCount) switchOffsets[kind].read(value);
+    std::memcpy(out,value.values,sizeof(value.values));
+}
+
+void akvr_cockpit_switch_offset_set(unsigned kind, const float offset[CockpitSwitchOffsetCount])
+{
+    if (kind >= CockpitSwitchCount) return;
+    SwitchOffset value{};
+    for (unsigned i = 0; i < CockpitSwitchOffsetCount; ++i) {
+        const float limit = i < 3 ? 30.f : 180.f;
+        value.values[i] = std::isfinite(offset[i]) ? std::clamp(offset[i],-limit,limit) : 0.f;
+    }
+    switchOffsets[kind].publish(value);
+}
+
+void akvr_cockpit_switch_preview(unsigned kind)
+{
+    if (kind < CockpitSwitchCount) switchPreviewAt[kind].store(GetTickCount64(),std::memory_order_relaxed);
+}
+
+// Short original canopy motor and latch, panned relative to the driver seat.
+extern "C" __declspec(dllexport) void akvr_batmobile_roof_sound(uintptr_t vehicle, int opening)
+{
+    static constexpr unsigned samples = 8400, rate = 24000, bins = 5;
+    struct Wave {
+        char riff[4] = {'R','I','F','F'};
+        uint32_t fileSize = 36 + samples*4;
+        char format[8] = {'W','A','V','E','f','m','t',' '};
+        uint32_t formatSize = 16;
+        uint16_t pcm = 1, channels = 2;
+        uint32_t sampleRate = rate, bytesPerSecond = rate*4;
+        uint16_t block = 4, bits = 16;
+        char data[4] = {'d','a','t','a'};
+        uint32_t dataSize = samples*4;
+        int16_t values[samples*2]{};
+    };
+    static_assert(offsetof(Wave,values) == 44);
+    static const auto sounds = [] {
+        std::array<std::array<Wave,bins>,2> result{};
+        for (unsigned move=0; move<2; ++move) {
+            for (unsigned bin=0; bin<bins; ++bin) {
+                auto& wave=result[move][bin];
+                const float pan=(static_cast<float>(bin)/(bins-1)-.5f)*.65f;
+                uint32_t noise=0x2a164d13u;
+                for (unsigned i=0; i<samples; ++i) {
+                    const float t=static_cast<float>(i)/rate;
+                    const float envelope=(std::min)(1.f,t*45.f)*std::clamp((.33f-t)*15.f,0.f,1.f);
+                    noise=noise*1664525u+1013904223u;
+                    const float grit=static_cast<float>(noise>>16)/32768.f-1.f;
+                    const float hz=(move ? 105.f : 155.f)*t+(move ? 70.f : -62.f)*t*t;
+                    const float motor=.55f*std::sin(6.283185f*hz)+.24f*std::sin(18.849555f*hz)+.13f*grit;
+                    const float latch=(std::max)(t-.275f,0.f);
+                    const float click=t>=.275f ? std::exp(-75.f*latch)*(.55f*grit+.45f*std::sin(1900.f*latch)) : 0.f;
+                    const float sample=4200.f*(motor*envelope+click);
+                    wave.values[i*2]=static_cast<int16_t>(sample*std::sqrt(.5f-pan));
+                    wave.values[i*2+1]=static_cast<int16_t>(sample*std::sqrt(.5f+pan));
+                }
+            }
+        }
+        return result;
+    }();
+    unsigned bin=bins/2;
+    akvr::ik::CockpitArmView view{};
+    if (akvr_arm_ik_latest_cockpit(view) && view.vehicle == vehicle) {
+        const auto q=view.vehicleBasis;
+        const auto local=akvr::ik::rotate({-q.x,-q.y,-q.z,q.w},view.eye-view.vehicleLocation);
+        bin=static_cast<unsigned>(std::clamp(.5f+local.y*.015f,0.f,1.f)*(bins-1)+.5f);
+    }
+    PlaySoundW(reinterpret_cast<LPCWSTR>(&sounds[opening ? 1 : 0][bin]),nullptr,
+               SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+bool akvr_cockpit_switch_quad(unsigned kind, CockpitSwitchCue& cue, bool menuOpen)
+{
+    using namespace akvr::ik;
+    SwitchPoint point{};
+    CockpitArmView view{};
+    XrAim pose{};
+    const auto now = GetTickCount64();
+    if (kind >= CockpitSwitchCount) return false;
+    const auto previewAt = switchPreviewAt[kind].load(std::memory_order_relaxed);
+    const bool preview = menuOpen && previewAt && now >= previewAt && now-previewAt <= 180;
+    if ((menuOpen && !preview) || !(preview ? switchPreviewAnchors[kind] : switchPoints[kind]).read(point) ||
+        !point.tick || now < point.tick || now-point.tick > 100 ||
+        !akvr_arm_ik_latest_cockpit(view) || view.vehicle != point.car ||
+        !cockpitTracking.read(pose) || !pose.tick || now < pose.tick || now - pose.tick > 80) return false;
+
+    const float half = -.5f * pose.baseYaw;
+    const auto basis = multiply(view.viewBasis, {0,0,std::sin(half),std::cos(half)});
+    const Quat inverse{-basis.x,-basis.y,-basis.z,basis.w};
+    const auto room = akvr::roomscale::Basis::from(pose.referenceYaw,pose.baseYaw,pose.units);
+    float offset[CockpitSwitchOffsetCount]{};
+    akvr_cockpit_switch_offset(kind,offset);
+    const float unitsPerCm = .01f * pose.units;
+    // Chassis +X is forward, -Y is the visual right of the existing cue, +Z is up.
+    const Vec3 center{point.local[0]+offset[0]*unitsPerCm, point.local[1]-offset[1]*unitsPerCm,
+                      point.local[2]+offset[2]*unitsPerCm};
+    // A shallow mounting angle exposes the sidewalls from the seat.
+    const Vec3 front = center + Vec3{-.017f * pose.units, 0, .023f * pose.units};
+    auto tracking = [&](Vec3 local, float out[3]) {
+        const Vec3 d = akvr::ik::rotate(inverse, view.vehicleLocation +
+            akvr::ik::rotate(view.vehicleBasis, local) - view.eye);
+        out[0] = pose.head[0] + (room.a*d.x + room.c*d.y)/pose.units;
+        out[1] = pose.head[1] + d.z/pose.units;
+        out[2] = pose.head[2] + (room.b*d.x + room.d*d.y)/pose.units;
+        return finite(Vec3{out[0],out[1],out[2]});
+    };
+    constexpr float rad = .01745329252f;
+    const auto mount = cockpit_rotation(offset[4]*rad,offset[3]*rad,0.f);
+    const float cr = std::cos(offset[5]*rad), sr = std::sin(offset[5]*rad);
+    // Roll is around the slanted face normal. Tilt and turn are chassis-relative.
+    constexpr Vec3 across{0.f,-1.f,0.f};
+    constexpr Vec3 up{.5407576f,0.f,.8411785f};
+    const Vec3 right = across*cr - up*sr, top = up*cr + across*sr;
+    const Vec3 halfWidth = akvr::ik::rotate(mount,right*.036f)*pose.units;
+    const Vec3 halfHeight = akvr::ik::rotate(mount,top*.03328663f)*pose.units;
+    const Vec3 thickness = akvr::ik::rotate(mount,{.007f,0,-.005f})*pose.units;
+    for (int i = 0; i < 4; ++i) {
+        const Vec3 local = front + halfWidth*(i & 1 ? 1.f : -1.f) + halfHeight*(i < 2 ? 1.f : -1.f);
+        if (!tracking(local,cue.corners[i])) return false;
+    }
+    float rear[3];
+    if (!tracking(front-halfWidth+halfHeight+thickness,rear)) return false;
+    for (int i = 0; i < 3; ++i) cue.rear[i] = rear[i] - cue.corners[0][i];
+    cue.glow = std::clamp(point.glow, 0.f, 1.f);
+    return true;
+}
+
 namespace { struct StowMark { float point[3]; uint64_t tick; }; akvr::AtomicSnapshot<StowMark> stowMark; }
 extern "C" __declspec(dllexport) void akvr_gadget_stow_marker(float x, float y, float z, int on)
 {

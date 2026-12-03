@@ -17,6 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $repo = Split-Path -Parent (Split-Path -Parent $here)
+$researchBank = Join-Path (Split-Path -Parent $repo) 'archive\private-research\.private-combat-research\350961\animation-research\enemy-motion-bank'
 $repoJson = Join-Path $repo 'integrations\Roomscale\akvr_enemy_reactions.json'
 $settingsPath = Join-Path $here 'tuner_settings.json'
 $defaultGameRoot = 'K:\Gaming\New folder\steamapps\common\Batman Arkham Knight'
@@ -36,6 +37,16 @@ function Test-GameRoot([string]$root) {
 function Read-Text([string]$path) {
     if (Test-Path -LiteralPath $path -PathType Leaf) { return [IO.File]::ReadAllText($path, $utf8) }
     return $null
+}
+function Get-ResearchClips {
+    $manifest = Read-Text (Join-Path $researchBank 'import-results.json')
+    if (!$manifest) { return }
+    foreach ($entry in ($manifest | ConvertFrom-Json).checked) {
+        if ($entry.tracks -cmatch '^AKVR_Shadow_[A-Za-z0-9_]{1,51}\.json$') {
+            $name = [IO.Path]::GetFileNameWithoutExtension($entry.tracks)
+            @{ name = $name; label = $entry.name; frames = $entry.frames; family = $entry.family }
+        }
+    }
 }
 # Write via a temp file in the same folder, then swap it in, so the game never reads a half-written file.
 function Write-Atomic([string]$path, [string]$text) {
@@ -110,6 +121,22 @@ try {
             $path = $req.Url.AbsolutePath
             if ($req.HttpMethod -eq 'GET' -and ($path -eq '/' -or $path -eq '/index.html')) {
                 $html = [IO.File]::ReadAllText((Join-Path $here 'index.html'), $utf8).Replace('__AKVR_TOKEN__', $token)
+                $encodedTracks = [Collections.Generic.List[string]]::new()
+                if (Test-GameRoot $script:GameRoot) {
+                    $trackPath = Join-Path $script:GameRoot 'Binaries\Win64\akvr_animation_import_probe.tracks.json'
+                    $bank = Join-Path $script:GameRoot 'Binaries\Win64\akvr_imported_enemy_clips'
+                    $files = @(Get-Item -LiteralPath $trackPath -ErrorAction SilentlyContinue)
+                    if (Test-Path -LiteralPath $bank -PathType Container) {
+                        $files += @(Get-ChildItem -LiteralPath $bank -File -Filter 'AKVR_Shadow_*.json' | Sort-Object Name | Select-Object -First 200)
+                    }
+                    $total = 0
+                    foreach ($file in $files) {
+                        if ($file.Length -gt 5000000 -or $total + $file.Length -gt 16000000) { continue }
+                        $encodedTracks.Add([Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName)))
+                        $total += $file.Length
+                    }
+                }
+                $html = $html.Replace('__AKVR_IMPORTED_TRACKS_B64__', ($encodedTracks -join '.'))
                 Send $res 200 'text/html; charset=utf-8' $html
                 continue
             }
@@ -129,6 +156,20 @@ try {
             }
             switch ("$($req.HttpMethod) $path") {
                 'GET /api/status' { SendJson $res 200 (Get-Status) }
+                'GET /api/research-clips' { SendJson $res 200 @{ ok = $true; clips = @(Get-ResearchClips) } }
+                'GET /api/research-clip' {
+                    $name = $req.QueryString['name']
+                    if (!$name -or !(Get-ResearchClips | Where-Object { $_.name -ceq $name })) {
+                        SendJson $res 404 @{ ok = $false; error = 'Unknown research clip' }
+                        continue
+                    }
+                    $file = Get-Item -LiteralPath (Join-Path $researchBank ($name + '.json')) -ErrorAction SilentlyContinue
+                    if (!$file -or $file.Length -gt 5000000) {
+                        SendJson $res 404 @{ ok = $false; error = 'Clip is missing or too large for the viewer' }
+                        continue
+                    }
+                    Send $res 200 'application/json; charset=utf-8' (Read-Text $file.FullName)
+                }
                 'GET /api/config' {
                     $text = Read-Text $repoJson
                     if (-not $text) { $text = '{"schemaVersion":1,"gestures":{}}' }

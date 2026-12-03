@@ -1,4 +1,5 @@
 #include "../src/late_camera_pose.h"
+#include "../src/input/cockpit_recenter.h"
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -56,5 +57,27 @@ int main() {
         near(degrees(p.tracked.rotation.roll),0,"decoupled pitch at steep mouse look");
         near(degrees(p.tracked.rotation.pitch),65,"head yaw does not change look elevation");
     }
+    using akvr::input::CockpitRecenter;
+    CockpitRecenter recenter;
+    constexpr uintptr_t vehicle = 1;
+    auto tick = [&](uint64_t time, float x, bool visible = true, bool active = true) {
+        return recenter.sample(vehicle,1,time,x,0.f,active,visible);
+    };
+    auto keep = [&](uint64_t first, uint64_t end, float x, bool visible = true) {
+        for (auto time=first; time<=end; time+=50) tick(time,x,visible);
+    };
+    keep(100,800,.50f);
+    near((float)tick(850,.50f).remainingMs,3000,"seat countdown starts outside radius",0);
+    near((float)tick(900,.30f).remainingMs,0,"returning to the seat cancels countdown",0);
+    keep(950,3950,.50f,false);
+    near(tick(4000,.50f,false).forward,.50f,"no shift without a rendered warning");
+    recenter.leave();
+    keep(100,3850,.50f);
+    near(tick(3950,.50f).forward,.50f*(1.f-(100.f/260.f)*(100.f/260.f)*(3.f-2.f*(100.f/260.f))),
+        "seat correction eases rather than snapping");
+    tick(4050,.50f);
+    near(tick(4110,.50f).forward,0.f,"correction centers on the physical seated position");
+    near(recenter.sample(2,1,4160,.50f,0.f,true,true).forward,.50f,"another vehicle gets a fresh seat center");
+    near((float)tick(4210,.50f,true,false).remainingMs,0,"menus clear the warning");
     std::puts("PASS: decoupled look pitch, chassis jump/bank, lean, pure restore base, Battle Mode and no accumulated head pose.");
 }

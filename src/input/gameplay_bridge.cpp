@@ -18,7 +18,7 @@ struct BattleInput { uint64_t tick; unsigned grips; };
 akvr::AtomicSnapshot<BattleInput> battleInput;
 struct BattleTurn { uint64_t tick; float axis; };
 akvr::AtomicSnapshot<BattleTurn> battleTurn;
-struct CombatEvadeInput { uint64_t tick; float right, forward; unsigned stickClicks; };
+struct CombatEvadeInput { uint64_t tick; float right, forward; unsigned stickClicks; float rStickX, rStickY; };
 akvr::AtomicSnapshot<CombatEvadeInput> combatEvadeInput;
 
 struct CapePawn { uint64_t tick; uintptr_t pawn; akvr::input::CapePawnMode mode; bool grounded; };
@@ -176,6 +176,14 @@ extern "C" __declspec(dllexport) int akvr_combat_evade_read(float* right, float*
     if (stickClicks) *stickClicks = sample.stickClicks;
     return 1;
 }
+extern "C" __declspec(dllexport) int akvr_combat_right_stick_read(float* x, float* y) {
+    CombatEvadeInput sample{};
+    const auto now = GetTickCount64();
+    if (!combatEvadeInput.read(sample) || !sample.tick || now < sample.tick || now - sample.tick > 125) return 0;
+    if (x) *x = sample.rStickX;
+    if (y) *y = sample.rStickY;
+    return 1;
+}
 void akvr_gameplay_enable(bool value) { pad.enable(value); }
 void akvr_gameplay_suspend() { pad.suspend(); ejectRequest.store(0); }
 void akvr_gameplay_recenter() { pad.suspend(); }
@@ -213,7 +221,7 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
     }
     handleButtons.publish({now, mask, height[0], height[1]});
     {
-        float evRight = 0.f, evForward = 0.f;
+        float evRight = 0.f, evForward = 0.f, rStickX = 0.f, rStickY = 0.f;
         unsigned evClicks = 0;
         if (snapshot.ready && snapshot.focused && onFoot && gameplayView) {
             const auto& leftStick = snapshot.hands[0].stick;
@@ -221,10 +229,15 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
                 evRight = std::clamp(leftStick.value.x, -1.f, 1.f);
                 evForward = std::clamp(leftStick.value.y, -1.f, 1.f);
             }
+            const auto& rStick = snapshot.hands[1].stick;
+            if (rStick.active && std::isfinite(rStick.value.x) && std::isfinite(rStick.value.y)) {
+                rStickX = std::clamp(rStick.value.x, -1.f, 1.f);
+                rStickY = std::clamp(rStick.value.y, -1.f, 1.f);
+            }
             if (snapshot.hands[0].stickClick.active && snapshot.hands[0].stickClick.value) evClicks |= 1u;
             if (snapshot.hands[1].stickClick.active && snapshot.hands[1].stickClick.value) evClicks |= 2u;
         }
-        combatEvadeInput.publish({snapshot.ready && snapshot.focused && onFoot && gameplayView ? now : 0, evRight, evForward, evClicks});
+        combatEvadeInput.publish({snapshot.ready && snapshot.focused && onFoot && gameplayView ? now : 0, evRight, evForward, evClicks, rStickX, rStickY});
     }
     int ejectButton = 0;
     if (capture && eject && snapshot.focused && now - eject < 220) {

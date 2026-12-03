@@ -250,42 +250,47 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
 
 // BmSDK field offsets for the executable fingerprint checked by install().
 bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
-    const auto& owners = frame.owners;
-    const auto* pawn = reinterpret_cast<const void*>(owners.pawn);
-    const auto* controller = reinterpret_cast<const void*>(owners.controller);
-    const bool hold = gadgetHoldActive();
-    if (read<uintptr_t>(mesh, treeOffset) != owners.tree ||
-        read<uintptr_t>(controller, 668) != (owners.vehicle ? owners.vehicle : owners.pawn) ||
-        read<uintptr_t>(pawn, 156) != owners.world || (!hold && read<uintptr_t>(pawn, 2768) != owners.move) ||
-        read<uintptr_t>(pawn, 2680) != owners.combatMove || read<int32_t>(pawn, 1144) <= 0 ||
-        read<uintptr_t>(reinterpret_cast<const void*>(owners.world), 1396) ||
-        (read<uint32_t>(controller, 1328) & 65536)) return false;
-    // Batarang / gadget aim and gadget-button flags: the game's hand belongs to the gadget, unless the gadget script
-    // is holding the gadget with its own finger pose (GADGETHOLD).
-    if (!hold &&
-        ((read<uint32_t>(controller, 3448) & (8 | 128 | 512)) || (read<uint32_t>(controller, 3452) & 16777216))) return false;
-    if (owners.vehicle) {
-        const auto* car = reinterpret_cast<const void*>(owners.vehicle);
-        if (read<uintptr_t>(car, 1480) != owners.pawn || (read<uint32_t>(car, 4568) & (2 | 16777216)) ||
-            (read<uint32_t>(car, 4576) & 8) || (read<uint32_t>(controller, 3472) & (2048 | 4096)) ||
-            (owners.move && (read<uint32_t>(reinterpret_cast<const void*>(owners.move), 992) & 17) != 17)) return false;
-    } else {
-        const auto physics = read<uint8_t>(pawn, 283);
-        const bool stationaryCrouch = physics == 0 && !owners.move && !read<uintptr_t>(controller, 2340) &&
-            ((read<uint32_t>(pawn, 936) & (1u << 4)) || (read<uint32_t>(controller, 3448) & (1u << 11)));
-        if ((physics != 1 && !stationaryCrouch && !hold) || read<uintptr_t>(pawn, 812) ||
-            (read<uint32_t>(pawn, 7428) & (1048576 | 2097152)) ||
-            (read<uint32_t>(pawn, 7432) & (64 | 128)) || (read<uint32_t>(pawn, 7436) & 0x80000000u)) return false;
-    }
-    if (!hold) {
-        for (unsigned i = 0; i < frame.slotCount; ++i) {
-            const auto& slot = frame.slots[i];
-            const auto* node = reinterpret_cast<const void*>(slot.node);
-            if ((read<uint32_t>(node, slot.flagsOffset) & 1) &&
-                ((read<uint32_t>(node, 128) & 1) || read<float>(node, 152) > .001f)) return false;
+    __try {
+        const auto& owners = frame.owners;
+        const auto* pawn = reinterpret_cast<const void*>(owners.pawn);
+        const auto* controller = reinterpret_cast<const void*>(owners.controller);
+        const bool hold = gadgetHoldActive();
+        if (read<uintptr_t>(mesh, treeOffset) != owners.tree ||
+            read<uintptr_t>(controller, 668) != (owners.vehicle ? owners.vehicle : owners.pawn) ||
+            read<uintptr_t>(pawn, 156) != owners.world || (!hold && read<uintptr_t>(pawn, 2768) != owners.move) ||
+            read<uintptr_t>(pawn, 2680) != owners.combatMove || read<int32_t>(pawn, 1144) <= 0 ||
+            read<uintptr_t>(reinterpret_cast<const void*>(owners.world), 1396) ||
+            (read<uint32_t>(controller, 1328) & 65536)) return false;
+        // Batarang / gadget aim and gadget-button flags: the game's hand belongs to the gadget, unless the gadget script
+        // is holding the gadget with its own finger pose (GADGETHOLD).
+        if (!hold &&
+            ((read<uint32_t>(controller, 3448) & (8 | 128 | 512)) || (read<uint32_t>(controller, 3452) & 16777216))) return false;
+        if (owners.vehicle) {
+            const auto* car = reinterpret_cast<const void*>(owners.vehicle);
+            if (read<uintptr_t>(car, 1480) != owners.pawn || (read<uint32_t>(car, 4568) & (2 | 16777216)) ||
+                (read<uint32_t>(car, 4576) & 8) || (read<uint32_t>(controller, 3472) & (2048 | 4096)) ||
+                (owners.move && (read<uint32_t>(reinterpret_cast<const void*>(owners.move), 992) & 17) != 17)) return false;
+        } else {
+            const auto physics = read<uint8_t>(pawn, 283);
+            const bool stationaryCrouch = physics == 0 && !owners.move && !read<uintptr_t>(controller, 2340) &&
+                ((read<uint32_t>(pawn, 936) & (1u << 4)) || (read<uint32_t>(controller, 3448) & (1u << 11)));
+            if ((physics != 1 && !stationaryCrouch && !hold) || read<uintptr_t>(pawn, 812) ||
+                (read<uint32_t>(pawn, 7428) & (1048576 | 2097152)) ||
+                (read<uint32_t>(pawn, 7432) & (64 | 128)) || (read<uint32_t>(pawn, 7436) & 0x80000000u)) return false;
         }
+        if (!hold) {
+            for (unsigned i = 0; i < frame.slotCount; ++i) {
+                const auto& slot = frame.slots[i];
+                const auto* node = reinterpret_cast<const void*>(slot.node);
+                if ((read<uint32_t>(node, slot.flagsOffset) & 1) &&
+                    ((read<uint32_t>(node, 128) & 1) || read<float>(node, 152) > .001f)) return false;
+            }
+        }
+        return true;
     }
-    return true;
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool applyFingerPose(void* control, int bone, void* mesh, BoneOutput* output) {
@@ -336,9 +341,8 @@ void evaluateSingleBone(void* control, int bone, void* mesh, BoneOutput* output)
 // (after RAnimNode_Pose has already ticked AnimNotifies, and BEFORE any VR SkelControls run). While a Keep-IK gadget
 // trigger is active, restore that clean idle pose before calling originalSkelControls so legs/pelvis/spine remain in the
 // normal idle pose while tracked arms, torso lean, fingers, and head tracking still run cleanly on top.
-void applySkelControlsHook(void* mesh, int arg2) {
-    const auto meshAddress = reinterpret_cast<uintptr_t>(mesh);
-    if (meshAddress && meshAddress == bodyHoldMesh.load(std::memory_order_acquire)) {
+void applyBodyHoldProtected(void* mesh) {
+    __try {
         const auto localAtoms = read<BoneOutput>(mesh, localAtomsOffset);
         const auto spaceBases = read<BoneOutput>(mesh, spaceBasesOffset);
         if (localAtoms.atoms && spaceBases.atoms &&
@@ -367,6 +371,17 @@ void applySkelControlsHook(void* mesh, int arg2) {
             }
             ReleaseSRWLockExclusive(&bodyHoldLock);
         }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        bodyHoldMesh.store(0, std::memory_order_release);
+        bodyHoldUntil.store(0, std::memory_order_release);
+    }
+}
+
+void applySkelControlsHook(void* mesh, int arg2) {
+    const auto meshAddress = reinterpret_cast<uintptr_t>(mesh);
+    if (meshAddress && meshAddress == bodyHoldMesh.load(std::memory_order_acquire)) {
+        applyBodyHoldProtected(mesh);
     }
     originalSkelControls(mesh, arg2);
 }
@@ -641,6 +656,38 @@ extern "C" __declspec(dllexport) int akvr_body_pose_hold(uintptr_t mesh, int hol
 
 extern "C" __declspec(dllexport) uint32_t akvr_body_pose_hold_count() {
     return bodyHoldApplied.load(std::memory_order_relaxed);
+}
+
+// Clear per-world object pointer caches (history, orientations, finger owners, body hold)
+// across level/menu transitions so recycled UE3 UObject addresses never suppress registration
+// or dereference freed world objects.
+extern "C" __declspec(dllexport) void akvr_arm_registration_reset_world() {
+    AcquireSRWLockExclusive(&lock);
+    next = 0;
+    count = 0;
+    ReleaseSRWLockExclusive(&lock);
+
+    AcquireSRWLockExclusive(&orientationLock);
+    orientations[0] = {};
+    orientations[1] = {};
+    ReleaseSRWLockExclusive(&orientationLock);
+
+    AcquireSRWLockExclusive(&fingerLock);
+    fingerMesh.store(0, std::memory_order_release);
+    fingerControls.fill(0);
+    fingerFrame.mask = 0;
+    fingerFrame.slotCount = 0;
+    fingerFrame.owners = {};
+    fingerFrame.tick = 0;
+    ReleaseSRWLockExclusive(&fingerLock);
+
+    gadgetHoldTick.store(0, std::memory_order_release);
+
+    AcquireSRWLockExclusive(&bodyHoldLock);
+    bodyHoldMesh.store(0, std::memory_order_release);
+    bodyHoldUntil.store(0, std::memory_order_release);
+    savedBoneCount = 0;
+    ReleaseSRWLockExclusive(&bodyHoldLock);
 }
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void*) {
