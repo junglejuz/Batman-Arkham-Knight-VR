@@ -436,7 +436,8 @@ Say '   Uninstall-AKVR.bat put in the game folder' 'Green'
 # Tuned presets, custom emblem/cape art, gadget holds, hand poses, and Batmobile handle offsets.
 # Copied only if absent so a player's own tweaks are preserved on re-install.
 $presetCopied = 0; $presetKept = 0
-foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akn\cape_shape.json', 'akn\cape_stun_preview.enable',
+foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_cockpit_art.txt', 'akvr_enemy_reactions.json',
+                 'akvr_motion_combat.enabled', 'akvr_imported_pose_preview.enabled', 'akn\cape_shape.json', 'akn\cape_stun_preview.enable',
                  'akn\hand-poses\gadget_holds.json', 'akn\hand-poses\gadget_aim_axis.json', 'akn\hand-poses\poses.json') {
     $srcPreset = Join-Path $files $rel
     if (-not (Test-Path -LiteralPath $srcPreset)) { continue }
@@ -448,6 +449,19 @@ foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akn\cap
 }
 if ($presetCopied -or $presetKept) {
     Say "   tuned presets & art: $presetCopied installed, $presetKept existing kept" 'Green'
+}
+
+# Custom imported enemy reaction animation clips: always updated to match this release.
+$clipsSrcDir = Join-Path $files 'akvr_imported_enemy_clips'
+if (Test-Path -LiteralPath $clipsSrcDir -PathType Container) {
+    $clipsDstDir = Join-Path $GameDir 'akvr_imported_enemy_clips'
+    New-Item -ItemType Directory -Force -Path $clipsDstDir | Out-Null
+    $clipCount = 0
+    foreach ($clipFile in Get-ChildItem -LiteralPath $clipsSrcDir -Filter '*.json' -File) {
+        Copy-Item -LiteralPath $clipFile.FullName -Destination (Join-Path $clipsDstDir $clipFile.Name) -Force
+        $clipCount++
+    }
+    if ($clipCount) { Say "   enemy animation clips installed ($clipCount clip(s) in akvr_imported_enemy_clips)" 'Green' }
 }
 
 # Mod visual assets (combat indicator textures, etc.): always updated to match this release.

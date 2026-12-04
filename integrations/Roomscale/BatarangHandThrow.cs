@@ -103,6 +103,13 @@ public sealed unsafe class BatarangHandThrow : Script
     private delegate* unmanaged<int> _driveActive;
     private delegate* unmanaged<Gaze*, uint> _readGaze;
     private delegate* unmanaged<int, void> _aimHold;
+    private delegate* unmanaged<nint, nint, float, float, float, float, float, float, void> _publishReticle;
+    private const long FocusIntervalMs = 40;
+    private long _focusTick;
+    private nint _focusPawn, _focusGadget;
+    private Actor? _focusTarget;
+    private Vector3 _focusPoint;
+    internal static bool OwnsCombatReticle => _instance is { } active && active._focusPawn != 0;
     private static BatarangHandThrow? _instance;
     private static bool _selfSpawn;
     private uint _aimSide;
@@ -123,6 +130,7 @@ public sealed unsafe class BatarangHandThrow : Script
     public override void OnEnterMenu() => Reset();
     public override void OnUnload()
     {
+        ClearReticle();
         if (ReferenceEquals(_instance, this)) _instance = null;
         try { _log?.Dispose(); } catch { }
         _log = null;
@@ -130,6 +138,7 @@ public sealed unsafe class BatarangHandThrow : Script
 
     private void Reset()
     {
+        ClearReticle();
         if (_aimHold != null && (_hands[0].Phase == Phase.Aiming || _hands[1].Phase == Phase.Aiming)) _aimHold(0);
         Unequip("reset", true);
         foreach (var hand in _hands) { hand.Phase = Phase.Idle; hand.History.Clear(); hand.HaveWorld = false; }
@@ -215,6 +224,8 @@ public sealed unsafe class BatarangHandThrow : Script
                 GetProcAddress(runtime, "akvr_batarang_chest_cue_v2");
             _readGaze = (delegate* unmanaged<Gaze*, uint>)GetProcAddress(runtime, "akvr_gaze_read_v1");
             _aimHold = (delegate* unmanaged<int, void>)GetProcAddress(runtime, "akvr_batarang_aim_hold");
+            _publishReticle = (delegate* unmanaged<nint, nint, float, float, float, float, float, float, void>)
+                GetProcAddress(runtime, "akvr_batarang_focus_publish");
             if (_readGrip == null || _readFingers == null || _driveActive == null)
             {
                 _enabled = false;
@@ -222,7 +233,7 @@ public sealed unsafe class BatarangHandThrow : Script
                 return;
             }
             _instance = this;
-            Write($"ready enabled={_enabled} view-grip={(_readViewGrip != null)} hold-to-aim={(_aimHold != null)}");
+            Write($"ready enabled={_enabled} view-grip={(_readViewGrip != null)} hold-to-aim={(_aimHold != null)} focus-reticle={(_publishReticle != null)}");
         }
         catch (Exception e) { _enabled = false; Write("disabled: " + e.Message); }
     }
@@ -253,10 +264,61 @@ public sealed unsafe class BatarangHandThrow : Script
             _status = now - _lastStatus >= 1000;
             for (uint side = 0; side < 2; side++)
                 Update(side, _hands[side], pc, pawn, batarang, view, now);
+            UpdateReticle(pc, pawn, batarang, view, now);
             if (_status) _lastStatus = now;
         }
-        catch (Exception e) { Write("tick error: " + e.Message); }
+        catch (Exception e) { ClearReticle(); Write("tick error: " + e.Message); }
     }
+
+    private void ClearReticle()
+    {
+        if (_focusPawn == 0) return;
+        _focusPawn = _focusGadget = 0;
+        _focusTick = 0;
+        _focusTarget = null;
+        _publishReticle(0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    private void UpdateReticle(RPlayerController pc, RPawnPlayer pawn, RBatarang batarang, Rotator view, long now)
+    {
+        if (_publishReticle == null) return;
+        bool chestHeld = _equipped is { IsValid: true } ||
+            _hands[0].Phase == Phase.Aiming || _hands[1].Phase == Phase.Aiming;
+        bool nativeHeld = pc.GetCurrentGadget()?.Ptr == batarang.Ptr &&
+            (pc.bAimingWithBatarang || batarang.IsGadgetAttachedToHand());
+        var hand = _hands[0].WorldTick > _hands[1].WorldTick ? _hands[0] : _hands[1];
+        if (pc.bCinematicMode || pawn.DrivenVehicle != null || pawn.Health <= 0 ||
+            (!chestHeld && !nativeHeld) || now - hand.WorldTick > HandFreshMs || !hand.HaveWorld)
+        {
+            ClearReticle();
+            return;
+        }
+
+        ReadAimGaze(view, hand.LastEye, out Vector3 eye, out Vector3 gaze);
+        // Native aimed throws already carry their own lock into SpawnBatarangProjectile.
+        var stock = pc.bAimingWithBatarang ? batarang.CurrentBatarangTarget : null;
+        bool stockLocked = IsLiveAimTarget(stock);
+        if (_focusPawn != pawn.Ptr || _focusGadget != batarang.Ptr || now - _focusTick >= FocusIntervalMs ||
+            (_focusTarget != null && !IsLiveAimTarget(_focusTarget)))
+        {
+            _focusPoint = ResolveAim(pawn, batarang, hand.Units, eye, gaze, out _focusTarget, "", out _);
+            if (!IsLiveAimTarget(_focusTarget)) _focusTarget = null;
+            _focusTick = now;
+        }
+
+        var target = stockLocked ? stock : _focusTarget;
+        Vector3 point = target != null ? batarang.GetBatarangTargetPoint(target) : _focusPoint;
+        if ((!Finite(point) || point == Vector3.Zero) && target != null) point = target.Location;
+        if (!Finite(point)) { ClearReticle(); return; }
+
+        _focusPawn = pawn.Ptr;
+        _focusGadget = batarang.Ptr;
+        Vector3 free = eye + gaze * Vector3.Distance(eye, point);
+        _publishReticle(pawn.Ptr, target?.Ptr ?? 0, point.X, point.Y, point.Z, free.X, free.Y, free.Z);
+    }
+
+    private static bool IsLiveAimTarget(Actor? target) => target is { IsValid: true, bDeleteMe: false } &&
+        (target is not RPawnVillain villain || (villain.Health > 0 && !villain.IsIncapacitated()));
 
     private void Update(uint side, Hand hand, RPlayerController pc, RPawnPlayer pawn, RBatarang batarang,
         Rotator view, long now)
@@ -605,17 +667,41 @@ public sealed unsafe class BatarangHandThrow : Script
         RPlayerController pc, out Vector3 eye, out Vector3 gaze, out Actor? target, out string hitName)
     {
         pc.GetPlayerViewPoint(out _, out Rotator view);
+        bool tracked = ReadAimGaze(view, fallbackEye, out eye, out gaze);
+        long age = Environment.TickCount64 - _focusTick;
+        if (_focusPawn == pawn.Ptr && _focusGadget == batarang.Ptr && age <= 2 * FocusIntervalMs &&
+            _focusTarget is RPawnVillain focused && IsLiveAimTarget(focused))
+        {
+            Vector3 point = batarang.GetBatarangTargetPoint(focused);
+            if (Finite(point) && point != Vector3.Zero && pawn.FastTrace(point, eye, Vector3.Zero, false))
+            {
+                target = focused;
+                hitName = "preview enemy " + ClassName(focused);
+                return point;
+            }
+        }
+        return ResolveAim(pawn, batarang, units, eye, gaze, out target, tracked ? "headset:" : "fallback:", out hitName);
+    }
+
+    private bool ReadAimGaze(Rotator view, Vector3 fallbackEye, out Vector3 eye, out Vector3 gaze)
+    {
         eye = fallbackEye;
         gaze = Direction(view);
-        hitName = "fallback:";
         Gaze sample;
         if (_readGaze != null && _readGaze(&sample) != 0 && sample.Generation != 0 && Finite(sample.Position) &&
             Finite(sample.Direction) && sample.Direction.LengthSquared() > .5f)
         {
             eye = sample.Position;
             gaze = Vector3.Normalize(sample.Direction);
-            hitName = "headset:";
+            return true;
         }
+        return false;
+    }
+
+    private Vector3 ResolveAim(RPawnPlayer pawn, RBatarang batarang, float units, Vector3 eye, Vector3 gaze,
+        out Actor? target, string source, out string hitName)
+    {
+        hitName = source;
         bool aimed = false;
         Vector3 aimPoint = default;
         target = null;
@@ -704,10 +790,13 @@ public sealed unsafe class BatarangHandThrow : Script
         {
             var world = Game.GetWorldInfo();
             if (world is not { IsValid: true }) return false;
+            // Cheap range rejection before asking the game for a skeletal target on each pawn.
+            float broadRange = (FocusRangeMeters + 3f) * units;
             int guard = 0;
             for (var p = world.PawnList; p is { IsValid: true } && guard < 512; p = p.NextPawn, guard++)
             {
                 if (p is not RPawnVillain villain || villain.bDeleteMe || villain.Health <= 0) continue;
+                if (Vector3.DistanceSquared(villain.Location, eye) > broadRange * broadRange) continue;
                 try { if (!villain.IsAliveAndWell() || villain.IsIncapacitated()) continue; } catch { }
                 Vector3 point;
                 try { point = batarang.GetBatarangTargetPoint(villain); } catch { point = default; }

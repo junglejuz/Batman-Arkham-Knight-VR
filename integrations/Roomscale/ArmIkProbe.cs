@@ -172,6 +172,8 @@ public sealed class ArmIkProbe : Script
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int PublishLimbPoseV2(uint side, nint mesh, nint control, in CalibratedLimbPose pose, float meshZ);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int PublishLimbPoseV3(uint side, nint mesh, nint control, in CalibratedLimbPose pose, float meshZ, in Quaternion meshRot);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int MatchEffector(nint control, in Vector3 target);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate uint ReadStepRebases(uint side);
@@ -193,8 +195,15 @@ public sealed class ArmIkProbe : Script
     private nint _armVehicle;
     private bool _airborneSmooth;
     private long _airborneSmoothUntil;
+    private long _verticalStepSmoothUntil;
+    private Vector3 _meshLocalOffset;
+    private bool _hasMeshLocalOffset;
+    private Vector3 _prevPawnLocation;
+    private bool _hasPrevPawnLocation;
+    private float _prevComponentZ = float.NaN;
     private PublishLimbPose? _publishLimbPose;
     private PublishLimbPoseV2? _publishLimbPoseV2;
+    private PublishLimbPoseV3? _publishLimbPoseV3;
     private MatchEffector? _matchEffector;
     private ReadStepRebases? _readStepRebases;
     private long _nextDriveStatus;
@@ -296,6 +305,12 @@ public sealed class ArmIkProbe : Script
         _armVehicle = 0;
         _airborneSmooth = false;
         _airborneSmoothUntil = 0;
+        _verticalStepSmoothUntil = 0;
+        _meshLocalOffset = default;
+        _hasMeshLocalOffset = false;
+        _prevPawnLocation = default;
+        _hasPrevPawnLocation = false;
+        _prevComponentZ = float.NaN;
         _mesh = null;
         _runtimeTree = null;
         _mask = 0;
@@ -532,10 +547,13 @@ public sealed class ArmIkProbe : Script
             if (publish != IntPtr.Zero && Marshal.SizeOf<CalibratedLimbPose>() == 48)
                 _publishLimbPose = Marshal.GetDelegateForFunctionPointer<PublishLimbPose>(publish);
             var publishV2 = registration != IntPtr.Zero ? GetProcAddress(registration, "akvr_arm_calibrated_pose_publish_v2") : IntPtr.Zero;
+            var publishV3 = registration != IntPtr.Zero ? GetProcAddress(registration, "akvr_arm_calibrated_pose_publish_v3") : IntPtr.Zero;
             var matchEffector = registration != IntPtr.Zero ? GetProcAddress(registration, "akvr_arm_effector_matches") : IntPtr.Zero;
             if (publishV2 != IntPtr.Zero && matchEffector != IntPtr.Zero && _publishLimbPose != null)
             {
                 _publishLimbPoseV2 = Marshal.GetDelegateForFunctionPointer<PublishLimbPoseV2>(publishV2);
+                if (publishV3 != IntPtr.Zero)
+                    _publishLimbPoseV3 = Marshal.GetDelegateForFunctionPointer<PublishLimbPoseV3>(publishV3);
                 _matchEffector = Marshal.GetDelegateForFunctionPointer<MatchEffector>(matchEffector);
             }
             var stepRebases = registration != IntPtr.Zero ? GetProcAddress(registration, "akvr_arm_step_rebases") : IntPtr.Zero;
@@ -1426,6 +1444,17 @@ public sealed class ArmIkProbe : Script
         Vector3 predictedChest = poses[_torsoSpineIndex].Translation - _pelvisShift + pelvisShift +
             Vector3.Transform(chestFromSpine, applied);
         Vector3 desiredChest = target + Vector3.Transform(_standingChestOffset, bodyHeading) + lean;
+        {
+            // Keep desiredChest.Z in component.Translation's exact current frame using mesh.Translation.Z
+            // (never a stale world-space offset that snaps on stop!).
+            float meshOffsetZ = mesh.Translation.Z * component.Scale;
+            if (float.IsFinite(meshOffsetZ))
+            {
+                float pawnMeshDeltaZ = (pawnOrigin.Z + meshOffsetZ) - component.Translation.Z;
+                if (float.IsFinite(pawnMeshDeltaZ) && MathF.Abs(pawnMeshDeltaZ) <= 60f)
+                    desiredChest.Z -= pawnMeshDeltaZ;
+            }
+        }
         Vector3 delta = desiredChest - (component.Translation + Vector3.Transform(predictedChest * component.Scale, rotation));
         if (!IsFinite(delta) || delta.LengthSquared() > 100f * 100f)
         {
@@ -1433,9 +1462,14 @@ public sealed class ArmIkProbe : Script
             return;
         }
         // During steady turns the sampled chest moved about twice as far as
-        // the previous translation changed. Correct the remaining pose error
-        // with half gain to avoid alternating around the target.
-        delta = Vector3.Transform(appliedShift * component.Scale, rotation) + 0.5f * delta;
+        // the previous translation changed. Keep 0.5x gain on horizontal X/Y
+        // to avoid turn oscillation, while using 0.80x gain on vertical Z so
+        // walking strides do not bob the shoulders and forearms up and down.
+        Vector3 prevWorldShift = Vector3.Transform(appliedShift * component.Scale, rotation);
+        delta = new Vector3(
+            prevWorldShift.X + 0.5f * delta.X,
+            prevWorldShift.Y + 0.5f * delta.Y,
+            prevWorldShift.Z + 0.80f * delta.Z);
         const float maxShift = 30f;
         float horizontalDistance = MathF.Sqrt(delta.X * delta.X + delta.Y * delta.Y);
         if (horizontalDistance > maxShift)
@@ -1695,6 +1729,24 @@ public sealed class ArmIkProbe : Script
         Span<bool> nativePose = stackalloc bool[2];
         nativePose.Clear();
         Vector3 pawnLocation = pawn.Location;
+        // Exact pawn position that component.Translation was built from (yaw-invariant & frame-exact!):
+        // component.Translation == meshPawnPos + Rotate(component.Rotation, mesh.Translation * component.Scale).
+        // Zero 1-frame velocity error during locomotion/falling, and zero snap when stopping!
+        Vector3 meshPawnPos = pawnLocation;
+        bool hasExactMeshPawnPos = false;
+        if (!seated && TryReadPose(component, out var compRot))
+        {
+            Vector3 localMeshTrans = mesh.Translation * component.Scale;
+            if (IsFinite(localMeshTrans))
+            {
+                Vector3 candidate = component.Translation - Vector3.Transform(localMeshTrans, compRot);
+                if (IsFinite(candidate))
+                {
+                    meshPawnPos = candidate;
+                    hasExactMeshPawnPos = true;
+                }
+            }
+        }
         bool logViewSync = logStatus;
         for (uint side = 0; side < 2; side++)
         {
@@ -1716,18 +1768,24 @@ public sealed class ArmIkProbe : Script
             if (result == 1)
             {
                 Vector3 carry = pawnLocation - viewGrip.PawnLocation;
+                // Rebase viewGrip into component.Translation's exact current world frame using the
+                // yaw-invariant meshPawnPos so walking, turning, falling, and stopping have ZERO
+                // 1-frame velocity lag or stop-snap!
+                Vector3 meshCarry = hasExactMeshPawnPos
+                    ? (meshPawnPos - viewGrip.PawnLocation)
+                    : carry;
+                // When walking onto a curb/step (<= 24 cm), LocomotionBob smooths the camera's
+                // eye.Z over 65 ms instead of jumping immediately. Suppress meshCarry.Z on those
+                // small walking steps so the arms stay aligned with the smoothed camera height.
+                if (pawn.Physics == Actor.EPhysics.PHYS_Walking && !_airborneSmooth && MathF.Abs(meshCarry.Z) <= 24f)
+                    meshCarry.Z = 0f;
                 grips[side] = viewGrip.Grip;
-                // During falling/aerial vault/landing, mesh.LocalToWorldBoneAtom (component)
-                // is still at viewGrip.PawnLocation while pawn.Location has already stepped
-                // downward. Adding carry here injects a fake per-frame -dZ offset between
-                // shoulder and hand in component space, causing vertical arm shakiness.
-                if (!_airborneSmooth)
-                    grips[side].Position += carry;
+                grips[side].Position += meshCarry;
                 float maxCarry = (glideIk || _airborneSmooth) ? 600f : 150f;
-                gripValid[(int)side] = IsFinite(carry) && carry.LengthSquared() <= maxCarry * maxCarry;
+                gripValid[(int)side] = IsFinite(carry) && IsFinite(meshCarry) && carry.LengthSquared() <= maxCarry * maxCarry;
                 if (logViewSync)
                 {
-                    BmSDK.Framework.Debug.Log($"AKVR arm view sync: side={side} pawnDelta={carry} accepted={gripValid[(int)side]}");
+                    BmSDK.Framework.Debug.Log($"AKVR arm view sync: side={side} pawnDelta={carry} meshCarry={meshCarry} accepted={gripValid[(int)side]}");
                     logViewSync = false;
                 }
             }
@@ -1762,6 +1820,7 @@ public sealed class ArmIkProbe : Script
         }
         else _batmobileHandles.ResetCockpitInputs();
         bool handPhysicsAllowed = !seated && !keepGadgetIk && !GadgetPoseOverride.GadgetInUse() &&
+            pawn.Physics != Actor.EPhysics.PHYS_Falling && !MotionCombat.IsAerialVaulting &&
             pawn.CurrentSpecialMove == null && pawn.CombatMove == null && pawn.RemovingCombatMove == null &&
             !pawn.IsGrappling && !pawn.bGliding && !pawn.GoingToHangFromVantagePoint &&
             !pawn.ClimbingBackToVantagePoint && !pawn.bClimbingToShimmy && !pawn.IsHangingFromGarg();
@@ -2212,15 +2271,14 @@ public sealed class ArmIkProbe : Script
             Vector3 nextTargetComp = ComponentPosition(nextTargetWorld, component, inverse);
             Vector3 nextPoleComp = ComponentPosition(nextPoleWorld, component, inverse);
             float moveSmooth = glideSmooth;
-            if (!smoothGlide && _armVehicle == 0 && (_airborneSmooth || _locomotionUpperBodyWeight > 0.05f))
+            if (!smoothGlide && _armVehicle == 0 && _airborneSmooth)
             {
-                // Suppress 1-frame camera-vs-mesh vertical/phase jitter during falling, aerial vaults,
-                // and locomotion, while bypassing immediately on fast hand swings (punches) for zero latency.
+                // Smooth airborne/falling vertical phase jitter during Aerial Vault & drops while
+                // bypassing immediately on fast hand swings (mid-air punches) for zero combat latency.
                 float compDelta = Vector3.Distance(nextTargetComp, binding.LastTarget) * component.Scale;
                 float punchBypass = Math.Clamp((compDelta - 2.5f) / 3.5f, 0f, 1f);
-                float tauMs = _airborneSmooth ? 28f : (24f * _locomotionUpperBodyWeight);
-                float dampAlpha = 1f - MathF.Exp(-dtArmMs / tauMs);
-                moveSmooth = MathF.Max(dampAlpha, punchBypass);
+                float airAlpha = 1f - MathF.Exp(-Math.Clamp(now - binding.LastTick, 1f, 50f) / 30f);
+                moveSmooth = MathF.Max(airAlpha, punchBypass);
             }
             binding.LastTarget = moveSmooth < 0.999f ? Vector3.Lerp(binding.LastTarget, nextTargetComp, moveSmooth) : nextTargetComp;
             binding.LastPole = moveSmooth < 0.999f ? Vector3.Lerp(binding.LastPole, nextPoleComp, moveSmooth) : nextPoleComp;
@@ -2310,8 +2368,8 @@ public sealed class ArmIkProbe : Script
     }
 
     private bool UsesStepRebase(ArmBinding binding) =>
-        _publishLimbPoseV2 != null && _armVehicle == 0 && !binding.GlideMode && !_airborneSmooth &&
-        binding.ComponentTargets && binding.CameraAnchored;
+        (_publishLimbPoseV3 != null || (_publishLimbPoseV2 != null && !_airborneSmooth && _torsoAppliedStrength > 0.5f)) &&
+        _armVehicle == 0 && !binding.GlideMode && binding.ComponentTargets && binding.CameraAnchored;
 
     private bool EffectorMatches(ArmBinding binding) =>
         UsesStepRebase(binding) && _matchEffector != null
@@ -2330,7 +2388,15 @@ public sealed class ArmIkProbe : Script
             Pole = binding.ComponentTargets ? binding.LastPole : ComponentPosition(binding.LastPole, component, inverse),
         };
         if (UsesStepRebase(binding))
-            return _publishLimbPoseV2!((uint)side, mesh.Ptr, binding.Limb.Ptr, in pose, component.Translation.Z);
+        {
+            // Only rebase vertical floor steps when LocomotionBob is actively smoothing camera Z;
+            // always rebase mesh rotation (meshRot) so per-frame combat meshYaw jitter never shakes the hands!
+            float meshZ = (!_airborneSmooth && _torsoAppliedStrength > 0.5f) ? component.Translation.Z : float.NaN;
+            if (_publishLimbPoseV3 != null && TryReadPose(component, out var meshRot))
+                return _publishLimbPoseV3((uint)side, mesh.Ptr, binding.Limb.Ptr, in pose, meshZ, in meshRot);
+            if (float.IsFinite(meshZ) && _publishLimbPoseV2 != null)
+                return _publishLimbPoseV2((uint)side, mesh.Ptr, binding.Limb.Ptr, in pose, meshZ);
+        }
         return _publishLimbPose((uint)side, mesh.Ptr, binding.Limb.Ptr, in pose);
     }
 

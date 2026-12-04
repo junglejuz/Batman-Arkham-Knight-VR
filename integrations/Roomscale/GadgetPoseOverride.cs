@@ -1899,11 +1899,19 @@ public sealed class PawnPose : ScriptComponent<RPawnCharacter>
         return skip ? default : Owner.PlayWeaponOverlay(overlayName);
     }
 
+    private static readonly FName StandingStance = new("Standing");
+
+    private static FName RewriteCombatStance(FName movementStance) =>
+        movementStance.ToString().Equals("Combat", StringComparison.OrdinalIgnoreCase)
+            ? StandingStance
+            : movementStance;
+
     [ComponentRedirect(nameof(RPawnCharacter.ChangePose))]
     private RAnimUtil_PosePlayer.FTransitionId ChangePose(FName movementStance, FName weaponStance, FName transitionName,
         bool mirrored, RPawnCharacter.FCustomTransitionConfig customTransition, RPawnCharacter.FCustomIdleConfig customIdle,
         RAnimUtil.EMirrorChoice transitionMirrored, float durationScale)
     {
+        movementStance = RewriteCombatStance(movementStance);
         bool rewrite = Rewrite() && weaponStance != GadgetPoseOverride.LastNormalWeaponStance;
         bool mirrorLeft = GadgetPoseOverride.LeftAnimActive && (transitionName != FName.None || weaponStance != GadgetPoseOverride.LastNormalWeaponStance);
         if (mirrorLeft) { mirrored = true; transitionMirrored = RAnimUtil.EMirrorChoice.MC_Yes; }
@@ -1917,12 +1925,29 @@ public sealed class PawnPose : ScriptComponent<RPawnCharacter>
         Inventory newTransitionWeapon, FName transitionName, bool mirrored, RPawnCharacter.FCustomTransitionConfig customTransition,
         RPawnCharacter.FCustomIdleConfig customIdle, RAnimUtil.EMirrorChoice transitionMirrored)
     {
+        movementStance = RewriteCombatStance(movementStance);
         bool rewrite = Rewrite() && weaponStance != GadgetPoseOverride.LastNormalWeaponStance;
         bool mirrorLeft = GadgetPoseOverride.LeftAnimActive && (transitionName != FName.None || weaponStance != GadgetPoseOverride.LastNormalWeaponStance);
         if (mirrorLeft) { mirrored = true; transitionMirrored = RAnimUtil.EMirrorChoice.MC_Yes; }
         GadgetPoseOverride.Seen("ChangePoseWeapon", $"move={movementStance} weapon={weaponStance} new={GadgetPoseOverride.ClassName(newWeapon)} rewritten={rewrite} mirrorLeft={mirrorLeft}");
         return Owner.ChangePoseWeapon(movementStance, rewrite ? GadgetPoseOverride.LastNormalWeaponStance : weaponStance,
             newWeapon, newTransitionWeapon, transitionName, mirrored, customTransition, customIdle, transitionMirrored);
+    }
+
+    [ComponentRedirect(nameof(RPawnCharacter.ChangeIdleStance))]
+    private void ChangeIdleStance(FName newIdleStance)
+    {
+        if (newIdleStance.ToString().Equals("Combat", StringComparison.OrdinalIgnoreCase))
+            newIdleStance = FName.None;
+        Owner.ChangeIdleStance(newIdleStance);
+    }
+
+    [ComponentRedirect(nameof(RPawnCharacter.ChangeIdleStanceWithoutTransition))]
+    private void ChangeIdleStanceWithoutTransition(FName newIdleStance)
+    {
+        if (newIdleStance.ToString().Equals("Combat", StringComparison.OrdinalIgnoreCase))
+            newIdleStance = FName.None;
+        Owner.ChangeIdleStanceWithoutTransition(newIdleStance);
     }
 
     [ComponentRedirect(nameof(RPawnCharacter.ChangePoseWeaponSimple))]
@@ -1936,6 +1961,19 @@ public sealed class PawnPose : ScriptComponent<RPawnCharacter>
 [ScriptComponent]
 public sealed class PoseNodeOverlay : ScriptComponent<RAnimNode_Pose>
 {
+    private static readonly FName StandingStance = new("Standing");
+
+    [ComponentRedirect(nameof(RAnimNode_Pose.ChangePose))]
+    private RAnimUtil_PosePlayer.FTransitionId ChangePose(RAnimNode_Pose.FPoseDescription input,
+        RAnimNode_Pose.FPreviousPoseDescription previousInput)
+    {
+        if (input.IdleStance.ToString().Equals("Combat", StringComparison.OrdinalIgnoreCase))
+            input.IdleStance = FName.None;
+        if (input.MovementStance.ToString().Equals("Combat", StringComparison.OrdinalIgnoreCase))
+            input.MovementStance = StandingStance;
+        return Owner.ChangePose(input, previousInput);
+    }
+
     [ComponentRedirect(nameof(RAnimNode_Pose.PlayWeaponOverlay))]
     private RAnimUtil_OverlayPlayer.FOverlayId PlayWeaponOverlay(FName overlayName, RAnimConfig.FCustomAnimConfig customAnim)
     {

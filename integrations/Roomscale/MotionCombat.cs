@@ -176,6 +176,7 @@ public sealed unsafe class MotionCombat : Script
 
     // Tuner-driven airborne tumble / slow-mo for regular hits (akvr_enemy_reactions.json; Batclaw uses its own phase)
     private RPawnVillain? tumblePawn;
+    private bool tumbleOwnsMesh;
     private Rotator tumbleOrigRot;
     private Vector3 tumbleOrigTrans;
     private ReactionProfile? tumbleProfile;
@@ -1261,13 +1262,19 @@ public sealed unsafe class MotionCombat : Script
                 if (!player.SetLocation(divePos))
                     player.Move(divePos - player.Location);
                 player.bLockDesiredRotation = false;
-                player.bDesiredRotationSet = false;
+                player.bDesiredRotationSet = true;
                 player.SetYawRadians(gazeYawDeg * (MathF.PI / 180f));
                 var dr = player.DesiredRotation;
                 dr.Yaw = gazeYawDeg;
                 dr.Pitch = 0f;
                 dr.Roll = 0f;
                 player.DesiredRotation = dr;
+                if (player.Anim is { IsValid: true } diveAnim)
+                {
+                    diveAnim.StopFaceAt();
+                    diveAnim.StopMoveTo();
+                    diveAnim.OverrideYawVelocity(0f);
+                }
             }
             catch (Exception) { }
 
@@ -1277,6 +1284,14 @@ public sealed unsafe class MotionCombat : Script
                 if (ValidTarget(vaultStrikeTarget))
                 {
                     var aerialProfile = EnemyReactionConfig.Get(ReactionGesture.FlurryFinisher).Clone();
+                    var aerialClip = EnemyReactionConfig.Get(ReactionGesture.AerialVaultPunch).Animation;
+                    if (aerialClip.IsSet)
+                    {
+                        aerialProfile.Animation = aerialClip;
+                        aerialProfile.AnimationToLeft = aerialProfile.AnimationToRight = ClipChoice.None;
+                        aerialProfile.StartAnimation = aerialProfile.EndAnimation = ClipChoice.None;
+                        aerialProfile.Gesture = nameof(ReactionGesture.AerialVaultPunch);
+                    }
                     aerialProfile.Damage = MathF.Max(aerialProfile.Damage, 12f);
                     aerialProfile.PushPower = MathF.Max(aerialProfile.PushPower, 500f);
                     aerialProfile.LiftPower = MathF.Max(aerialProfile.LiftPower, 180f);
@@ -1317,15 +1332,11 @@ public sealed unsafe class MotionCombat : Script
             vaultStumbledEnemy = true;
             try
             {
-                if (!vaultPlayedAirAnim && player.Anim is { IsValid: true } bmAnim)
-                {
-                    vaultPlayedAirAnim = true;
-                    player.ChangePose(new FName("Falling"), bmAnim.GetWeaponStance(), FName.None, false,
-                        default, default, RAnimUtil.EMirrorChoice.MC_No, 1f);
-                }
+                // Keep Batman in Standing pose (never Falling -> Standing) so landing never triggers
+                // UE3's crouch-compress bob or 180-deg pose-transition yaw spin!
                 if (cachedVaultCapeSfx is { IsValid: true }) player.StartAudioEvent(cachedVaultCapeSfx);
                 if (cachedVaultGearSfx is { IsValid: true }) player.StartAudioEvent(cachedVaultGearSfx);
-                EnemyAnimPlayer.PlayRedirectStumble(target);
+                EnemyAnimPlayer.PlayRedirectStumble(target,player);
                 Vector3 shoveDir = -vaultDir;
                 target.Move(new Vector3(shoveDir.X * 28f, shoveDir.Y * 28f, 0f));
                 target.Velocity = new Vector3(shoveDir.X * 150f, shoveDir.Y * 150f, 0f);
@@ -1384,11 +1395,12 @@ public sealed unsafe class MotionCombat : Script
         try
         {
             player.bLockDesiredRotation = false;
-            player.bDesiredRotationSet = false;
+            player.bDesiredRotationSet = true;
             if (player.Anim is { IsValid: true } anim)
             {
                 anim.StopFaceAt();
                 anim.StopMoveTo();
+                anim.OverrideYawVelocity(0f);
             }
             player.SetYawRadians(gazeYawDeg * (MathF.PI / 180f));
             var dr = player.DesiredRotation;
@@ -1520,12 +1532,12 @@ public sealed unsafe class MotionCombat : Script
             try
             {
                 p.IgnoreCollisionWithPawn = null;
-                // CRITICAL ORDER: switch to PHYS_None WHILE STILL AIRBORNE (>= 18cm above floor),
-                // THEN place Batman on the floor at his exact (X, Y), THEN switch to PHYS_Walking!
-                // This guarantees UE3's physFalling NEVER touches the floor and NEVER spawns RSpecialMoveInstance_Land!
+                // Place cleanly at vaultFloorZ while still in PHYS_Flying, then transition directly to
+                // PHYS_Walking so UE3 never enters physFalling or spawns RSpecialMoveInstance_Land,
+                // and never jolts the skeleton with a PHYS_None -> Falling -> Standing transition.
                 p.Velocity = Vector3.Zero;
-                p.SetPhysics(Actor.EPhysics.PHYS_None);
-                p.SetLocation(new Vector3(p.Location.X, p.Location.Y, vaultFloorZ));
+                if (MathF.Abs(p.Location.Z - vaultFloorZ) > 0.5f)
+                    p.SetLocation(new Vector3(p.Location.X, p.Location.Y, vaultFloorZ));
                 p.SetPhysics(Actor.EPhysics.PHYS_Walking);
                 if (p.CurrentSpecialMove is { IsValid: true } sm)
                 {
@@ -1536,28 +1548,24 @@ public sealed unsafe class MotionCombat : Script
                     anim.ClearQueue();
                     anim.StopMoveTo();
                     anim.StopFaceAt();
-                    if (vaultPlayedAirAnim)
-                    {
-                        p.ChangePose(new FName("Combat"), anim.GetWeaponStance(), FName.None, false,
-                            default, default, RAnimUtil.EMirrorChoice.MC_No, 1f);
-                    }
+                    anim.OverrideYawVelocity(0f);
                 }
                 if (playLandAnim)
                 {
                     if (cachedLandCapeSfx is { IsValid: true }) p.StartAudioEvent(cachedLandCapeSfx);
                     if (cachedLandGearSfx is { IsValid: true }) p.StartAudioEvent(cachedLandGearSfx);
                 }
-                if (landYawDeg is float yaw)
-                {
-                    p.bLockDesiredRotation = false;
-                    p.bDesiredRotationSet = false;
-                    p.SetYawRadians(yaw * (MathF.PI / 180f));
-                    var dr = p.DesiredRotation;
-                    dr.Yaw = yaw;
-                    dr.Pitch = 0f;
-                    dr.Roll = 0f;
-                    p.DesiredRotation = dr;
-                }
+                float finalYaw = HeadsetGaze.TryReadView(out _, out float liveYaw) && float.IsFinite(liveYaw)
+                    ? liveYaw
+                    : (landYawDeg ?? p.Rotation.Yaw);
+                p.bLockDesiredRotation = false;
+                p.bDesiredRotationSet = true;
+                p.SetYawRadians(finalYaw * (MathF.PI / 180f));
+                var dr = p.DesiredRotation;
+                dr.Yaw = finalYaw;
+                dr.Pitch = 0f;
+                dr.Roll = 0f;
+                p.DesiredRotation = dr;
             }
             catch (Exception) { }
         }
@@ -1571,7 +1579,7 @@ public sealed unsafe class MotionCombat : Script
         vaultPlayer = null;
         vaultPromptShown = false;
         vaultStumbledEnemy = false;
-        vaultPostLandLogFrames = 10;
+        vaultPostLandLogFrames = 0;
     }
 
     private static bool IsUnblockableAttack(RPawnVillain enemy, RPawnPlayerBm player) =>
@@ -1629,7 +1637,8 @@ public sealed unsafe class MotionCombat : Script
     private static bool ValidTarget(RPawnVillain? enemy) =>
         enemy is { IsValid: true, bDeleteMe: false, Health: > 0, bHostile: true,
             bIsValidCombatant: true, bCanBeHitInCombat: true, Physics: Actor.EPhysics.PHYS_Walking } &&
-        !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable();
+        !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable() &&
+        !EnemyAnimPlayer.IsKoPending(enemy);
 
     private static bool HasAnyCounterThreat(RBMCombatManager manager, RPawnPlayerBm player)
     {
@@ -1793,7 +1802,9 @@ public sealed unsafe class MotionCombat : Script
         var chosenClip = EnemyReactionConfig.AnimationFor(profile, pushSideIdx);
         bool importedVisual = ImportedPosePreview.IsImportedName(chosenClip.Clip);
         bool importedAvailable = importedVisual && ImportedPosePreview.CanPlayReaction(enemy, chosenClip);
-        bool hasCustomClip = chosenClip.IsSet && (!importedVisual || importedAvailable);
+        // Verify the clip is actually loaded/playable before deferring KO! Otherwise an unloaded clip
+        // would set lethalWithClip=true (preventing KO) while EnemyAnimPlayer.Arm skipped playing it!
+        bool hasCustomClip = EnemyAnimPlayer.CanPlay(enemy, profile, pushSideIdx);
 
         // Non-lethal combo protection: keep the enemy standing at >= 1 HP until the combination finisher!
         // Also: when the user configured a real Arkham Knight clip in akvr_enemy_reactions.json (e.g. arrow swipes,
@@ -1846,9 +1857,22 @@ public sealed unsafe class MotionCombat : Script
 
         bool landed = result == RPawnCombat.DamageResult.DMG_Hit || result == RPawnCombat.DamageResult.DMG_KO;
         if (!landed) { EnemyAnimPlayer.Cancel(enemy); return false; }
+        if (importedAvailable && tumblePawn?.Ptr == enemy.Ptr) EndAirTumble();
         bool importedPoseStarted = EnemyAnimPlayer.Commit(enemy);
 
         isKo = result == RPawnCombat.DamageResult.DMG_KO || lethalWithClip;
+        if (isKo)
+        {
+            if (focus?.Ptr == enemy.Ptr)
+            {
+                focus = null;
+                currentStep = default;
+                comboStep = 0;
+                inBeatdown = false;
+            }
+            if (leapTarget?.Ptr == enemy.Ptr)
+                leapTarget = null;
+        }
 
         // Launch velocity: only apply extra physics launch when NOT playing a baked root-motion clip
         // (or on a downward slam), so root-motion knockdown clips never float awkwardly in mid-air at the end!
@@ -1863,7 +1887,7 @@ public sealed unsafe class MotionCombat : Script
             catch (Exception) { }
         }
         if (applyLaunch && !profile.KeepStanding && profile.HasAirEffect)
-            StartAirTumble(enemy, profile, now);
+            StartAirTumble(enemy, profile, now, applyMeshEffect: !importedPoseStarted);
         if (profile.DeferOthers && lastManager is { IsValid: true } deferManager)
             DeferOtherEnemyAttacks(deferManager, player, enemy);
 
@@ -2167,7 +2191,7 @@ public sealed unsafe class MotionCombat : Script
                     anim.StopFaceAt();
                     anim.StopMoveTo();
                 }
-                player.ChangePose(new FName("Combat"), FName.None, FName.None, false, default, default, RAnimUtil.EMirrorChoice.MC_No, 1f);
+                player.ChangePose(new FName("Standing"), new FName("Relaxed"), FName.None, false, default, default, RAnimUtil.EMirrorChoice.MC_No, 1f);
             }
             catch (Exception) { }
 
@@ -2762,7 +2786,7 @@ public sealed unsafe class MotionCombat : Script
         currentStep = new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head);
         promptShownAt = now;
         comboEnds = now + floatMs;
-        Debug.Log("AKVR Batclaw teleport-launch landed -> enemy floating UPSIDE-DOWN in SLOW-MO -> HAMMER-DOWN SLAM!");
+        Debug.Log($"AKVR Batclaw launch entered slow-motion slam window; legacyMeshFlip={wantsCustomFlip}");
     }
 
     private void UpdateUpsideDownFloat(RPawnVillain victim, long now)
@@ -2782,7 +2806,8 @@ public sealed unsafe class MotionCombat : Script
                 vMesh.SetTranslation(batclawOrigMeshTrans + Vector3.UnitZ * (launch.LiftHeight * ease));
             }
             // Gentle slow-mo buoyancy so the enemy stays floating suspended in mid-air until slammed down!
-            if (victim.Physics == Actor.EPhysics.PHYS_Falling && victim.Velocity.Z < 15f)
+            if (!ImportedPosePreview.OwnsReactionPose(victim) &&
+                victim.Physics == Actor.EPhysics.PHYS_Falling && victim.Velocity.Z < 15f)
                 victim.Velocity = new Vector3(victim.Velocity.X * 0.85f, victim.Velocity.Y * 0.85f, 22f);
         }
         catch (Exception) { }
@@ -2790,20 +2815,21 @@ public sealed unsafe class MotionCombat : Script
 
     // Tuner airborne effect for regular hits (e.g. an Uppercut given a flip or slow-mo in akvr_enemy_reactions.json):
     // lifts/rotates the victim mesh, optionally slows world time, then restores everything after FloatMs.
-    private void StartAirTumble(RPawnVillain victim, ReactionProfile profile, long now)
+    private void StartAirTumble(RPawnVillain victim, ReactionProfile profile, long now, bool applyMeshEffect)
     {
         if (batclawPhase != BatclawPhase.None) return; // the Batclaw launch owns mesh flip + slow-mo
         EndAirTumble();
+        if (!applyMeshEffect && profile.SlowMo >= 0.999f) return;
         tumblePawn = victim;
         tumbleProfile = profile;
         tumbleStartedAt = now;
         tumbleEndsAt = now + Math.Max((long)profile.FlipMs, (long)profile.FloatMs) + 60;
-        if (victim.Mesh is { IsValid: true } mesh)
+        tumbleOwnsMesh = applyMeshEffect && victim.Mesh is { IsValid: true };
+        if (tumbleOwnsMesh && victim.Mesh is { IsValid: true } mesh)
         {
             tumbleOrigRot = mesh.Rotation;
             tumbleOrigTrans = mesh.Translation;
         }
-        else tumblePawn = null;
         if (profile.SlowMo < 0.999f && victim.WorldInfo is { IsValid: true } wi)
         {
             try { wi.TimeDilation = profile.SlowMo; tumbleWorld = wi; } catch (Exception) { }
@@ -2818,6 +2844,7 @@ public sealed unsafe class MotionCombat : Script
             EndAirTumble();
             return;
         }
+        if (!tumbleOwnsMesh) return;
         try
         {
             float t = Math.Clamp((now - tumbleStartedAt) / MathF.Max(30f, p.FlipMs), 0f, 1f);
@@ -2835,7 +2862,7 @@ public sealed unsafe class MotionCombat : Script
 
     private void EndAirTumble()
     {
-        if (tumblePawn is { IsValid: true, Mesh: { IsValid: true } mesh })
+        if (tumbleOwnsMesh && tumblePawn is { IsValid: true, Mesh: { IsValid: true } mesh })
         {
             try
             {
@@ -2849,6 +2876,7 @@ public sealed unsafe class MotionCombat : Script
             try { wi.TimeDilation = 1.0f; } catch (Exception) { }
         }
         tumblePawn = null;
+        tumbleOwnsMesh = false;
         tumbleProfile = null;
         tumbleWorld = null;
         tumbleStartedAt = tumbleEndsAt = 0;

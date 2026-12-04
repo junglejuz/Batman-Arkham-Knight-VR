@@ -3286,6 +3286,8 @@ static ID3D11ShaderResourceView *batarang_edge_srv() {
   return view;
 }
 
+static float batarangReticleInkWidth = 1.f;
+
 static ID3D11ShaderResourceView *batarang_indicator_srv(bool chest) {
   static ID3D11ShaderResourceView *views[2]{};
   auto &srv = views[chest ? 1 : 0];
@@ -3294,6 +3296,7 @@ static ID3D11ShaderResourceView *batarang_indicator_srv(bool chest) {
   constexpr int size = 512;
   std::vector<uint32_t> pixels(size * size);
   const auto &art = batarang_artwork();
+  int firstInk = size, lastInk = -1;
   for (int y = 0; y < size; ++y) {
     for (int x = 0; x < size; ++x) {
       const float u = std::fabs((x + .5f) * 2.f / size - 1.f);
@@ -3327,11 +3330,16 @@ static ID3D11ShaderResourceView *batarang_indicator_srv(bool chest) {
             batarang_inside(art.wing, u, v) || batarang_inside(art.arc, u, v);
         alpha = ((r > art.ringInner && r < art.ringOuter) || sides) ? .95f : 0.f;
       }
+      if (!chest && alpha > 0.f) {
+        firstInk = (std::min)(firstInk, x);
+        lastInk = (std::max)(lastInk, x);
+      }
       const auto channel = [alpha](float c) { return uint32_t(c * alpha * 255.f + .5f); };
       pixels[y * size + x] = channel(red) | (channel(green) << 8) |
                              (channel(blue) << 16) | (channel(1.f) << 24);
     }
   }
+  if (!chest && lastInk >= firstInk) batarangReticleInkWidth = float(lastInk - firstInk + 1) / size;
   D3D11_TEXTURE2D_DESC desc{};
   desc.Width = desc.Height = size;
   desc.MipLevels = desc.ArraySize = 1;
@@ -3861,6 +3869,10 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   // the face, its centre on the head's forward direction. Otherwise it stays on the room HUD plane, exactly where it was.
   ID3D11ShaderResourceView *aimSRV = nullptr; XrVector3f aimCorner[4];
   bool aimWorldProjected = false; float aimWorldClip[2][16]{}; bool aimWorldEyeOk[2]{};
+  float batarangHit[3]{}, nativeBatarangWidth = 0.f;
+  bool batarangLocked = false;
+  const bool haveBatarangFocus = akvr_batarang_focus_point(batarangHit, batarangLocked);
+  bool onFootAimSheet = false;
   bool nativeReticleAtHit = false;   // GADGETRETICLE3: the game's gadget reticle hangs at the hit point (no ring then)
   if (!cut && !trFull && !keyNow) {
     using AimHudFn = ID3D11Texture2D *(*)(long *); static AimHudFn s_ah = nullptr; static bool s_aht = false;
@@ -3881,7 +3893,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     const bool depthAvailable = !hud_attachments::batmobile_raycast_claimed() &&
         akvr_batmobile_battle_reticle_depth(battleDepth);
     const bool reticleActive = !depthAvailable && akvr_gadget_reticle_active();
-    if (s_retImg && (reticleActive || depthAvailable)) {
+    if (s_retImg && (reticleActive || depthAvailable || haveBatarangFocus)) {
       long hudSeq = 0;
       if (akn_get_hud(&hudSeq)) {
         hud_attachments::Image img{};
@@ -3909,6 +3921,12 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
       }
     }
     const bool nativeAimSheet = s_aSRV && routed > 0;
+    if (haveBatarangFocus && !depthAvailable) {
+      const bool stockBatarang = akvr_batarang_reticle();
+      nativeBatarangWidth = attachment_render::gadget_reticle_width(
+          halIsolatedReticle && stockBatarang ? at : nullptr);
+      onFootAimSheet = nativeAimSheet && (halIsolatedReticle || stockBatarang);
+    }
     aimSRV = nativeAimSheet ? s_aSRV : (depthAvailable ? gadget_reticle_srv() : nullptr);
     if (aimSRV) {
       for (int k = 0; k < 4; ++k) aimCorner[k] = corner[k];
@@ -4087,33 +4105,41 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   // GADGETRETICLE3: our own circle reticle at the aim ray's hit point (kept for chest Batarang; gadgets with native
   // reticles use only their native reticle in slot 63 without alternating with the circle).
   ID3D11ShaderResourceView *retSRV = nullptr; XrVector3f retCorner[4];
-  if (!cut && !trFull && !keyNow && (!nativeReticleAtHit || akvr_batarang_reticle()) && akvr_gadget_reticle_active() &&
-      akvr_gadget_wants_circle_reticle()) {
+  const bool genericReticle = (!nativeReticleAtHit || akvr_batarang_reticle()) &&
+      akvr_gadget_reticle_active() && akvr_gadget_wants_circle_reticle();
+  if (!cut && !trFull && !keyNow && (haveBatarangFocus || genericReticle)) {
     const XrVector3f fwd = quat_rotate(headPose.orientation, XrVector3f{0.0f, 0.0f, -1.0f});
     const float at[3] = {headPose.position.x, headPose.position.y, headPose.position.z}, dir[3] = {fwd.x, fwd.y, fwd.z};
     float hit[3];
-    if (akvr_gadget_reticle_point(at, dir, hit)) {
+    if (haveBatarangFocus) std::copy_n(batarangHit, 3, hit);
+    if (haveBatarangFocus || akvr_gadget_reticle_point(at, dir, hit)) {
       const XrVector3f H = headPose.position;
       XrVector3f to{hit[0] - H.x, hit[1] - H.y, hit[2] - H.z};
       const float len = sqrtf(to.x * to.x + to.y * to.y + to.z * to.z);
       if (len > 0.05f) {
         to = {to.x / len, to.y / len, to.z / len};
         const float dist = len < 0.5f ? 0.5f : (len > 80.0f ? 80.0f : len);
-        const XrVector3f P{H.x + to.x * dist, H.y + to.y * dist, H.z + to.z * dist};
+        // Leave clearance in front of the target's aim bone or the traced surface.
+        const float displayDist = haveBatarangFocus ? dist - (batarangLocked ? .20f : .04f) : dist;
+        const XrVector3f P{H.x + to.x * displayDist, H.y + to.y * displayDist, H.z + to.z * displayDist};
         // square to the line of sight, kept upright (world up projected), about 1.1 degrees in radius at any depth
         XrVector3f right{to.y * 0.0f - to.z * 1.0f, to.z * 0.0f - to.x * 0.0f, to.x * 1.0f - to.y * 0.0f};   // to x (0,1,0)
         float rl = sqrtf(right.x * right.x + right.y * right.y + right.z * right.z);
         if (rl < 1e-3f) { right = quat_rotate(headPose.orientation, XrVector3f{1, 0, 0}); rl = 1.0f; }
         right = {right.x / rl, right.y / rl, right.z / rl};
         const XrVector3f up{right.y * to.z - right.z * to.y, right.z * to.x - right.x * to.z, right.x * to.y - right.y * to.x};
-        const float r = dist * 0.0192f;
+        const bool batarangArt = haveBatarangFocus || akvr_batarang_reticle();
+        retSRV = batarangArt ? batarang_indicator_srv(false) : nullptr;
+        const float hudDist = std::clamp(std::hypot(C.x-H.x, C.y-H.y, C.z-H.z), .3f, 20.f);
+        const float halfAngle = retSRV && nativeBatarangWidth > 0.f
+            ? hw / hudDist * nativeBatarangWidth / batarangReticleInkWidth : .0192f;
+        const float r = displayDist * halfAngle;
         const XrVector3f Rr{right.x * r, right.y * r, right.z * r}, Ur{-up.x * r, -up.y * r, -up.z * r};
         retCorner[0] = {P.x - Rr.x + Ur.x, P.y - Rr.y + Ur.y, P.z - Rr.z + Ur.z};
         retCorner[1] = {P.x + Rr.x + Ur.x, P.y + Rr.y + Ur.y, P.z + Rr.z + Ur.z};
         retCorner[2] = {P.x - Rr.x - Ur.x, P.y - Rr.y - Ur.y, P.z - Rr.z - Ur.z};
         retCorner[3] = {P.x + Rr.x - Ur.x, P.y + Rr.y - Ur.y, P.z + Rr.z - Ur.z};
-        retSRV = akvr_batarang_reticle() ? batarang_indicator_srv(false) : nullptr;
-        if (retSRV && nativeReticleAtHit) aimSRV = nullptr;
+        if (retSRV && (nativeReticleAtHit || onFootAimSheet)) aimSRV = nullptr;
         if (!retSRV) retSRV = gadget_reticle_srv();
       }
     }
@@ -4221,26 +4247,6 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
       }
     }
-    if (retSRV) {   // GADGETRETICLE3: our reticle at the hit point, in this eye
-      float cr[16]; bool front = true;
-      for (int k = 0; k < 4; ++k) {
-        const XrVector3f v = quat_rotate(inv, XrVector3f{retCorner[k].x - ep.position.x, retCorner[k].y - ep.position.y, retCorner[k].z - ep.position.z});
-        const float w = -v.z;
-        if (w < 0.05f) front = false;
-        cr[k * 4 + 0] = (2.0f * v.x + (tr + tl) * v.z) / (tr - tl);
-        cr[k * 4 + 1] = (2.0f * v.y + (tu + td) * v.z) / (tu - td);
-        cr[k * 4 + 2] = 0.5f * w;
-        cr[k * 4 + 3] = w;
-      }
-      if (front) {
-        g_ctx->VSSetShader(g_hieVS, nullptr, 0); g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB); g_ctx->PSSetShader(g_hiePS, nullptr, 0);
-        g_ctx->UpdateSubresource(g_hieCB, 0, nullptr, cr, 0, 0);
-        g_ctx->PSSetShaderResources(0, 1, &retSRV);
-        g_ctx->Draw(4, 0);
-        g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
-        InterlockedIncrement(&g_gadgetReticleDraws);
-      }
-    }
     float projZ2[2] = {};
     ID3D11Texture2D *eyeDepthTex = (g_cueVS && g_cuePS && g_cuePCB) ? akn_get_eye_depth(e, projZ2) : nullptr;
     if (eyeDepthTex && eyeDepthTex != g_eyeDepthTex[e]) {
@@ -4303,6 +4309,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
       }
       return front;
     };
+    if (drawCue(retSRV, retCorner, haveBatarangFocus)) InterlockedIncrement(&g_gadgetReticleDraws);
     if (drawCue(stowSRV, stowCorner)) InterlockedIncrement(&g_gadgetStowDraws);
     if (seatWarning && drawCue(seatWarning,seatWarningCorner)) akvr_batmobile_recenter_warning_drawn();
     for (unsigned i = 0; i < combatCount; ++i) {

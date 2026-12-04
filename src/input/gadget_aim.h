@@ -29,6 +29,7 @@ bool akvr_gadget_hand_target(float point[3], float& meters);
 // xr.cpp reticle: the aim ray's hit point in tracking space while a gadget is in use on foot - along the right
 // controller's aim ray in hand mode, along the head's forward in headset mode (headPos / headForward, tracking space).
 bool akvr_gadget_reticle_point(const float headPos[3], const float headForward[3], float point[3]);
+bool akvr_batarang_focus_point(float point[3], bool& locked);
 
 std::string akvr_gadget_current_name();
 int akvr_gadget_mode(const std::string& gadget);

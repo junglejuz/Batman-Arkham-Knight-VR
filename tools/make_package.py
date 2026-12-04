@@ -39,6 +39,10 @@ FILES = {  # package path -> source path (relative to akvr/)
     'files/akvr_settings.ini': 'install/files/akvr_settings.ini',       # the tested setup, first install only
     'files/akvr_batarang_art.txt': 'install/files/akvr_batarang_art.txt',
     'files/akvr_batmobile_handles.txt': 'install/files/akvr_batmobile_handles.txt',
+    'files/akvr_cockpit_art.txt': 'install/files/akvr_cockpit_art.txt',
+    'files/akvr_enemy_reactions.json': 'install/files/akvr_enemy_reactions.json',
+    'files/akvr_motion_combat.enabled': 'install/files/akvr_motion_combat.enabled',
+    'files/akvr_imported_pose_preview.enabled': 'install/files/akvr_imported_pose_preview.enabled',
     'files/akn/cape_shape.json': 'install/files/akn/cape_shape.json',
     'files/akn/cape_stun_preview.enable': 'install/files/akn/cape_stun_preview.enable',
     'files/akn/hand-poses/gadget_holds.json': 'install/files/akn/hand-poses/gadget_holds.json',
@@ -62,6 +66,13 @@ if os.path.isdir(_assets_dir):
             _full = os.path.join(_root, _fn)
             _rel = os.path.relpath(_full, _assets_dir).replace('\\', '/')
             FILES[f'files/akvr_assets/{_rel}'] = f'assets/{_rel}'
+
+# Bundle custom imported enemy reaction animation clips.
+_clips_dir = os.path.join(AKVR, 'install', 'files', 'akvr_imported_enemy_clips')
+if os.path.isdir(_clips_dir):
+    for _clip in sorted(glob.glob(os.path.join(_clips_dir, '*.json'))):
+        _name = os.path.basename(_clip)
+        FILES[f'files/akvr_imported_enemy_clips/{_name}'] = f'install/files/akvr_imported_enemy_clips/{_name}'
 
 # Bundle self-contained Ultimate ASI Loader + BmSDK runtime so players need zero extra downloads.
 _bmsdk_rt = os.path.normpath(os.path.join(AKVR, '..', 'references', 'bmsdk-runtime'))

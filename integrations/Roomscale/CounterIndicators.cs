@@ -226,7 +226,7 @@ public sealed unsafe class CounterIndicators : Script
             }
 
             // 2. 1-to-1 Arkham Shadow Punch-To Reticle: rotating 3-arc hollow tech ring + STATIC upright center fist!
-            if (count < MaxCues && IsStandingTarget(reticleTarget) &&
+            if (count < MaxCues && !BatarangHandThrow.OwnsCombatReticle && IsStandingTarget(reticleTarget) &&
                 (strikeTarget == null || activeStep.Prompt == StrikePrompt.None || reticleTarget!.Ptr != strikeTarget.Ptr))
             {
                 float pulse = 1.0f + 0.04f * MathF.Sin(now * 0.007f);
@@ -518,11 +518,13 @@ public sealed unsafe class CounterIndicators : Script
 
     private static bool IsStandingTarget(RPawnVillain? enemy) =>
         enemy is { IsValid: true, bDeleteMe: false, Health: > 0, Physics: Actor.EPhysics.PHYS_Walking } &&
-        !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable();
+        !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable() &&
+        !EnemyAnimPlayer.IsKoPending(enemy);
 
     // During Batclaw Slow-Motion Slam (HammerDown), the enemy is floating airborne in knockback state right in front of Batman!
     private static bool IsPromptTargetValid(RPawnVillain? enemy, StrikePrompt prompt) =>
         enemy is { IsValid: true, bDeleteMe: false, Health: > 0 } &&
+        !EnemyAnimPlayer.IsKoPending(enemy) &&
         (prompt == StrikePrompt.HammerDown
             ? (enemy.Physics == Actor.EPhysics.PHYS_Walking || enemy.Physics == Actor.EPhysics.PHYS_Falling)
             : (enemy.Physics == Actor.EPhysics.PHYS_Walking &&

@@ -3126,6 +3126,113 @@ namespace {
         return r;
     }
 
+    // PHYSXCPU: Force CPU-only PhysX inside BatmanAK.exe while the VR mod is loaded
+    // so users never have to change NVIDIA Control Panel -> PhysX Processor -> CPU.
+    // Blocking PhysX3Gpu_x64.dll and PhysXDevice64.dll makes PxCreateCudaContextManager
+    // cleanly return nullptr (identical to AMD/Intel or NVIDIA CPU PhysX), preventing
+    // PhysX3Gpu/APEX CUDA crashes and deadlocks without touching global system settings.
+    using LoadLibAFn   = HMODULE(WINAPI*)(LPCSTR);
+    using LoadLibWFn   = HMODULE(WINAPI*)(LPCWSTR);
+    using LoadLibExAFn = HMODULE(WINAPI*)(LPCSTR, HANDLE, DWORD);
+    using LoadLibExWFn = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
+    LoadLibAFn   oLoadLibraryA   = nullptr;
+    LoadLibWFn   oLoadLibraryW   = nullptr;
+    LoadLibExAFn oLoadLibraryExA = nullptr;
+    LoadLibExWFn oLoadLibraryExW = nullptr;
+    LONG g_physxGpuBlocked = 0;
+
+    bool is_blocked_physx_gpu_a(LPCSTR name)
+    {
+        if (!name) return false;
+        const char* base = name;
+        for (const char* p = name; *p; ++p)
+            if (*p == '\\' || *p == '/') base = p + 1;
+        return _stricmp(base, "PhysX3Gpu_x64.dll") == 0 ||
+               _stricmp(base, "PhysXDevice64.dll") == 0 ||
+               _stricmp(base, "PhysX3Gpu_x64") == 0 ||
+               _stricmp(base, "PhysXDevice64") == 0;
+    }
+
+    bool is_blocked_physx_gpu_w(LPCWSTR name)
+    {
+        if (!name) return false;
+        const wchar_t* base = name;
+        for (const wchar_t* p = name; *p; ++p)
+            if (*p == L'\\' || *p == L'/') base = p + 1;
+        return _wcsicmp(base, L"PhysX3Gpu_x64.dll") == 0 ||
+               _wcsicmp(base, L"PhysXDevice64.dll") == 0 ||
+               _wcsicmp(base, L"PhysX3Gpu_x64") == 0 ||
+               _wcsicmp(base, L"PhysXDevice64") == 0;
+    }
+
+    HMODULE WINAPI hkLoadLibraryA(LPCSTR lpLibFileName)
+    {
+        if (is_blocked_physx_gpu_a(lpLibFileName)) {
+            InterlockedIncrement(&g_physxGpuBlocked);
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return nullptr;
+        }
+        return oLoadLibraryA(lpLibFileName);
+    }
+
+    HMODULE WINAPI hkLoadLibraryW(LPCWSTR lpLibFileName)
+    {
+        if (is_blocked_physx_gpu_w(lpLibFileName)) {
+            InterlockedIncrement(&g_physxGpuBlocked);
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return nullptr;
+        }
+        return oLoadLibraryW(lpLibFileName);
+    }
+
+    HMODULE WINAPI hkLoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)
+    {
+        if (is_blocked_physx_gpu_a(lpLibFileName)) {
+            InterlockedIncrement(&g_physxGpuBlocked);
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return nullptr;
+        }
+        return oLoadLibraryExA(lpLibFileName, hFile, dwFlags);
+    }
+
+    HMODULE WINAPI hkLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)
+    {
+        if (is_blocked_physx_gpu_w(lpLibFileName)) {
+            InterlockedIncrement(&g_physxGpuBlocked);
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return nullptr;
+        }
+        return oLoadLibraryExW(lpLibFileName, hFile, dwFlags);
+    }
+
+    void install_physx_cpu_guard(HMODULE exe)
+    {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (!k32) return;
+        oLoadLibraryA   = (LoadLibAFn)   GetProcAddress(k32, "LoadLibraryA");
+        oLoadLibraryW   = (LoadLibWFn)   GetProcAddress(k32, "LoadLibraryW");
+        oLoadLibraryExA = (LoadLibExAFn) GetProcAddress(k32, "LoadLibraryExA");
+        oLoadLibraryExW = (LoadLibExWFn) GetProcAddress(k32, "LoadLibraryExW");
+        if (!oLoadLibraryA || !oLoadLibraryW || !oLoadLibraryExA || !oLoadLibraryExW) return;
+
+        const wchar_t* mods[] = {
+            nullptr,
+            L"PhysX3_x64.dll",
+            L"PhysX3Common_x64.dll",
+            L"ApexFramework_x64.dll",
+        };
+        int patched = 0;
+        for (const wchar_t* modName : mods) {
+            HMODULE m = modName ? GetModuleHandleW(modName) : exe;
+            if (!m) continue;
+            if (patch_import(m, "KERNEL32.dll", "LoadLibraryA",   (void*)&hkLoadLibraryA))   ++patched;
+            if (patch_import(m, "KERNEL32.dll", "LoadLibraryW",   (void*)&hkLoadLibraryW))   ++patched;
+            if (patch_import(m, "KERNEL32.dll", "LoadLibraryExA", (void*)&hkLoadLibraryExA)) ++patched;
+            if (patch_import(m, "KERNEL32.dll", "LoadLibraryExW", (void*)&hkLoadLibraryExW)) ++patched;
+        }
+        log_add("physx cpu guard: patched %d LoadLibrary IAT slots (GPU PhysX disabled for VR stability)", patched);
+    }
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -3227,6 +3334,8 @@ void akvr_early_init(HINSTANCE self)
 
     HMODULE exe = GetModuleHandleW(nullptr);        // BatmanAK.exe
     if (!exe) return;
+
+    install_physx_cpu_guard(exe);
 
     const char* U = "USER32.dll";
     akvr::desktop::install_cursor_hooks(exe, patch_import);

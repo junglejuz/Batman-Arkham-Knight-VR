@@ -114,6 +114,8 @@ struct OrientationTarget {
     uint64_t time;
     uint64_t binding;
     float meshZ = NAN;
+    akvr::ik::Quat meshRot{};
+    bool hasMeshRot = false;
 };
 std::array<OrientationTarget, 2> orientations{};
 std::array<std::atomic<unsigned>, 2> stepRebases{};
@@ -202,7 +204,9 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
     auto* effector = static_cast<std::byte*>(control) + 248;
     bool adjusted = false;
     akvr::ik::Vec3 originalTarget{}, correctedTarget{};
-    const bool locked = std::isfinite(target.meshZ) && now - target.time <= 45 &&
+    akvr::ik::Quat desiredWrist = target.pose.orientation;
+    const bool wantsRebase = std::isfinite(target.meshZ) || target.hasMeshRot;
+    const bool locked = wantsRebase && now - target.time <= 45 &&
         TryAcquireSRWLockExclusive(&orientationLock);
     if (locked && orientations[side].time == target.time &&
         orientations[side].binding == target.binding &&
@@ -210,8 +214,26 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
         originalTarget = read<akvr::ik::Vec3>(control, 248);
         if (std::memcmp(&originalTarget, &target.pose.target, sizeof(originalTarget)) == 0) {
             const auto body = read<BoneAtom>(mesh, 2320);
-            const auto correction = akvr::ik::step_effector_delta(body.position.z - target.meshZ, body.scale, body.rotation);
-            correctedTarget = originalTarget + correction;
+            correctedTarget = originalTarget;
+            if (target.hasMeshRot) {
+                akvr::ik::Quat bodyRot{};
+                if (akvr::ik::unit(body.rotation, bodyRot)) {
+                    const akvr::ik::Quat invBody{-bodyRot.x, -bodyRot.y, -bodyRot.z, bodyRot.w};
+                    akvr::ik::Quat deltaRot{};
+                    if (akvr::ik::unit(akvr::ik::multiply(invBody, target.meshRot), deltaRot) &&
+                        std::fabs(deltaRot.w) > 0.707f &&
+                        1.f - std::fabs(deltaRot.w) > 1e-7f) {
+                        correctedTarget = akvr::ik::rotate(deltaRot, correctedTarget);
+                        akvr::ik::Quat rebasedWrist{};
+                        if (akvr::ik::unit(akvr::ik::multiply(deltaRot, desiredWrist), rebasedWrist))
+                            desiredWrist = rebasedWrist;
+                    }
+                }
+            }
+            if (std::isfinite(target.meshZ)) {
+                const auto correction = akvr::ik::step_effector_delta(body.position.z - target.meshZ, body.scale, body.rotation);
+                correctedTarget = correctedTarget + correction;
+            }
             adjusted = std::memcmp(&originalTarget, &correctedTarget, sizeof(originalTarget)) != 0;
             if (adjusted) std::memcpy(effector, &correctedTarget, sizeof(correctedTarget));
         }
@@ -241,7 +263,7 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
     thread_local RollHistory histories[2]{};
     auto& history = histories[side];
     if (history.binding != target.binding) history = {target.binding, {}};
-    if (!akvr::ik::orient_limb(hand.position - forearm.position, target.pose.orientation, forearm.rotation, hand.rotation,
+    if (!akvr::ik::orient_limb(hand.position - forearm.position, desiredWrist, forearm.rotation, hand.rotation,
                               twist ? twist(side) : 0.f, &history.twist)) return;
     const float upperFollowDeg = akvr::ik::upper_arm_follow_degrees(history.twist.continuous);
     akvr::ik::roll_segment(forearm.position - upper.position, upperFollowDeg + (roll ? roll(side) : 0.f),
@@ -542,8 +564,9 @@ extern "C" __declspec(dllexport) int akvr_finger_evaluation_counts(uintptr_t mes
     return 1;
 }
 
-extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v2(
-    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose, float meshZ) {
+extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v3(
+    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose,
+    float meshZ, const akvr::ik::Quat* meshRot) {
     if (side >= orientations.size() || !orientationReady.load())
         return 0;
     if ((mesh || control) && (!mesh || !control || !pose))
@@ -559,6 +582,8 @@ extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v2(
         next.control = control;
         next.time = GetTickCount64();
         next.meshZ = meshZ;
+        if (meshRot && akvr::ik::unit(*meshRot, next.meshRot))
+            next.hasMeshRot = true;
     }
     AcquireSRWLockExclusive(&orientationLock);
     if (next.mesh) {
@@ -566,12 +591,17 @@ extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v2(
         next.binding = next.mesh == previous.mesh && next.control == previous.control &&
             next.time >= previous.time && next.time - previous.time <= 100
             ? previous.binding : ++nextOrientationBinding;
-        if (std::isfinite(next.meshZ))
+        if (std::isfinite(next.meshZ) || next.hasMeshRot)
             std::memcpy(reinterpret_cast<std::byte*>(control) + 248, &next.pose.target, sizeof(next.pose.target));
     }
     orientations[side] = next;
     ReleaseSRWLockExclusive(&orientationLock);
     return 1;
+}
+
+extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v2(
+    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose, float meshZ) {
+    return akvr_arm_calibrated_pose_publish_v3(side, mesh, control, pose, meshZ, nullptr);
 }
 
 extern "C" __declspec(dllexport) int akvr_arm_effector_matches(uintptr_t control, const akvr::ik::Vec3* target) {

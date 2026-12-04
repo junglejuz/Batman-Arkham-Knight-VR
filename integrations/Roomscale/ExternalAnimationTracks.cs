@@ -7,10 +7,22 @@ using System.Text.Json;
 namespace AKVRRoomscale;
 
 // Uniformly sampled local poses in Knight's skeleton order, in centimeters and XYZW.
-internal sealed record ExternalAnimationTracks(string Name, float Rate, string[] Bones, float[][] Frames, string? PosePolicy = null)
+internal sealed record ExternalAnimationTracks(string Name, float Rate, string[] Bones, float[][] Frames,
+    string? PosePolicy = null, ExternalAnimationTracks.Facing? OpeningFacing = null, float? RootReferenceZ = null,
+    bool GroundedContact = false)
 {
+    internal sealed record Facing(float[] Component, float[] RootLocal, float PreviewDegrees)
+    {
+        internal Vector3 ComponentVector => new(Component[0], Component[1], Component[2]);
+        internal Vector3 RootVector => new(RootLocal[0], RootLocal[1], RootLocal[2]);
+        internal bool IsValid => Unit(Component) && Unit(RootLocal) && float.IsFinite(PreviewDegrees);
+        private static bool Unit(float[] values) => values is { Length: 3 } &&
+            Array.TrueForAll(values, float.IsFinite) &&
+            MathF.Abs(values[0]*values[0] + values[1]*values[1] + values[2]*values[2] - 1f) < 0.005f;
+    }
     internal float Duration => (Frames.Length - 1) / Rate;
-    internal bool HasAnatomicalBake => PosePolicy is "KnightAnatomicalV2" or "KnightNativeJointFramesV3";
+    internal bool IsCueKnockdown => Name is "AKVR_Shadow_BsAi_030_Kdwn" or "AKVR_Shadow_BsAi_030_Kdwn_CueLeft";
+    internal bool HasAnatomicalBake => PosePolicy is "KnightAnatomicalV2" or "KnightNativeJointFramesV3" or "KnightAlignedFacingV4" or "KnightNativeCoordinatesV5" or "KnightContactV6";
 
     internal static ExternalAnimationTracks Read(string path)
     {
@@ -28,6 +40,11 @@ internal sealed record ExternalAnimationTracks(string Name, float Rate, string[]
             !float.IsFinite(clip.Rate) || clip.Rate is < 1 or > 240 ||
             clip.Bones is not { Length: >= 1 and <= 512 } || clip.Frames is not { Length: >= 2 and <= 2401 })
             throw new InvalidDataException("Invalid clip header.");
+        if (clip.PosePolicy is ("KnightAlignedFacingV4" or "KnightNativeCoordinatesV5" or "KnightContactV6") && clip.OpeningFacing is not { IsValid: true })
+            throw new InvalidDataException("Aligned clip is missing its verified facing frame.");
+        if (clip.PosePolicy == "KnightContactV6" &&
+            (clip.RootReferenceZ is not float reference || !float.IsFinite(reference) || MathF.Abs(reference) > 300f))
+            throw new InvalidDataException("Contact clip is missing its valid root height reference.");
 
         var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string bone in clip.Bones)

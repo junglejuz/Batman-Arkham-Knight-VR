@@ -35,9 +35,10 @@ struct LocomotionBob {
                    bool stabilizeLowPose = false) {
         const bool validGroundZ = std::isfinite(groundZ);
         if (!hasAnchor_) {
-            if (lowPose || !standing || !(dt > 0.f && dt <= .1f)) interrupt();
-            else standingSeconds_ += dt;
-            if (standingSeconds_ < .2f) return false;
+            if (lowPose || !(dt > 0.f && dt <= .1f)) { interrupt(); return false; }
+            // Seed the upright anchor immediately (even if already moving at combat-challenge start)
+            // so head-bob stabilization and g_fpTorsoAnchor are active from frame 1, then gently
+            // refine to the exact standing height once standing still.
             const float c = std::cos(yaw), s = std::sin(yaw);
             const float dx = center[0] - root[0], dy = center[1] - root[1];
             local_[0] = c * dx + s * dy;
@@ -121,14 +122,22 @@ struct LocomotionBob {
                 center[axis] += (crouchedPos[axis] - center[axis]) * crouchBlend;
         }
 
-        if (smoothSteps && validGroundZ && !lowPose && poseWeight_ == 0.f && dt > 0.f && dt <= .1f) {
-            if (!std::isfinite(previousStepZ_)) previousStepZ_ = upright[2];
-            const float change = upright[2] - previousStepZ_;
-            // Ease small elevation changes in either direction. Rebase at cuts
-            // and keep the vertical offset bounded on consecutive steps.
-            stepOffset_ = std::fabs(change) <= 24.f
-                ? std::fmax(-16.f, std::fmin(16.f, stepOffset_ - change)) * std::exp(-dt / .065f) : 0.f;
-            previousStepZ_ = upright[2];
+        if (validGroundZ && !lowPose && poseWeight_ == 0.f && dt > 0.f && dt <= .1f) {
+            if (smoothSteps) {
+                if (!std::isfinite(previousStepZ_)) previousStepZ_ = upright[2];
+                const float change = upright[2] - previousStepZ_;
+                // Ease small elevation changes in either direction. Rebase at cuts
+                // and keep the vertical offset bounded on consecutive steps.
+                stepOffset_ = std::fabs(change) <= 24.f
+                    ? std::fmax(-16.f, std::fmin(16.f, stepOffset_ - change)) * std::exp(-dt / .065f) : 0.f;
+                previousStepZ_ = upright[2];
+            } else {
+                // Smoothly decay any remaining step offset when airborne and clear previousStepZ_
+                // so the first frame of landing re-seeds cleanly instead of bouncing as a curb step.
+                stepOffset_ *= std::exp(-dt / .065f);
+                if (std::fabs(stepOffset_) < 0.05f) stepOffset_ = 0.f;
+                previousStepZ_ = NAN;
+            }
             upright[2] += stepOffset_;
         } else if (!hasCrouchAnchor_) {
             reset_step();

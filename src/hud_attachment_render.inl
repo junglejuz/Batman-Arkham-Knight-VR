@@ -401,6 +401,29 @@ void measure(CaptureView& view, int slot = -1) {
     view.waiting = true;
 }
 
+float gadget_reticle_width(ID3D11Texture2D* isolated) {
+    static CaptureView sample;
+    static uint64_t nextMeasure = 0;
+    const auto now = GetTickCount64();
+    if (isolated && now >= nextMeasure && build() && use_image(sample, isolated) && !sample.layout.ready()) {
+        nextMeasure = now + 100;
+        ComPtr<ID3D11DeviceContext1> context;
+        if (SUCCEEDED(g_ctx->QueryInterface(IID_PPV_ARGS(context.GetAddressOf())))) {
+            ComPtr<ID3DDeviceContextState> previous;
+            context->SwapDeviceContextState(render_state.Get(), previous.GetAddressOf());
+            g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            measure(sample);
+            context->SwapDeviceContextState(previous.Get(), nullptr);
+        }
+    }
+    if (!sample.layout.ready() || !sample.width || !sample.height) return 0.f;
+    const auto& box = sample.layout.bounds;
+    const float width = float(box.right - box.left) / sample.width;
+    const float height = float(box.bottom - box.top) / sample.height;
+    // Reject captures that include other native aim widgets.
+    return width >= .003f && width <= .15f && height <= .16f ? width : 0.f;
+}
+
 XrQuaternionf adjust_rotation(const Adjustment& adjustment) {
     constexpr float half_radian_per_degree = 0.00872664626f;
     const float pitch = adjustment.rotation[0] * half_radian_per_degree;

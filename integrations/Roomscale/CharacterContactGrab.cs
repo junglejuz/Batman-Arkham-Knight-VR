@@ -157,6 +157,7 @@ internal sealed class CharacterContactGrab
         }
 
         if (bestPawn == null || bestMesh == null) return;
+        ImportedPosePreview.ReleaseLandingForGrab(bestPawn);
         Quaternion invHand = Quaternion.Conjugate(wristRot);
         _holds[side] = new RagdollHold
         {

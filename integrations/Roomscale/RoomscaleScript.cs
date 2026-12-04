@@ -58,6 +58,15 @@ public sealed unsafe class RoomscaleScript : Script
     private int _challengeRound = -1;
     private long _challengeOutOfCombatSince;
     private float? _movementFacing;
+    private bool _ownDesiredRotation;
+    private IntPtr _patchedPoseStancesPawn;
+    private IntPtr _hookedCombatController;
+    private long _nextCombatWalkDiagAt;
+    private int _combatWalkDiagCount;
+    private IntPtr _lastPoseWeaponPtr;
+    private IntPtr _lastCombatPoseConfigPtr;
+    private string? _lastIdleStanceSeen;
+    private readonly System.Collections.Generic.HashSet<IntPtr> _patchedPoseConfigs = new();
     private long _lastGroundedBodyAt;
     private bool _fpCoverDisabled;
     private long _nextCoverDisableAt;
@@ -583,6 +592,7 @@ public sealed unsafe class RoomscaleScript : Script
         _stickTurnUntil=0;
         _lastGameplayYaw=null;
         _movementFacing=null;
+        _ownDesiredRotation=false;
         _standingFacing=null;
         _appliedStandingFacing=null;
         _stopFacingUntil=0;
@@ -601,7 +611,14 @@ public sealed unsafe class RoomscaleScript : Script
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SprintPublish(IntPtr pawn, IntPtr mesh, IntPtr controller);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void CombatPosePublish(IntPtr playerAnim, int combatNameIndex, int enabled);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void CombatPoseStats(out int hookState, out int playerCalls, out int blocked);
     private SprintPublish? _sprintPublish;
+    private CombatPosePublish? _combatPosePublish;
+    private CombatPoseStats? _combatPoseStats;
+    private int _combatFNameIndex;
+    private int _lastCombatPoseHookState;
+    private int _lastCombatPoseBlocked;
     private Version? _sprintState;
     private Version? _sprintRootMode;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SprintDiagnostics([Out, MarshalAs(UnmanagedType.LPArray, SizeConst=9)] int[] values);
@@ -625,6 +642,7 @@ public sealed unsafe class RoomscaleScript : Script
                 var state = GetProcAddress(module, "akvr_sprint_physics_state");
                 var mode = GetProcAddress(module, "akvr_sprint_physics_root_mode");
                 var diagnostics = GetProcAddress(module, "akvr_sprint_physics_diagnostics");
+                var yawStats = GetProcAddress(module, "akvr_yaw_guard_stats");
                 if (publish != IntPtr.Zero && state != IntPtr.Zero && mode != IntPtr.Zero)
                 {
                     _sprintPublish = Marshal.GetDelegateForFunctionPointer<SprintPublish>(publish);
@@ -632,6 +650,8 @@ public sealed unsafe class RoomscaleScript : Script
                     _sprintRootMode = Marshal.GetDelegateForFunctionPointer<Version>(mode);
                     if (diagnostics != IntPtr.Zero)
                         _sprintDiagnostics = Marshal.GetDelegateForFunctionPointer<SprintDiagnostics>(diagnostics);
+                    if (yawStats != IntPtr.Zero)
+                        _combatPoseStats = Marshal.GetDelegateForFunctionPointer<CombatPoseStats>(yawStats);
                 }
             }
         }
@@ -639,7 +659,8 @@ public sealed unsafe class RoomscaleScript : Script
         // Both gait speeds use the same root-motion consumer. Keep ownership
         // through ordinary start/stop transitions and let physics check the mode.
         bool eligible = allowed && pawn is { IsValid: true, Health: > 0, bIsCrouched: false,
-            bLockDesiredRotation: false, bDesiredRotationSet: false, bDoingAutonmousMovement: false } &&
+            bLockDesiredRotation: false, bDoingAutonmousMovement: false } &&
+            (!pawn.bDesiredRotationSet || _ownDesiredRotation) &&
             pawn.CurrentSpecialMove == null &&
             _controller is { IsValid: true, bCinematicMode: false, bForceCrouch: false, CurrentHidePoint: null } &&
             _controller.Pawn?.Ptr == pawn.Ptr && _firstPersonGameplay?.Invoke() == 1 && TryViewBaseYaw(out _) &&
@@ -650,6 +671,16 @@ public sealed unsafe class RoomscaleScript : Script
              anim.IsInAnyAutomaticTransition(RAnimUtil.EFuzziness.FUZZ_Exact, out _));
         _sprintPublish(eligible ? pawn!.Ptr : IntPtr.Zero,
             eligible ? pawn!.Mesh.Ptr : IntPtr.Zero, eligible ? _controller!.Ptr : IntPtr.Zero);
+        if (_combatPoseStats != null)
+        {
+            _combatPoseStats(out int hs, out int rmBlk, out int frBlk);
+            if (hs != _lastCombatPoseHookState || ((rmBlk + frBlk) > 0 && _lastCombatPoseBlocked == 0))
+            {
+                _lastCombatPoseHookState = hs;
+                _lastCombatPoseBlocked = rmBlk + frBlk;
+                BmSDK.Framework.Debug.Log($"AKVR native yaw guard: state={hs} (1=RMRM,2=FaceRot,3=both) rmrmBlocked={rmBlk} faceRotBlocked={frBlk}");
+            }
+        }
         int stateNow = _sprintState!();
         if (stateNow != _lastSprintState)
         {
@@ -665,12 +696,142 @@ public sealed unsafe class RoomscaleScript : Script
             BmSDK.Framework.Debug.Log($"AKVR sprint gates eligible={eligible} desiredRotation={pawn.bDesiredRotationSet} autonomous={pawn.bDoingAutonmousMovement} calls/published/matched/owner/input/mode/corrected/root/previous={string.Join(',',_sprintCounters)}");
         }
     }
+    private void PatchCombatPoseConfigs(RPawnPlayer pawn, RAnimNode_Pose anim)
+    {
+        try
+        {
+            var curWeapon = anim.PosePlayer.CurrentWeapon;
+            var combatCfg = pawn.PoseConfig_Combat;
+            string curIdle = anim.GetIdleStance().ToString();
+            IntPtr curWeaponPtr = curWeapon is { IsValid: true } ? curWeapon.Ptr : IntPtr.Zero;
+            IntPtr combatCfgPtr = combatCfg is { IsValid: true } ? combatCfg.Ptr : IntPtr.Zero;
+            if (curWeaponPtr == _lastPoseWeaponPtr &&
+                combatCfgPtr == _lastCombatPoseConfigPtr &&
+                curIdle == _lastIdleStanceSeen)
+                return;
+            _lastPoseWeaponPtr = curWeaponPtr;
+            _lastCombatPoseConfigPtr = combatCfgPtr;
+            _lastIdleStanceSeen = curIdle;
+
+            var visitedWeapons = new System.Collections.Generic.HashSet<IntPtr>();
+            var configs = new System.Collections.Generic.List<RPoseConfig>();
+            var seenConfigs = new System.Collections.Generic.HashSet<IntPtr>();
+
+            void CollectWeapon(RWeaponConfig? w)
+            {
+                if (w is not { IsValid: true } || !visitedWeapons.Add(w.Ptr))
+                    return;
+                var list = w.PoseConfigs;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var c = list[i];
+                    if (c is { IsValid: true } && seenConfigs.Add(c.Ptr))
+                        configs.Add(c);
+                }
+                var ext = w.Extends;
+                for (int i = 0; i < ext.Count; i++)
+                    CollectWeapon(ext[i]);
+            }
+
+            if (curWeapon is RBMWeapon curBmWeapon)
+                CollectWeapon(curBmWeapon.WeaponConfig);
+            CollectWeapon(pawn.UnarmedWeaponConfig);
+            CollectWeapon(pawn.OverrideUnarmedWeaponConfig);
+            if (combatCfg is { IsValid: true } && seenConfigs.Add(combatCfg.Ptr))
+                configs.Add(combatCfg);
+
+            // Also scan all loaded RPoseConfigs for Batman's combat pose configs
+            // (which may live on a separate RPoseConfig not attached to UnarmedWeaponConfig).
+            foreach (var cfg in Game.FindObjects<RPoseConfig>())
+            {
+                if (cfg is { IsValid: true } && seenConfigs.Add(cfg.Ptr))
+                    configs.Add(cfg);
+            }
+
+            bool haveTemplate = false;
+            RPoseConfig.FPose template = default;
+            int bestTemplateAnims = -1;
+            string templateSource = "none";
+
+            foreach (var cfg in configs)
+            {
+                string cfgName = cfg.Name.ToString();
+                if (!cfgName.Contains("Bm", StringComparison.OrdinalIgnoreCase) &&
+                    !cfgName.Contains("Batman", StringComparison.OrdinalIgnoreCase) &&
+                    !cfgName.Contains("Player", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var poses = cfg.Poses;
+                for (int i = 0; i < poses.Count; i++)
+                {
+                    var p = poses[i];
+                    if (p.MovementStance.ToString().Equals("Standing", StringComparison.OrdinalIgnoreCase) &&
+                        p.WeaponStance.ToString().Equals("Relaxed", StringComparison.OrdinalIgnoreCase) &&
+                        p.IdleStance.ToString().Equals("None", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int animCount = p.Movement.Anims.Count;
+                        if (!haveTemplate || animCount > bestTemplateAnims)
+                        {
+                            template = p;
+                            haveTemplate = true;
+                            bestTemplateAnims = animCount;
+                            templateSource = $"{cfgName}[{i}](style={p.Movement.Style},anims={animCount},strafe={p.Movement.StrafeAnims.Count},forceStrafe={p.Movement.ForceAllowStrafe})";
+                        }
+                    }
+                }
+            }
+
+            int totalPatched = 0;
+            // Disable StrafeAnims on PoseConfig_BmStanding[0] so UE3 never switches to forward-locked strafe.
+            if (haveTemplate)
+            {
+                foreach (var cfg in configs)
+                {
+                    string cfgName = cfg.Name.ToString();
+                    if (!cfgName.Equals("PoseConfig_BmStanding", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (_patchedPoseConfigs.Contains(cfg.Ptr)) continue;
+                    var poses = cfg.Poses;
+                    for (int i = 0; i < poses.Count; i++)
+                    {
+                        var p = poses[i];
+                        if (p.MovementStance.ToString().Equals("Standing", StringComparison.OrdinalIgnoreCase) &&
+                            (p.WeaponStance.ToString().Equals("Relaxed", StringComparison.OrdinalIgnoreCase) ||
+                             p.WeaponStance.ToString().Equals("None", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            var mov = p.Movement;
+                            mov.ForceAllowStrafe = false;
+                            var strafes = mov.StrafeAnims;
+                            for (int s = 0; s < strafes.Count; s++)
+                            {
+                                var st = strafes[s];
+                                st.Disabled = true;
+                                strafes[s] = st;
+                            }
+                            mov.StrafeAnims = strafes;
+                            p.Movement = mov;
+                            poses[i] = p;
+                            totalPatched++;
+                        }
+                    }
+                    _patchedPoseConfigs.Add(cfg.Ptr);
+                }
+            }
+
+            if (totalPatched > 0)
+                BmSDK.Framework.Debug.Log($"AKVR PoseConfig_BmStanding strafe disabled: patched={totalPatched} idle={curIdle}");
+        }
+        catch (Exception ex)
+        {
+            BmSDK.Framework.Debug.Log($"AKVR PatchCombatPoseConfigs error: {ex.Message}");
+        }
+    }
+
     private void BodyTick(RPawnPlayer? pawn,bool allowed)
     {
         if(_bodyQuery==null) return;
         try {
             if(_motorPawn!=pawn) { _motorPawn=pawn; _motorVelocity=0; ResetStickTurn(); }
-            if(!allowed || pawn==null || MotionCombat.IsStabilizingBody) { ResetStickTurn(); _bodyQuery(IntPtr.Zero,0,0,out _,out _); _bodyObserve?.Invoke(IntPtr.Zero,0,0,0); _motorVelocity=0; return; }
+            if(!allowed || pawn==null) { ResetStickTurn(); _bodyQuery(IntPtr.Zero,0,0,out _,out _); _bodyObserve?.Invoke(IntPtr.Zero,0,0,0); _motorVelocity=0; return; }
             int actual=(int)MathF.Round(pawn.Rotation.Yaw*(65536f/360f));
             int request=_bodyQuery(pawn.Ptr,1,actual,out int desired,out float dt);
             if(request==0) { ResetStickTurn(); _bodyObserve?.Invoke(IntPtr.Zero,0,0,0); _motorVelocity=0; return; }
@@ -683,6 +844,13 @@ public sealed unsafe class RoomscaleScript : Script
             // unless rotation is hard-locked.
             bool hitReaction = pawn is RPawnPlayerCombat bm && bm.CombatMove is RCombatMove_BatmanHit;
             bool inFirstPerson = _firstPersonGameplay?.Invoke() == 1;
+            bool gadgetAimNow = _controller is { IsValid: true } cAim && (cAim.bAimGadgetPressed || cAim.bAimingWithBatarang);
+            // In first-person gameplay, cancel FaceAtRequest (which locks yaw to enemies).
+            if (inFirstPerson && !onRailing && !pawn.bLockDesiredRotation && !gadgetAimNow && current.Active)
+            {
+                anim.StopFaceAt();
+                current = anim.PosePlayer.FaceAtRequest.Target;
+            }
             // In first-person gameplay, NEVER yield torso yaw to UE3's FaceAtRequest or bDesiredRotationSet
             // (which backward-walk and combat transitions use to spin Batman 180 deg to face the camera!).
             // Only yield for hard-locked scripted moves (bLockDesiredRotation).
@@ -820,6 +988,7 @@ public sealed unsafe class RoomscaleScript : Script
                 // Always smooth through BodyFacingPolicy.Track so stick turns stay responsive
                 // without passing raw 1-frame HMD jitter into the torso/hands.
                 float startHeading = _appliedStandingFacing ?? before;
+                if (MathF.Abs(AngleDelta(goal, startHeading)) > 65f) startHeading = goal;
                 next = BodyFacingPolicy.Track(startHeading, goal, dt);
             }
             else
@@ -832,12 +1001,18 @@ public sealed unsafe class RoomscaleScript : Script
             if(MathF.Abs(AngleDelta(next,before))>.0001f || (inFirstPerson && matchHeading && !onRailing)) {
                 pawn.SetYawRadians(next*(MathF.PI/180));
                 if ((groundedCrouch || (inFirstPerson && matchHeading)) && !onRailing) {
-                    // Align DesiredRotation (in degrees in BmSDK) with the smoothed heading so UE3's
-                    // PhysicsRotation NEVER pulls the body 180 deg backward when walking backward or landing!
-                    pawn.bDesiredRotationSet = false;
+                    // Set bDesiredRotationSet = true with DesiredRotation.Yaw = next so UE3's
+                    // PhysicsRotation agrees with our VR heading instead of pulling pawnYaw +-1 deg
+                    // sideways/backward every alternating frame! Track _ownDesiredRotation so
+                    // PublishLocomotion (AkvrSprintSteering) stays eligible for 1:1 stick locomotion.
+                    pawn.bDesiredRotationSet = true;
+                    _ownDesiredRotation = true;
                     var desiredRot = pawn.DesiredRotation;
                     desiredRot.Yaw = next;
                     pawn.DesiredRotation = desiredRot;
+                    // Cancel RAnimNode_Pose's native MovementOutput.YawVelocity (-6.0 rad/s in combat!)
+                    // while VR owns the torso heading so UE3 stops fighting pawn.Rotation.Yaw by +-5.7 deg/frame!
+                    anim.OverrideYawVelocity(0f);
                 }
                 float after=pawn.Rotation.Yaw;
                 result=MathF.Abs(AngleDelta(after,before))>.0001f && MathF.Abs(AngleDelta(after,next))<.02f?1:0;
@@ -936,5 +1111,35 @@ public sealed unsafe class RoomscaleScript : Script
             State(2);
             BmSDK.Framework.Debug.Log("AKVR roomscale helper stopped after error: "+error.Message);
         }
+    }
+}
+
+[ScriptComponent]
+public sealed class FirstPersonPlayerPoseHook : ScriptComponent<RPawnPlayer>
+{
+    [ComponentRedirect(nameof(RPawnPlayer.GetDesiredPoseType))]
+    private RPawnPlayer.EBatmanPoseType GetDesiredPoseType()
+    {
+        var desired = Owner.GetDesiredPoseType();
+        return (int)desired == 1 ? (RPawnPlayer.EBatmanPoseType)0 : desired;
+    }
+}
+
+[ScriptComponent]
+public sealed class FirstPersonCombatWalkHook : ScriptComponent<RPlayerControllerCombat>
+{
+    internal static bool FakeOutOfCombat;
+    private static int _intercepted;
+
+    [ComponentRedirect(nameof(RPlayerControllerCombat.IsInCombat))]
+    private bool IsInCombat(bool bForceCheck)
+    {
+        if (FakeOutOfCombat)
+        {
+            if (++_intercepted == 1 || _intercepted == 100)
+                BmSDK.Framework.Debug.Log($"AKVR IsInCombat spoofed false while walking (count={_intercepted})");
+            return false;
+        }
+        return Owner.IsInCombat(bForceCheck);
     }
 }

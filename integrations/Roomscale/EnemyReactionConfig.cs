@@ -30,6 +30,8 @@ internal enum ReactionGesture
     BatclawPull,
     BatclawLaunch,
     BatclawSlowMoSlam,
+    VaultContact,
+    AerialVaultPunch,
 }
 
 // One gesture's enemy reaction. Units: Unreal units (100 uu = 1 m), uu/s, degrees, milliseconds.
@@ -143,9 +145,13 @@ internal static class EnemyReactionConfig
         spec.EndsWith(":M", StringComparison.Ordinal) ? (spec[..^2], true) : (spec, false);
 
     // Picks the clip for a hit: side < 0 = pushed toward Batman's left, side > 0 = toward his right, 0 = straight.
-    internal static ClipChoice AnimationFor(ReactionProfile p, int side) =>
-        side < 0 && p.AnimationToLeft.IsSet ? p.AnimationToLeft :
-        side > 0 && p.AnimationToRight.IsSet ? p.AnimationToRight : p.Animation;
+    internal static ClipChoice AnimationFor(ReactionProfile p, int side)
+    {
+        var choice = side < 0 && p.AnimationToLeft.IsSet ? p.AnimationToLeft :
+            side > 0 && p.AnimationToRight.IsSet ? p.AnimationToRight : p.Animation;
+        return p.Gesture == "DiagUpLeft" && choice.Clip == "AKVR_Shadow_BsAi_030_Kdwn"
+            ? choice with { Clip = "AKVR_Shadow_BsAi_030_Kdwn_CueLeft" } : choice;
+    }
 
     private static ClipChoice ReadClip(JsonElement v, ClipChoice fallback, string gesture, string name, List<string> warnings)
     {
@@ -257,6 +263,11 @@ internal static class EnemyReactionConfig
             Damage = 18f, PushPower = 260f, LiftPower = -460f, ImpulseHorizontal = 580f, ImpulseVertical = 180f,
             HeavyImpact = true, AllowKo = true,
         };
+        all[(int)ReactionGesture.VaultContact] = new()
+            { Reaction = "RDmgType_ShockedStumble", Damage = 0f, KeepStanding = true, AllowKo = false };
+        all[(int)ReactionGesture.AerialVaultPunch] = Arrow("RDmgType_BatClawSlam", 500f, 180f, 180f);
+        all[(int)ReactionGesture.AerialVaultPunch].Damage = 12f;
+        all[(int)ReactionGesture.AerialVaultPunch].TargetBone = "Chest";
         foreach (var gesture in Enum.GetValues<ReactionGesture>()) all[(int)gesture].Gesture = gesture.ToString();
         return all;
     }

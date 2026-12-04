@@ -36,7 +36,7 @@ internal static class EnemyAnimPlayer
         public System.Numerics.Vector3 AnchorPos;
         public Rotator PrevMeshRot;
         public System.Numerics.Vector3 PrevMeshTrans;
-        public bool Consumed, Trimmed, Turned, HasBaseFacingYaw, HasAnchor, SmoothTurnActive, HasPrevMeshPose, IsPromptPose, InjectOwnBlend, InjectBlendOut;
+        public bool Consumed, Trimmed, Turned, HasBaseFacingYaw, HasAnchor, SmoothTurnActive, HasPrevMeshPose, IsPromptPose, InjectOwnBlend, InjectBlendOut, Replayed;
         public int Logged;
         public RPawnCombat? KoAttacker;
         public RAnimUtil_PosePlayer.FTransitionId Transition;
@@ -46,7 +46,9 @@ internal static class EnemyAnimPlayer
     private readonly record struct MeshPose(Rotator Rot, System.Numerics.Vector3 Trans);
 
     private static readonly Dictionary<nint, Pending> PendingByEnemy = new();
-    private static readonly Dictionary<nint, (ClipChoice Choice, long Until, RPawnCombat? KoAttacker)> PendingImports = new();
+    private static readonly Dictionary<nint, (ClipChoice Choice, long Until, RPawnCombat? KoAttacker, Actor? Facing, int CueSide)> PendingImports = new();
+    private static readonly HashSet<nint> KoPendingEnemies = new();
+    private static readonly Dictionary<nint, (RPawnVillain Enemy, RPawnCombat Attacker, long RetryUntil)> DeferredKoRetries = new();
     private static readonly Dictionary<nint, Stances> LastStances = new();
     private static readonly Dictionary<nint, MeshPose> BaseMeshPose = new();
     private static readonly Dictionary<nint, RPawnVillain> Hooked = new();
@@ -62,6 +64,19 @@ internal static class EnemyAnimPlayer
         "TG_Combat_Knackered", "TG_Combat", "TG_Ragdoll_For_Code", "TGPipe_HitReaction",
     };
 
+    internal static bool IsKoPending(RPawnVillain? enemy) =>
+        enemy is { IsValid: true } &&
+        (KoPendingEnemies.Contains(enemy.Ptr) || ImportedPosePreview.IsKoPendingOrSettled(enemy));
+
+    internal static bool CanPlay(RPawnVillain enemy, ReactionProfile profile, int side)
+    {
+        var choice = EnemyReactionConfig.AnimationFor(profile, side);
+        if (!choice.IsSet || enemy is not { IsValid: true }) return false;
+        if (ImportedPosePreview.IsImportedName(choice.Clip))
+            return ImportedPosePreview.CanPlayReaction(enemy, choice);
+        return FindSequence(choice.Clip) != null;
+    }
+
     // side: -1 = the hit pushes toward Batman's left, +1 = toward his right, 0 = straight (picks the tuner variant).
     internal static void Arm(RPawnVillain enemy, ReactionProfile profile, int side, RPawnCombat? koAttacker = null, Actor? faceTarget = null)
     {
@@ -74,7 +89,8 @@ internal static class EnemyAnimPlayer
             if (enemy is not { IsValid: true }) return;
             if (ImportedPosePreview.IsImportedName(choice.Clip))
             {
-                PendingImports[enemy.Ptr] = (choice, Environment.TickCount64 + WindowMs, koAttacker);
+                int cueSide = profile.Gesture == "DiagUpLeft" ? -1 : profile.Gesture == "DiagUpRight" ? 1 : 0;
+                PendingImports[enemy.Ptr] = (choice, Environment.TickCount64 + WindowMs, koAttacker, faceTarget, cueSide);
                 return;
             }
             var sequence = FindSequence(choice.Clip);
@@ -334,12 +350,22 @@ internal static class EnemyAnimPlayer
     {
         if (PendingImports.Remove(enemy.Ptr, out var imported))
         {
+            if (imported.KoAttacker != null)
+                KoPendingEnemies.Add(enemy.Ptr);
+            if (ImportedPosePreview.CanPlayReaction(enemy, imported.Choice))
+            {
+                PendingByEnemy.Remove(enemy.Ptr);
+                RestoreMeshPose(enemy);
+            }
             bool started = Environment.TickCount64 <= imported.Until &&
-                ImportedPosePreview.PlayReaction(enemy, imported.Choice, imported.KoAttacker);
+                ImportedPosePreview.PlayReaction(enemy, imported.Choice, imported.KoAttacker, imported.Facing, imported.CueSide);
             if (!started && imported.KoAttacker is { IsValid: true } attacker) FinishDeferredKo(enemy, attacker);
             return started;
         }
-        if (!PendingByEnemy.TryGetValue(enemy.Ptr, out var pending) || pending.Consumed) return false;
+        if (!PendingByEnemy.TryGetValue(enemy.Ptr, out var pending)) return false;
+        if (pending.KoAttacker != null)
+            KoPendingEnemies.Add(enemy.Ptr);
+        if (pending.Consumed) return false;
         try
         {
             PlayClipNow(enemy, pending, Environment.TickCount64);
@@ -347,6 +373,11 @@ internal static class EnemyAnimPlayer
         catch (Exception error)
         {
             Debug.Log($"AKVR enemy anim play failed for '{pending.Choice.Clip}': {error.GetType().Name}: {error.Message}");
+            if (pending.KoAttacker is { IsValid: true } attacker)
+            {
+                pending.KoAttacker = null;
+                FinishDeferredKo(enemy, attacker);
+            }
         }
         return false;
     }
@@ -360,6 +391,22 @@ internal static class EnemyAnimPlayer
 
     internal static void Tick(long now)
     {
+        if (DeferredKoRetries.Count > 0)
+        {
+            List<nint>? finishedKo = null;
+            foreach (var (ptr, entry) in DeferredKoRetries)
+            {
+                if (!entry.Enemy.IsValid || entry.Enemy.bDeleteMe || entry.Enemy.Health <= 0 ||
+                    !entry.Attacker.IsValid || now > entry.RetryUntil)
+                {
+                    (finishedKo ??= new()).Add(ptr);
+                    continue;
+                }
+                if (FinishDeferredKo(entry.Enemy, entry.Attacker))
+                    (finishedKo ??= new()).Add(ptr);
+            }
+            if (finishedKo != null) foreach (var ptr in finishedKo) DeferredKoRetries.Remove(ptr);
+        }
         if (PendingByEnemy.Count == 0) return;
         List<nint>? done = null;
         foreach (var (ptr, p) in PendingByEnemy)
@@ -386,6 +433,17 @@ internal static class EnemyAnimPlayer
         bool ours = OurClipPlaying(enemy, p, out var head, out string dominant);
         float length = MathF.Max(0.01f, p.Sequence.SequenceLength);
         float animSec = ours ? enemy.GetTransitionTimeInSeconds(head) : -1f;
+
+        // If UE3's native hit-reaction ChangePose fired a tick AFTER Commit() and overwrote our clip,
+        // re-assert our tuned clip once so beat/gesture animations trigger reliably every time!
+        if (!p.IsPromptPose && !ours && !p.Replayed &&
+            now >= p.StartedAt + 35 && now <= p.StartedAt + 180 &&
+            enemy.Health > 0 && enemy.Physics == Actor.EPhysics.PHYS_Walking)
+        {
+            p.Replayed = true;
+            PlayClipNow(enemy, p, now);
+            return;
+        }
 
         // Optional InPlace lock: pin horizontal root position so the animation plays in the exact same spot!
         if (p.Choice.InPlace && p.HasAnchor)
@@ -591,9 +649,9 @@ internal static class EnemyAnimPlayer
         }
     }
 
-    internal static void FinishDeferredKo(RPawnVillain enemy, RPawnCombat attacker)
+    internal static bool FinishDeferredKo(RPawnVillain enemy, RPawnCombat attacker, bool settleImportedPose = false)
     {
-        if (enemy is not { IsValid: true, bDeleteMe: false, Health: > 0 }) return;
+        if (enemy is not { IsValid: true, bDeleteMe: false, Health: > 0 }) return false;
         try
         {
             var ko = RBMBehaviour_HitReaction.DefaultObject.HitDmgInfo;
@@ -602,9 +660,46 @@ internal static class EnemyAnimPlayer
             ko.DamageAmount = enemy.Health + 10f;
             ko.bCanBeBlocked = false;
             ko.bIgnoreBatmanAttackMove = true;
-            enemy.DamagedBy(ko);
+            if (settleImportedPose)
+            {
+                ko.Impulse = System.Numerics.Vector3.Zero;
+                ko.HitReactionHeading = System.Numerics.Vector3.Zero;
+                ko.bHeavyHit = false;
+                ko.bCritical = false;
+                ko.bWillKnockOverOtherPawns = false;
+                enemy.Velocity = System.Numerics.Vector3.Zero;
+                if (enemy.Mesh is { IsValid: true } mesh)
+                    mesh.UpdateRBBonesFromSpaceBases(true, true);
+            }
+            var result = enemy.DamagedBy(ko);
+            bool accepted = result == RPawnCombat.DamageResult.DMG_KO ||
+                enemy is { IsValid: true, Health: <= 0 };
+            if (!accepted && enemy is { IsValid: true, Health: > 0 })
+            {
+                ko.DamageType = RDmgType_BeatDownCriticalEnd.StaticClass();
+                ko.DamageAmount = enemy.Health + 100f;
+                result = enemy.DamagedBy(ko);
+                accepted = result == RPawnCombat.DamageResult.DMG_KO || enemy.Health <= 0;
+            }
+            if (!accepted && enemy is { IsValid: true, Health: > 0 })
+            {
+                KoPendingEnemies.Add(enemy.Ptr);
+                DeferredKoRetries[enemy.Ptr] = (enemy, attacker, Environment.TickCount64 + 2500);
+            }
+            if (settleImportedPose && enemy is { IsValid: true, Mesh: { IsValid: true } ragdoll })
+            {
+                enemy.Velocity = System.Numerics.Vector3.Zero;
+                ragdoll.SetRBLinearVelocity(System.Numerics.Vector3.Zero);
+                ragdoll.SetRBAngularVelocity(System.Numerics.Vector3.Zero);
+                Debug.Log($"AKVR imported KO handoff: result={result}, health={enemy.Health}, physics={enemy.Physics}, weight={ragdoll.PhysicsWeight:0.00}");
+            }
+            return accepted;
         }
-        catch (Exception error) { Debug.Log($"AKVR deferred animation KO failed: {error.Message}"); }
+        catch (Exception error)
+        {
+            Debug.Log($"AKVR deferred animation KO failed: {error.Message}");
+            return enemy is { IsValid: true, Health: <= 0 };
+        }
     }
 
     private static void RestoreMeshPose(RPawnVillain enemy)
@@ -619,6 +714,8 @@ internal static class EnemyAnimPlayer
     internal static void Reset()
     {
         PendingImports.Clear();
+        KoPendingEnemies.Clear();
+        DeferredKoRetries.Clear();
         foreach (var (ptr, orig) in BaseMeshPose)
         {
             if (Hooked.TryGetValue(ptr, out var pawn) && pawn.IsValid && pawn.Mesh is { IsValid: true } mesh)
@@ -674,20 +771,35 @@ internal static class EnemyAnimPlayer
         catch (Exception) { return null; }
     }
 
-    // Plays Rocksteady's native Redirect_Stumble clip on a vaulted enemy (without needing a JSON profile).
-    internal static void PlayRedirectStumble(RPawnVillain enemy)
+    // Vault contact is visual only. Damage and the optional dive impact are separate.
+    internal static void PlayRedirectStumble(RPawnVillain enemy, Actor player)
     {
         try
         {
             if (enemy is not { IsValid: true } || enemy.Health <= 0) return;
-            var seq = FindSequence("Redirect_Stumble") ?? FindSequence("Combat_Stumble_Left");
-            if (seq == null) return;
+            var profile = EnemyReactionConfig.Get(ReactionGesture.VaultContact);
+            var choice = profile.Animation;
+            AnimSequence? seq = null;
+            if (choice.IsSet)
+            {
+                if (ImportedPosePreview.IsImportedName(choice.Clip))
+                {
+                    Arm(enemy,profile,0,faceTarget:player);
+                    if (Commit(enemy)) return;
+                }
+                else seq = FindSequence(choice.Clip);
+            }
+            if (seq is null)
+            {
+                seq = FindSequence("Redirect_Stumble") ?? FindSequence("Combat_Stumble_Left");
+                if (seq is null) return;
+                choice = new ClipChoice(seq.SequenceName.ToString(), End: 1.15f);
+            }
             EnsureHooked(enemy);
             long now = Environment.TickCount64;
-            var choice = new ClipChoice(seq.SequenceName.ToString(), false, 0f, 1.15f, 0f);
             var pending = new Pending
             {
-                Sequence = seq, Choice = choice, Gesture = "RedirectStumble",
+                Sequence = seq, Choice = choice, Gesture = nameof(ReactionGesture.VaultContact),
                 Until = now, LogUntil = now + LogWindowMs,
             };
             PendingByEnemy[enemy.Ptr] = pending;

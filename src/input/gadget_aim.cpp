@@ -20,6 +20,8 @@ static_assert(sizeof(HandTarget) == 24);
 // The right controller's aim pose in tracking space, with the mapping the arm IK uses at the same moment.
 struct XrAim { float head[3], position[3], rotation[4]; float referenceYaw, baseYaw, units; uint64_t tick; };
 akvr::AtomicSnapshot<HandTarget> target;
+struct BatarangFocus { uintptr_t pawn, actor; float point[3], free[3]; uint64_t tick; };
+akvr::AtomicSnapshot<BatarangFocus> batarangFocus;
 akvr::AtomicSnapshot<XrAim> xrAim;
 std::mutex lock;
 std::map<std::string, int> modes;   // every gadget seen or saved
@@ -169,6 +171,49 @@ static bool world_to_tracking(const float world[3], float out[3])
     XrAim aim{};
     akvr::ik::ArmView view{};
     return fresh_aim(aim) && akvr_arm_ik_latest_view(view) && world_to_tracking(world, out, aim, view);
+}
+
+extern "C" __declspec(dllexport) void akvr_batarang_focus_publish(uintptr_t pawn, uintptr_t actor,
+    float x, float y, float z, float freeX, float freeY, float freeZ)
+{
+    batarangFocus.publish({pawn, actor, {x, y, z}, {freeX, freeY, freeZ}, pawn ? GetTickCount64() : 0});
+}
+
+bool akvr_batarang_focus_point(float out[3], bool& locked)
+{
+    // The stereo compositor calls this once per pair. Glide in world space, so headset motion
+    // never drags the marker off the target. After the glide, follow the live point directly.
+    static uintptr_t pawn = 0, actor = 0;
+    static uint64_t start = 0, lastFrame = 0;
+    static float shown[3]{}, offset[3]{};
+    BatarangFocus focus{};
+    XrAim aim{};
+    akvr::ik::ArmView view{};
+    if (!batarangFocus.read(focus) || !focus.pawn || !recent(focus.tick) ||
+        !fresh_aim(aim) || !akvr_arm_ik_latest_view(view) || focus.pawn != view.pawn) {
+        pawn = 0;
+        return false;
+    }
+
+    const uint64_t now = GetTickCount64();
+    if (pawn != focus.pawn || !recent(lastFrame)) {
+        pawn = focus.pawn;
+        actor = 0;
+        start = 0;
+        std::copy_n(focus.free, 3, shown);
+    }
+    if (actor != focus.actor) {
+        actor = focus.actor;
+        start = now;
+        for (int i = 0; i < 3; ++i) offset[i] = shown[i] - focus.point[i];
+    }
+    constexpr float glideMs = 140.f;
+    const float t = start ? (std::min)(1.f, float(now - start) / glideMs) : 1.f;
+    const float remainder = 1.f - t * t * (3.f - 2.f * t);
+    for (int i = 0; i < 3; ++i) shown[i] = focus.point[i] + offset[i] * remainder;
+    lastFrame = now;
+    locked = actor != 0;
+    return world_to_tracking(shown, out, aim, view);
 }
 
 namespace {

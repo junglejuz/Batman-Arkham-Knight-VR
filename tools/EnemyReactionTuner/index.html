@@ -147,6 +147,9 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
 <dialog id="shadowClipsDlg">
   <h3 style="margin-top:0">Shadow enemy animations</h3>
   <input id="shadowClipSearch" type="search" placeholder="Search clip name or family" aria-label="Search Shadow animations">
+  <select id="shadowClipFamily" aria-label="Shadow animation family">
+    <option value="">All families</option>
+  </select>
   <select id="shadowClipList" size="10" aria-label="Shadow enemy animations" style="width:100%;margin-top:8px"></select>
   <p id="shadowClipStatus" role="status"></p>
   <p style="text-align:right;margin-bottom:0">
@@ -664,6 +667,8 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
 const TOKEN = '__AKVR_TOKEN__';
 const SERVER = location.protocol.startsWith('http') && !TOKEN.startsWith('__');
 const DEFAULTS = JSON.parse(document.getElementById('akvr-defaults').textContent).gestures;
+DEFAULTS.VaultContact = {...DEFAULTS.Straight, reaction: 'RDmgType_ShockedStumble', damage: 0, keepStanding: true, allowKo: false};
+DEFAULTS.AerialVaultPunch = {...DEFAULTS.FlurryFinisher, animation: '', targetBone: 'Chest', damage: 12, pushPower: 500, liftPower: 180};
 const FIELD_ORDER = ['reaction', 'koReaction', 'targetBone', 'startAnimation', 'animation', 'endAnimation', 'animationToLeft', 'animationToRight', 'damage', 'pushPower', 'sideThrow', 'liftPower',
   'impulseHorizontal', 'impulseVertical', 'liftHeight', 'floatMs', 'slowMo', 'flipPitch', 'flipRoll', 'flipMs',
   'stunSeconds', 'keepStanding', 'allowKo', 'heavyImpact', 'deferOthers'];
@@ -735,9 +740,11 @@ const GESTURES = [
   { id: 'BatclawPull', group: 'Batclaw', name: 'Batclaw Pull', glyph: '⇠', desc: 'Yank pulling enemy toward Batman', dir: [-1, 0], scene: 'pull', throwHit: false, uses: ['reaction', 'animation', 'damage', 'pushPower', 'sideThrow', 'liftPower', 'keepStanding', 'deferOthers'] },
   { id: 'BatclawLaunch', group: 'Batclaw', name: 'Batclaw Launch', glyph: '⤒', desc: 'Teleport punch → upside-down slow-mo float', dir: [1, 0], scene: 'launch', throwHit: true, uses: ALL_HIT },
   { id: 'BatclawSlowMoSlam', group: 'Batclaw', name: 'Batclaw Slow-Mo Slam', glyph: '⤓', desc: 'Downward hammer slam finisher from slow-mo', dir: [1, 0], scene: 'slam', throwHit: true, uses: ALL_HIT },
+  { id: 'VaultContact', group: 'Jump over', name: 'Vault Contact', glyph: '⤴', desc: 'Enemy reaction when Batman pushes off their shoulders', dir: [1, 0], scene: 'hit', throwHit: false, onHitOnly: true, uses: ['animation'] },
+  { id: 'AerialVaultPunch', group: 'Jump over', name: 'Aerial Vault Punch', glyph: '↘', desc: 'Enemy reaction when the optional dive punch connects', dir: [1, 0], scene: 'hit', throwHit: true, onHitOnly: true, uses: ['animation'] },
 ];
 for (const g of GESTURES) {
-  if (g.uses.includes('animation')) {
+  if (g.uses.includes('animation') && !g.onHitOnly) {
     for (const extra of ['startAnimation', 'endAnimation', 'animationToLeft', 'animationToRight'])
       if (!g.uses.includes(extra)) g.uses.push(extra);
   }
@@ -991,10 +998,10 @@ const MIRROR_PAIR = {
 };
 function mirrorClipValue(val) {
   const ch = clipOf(val);
-  if (ch.clip.startsWith('AKVR_Shadow_')) return packClip(ch);
+  const imported = ch.clip.startsWith('AKVR_Shadow_');
   return packClip({
     clip: ch.clip,
-    mirror: ch.clip ? !ch.mirror : false,
+    mirror: !!ch.clip && !imported && !ch.mirror,
     start: ch.start,
     end: ch.end,
     turn: ch.turn ? -ch.turn : 0,
@@ -1050,7 +1057,7 @@ const CAPE_SLOTS = [
 ];
 function animationPicker() {
   const oppId = MIRROR_PAIR[current] || null;
-  const slots = current === 'CapeStun' ? CAPE_SLOTS : STAGE_SLOTS;
+  const slots = G[current].onHitOnly ? [['animation', 'On hit']] : current === 'CapeStun' ? CAPE_SLOTS : STAGE_SLOTS;
   if (!slots.some(s => s[0] === clipSlot)) clipSlot = 'animation';
   const wrap = document.createElement('div');
   wrap.className = 'ctl'; wrap.dataset.field = 'animation';
@@ -1166,6 +1173,7 @@ function animationPicker() {
     for (const set of LIB.sets) {
       const clips = set.clips.filter(c =>
         (!c.imported || !['startAnimation', 'endAnimation'].includes(clipSlot)) &&
+        (!c.motionAlias || c.name === cur().clip || c.name.toLowerCase() === q) &&
         (!q || c.name.toLowerCase().includes(q) || set.label.toLowerCase().includes(q)));
       if (!clips.length) continue;
       const og = document.createElement('optgroup'); og.label = `${set.label} · ${set.set}`;
@@ -1180,8 +1188,12 @@ function animationPicker() {
       : (clipSlot === 'startAnimation' || clipSlot === 'endAnimation' ? 'none' : clipSlot === 'animation' ? 'game default' : 'same as Main');
     mirror.checked = ch.mirror; mirror.disabled = !ch.clip || !!c?.imported;
     inPlace.checked = !!ch.inPlace; inPlace.disabled = !ch.clip;
-    for (const el of [turn, cp, cr, ox, oy, oz, ...wrap.querySelectorAll('.aim')]) el.disabled = !!c?.imported;
-    if (c?.imported) hint.textContent = 'Imported Shadow hit pose. Trim and horizontal lock are supported.';
+    if (c?.cueKnockdown) { inPlace.checked = true; inPlace.disabled = true; }
+    if (c?.imported) hint.textContent = c.cueKnockdown
+      ? 'Imported knockdown locks authored horizontal travel. Position offsets still apply.'
+      : 'Turn, tilt and position offsets apply to the imported hit pose in game.';
+    else if (!ch.clip && current === 'AerialVaultPunch') hint.textContent = 'An empty slot uses the Flurry Finisher animation.';
+    else if (!ch.clip && current === 'VaultContact') hint.textContent = 'An empty slot uses Knight’s Redirect Stumble.';
     else hint.textContent = defaultHint;
     edit.style.display = c ? '' : 'none';
     if (!c) return;
@@ -1375,7 +1387,7 @@ const child = (f, offset, rot) => ({ R: rot ? mm(f.R, rot) : f.R, T: add(f.T, mv
 const LIB = window.AKVR_ANIM_LIBRARY || null;
 function decodeImportedTracks(library, data) {
     if (!library) return;
-    const { Name, Rate, Bones, Frames } = data;
+    const { Name, Rate, Bones, Frames, OpeningFacing, SupportFloor, GroundedContact } = data;
     if (typeof Name !== 'string' || !/^AKVR_Shadow_[A-Za-z0-9_]+$/.test(Name) ||
         Rate !== library.fps || !Array.isArray(Bones) || Bones.length < library.bones.length || Bones.length > 512 ||
         new Set(Bones).size !== Bones.length || Bones[0] !== library.bones[0]?.name ||
@@ -1385,6 +1397,7 @@ function decodeImportedTracks(library, data) {
     if (previewTracks.some(track => track === undefined)) return;
     const r = new Int16Array(Frames.length * previewTracks.length * 4);
     const p = new Int16Array(Frames.length * 3);
+    const localPositions = [];
     for (const [frameIndex, frame] of Frames.entries()) {
       if (!Array.isArray(frame) || frame.length !== Bones.length * 7 || !frame.every(Number.isFinite)) return;
       for (let i = 0; i < 3; i++) {
@@ -1392,19 +1405,38 @@ function decodeImportedTracks(library, data) {
         p[frameIndex * 3 + i] = Math.round(frame[i] * 10);
       }
       for (let bone = 0; bone < previewTracks.length; bone++) {
-        const q = frame.slice(previewTracks[bone] * 7 + 3, previewTracks[bone] * 7 + 7);
+        const at = previewTracks[bone] * 7;
+        if (frameIndex === 0) localPositions.push(frame.slice(at,at+3));
+        const q = frame.slice(at + 3,at + 7);
         const length = Math.hypot(...q);
         if (Math.abs(length - 1) > 0.002) return;
         for (let i = 0; i < 4; i++) r[(frameIndex * previewTracks.length + bone) * 4 + i] = Math.round(32767 * q[i] / length);
       }
     }
-    return {name: Name, frames: Frames.length, duration: (Frames.length - 1) / Rate, r, p, imported: true};
+    const palms = {};
+    for (const s of 'LR') {
+      const index = nameToTrack.get(`Bip01_${s}_Finger1`);
+      const pinky = nameToTrack.get(`Bip01_${s}_Finger4`);
+      if (index === undefined || pinky === undefined) continue;
+      palms[`Bip01_${s}_Hand`] = sub(Frames[0].slice(index*7,index*7+3),Frames[0].slice(pinky*7,pinky*7+3));
+    }
+    return {name: Name, frames: Frames.length, duration: (Frames.length - 1) / Rate, r, p, localPositions, palms, imported: true,
+      supportFloor:Number.isFinite(SupportFloor) && Math.abs(SupportFloor) < 100 ? SupportFloor : null,
+      groundedContact: GroundedContact === true,
+      cueKnockdown:['AKVR_Shadow_BsAi_030_Kdwn','AKVR_Shadow_BsAi_030_Kdwn_CueLeft'].includes(Name),
+      facing:Number.isFinite(OpeningFacing?.PreviewDegrees) ? OpeningFacing.PreviewDegrees : undefined};
 }
-function addImportedTracks(library, encoded) {
+function addImportedTracks(library, encoded, motionKeys) {
   if (!library || !encoded || encoded.startsWith('__')) return;
   try {
-    const clip = decodeImportedTracks(library, JSON.parse(atob(encoded)));
+    const raw = JSON.parse(atob(encoded));
+    const clip = decodeImportedTracks(library, raw);
     if (!clip) return;
+    // Group exact exported playback matches while keeping every clip key valid for saved profiles.
+    const key = JSON.stringify([raw.Rate,raw.Bones,raw.Frames,raw.OpeningFacing ?? null,
+      raw.RootReferenceZ ?? null,raw.SupportFloor ?? null,clip.groundedContact,clip.cueKnockdown]);
+    clip.motionAlias = motionKeys.get(key);
+    if (!clip.motionAlias) motionKeys.set(key,clip.name);
     let group = library.sets.find(set => set.set === 'AKVR_Shadow');
     if (!group) {
       group = {set: 'AKVR_Shadow', label: 'Shadow imports', clips: []};
@@ -1413,7 +1445,10 @@ function addImportedTracks(library, encoded) {
     if (!group.clips.some(entry => entry.name === clip.name)) group.clips.push(clip);
   } catch (error) { console.warn('Could not read imported animation tracks', error); }
 }
-for (const payload of '__AKVR_IMPORTED_TRACKS_B64__'.split('.')) addImportedTracks(LIB, payload);
+{
+  const motionKeys = new Map();
+  for (const payload of '__AKVR_IMPORTED_TRACKS_B64__'.split('.')) addImportedTracks(LIB, payload, motionKeys);
+}
 const CLIPS = {};
 if (LIB) for (const set of LIB.sets) for (const c of set.clips) CLIPS[c.name] = Object.assign(c, { set: set.set, label: set.label });
 const BONE = LIB ? Object.fromEntries(LIB.bones.map((b, i) => [b.name, i])) : {};
@@ -1427,13 +1462,23 @@ const quatMat = (x, y, z, w) => [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2
   2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)];
 // World-space bone transforms (clip space) for frame index fi.
 function clipPose(c, fi) {
-  const nb = LIB.bones.length; fi = clamp(Math.round(fi), 0, c.frames - 1);
+  const nb = LIB.bones.length;
+  const frameNum = clamp(c.imported ? fi : Math.round(fi), 0, c.frames - 1);
+  fi = Math.floor(frameNum);
+  const next = Math.min(fi+1,c.frames-1), weight = frameNum-fi;
   const out = new Array(nb);
   for (let i = 0; i < nb; i++) {
     const o = (fi * nb + i) * 4, r = c.r;
-    const R = quatMat(r[o] / 32767, r[o + 1] / 32767, r[o + 2] / 32767, r[o + 3] / 32767);
+    const q = [r[o],r[o+1],r[o+2],r[o+3]];
+    if (weight > 0) {
+      const at = (next*nb+i)*4;
+      const sign = q.reduce((sum,v,j)=>sum+v*r[at+j],0) < 0 ? -1 : 1;
+      for (let j=0;j<4;j++) q[j] = lerp(q[j],sign*r[at+j],weight);
+    }
+    const normQ = Math.hypot(...q) || 32767;
+    const R = quatMat(...q.map(v=>v/normQ));
     const b = LIB.bones[i];
-    const pos = i === 0 ? [c.p[fi * 3] / 10, c.p[fi * 3 + 1] / 10, c.p[fi * 3 + 2] / 10] : b.pos;
+    const pos = i === 0 ? [0,1,2].map(j=>lerp(c.p[fi*3+j],c.p[next*3+j],weight)/10) : c.localPositions?.[i] ?? b.pos;
     if (b.parent < 0) out[i] = { R, T: pos };
     else { const P = out[b.parent]; out[i] = { R: mm(P.R, R), T: add(P.T, mv(P.R, pos)) }; }
   }
@@ -1502,7 +1547,21 @@ function clipData(name) {
     const bip01Yaw0 = Math.atan2(2 * (qx * qy + qw * qz), 1 - 2 * (qy * qy + qz * qz)) / D2R;
     c.facing = 90 + (131.5 - bip01Yaw0);
   }
+  if (c.imported && !c.matchedOpening) {
+    c.matchedOpening = true;
+    const stock = clipData('Stand_Idle_Combat');
+    if (stock) {
+      const own = clipChestNormal(c,0), native = clipChestNormal(stock,0);
+      if (Math.hypot(own[0],own[1]) > 0.1 && Math.hypot(native[0],native[1]) > 0.1)
+        c.facing = stock.facing + (Math.atan2(native[1],native[0])-Math.atan2(own[1],own[0])) / D2R;
+    }
+  }
   return c;
+}
+function clipChestNormal(clip, frame) {
+  const pose = clipPose(clip,frame);
+  const P = name => pose[BONE[name]].T;
+  return norm(cross(sub(P('Bip01_Spine3'),P('Bip01_Pelvis')),sub(P('Bip01_R_Clavicle'),P('Bip01_L_Clavicle'))));
 }
 // The part of the clip that plays (seconds into the clip).
 function clipWindow(c, ch) {
@@ -1551,6 +1610,14 @@ function decideKo(g, p, finalBlow) {
 
 function simulate(gid, p, opt) {
   const g = G[gid], scene = g.scene;
+  const aerialVault = gid === 'AerialVaultPunch';
+  if (aerialVault) {
+    const inherited = config.FlurryFinisher;
+    const animation = p.animation;
+    p = {...inherited, damage: Math.max(12,inherited.damage), pushPower: Math.max(500,inherited.pushPower),
+      liftPower: Math.max(180,inherited.liftPower), allowKo: true};
+    if (clipOf(animation).clip) p = {...p, animation, animationToLeft: '', animationToRight: ''};
+  }
   const ko = decideKo(g, p, opt.finalBlow);
   let rid = ko.useKo ? p.koReaction : p.reaction;
   if (!ko.useKo && rid === 'RDmgType_BeatDown' && (gid === 'Straight' || gid === 'FlurryHit')) rid = 'RDmgType_BeatDownStart';
@@ -1561,14 +1628,21 @@ function simulate(gid, p, opt) {
   const startClip = clipData(startChoice.clip);
   const startWin = startClip ? clipWindow(startClip, startChoice) : null;
   const choice = clipOf(g.uses.includes('animation') ? clipSpecFor(p, pushSide) : '');
+  if (gid === 'VaultContact' && !choice.clip)
+    Object.assign(choice,clipOf({clip: CLIPS.Redirect_Stumble ? 'Redirect_Stumble' : 'Combat_Stumble_Left',end: 1.15}));
+  if (gid === 'DiagUpLeft' && choice.clip === 'AKVR_Shadow_BsAi_030_Kdwn' && CLIPS.AKVR_Shadow_BsAi_030_Kdwn_CueLeft)
+    choice.clip = 'AKVR_Shadow_BsAi_030_Kdwn_CueLeft';
   const clip = clipData(opt.importClip || choice.clip);
+  if (clip?.cueKnockdown) choice.inPlace = true;
+  const cueLane = clip?.cueKnockdown && !opt.importClip
+    ? gid === 'DiagUpLeft' ? -24 : gid === 'DiagUpRight' ? 24 : 0 : 0;
   const win = clip ? clipWindow(clip, choice) : null;
   const endChoice = clipOf(g.uses.includes('endAnimation') ? p.endAnimation : '');
   const endClip = clipData(endChoice.clip);
   const endWin = endClip ? clipWindow(endClip, endChoice) : null;
   if (clip) kind = 'clip';
-  const launchUsed = g.uses.includes('pushPower') && (!p.keepStanding || scene === 'launch');
-  const airUsed = g.uses.includes('liftHeight') && (!p.keepStanding || scene === 'launch');
+  const launchUsed = !clip?.imported && (aerialVault || g.uses.includes('pushPower')) && (!p.keepStanding || scene === 'launch');
+  const airUsed = !clip?.imported && (aerialVault || g.uses.includes('liftHeight')) && (!p.keepStanding || scene === 'launch');
 
   let h = norm([g.dir[0], g.dir[1], 0]);
   const side = [-h[1], h[0], 0];
@@ -1581,7 +1655,11 @@ function simulate(gid, p, opt) {
   if (scene === 'cape') { st.x = 115; tEnd = Math.min(4.5, 1.2 + p.stunSeconds); }
   if (scene === 'launch') { st.x = 150; tEnd = Math.max(2.5, p.floatMs / 1000 + 2.2); }
   if (scene === 'slam') { t0 = Math.min(t0, -0.9); tEnd = 2.8; }
-  const mainEndT = win ? win.len : 0;
+  const importedSlow = clip?.imported && !opt.importClip ? clamp(p.slowMo || 1,0.05,1) : 1;
+  const importedWindow = scene === 'launch' ? Math.max(0.3,p.floatMs/1000) : Math.max(p.floatMs,p.flipMs)/1000 + 0.06;
+  const clipElapsed = t => t - (1 - importedSlow) * Math.min(Math.max(0,t),importedWindow);
+  const mainEndT = win ? (win.len <= importedWindow * importedSlow
+    ? win.len / importedSlow : win.len + (1-importedSlow)*importedWindow) : 0;
   if (clip) tEnd = Math.max(tEnd, mainEndT + (endWin ? endWin.len + 0.8 : (choice.end > 0 ? 1.1 : 0.8)));
   const launchProfile = config.BatclawLaunch;
 
@@ -1619,7 +1697,7 @@ function simulate(gid, p, opt) {
         st.vx = h[0] * core.shove; st.vy = h[1] * core.shove; st.vz = core.hop;
       }
       if ((scene === 'launch' && !clip) || scene === 'slam' || st.vz > 0) st.falling = true;
-      st.spin = clamp(h[1] * 70 + p.sideThrow * 0.12, -220, 220) * (DOWN_KINDS.has(kind) || ko.endsKo ? 1 : 0.25);
+      st.spin = clip?.imported ? 0 : clamp(h[1] * 70 + p.sideThrow * 0.12, -220, 220) * (DOWN_KINDS.has(kind) || ko.endsKo ? 1 : 0.25);
       if (DOWN_KINDS.has(kind) || ko.endsKo) { st.down = true; st.lieSign = (kind === 'slam' && p.liftPower < -200) ? -1 : 1; }
       if (ko.endsKo) st.ko = true;
     }
@@ -1684,12 +1762,12 @@ function simulate(gid, p, opt) {
       if (st.ko && st.restAt > 0 && !events.some(e => e.type === 'ko')) events.push({ t, type: 'ko' });
     }
     st.yaw = (st.yaw || 0) + st.spin * gdt * (st.lying < 1 && st.down ? 1 : 0.3);
-    frames.push({ t, x: st.x, y: st.y, z: st.z, lift: st.lift, fp: st.fp, fr: st.fr, lying: st.lying,
+    frames.push({ t, x: st.x, y: st.y + cueLane*smooth((t-0.07)/0.38), z: st.z, lift: st.lift, fp: st.fp, fr: st.fr, lying: st.lying,
       lieSign: st.lieSign, yaw: st.yaw, dil, down: st.down, getUp: st.getUpAt > 0 ? t - st.getUpAt : -1,
       hook: (scene === 'hook' || scene === 'pull') && t > -0.25 && (scene === 'hook' || st.pullT < 0 || t < 0.25) });
   }
   return { frames, events, kind, rid, ko, scene, gid, h, airEnd, airActive, t0,
-    startClip, startChoice, startWin, clip, choice, win, endClip, endChoice, endWin, side: pushSide };
+    startClip, startChoice, startWin, clip, choice, win, mainEndT, clipElapsed, endClip, endChoice, endWin, side: pushSide };
 }
 
 // ───────────────────────────── Pose library ─────────────────────────────
@@ -1898,26 +1976,31 @@ function activeClipStage(sim, t) {
     return { stage: 'Before hit', clip: sim.startClip, choice: sim.startChoice, win: sim.startWin, localT, blendOut: false };
   }
   if (t >= 0 && sim.clip && sim.win) {
-    if (sim.endClip && sim.endWin && t > sim.win.len) {
-      const et = t - sim.win.len;
+    const endT = sim.mainEndT ?? sim.win.len;
+    if (sim.endClip && sim.endWin && t > endT) {
+      const et = t - endT;
       return { stage: 'After hit', clip: sim.endClip, choice: sim.endChoice, win: sim.endWin, localT: clamp(et, 0, sim.endWin.len), blendOut: sim.endChoice.end > 0 && et > sim.endWin.len, over: et - sim.endWin.len };
     }
-    return { stage: 'On hit', clip: sim.clip, choice: sim.choice, win: sim.win, localT: clamp(t, 0, sim.win.len), blendOut: sim.choice.end > 0 && t > sim.win.len, over: t - sim.win.len };
+    const blendOut = (sim.choice.end > 0 || sim.clip.imported && !sim.ko.endsKo) && t > endT;
+    return { stage: 'On hit', clip: sim.clip, choice: sim.choice, win: sim.win,
+      localT: clamp(sim.clipElapsed ? sim.clipElapsed(t) : t, 0, sim.win.len), blendOut, over: t - endT };
   }
   return null;
 }
 // Clip space -> world, in the game's order: mirror in the enemy's own frame, then turn, then per-clip tilt/position + launch/flip offsets.
 function stageToWorld(st, f) {
   const c = st.clip, ch = st.choice;
-  const fiRef = ch.inPlace
-    ? clamp(Math.round((st.win.start + (st.localT || 0)) * LIB.fps), 0, c.frames - 1)
-    : clamp(Math.round(st.win.start * LIB.fps), 0, c.frames - 1);
-  const o = [c.p[fiRef * 3] / 10, c.p[fiRef * 3 + 1] / 10];
+  const at = clamp((st.win.start + (ch.inPlace ? st.localT || 0 : 0)) * LIB.fps, 0, c.frames-1);
+  const fiRef = c.imported ? Math.floor(at) : Math.round(at);
+  const next = Math.min(fiRef+1,c.frames-1);
+  const o = [0,1].map(axis=>lerp(c.p[fiRef*3+axis],c.p[next*3+axis],c.imported ? at-fiRef : 0)/10);
   const F = rz(c.facing);
   const e = smooth(clamp((st.localT || 0) / 0.14, 0, 1));
   const R1 = mm(mm(rz(f.yaw + ch.turn), ry(-(f.fp + (ch.pitch || 0) * e))), rx(f.fr + (ch.roll || 0) * e));
-  const base = [f.x + (ch.offsetX || 0) * e, f.y + (ch.offsetY || 0) * e, f.z + f.lift + (ch.offsetZ || 0) * e + 100];
-  return { R1, at: q => { const l = mv(F, [q[0] - o[0], q[1] - o[1], q[2] - 100]); if (ch.mirror) l[1] = -l[1]; return add(base, mv(R1, l)); } };
+  const floorOffset = c.supportFloor == null ? 0 : 1.5 - c.supportFloor;
+  const base = [f.x + (ch.offsetX || 0) * e, f.y + (ch.offsetY || 0) * e, f.z + f.lift + floorOffset + (ch.offsetZ || 0) * e + 100];
+  const contactPlane = f.z + f.lift + (ch.offsetZ || 0) * e + 1.5;
+  return { R1, contactPlane, at: q => { const l = mv(F, [q[0] - o[0], q[1] - o[1], q[2] - 100]); if (ch.mirror) l[1] = -l[1]; return add(base, mv(R1, l)); } };
 }
 function clipToWorld(sim, f) {
   const st = activeClipStage(sim, f.t) || { clip: sim.clip, choice: sim.choice, win: sim.win };
@@ -1941,22 +2024,25 @@ function buildClipFigure(sim, st, f, out) {
   const c = st.clip, W = stageToWorld(st, f);
   const pose = clipPose(c, (st.win.start + st.localT) * LIB.fps);
   let P = name => W.at(pose[BONE[name]].T);
-  // Smoothly cross-fade the first 0.20 s of After hit from the last frame of On hit (matching TransitionForceBlend in-game).
-  if (st.stage === 'After hit' && sim.clip && sim.win && st.localT < 0.20) {
+  P = previewFloorContact(c,P,W.contactPlane);
+  const recoveryBlend = sim.clip?.cueKnockdown ? 0.34 : 0.20;
+  if (st.stage === 'After hit' && sim.clip && sim.win && st.localT < recoveryBlend) {
     const prevSt = { stage: 'On hit', clip: sim.clip, choice: sim.choice, win: sim.win, localT: sim.win.len };
     const prevW = stageToWorld(prevSt, f);
     const prevPose = clipPose(sim.clip, (sim.win.start + sim.win.len) * LIB.fps);
-    const b = smooth(st.localT / 0.20);
+    const prevPoint = previewFloorContact(sim.clip, name => prevW.at(prevPose[BONE[name]].T),prevW.contactPlane);
+    const b = smooth(st.localT / recoveryBlend);
     const curP = P;
     P = name => {
-      const a = prevW.at(prevPose[BONE[name]].T), q = curP(name);
+      const a = prevPoint(name), q = curP(name);
       return [lerp(a[0], q[0], b), lerp(a[1], q[1], b), lerp(a[2], q[2], b)];
     };
   }
   // After an end cut the game blends back to the combat stance: blend toward the idle pose over 0.25 s.
   const idle = st.blendOut ? clipData('Stand_Idle_Combat') : null;
   if (idle) {
-    const b = smooth((st.over || 0) / 0.25), ip = clipPose(idle, 0);
+    const blend = c.imported ? (c.cueKnockdown ? 0.34 : 0.22) : 0.25;
+    const b = smooth(clamp((st.over || 0) / blend,0,1)), ip = clipPose(idle, 0);
     const rEnd = sub(P('Bip01_R_Thigh'), P('Bip01_L_Thigh'));
     const rIdle = mv(rz(idle.facing), sub(ip[BONE.Bip01_R_Thigh].T, ip[BONE.Bip01_L_Thigh].T));
     const Ry = rz((Math.atan2(rEnd[1], rEnd[0]) - Math.atan2(rIdle[1], rIdle[0])) / D2R);
@@ -1975,13 +2061,33 @@ function buildClipFigure(sim, st, f, out) {
     if (BONE[a] === undefined || BONE[b] === undefined) continue;
     const A = P(a), Bp = P(b);
     let x = sub(Bp, A); const l = len(x); if (l < 0.5) continue; x = mul(x, 1 / l);
-    let y = sub(side, mul(x, dot(side, x))); if (len(y) < 1e-3) y = cross([0, 0, 1], x); y = norm(y);
+    let rollReference = side;
+    const palm = c.palms?.[a];
+    if (palm) {
+      const bone = pose[BONE[a]];
+      rollReference = sub(W.at(add(bone.T,mv(bone.R,palm))),W.at(bone.T));
+    }
+    let y = sub(rollReference, mul(x, dot(rollReference, x)));
+    if (len(y) < 1e-3) y = cross(Math.abs(x[2]) < 0.9 ? [0,0,1] : [0,1,0], x);
+    y = norm(y);
     const z = cross(x, y);
     const L = Math.max(l, minLen || 0);
     const mid = add(A, mul(x, L / 2));
     out.push({ f: { R: [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]], T: mid }, c: [0, 0, 0], s: [L, w, d], color: ENEMY_COL[col], tag });
   }
   return { head: P('Bip01_Head'), chest: P('Bip01_Spine2'), root: P('Bip01') };
+}
+
+function previewFloorContact(clip,get,contactPlane = 1.5) {
+  if (!clip.imported) return get;
+  const support = [
+    ['Head',13],['Spine2',14],['Pelvis',13],['L_Hand',4],['R_Hand',4],
+    ['L_Forearm',5],['R_Forearm',5],['L_Calf',6],['R_Calf',6],
+    ['L_Foot',5],['R_Foot',5],['L_Toe0Nub',3],['R_Toe0Nub',3],
+  ];
+  const bottom = Math.min(...support.map(([bone,radius]) => get('Bip01_'+bone)[2]-radius));
+  const lift = clip.groundedContact ? clamp(contactPlane-bottom,-35,95) : clamp(1.5-bottom,0,95);
+  return name => add(get(name),[0,0,lift]);
 }
 
 function draw() {
@@ -2187,19 +2293,37 @@ $('btnPlay').onclick = () => {
 };
 
 const shadowLibrary = { installed: [], research: [] };
+const shadowFamilies = {
+  strike_and_impact: 'Strikes and combos', counter_and_blade: 'Counters and blade reactions',
+  beatdown_and_cape: 'Beatdown and cape stun', batclaw: 'Batclaw',
+  launch_and_air: 'Launch and aerial', ground_and_recovery: 'Knockdown and recovery',
+  grab_and_breakout: 'Grabs and breakouts', predator_and_takedown: 'Predator and takedowns',
+  locomotion: 'Locomotion and idle', other: 'Other body motion',
+};
+function shadowClipFamily(entry) {
+  const tags = (entry.family || '').split('|');
+  const family = tags.find(tag => Object.hasOwn(shadowFamilies,tag));
+  if (family) return family;
+  return /(?:_loc_|idle|walk|run|sprint)/i.test(entry.name) ? 'locomotion' : 'other';
+}
 function fillShadowClips() {
   const list = $('shadowClipList');
   const selected = list.value;
-  const query = $('shadowClipSearch').value.trim().toLowerCase();
+  const query = $('shadowClipSearch').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const filter = $('shadowClipFamily').value;
   list.replaceChildren();
   for (const [kind, label] of [['installed','Installed clips'],['research','Research previews']]) {
     const group = document.createElement('optgroup');
     group.label = label;
-    for (const entry of shadowLibrary[kind]) {
-      if (query && ![entry.name, entry.label, entry.family].some(value => value?.toLowerCase().includes(query))) continue;
+    const entries = shadowLibrary[kind];
+    for (const entry of entries) {
+      const family = shadowClipFamily(entry);
+      if (filter && family !== filter) continue;
+      const searchable = [entry.name,entry.label,entry.family,shadowFamilies[family]].join(' ').toLowerCase();
+      if (!query.every(term => searchable.includes(term))) continue;
       const option = document.createElement('option');
       option.value = kind + '/' + entry.name;
-      option.textContent = entry.label;
+      option.textContent = `${entry.label} · ${shadowFamilies[family]}`;
       group.append(option);
     }
     if (group.children.length) list.append(group);
@@ -2212,6 +2336,7 @@ async function openShadowClips() {
   const names = new Map([
     ['BsAi_Knockout_Uppercut_01','Enforcer uppercut'],
     ['BsAi_030_Kdwn','Basic goon knockdown'],
+    ['BsAi_030_Kdwn_CueLeft','Basic goon knockdown · left cue'],
     ['BsAi_ReDirect_Forward','Standard redirect'],
     ['BsAi_ReDirect_Forward_Aerial','Aerial redirect'],
     ['BsAi_React_CapeStun_01','Cape stun reaction'],
@@ -2221,12 +2346,16 @@ async function openShadowClips() {
     ['BsAi_Bld_Counters_SlashDown_PushBack','Downward blade counter pushback'],
     ['BsAi_Bld_Counters_SlashRight_PushBack','Rightward blade counter pushback'],
   ]);
-  shadowLibrary.installed = Object.values(CLIPS).filter(c => c.imported).map(c => {
+  const importedNames = new Set(Object.values(CLIPS).filter(c => c.imported).map(c => c.name));
+  shadowLibrary.installed = Object.values(CLIPS).filter(c => c.imported && !c.motionAlias).map(c => {
     const id = c.name.slice('AKVR_Shadow_'.length);
     return {name:c.name, label:names.get(id) || id};
   });
   shadowLibrary.research = [];
   const status = $('shadowClipStatus');
+  const families = $('shadowClipFamily');
+  families.replaceChildren(new Option('All families',''));
+  for (const [key,label] of Object.entries(shadowFamilies)) families.add(new Option(label,key));
   $('shadowClipsDlg').showModal();
   $('shadowClipSearch').value = '';
   status.textContent = SERVER ? 'Loading research clips…' : 'Open the tuner server to browse the local animation bank.';
@@ -2234,8 +2363,10 @@ async function openShadowClips() {
   if (!SERVER) return;
   try {
     const result = await api('/api/research-clips');
-    const installed = new Set(shadowLibrary.installed.map(entry => entry.name));
-    shadowLibrary.research = result.clips.filter(entry => !installed.has(entry.name));
+    const archive = new Map(result.clips.map(entry => [entry.name,entry]));
+    for (const entry of shadowLibrary.installed) entry.family = archive.get(entry.name)?.family;
+    shadowLibrary.research = [...archive.values()].filter(entry => !importedNames.has(entry.name))
+      .sort((a,b) => shadowClipFamily(a).localeCompare(shadowClipFamily(b)) || a.label.localeCompare(b.label));
     status.textContent = `${shadowLibrary.installed.length} installed · ${shadowLibrary.research.length} research previews`;
   } catch {
     status.textContent = `${shadowLibrary.installed.length} installed. This server needs a restart to show the research previews.`;
@@ -2245,6 +2376,7 @@ async function openShadowClips() {
 $('btnShadowClips').onclick = openShadowClips;
 $('shadowClipClose').onclick = () => $('shadowClipsDlg').close();
 $('shadowClipSearch').oninput = fillShadowClips;
+$('shadowClipFamily').onchange = fillShadowClips;
 $('shadowClipPlay').onclick = async () => {
   const [kind, name] = $('shadowClipList').value.split('/');
   if (!name) return;

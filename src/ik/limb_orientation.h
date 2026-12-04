@@ -15,11 +15,13 @@ inline Quat multiply(Quat a, Quat b) noexcept {
 // still ride with the pawn, so normal walking does not inherit world-space lag.
 inline Vec3 step_effector_delta(float elevation, float scale, Quat component) noexcept {
     Quat rotation{};
-    if (!std::isfinite(elevation) || std::fabs(elevation) < 1.f || std::fabs(elevation) > 24.f ||
+    if (!std::isfinite(elevation) || std::fabs(elevation) < .05f || std::fabs(elevation) > 24.f ||
         !std::isfinite(scale) || scale < .25f || scale > 4.f || !unit(component, rotation))
         return {};
     const Vec3 axis{-rotation.x, -rotation.y, -rotation.z};
-    const Vec3 vertical{0.f, 0.f, -elevation / scale};
+    // Match LocomotionBob's first-frame step smoothing (exp(-16ms / 65ms) ~= 0.78) so
+    // the wrist does not overshoot the smoothed camera Z by 22% on floor steps/curbs.
+    const Vec3 vertical{0.f, 0.f, -(elevation * 0.78f) / scale};
     const Vec3 twice = cross(axis, vertical) * 2.f;
     return vertical + twice * rotation.w + cross(axis, twice);
 }
