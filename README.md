@@ -18,6 +18,9 @@ behind when the camera swings.
 - **AFW (alternate frame warping)**, a choice in the VR menu beside full native stereo: the game draws one eye per
   frame and the other eye is built from that same frame, so both eyes still show the same moment. More frames per
   second on slower PCs.
+- **Fast mode**, a third choice in the VR menu: the game draws one eye per frame and the mod rebuilds the other eye
+  from it, using depth and that eye's own last frame. More frames per second than native stereo (needs DLSS on). The map,
+  menus and detective mode switch back to native stereo by themselves.
 - **OpenXR, with Virtual Desktop and SteamVR**: runs on your PC VR software's own OpenXR runtime (no extra layers or
   injectors). A separate SteamVR shortcut starts the game through SteamVR without changing your PC's VR settings.
 - **Native stereo 3D** with full head tracking (look around and lean in), on the game's own third-person camera.
@@ -84,7 +87,10 @@ the mod and the shortcuts, puts your game settings back as they were, and delete
 
 Built with MinHook, Dear ImGui, the OpenXR SDK and SMAA. The per-eye DLSS method follows the
 [Luma Framework](https://github.com/Filoppi/Luma-Framework)'s Arkham Knight mod (licence:
-[LICENSE-luma-framework.md](LICENSE-luma-framework.md)). DLSS is NVIDIA's. Full list:
+[LICENSE-luma-framework.md](LICENSE-luma-framework.md)). DLSS is NVIDIA's. Fast mode's eye rebuild is adapted from the stereo reconstruction in
+[Guardians of the Galaxy VR](https://github.com/BerZerker96/Guardians-of-the-Galaxy-VR) by BerZerker96 (GPL-3.0), so
+this mod is released under the GPL-3.0 ([LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt)); the source is this repository.
+Full list:
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 The picture at the top is the game's own Steam store artwork, shown from Steam (Batman: Arkham Knight © Warner Bros.
 Entertainment, Batman and all characters © DC); it is not part of this repository.

@@ -1963,7 +1963,7 @@ namespace
 
         ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f), "Arkham Knight VR");
         ImGui::SameLine();
-        ImGui::TextDisabled("   version 0.3.1  (" __DATE__ ")");   // PANELTIDY4: the release number
+        ImGui::TextDisabled("   version 0.4.0  (" __DATE__ ")");   // PANELTIDY4: the release number
 
         ImGui::Separator();
         // ---- one status line ----------------------------------------------------

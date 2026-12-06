@@ -27,6 +27,7 @@ FILES = {  # package path -> source path (relative to akvr/)
     'XINPUT9_1_0.dll': 'native/build/Release/XINPUT9_1_0.dll',          # native stereo + DLSS
     'README.md': 'README.md',
     'LICENSE-luma-framework.md': 'LICENSE-luma-framework.md',            # Luma's licence: names must be kept
+    'LICENSE-GPL-3.0.txt': 'LICENSE-GPL-3.0.txt',                        # fast mode adapts GPL-3.0 code (GOTGVR, BerZerker96)
     'files/nvngx_dlss.dll': 'native/third_party/ngx/bin/nvngx_dlss.dll', # NVIDIA DLSS 310.9.1 (the tested copy)
     'files/akvr_settings.ini': 'install/files/akvr_settings.ini',       # the tested setup, first install only
     'files/README.txt': 'install/files/README.txt',
