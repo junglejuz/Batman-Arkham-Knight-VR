@@ -2742,3 +2742,370 @@ to allow the camera to be shifted left, right, back, forwards, up and down to ta
 - VIEWTIDY (hooks.cpp): VIEW grouped under headings First person / Third-person camera / Batmobile / Size and picture; labels shortened
   ("keep the view level (decouple pitch)", "lowest the camera may look down at Batman", "ease the game's fast camera swings", "camera
   position", "aim with your head while holding the left trigger", "picture size per eye (restart)"); same settings.
+### LEANBACK (2026-10-27, AKVR dinput8 only, built + installed, HEADSET pending)
+- JJ (reported in Origins, applies to every Arkham mod): "When in first person mode and I move my physical head back my virtual camera is
+  moving through Batman's head."
+- Looked up: batman_origins/src/game/origins/first_person.cpp LEANBACK / clamp_eye (same fix, Origins); VR_ESSENTIALS s10 LEANREF (lean
+  in the same frame as the push); nothing else relevant.
+- Cause (SOURCE): first person (camera.cpp smooth_cb -> fp_eye) puts the camera fp_forward_cm (25) in front of the head point along the
+  game camera's level heading; the stub then adds the headset lean g_dPos (akvr_head_update) on top, unlimited, so leaning back 25 cm
+  put the lens inside his head.
+- Change: camera.cpp fp_lean_clamp, called in smooth_cb right after the first-person eye is set. s = push + (lean . level heading)
+  - nearer-eye allowance (engine stereo: |sin head yaw| x half the eye distance, since AKN puts each eye along the drawn camera's right);
+  if s < min(fp_lean_min_cm, fp_forward_cm) the camera moves forward along the level heading by the difference (added to
+  g_smoothApplied, so CAMRESTORE hands the game its own camera back). Only along the look; sideways / up / down free; both eyes alike.
+  Setting `fp_lean_min_cm` (default 15, 0-40) in akvr_settings.ini; panel VIEW > First person slider "closest to his face when you lean
+  back (cm)"; status (akvr_fp_diag_c, AKN log) gains "lean-back holds N". xr.cpp akvr_xr_ipd_m() exposes akn_ipd_m.
+- Not covered: the pause-look write (pause_look_write) still adds the lean unclamped while the game is paused in first person.
+- Build: akvr/build-dinput8 Release, dinput8.dll 2,073,600 bytes, sha256 f9cf150d1473... Installed 2026-10-27 20:35 (game closed);
+  XINPUT9_1_0.dll (AKN) unchanged. Backup: akvr/backups/pre-LEANBACK-2026-10-27/ (dinput8.dll 933f97415dd8..., akvr_settings.ini).
+  No install manifest in akvr. Not committed.
+- HEADSET pending: first person on, lean back slowly - the view should stop about 15 cm in front of his face instead of entering the
+  cowl; lean sideways / up / down unchanged; the slider changes the stop point.
+
+## PANEL REDESIGN 2026-11-26 - Knight: PROPOSAL ONLY (not built)
+
+AKN has no ImGui panel of its own: its in-headset panel is AKVR's (`akvr\src\hooks.cpp`, draw_panel, 11 drawers; dinput8.dll),
+outside this redesign's folders, so nothing was built. Proposed, same route as City / Origins / Asylum (and AC4VR):
+- Copy the kit into akvr\src with the Batman changes (ONESTEP sliders through Look.stepF/stepI, Look.select, FOCUSFIX); add
+  `set_custom_panel` + LB / RB section stepping to AKVR's overlay; write `knight_panel_look.hpp`, `knight_panel_ui.hpp/.cpp` (id-based
+  PanelApi) and a GamePanel in hooks.cpp over the existing settings (akvr_settings.ini saving unchanged); AKN's own switches
+  (`akvr_panel_cmd`, the PANELRAIN command words) stay reachable in TESTS = the old full drawer list; add an offline preview target.
+- Look ("Knight"): Arkham Knight's own menus are clean graphite and white with a cold steel-cyan accent and an angular, military-tech
+  frame; its selection is an INVERTED bar (solid near-white plate, dark text), not a glow. Backdrop: rain on dark Gotham glass, a
+  low-poly city silhouette with the Batmobile-HUD's thin angled grid; watermark an abstract radar / scanner rosette. Fonts:
+  Bahnschrift SemiCondensed-style body (Bahnschrift), titles Bahnschrift with wide tracking or Segoe UI Semibold.
+
+## TABLEWATCH 2026-11-27 (from AC4VR CTXTWIN; JJ: "a similar persistent issue with HUD markers jumping onto the HUD sheet")
+Looked up: HUD_REBUILD_PLAN "Root causes found" (colour-mark misses; empty marker list ~9 % of seconds -> MKCARRY2, unverified),
+NOTES MKJUMP / MKMISS / FLIPREC / RB10, VR_ESSENTIALS §10 CTXTWIN line (new today).
+- AC4 lesson: d3d11 rewrites the immediate context's function table IN PLACE (multithread protection on; an unprotected swap ~50 s in),
+  MinHook hooks on the old entries go silent. AK: AKVR turns protection ON at the first Present (akvr/src/hooks.cpp ~1512) and AKN
+  hook_context installs after that -> AKN hooks the protected table. Whether d3d11 swaps it again during play is unknown.
+- STATIC (JJ's 2026-11-17 log, 856 s): MKEYE marker pieces were drawn in 665 seconds; only 7 seconds had markers listed but 0 pieces
+  drawn -> no hook outage lasting whole seconds. Brief (sub-second) outages cannot be seen at this granularity.
+- BUILT (not installed): TABLEWATCH in probe.cpp hook_context: logs protection at hook time and every change of the live table vs the
+  hooked one ("TABLEWATCH switch N ... differs in K slots"). Runner tools/Run-TW1.ps1 (3 min play, camera moves + detective toggles,
+  restores JJ's settings + DLL). NOT RUN: Ratchet & Clank Rift Apart was running (one Steam game at a time).
+- If it shows swaps: port ac4vr/src/core/gfx/ctx_twin.h (track + poll; thunk around the same detour, original = first trampoline).
+
+### TW1 / TW2 RESULTS 2026-11-27 15:07-15:19 (LIVE fake headset, tools/Run-TW1.ps1 / Run-TW2.ps1; logs akvr_native/re/akn_log_tw{1,2}.txt)
+- TW1 (TABLEWATCH only): hooks made with protection 1. During play d3d11 swapped 19 immediate-context slots (12 13 20 21 38-42 46-54 57:
+  draws, dispatch, clears, copies, resolve) to other functions for ~8-10 ms (one frame), then back - every 2-10 s (26 swaps in 3 min).
+  = JJ's "flat duplicate every three or four seconds": HUD draws in that frame bypassed hk_DrawIdx11 / hk_Draw11 (the marker logic),
+  while OMSetRenderTargets (not swapped) still sent them to the HUD sheet -> flat on the sheet.
+- Disassembly (d3d11.dll loads at the same address in every process this boot; read from Python): swapped DrawIndexed 7FFCDE5C5D30 (rva
+  155D30) = scoped device lock + state re-validation + DDI call, inlined - never calls the hooked 7FFCDE5C4260 (rva 154260), whose own
+  code has the same slow path behind its checks. Not a predication check.
+- FIX CTXTWIN (probe.cpp, table_watch + tw_track): every hooked slot has a thunk around the same detour; the first time a swapped-in
+  function is seen it is hooked (batched, 96 ms once). TW2: "16 new context functions hooked" at the first swap; 40 swaps in 3 min;
+  3.59 M calls caught through them, 9,038 while the HUD sheet was bound (each of those used to skip the marker logic). Marker pieces
+  drawn every second of play. The 5 "CRASH RECORDER" lines at start-up are in TW1 too (before any context hook) - pre-existing, handled.
+- INSTALLED 2026-11-27 15:2x: XINPUT9_1_0.dll e9c965b6 (JJ's 10-18 one in akvr\diagnostics\before-TW1-20261127). The build also holds
+  CPUPIN (source since 11-24): vr_cpu.ini Pin=0 set so behaviour is unchanged apart from CTXTWIN. dinput8 (AKVR) untouched.
+- HEADSET next (JJ): normal play + detective on/off with the distance marker in view - the flat duplicate should be gone. If anything
+  still lands flat, it is one of the two older causes (colour mark missed during pulses; empty marker list -> MKCARRY2).
+
+## JJ 2026-11-27: (1) "one of the weapon wheels had a black windowed background in one eye"; (2) grapple reticle should glide along a
+## surface with the head like Arkham City instead of snapping between spots
+Looked up: NOTES 790-810 (wheel backdrops: HUDSKIP rule 9689d605 + 256x16 drops the backdrop draw in hk_Draw11/hk_DrawIdx11; BLACKKEY in
+AKVR keys out black see-through texels on the pause look; wheels need JJ's pad - PADINJECT is ignored by the game); City
+BATMAN_CITY_PLAN LOOKSTEER / MARKERSTEER / MARKERLAG / MARKERPIN (head steers the game's controller pitch/yaw, so the GAME's own grapple
+pick follows the look and slides along a ledge; marker reference view takes the steered rotation); AKVR CLAUDE_HANDOFF AIMHEAD /
+AIMTRIGGER (head aim exists only for the Batmobile, trigger held). JJ's 11-17 log saved as re/akn_log_jj_20261117.txt: 11 pause looks
+(wheel / pause screens), no capture from that session.
+- (1) Ranked causes: a) the TW1 table swaps (one frame in 2-10 s) let the backdrop draw past HUDSKIP onto the sheet; if that sheet is
+  the one held / paired for one eye, that eye shows the black window - CTXTWIN (installed today) may already cure it; b) per-eye HUD
+  snapshots differ (eye pairing) so BLACKKEY / skip applies to one eye's copy only; c) a new backdrop draw not covered by the rule.
+  Not testable on the fake headset (wheels need the pad). Ask JJ: open each wheel several times, panel capture when one eye is black.
+- (2) Port of City LOOKSTEER to AK = on-foot head look steering the game camera's aim (new RE: AK's on-foot controller rotation;
+  City's spin bug FEEDS lesson). Awaiting JJ's go-ahead (behaviour change: the third-person camera's aim follows the head).
+
+### HS1 RESULTS 2026-11-27 15:48-15:53 (LIVE fake headset, tools/Run-HS1.ps1; logs re/akn_log_hs1_run2.txt) - HEADSTEER
+- AKVR camera.cpp HEADSTEER (g_headSteer): CAMRESTORE keeps the head in the rotation the game reads back on foot too (AIMHEAD's
+  left-trigger path made unconditional). AKN command `headsteer 0|1` (-> akvr_set_headsteer), `rotlog 0|1` logs every second the game's
+  OWN yaw / pitch (stub base) + the head offset added (akvr_game_rot).
+- Run 1: game camera at -180 / -5 throughout = held by the start screen's popup; inconclusive. Run 2 (mouse moves first): the mouse
+  turns the game camera (-180 -> -124.5 -> 178.2); control head 25 right: own yaw unchanged; HEADSTEER on + head 25 right for 12 s, then
+  15 up for 10 s: own yaw 178.15 / pitch -5.00 CONSTANT (head offset -25.08 / +15.00 added on top) = no feedback, no drift, no spin;
+  the mouse still turns it with HEADSTEER on (178.2 -> -126.8).
+- Not proven on the sim: that AK's grapple pick reads the head-including rotation (no grapple point came into view; the Batmobile's
+  weapon does read it - AIMHEAD). HEADSET test by JJ.
+- Panel (AKVR VIEW drawer): "On foot" - "grapple points follow your head (test - may pop getting in / out of the Batmobile)", saved as
+  headsteer= (default OFF). Risk: the AIMTRIGGER get-in / get-out pop while it is on (the head stays in the read-back then too).
+- INSTALLED 2026-11-27 ~16:0x: XINPUT9_1_0.dll 1a6a0fc7 (CTXTWIN + TABLEWATCH + headsteer/rotlog commands), dinput8.dll 82f52ea2
+  (HEADSTEER switch). Previous pair in akvr\diagnostics\before-HS1-20261127. vr_cpu.ini Pin=0 unchanged.
+- HEADSET TEST (JJ): on foot near grapple points, tick the switch; turn / nod the head - the reticle should move to the points you look
+  at and slide along ledges; untick to compare. Also get in / out of the Batmobile once with it on (pop?).
+
+## JJ 2026-11-30 ~03:2x (HEADSET): "Whatever changes ... in the last round has broken them [HUD markers]; they're no longer attached to their
+## world space objects position and depth." Also wants grapple points to follow the head as well as the camera, like Arkham City.
+Looked up: NOTES TW1/TW2 + HS1 (the last round), VR_ESSENTIALS §10 CTXTWIN + "act only on the game's own device and immediate context:
+VD's in-process D3D11 device passes through the same hooks" (AKN M4/HWDET), memory `d3d11-context-table-swap`.
+- STATIC (JJ's log 03:16-03:23 saved as re/akn_log_jj_20261130.txt, vs re/akn_log_jj_20261117.txt): HEADSTEER was OFF all session
+  (akvr_settings.ini headsteer=0, last saved 03:18:30 before play) - so JJ never tried the head-follow switch. Settings otherwise equal
+  to before-HS1. Per second of marker play, 11-17 -> 11-30: marker pieces left flat next to a marker (FLIPREC single) 4 -> 212; marked
+  pieces out of reach (MKMISS) 24 -> 192; "not routable" (c_mkFlat) 16 -> 113; pieces per placed marker 9 -> 2; marker world points
+  (target points) 0 in 222 of 236 s vs 77 of 787 s; many "MKPLACE one-frame outlier" lines (same W at two screen spots on alternate frames).
+- Cause (SOURCE): "CTXTWIN calls caught" climbed by ~50k/s while TABLEWATCH said the game's table was BACK to the hooked functions (e.g.
+  switch 6 -> 7: 13,389 -> 108,595 in 1.8 s). The swapped-in locked functions are used ALL the time by every multithread-protected
+  context in the process (another device), not just by the game's one-frame swap. CTXTWIN sent those calls into hk_DrawIdx11 etc., whose
+  marker routing (g_hudBound branch: hud_skip_draw, mk_route_begin, g_mkPlan) never checks the context -> other threads rewrote the
+  marker plan / counters in the middle of the game's HUD = pieces flat or jumping. The thunk also forwarded them to the GAME function's
+  trampoline instead of their own.
+- FIX CTXTWIN2 (probe.cpp): one thunk + own trampoline per hooked function; command `ctxtwin N`: 0 = swapped-in functions straight
+  through (= before CTXTWIN), 1 = every context through our detours (= the 11-27 build), 2 = only the game's context (DEFAULT). Per-second
+  log line "CTXTWIN2 mode N: swapped-in function calls/s from the game's context X, from other contexts Y (first other ..., game ...)".
+- BUILT + INSTALLED 2026-11-30 03:31: XINPUT9_1_0.dll 04fe2eb6 (previous e31d002b + dinput8 + settings in akvr\diagnostics\before-CTXTWIN2-20261130).
+  dinput8 (AKVR) unchanged. NOT run yet (needs the headset: markers on objects can't be judged on the fake headset, memory
+  `fake-headset-not-proof-for-marker-flicker`).
+
+## TEST PLAN MK1130 (JJ drives, ONE launch, normal VR launcher; I send commands via akn\command.txt and read the log live)
+| # | command / switch | what it proves | how to judge |
+|---|---|---|---|
+| T1 | default (ctxtwin 2) - on foot, grapple points + distance marker in view, turn the camera and the head | the fix | JJ: markers on their objects at their depth; log: FLIPREC ~<10/s, not routable ~<20/s, CTXTWIN2 "other contexts" > 0 (cause confirmed) |
+| T2 | `ctxtwin 1` for ~15 s, then `ctxtwin 2` (I send, spoken cue) | the cause, A/B | JJ: markers break again in 1, back in 2; log counters jump with it |
+| T3 | `ctxtwin 0` for ~15 s, then back to 2 | whether catching the game's own swap frames still matters | flat duplicate every few s in 0 = CTXTWIN still needed (keep 2) |
+| T4 | panel VIEW > On foot: tick "grapple points follow your head" | HEADSTEER: Arkham City-style head pick | JJ: reticle moves to the point he LOOKS at and slides along ledges; markers stay on objects (MKPLACE lines don't rise) |
+| T5 | with T4 on: get in and out of the Batmobile once (crash-/pop-prone last) | the known risk | camera pop on get-in/out? |
+Outcomes of T1 and next step in the same launch:
+- T1 fixed + other contexts > 0 -> T2 (confirm), T3, then T4/T5.
+- T1 still broken, other contexts > 0 -> `ctxtwin 0` at once: fixed in 0 = the game's OWN calls through the thunk also hurt -> stay at 0,
+  then T4/T5; I study the game-context path offline. Broken in 0 too -> not CTXTWIN: JJ takes a panel capture at a marker (both eye marker
+  layers saved), then T4/T5; next build compares MKEYE placement with the 11-17 DLL (before-TW1 pair) on the next launch.
+- T1 with other contexts = 0 -> theory wrong; go straight to `ctxtwin 0` and branch as above.
+
+## RECON - "fast AER" (Stereo_Recon_v2 AER-infill) as a third stereo method - ANALYSIS + TEST PLAN (2026-12-06, no recon code yet)
+JJ's brief (2026-12-06): add Stereo_Recon_v2's one-eye-drawn mode beside native stereo (native stays default and yardstick); method from
+GOTGVR 0.7.32 source + ACODVR recon.cpp; hook points from AK itself; infill in the PDF Part 12 order; reuse DLSS / CAMMV / TURNEDEYE size /
+HUDINEYE / MKGS / RAINONCE / CTXTWIN2 / panel / ini / SteamVR route; plus edge fill (both modes) and forced windowed. Before code: one native
+frame mapped in GPU order + the AK failure list + this plan.
+
+Looked up: references/Framework/Stereo_Recon_v2.pdf (0.7.29 edition) Parts 1.4-1.5, 3, 4, 6 (drawn view = union, +3 % width, whole pixels),
+8 (depth once a frame; 8.5 history distance), 11 (resolve, Catmull-Rom, 4 fixed-point history steps), 12 (infill order, LF match + vignette
+off); GOTGVR-0.7.32-alpha/source/src/recon.cpp 3295-3312 (steady infill = centre view only) and 3612-3630 (matched tiles `patchOn =
+re.centre && ...` = centre view only), settings.h:39 (preset performance); ACODVR ACOD_PLAN RECON1-RECON8, RECON729, RECON732, MENUBREAK
+(CAMLABEL harmful); memories stereo-recon-v2-0729, recon-one-eye-per-tick-pacing (pose at prepare = newest waited + 2 periods, wait/begin/end
+on Present: 48 -> 90 pairs/s), recon-gap-fill-copies-occluder (RIM 3 px: JJ "much better"), recon-depth-pick-hud-depth-trap (verify the
+picked depth is the scene's), stale-view-after-same-size-recreate (DEPTHSRV), shader-compile-gate-before-launch, sim-only-fix-broke-headset
+(new parts default OFF until JJ's A/B); this file: AFW PLAN / AFW1 (one eye per frame already works on AK: 90 pairs/s, 45/45, warp 0.55 ms,
+FEATHER), DC1 + DEPTHPROBE DP1 (depth per clear, below), RAINDEPTH / RAINMASK, DETSHARE (vs 0), TURNEDEYE (AK light culling needs a CENTRED
+lens), SVRSTRAIGHT; VR_ESSENTIALS §2 (velocity / history recipes; a per-eye vignette reads as fog), §4 (pacing), §9 (depth direction per
+game); playbook @ b955f224 19 #composed-reprojection, STR-012 / STR-013 / STR-015, FAIL-STR-009 (declared = rendered FOV); Luma's AK mod (no
+vignette switch: the normal-play vignette must be found in the game). Nothing in Luma or the playbook covers AK's foreground depth clear.
+
+### What AK does in one native frame (SOURCE probe.cpp + LIVE DC1/DP1; to be confirmed by the PASSMAP capture, RECON0 step 1)
+1. Game thread `stereo_calc`: the game's family = LEFT eye, a clone = RIGHT eye (TURNEDEYE lenses, DLSS jitter, same index both eyes).
+2. Render thread, RIGHT eye first: `RenderViewFamily` -> deferred lists recorded for the eye (g_eyeNow), replayed inside it. Depth clear #1
+   (render start) ... depth clear #2 (UE3 foreground group: Batman) ... post chain (tone map, bloom, the vignette somewhere) ... SMAA edge pass
+   = where DLSS / CAMMV / AFW take the depth (the pass itself is skipped under DLSS). Then `after_eye_render(1)`: DLSS evaluate (render size,
+   jittered -> headset size) -> copied into the right half of the pair.
+3. LEFT eye: the same; `after_eye_render(0)` also runs the DETCALLOUT scan; DLSS -> left half -> the pair is published (stamp, both eyes'
+   unjittered view x lens for markers / rain).
+4. HUD phase: the game's window-buffer binds go to our HUD sheet; world-attached marker pieces go to the per-eye marker layers (MKGS).
+5. `akn_present` (AKVR's Present): HUDINEYE draws the sheet into AKVR's side-by-side copy, marker layers laid per eye, submit.
+=> The picture the rebuild needs (world only, before our HUD and markers) is `bb` in `after_eye_render`, BEFORE the DLSS evaluate. That holds
+by construction: nothing of ours is drawn into it.
+
+Depth (LIVE DP1 2026-10-12, 32x32 grid): NORMAL PLAY - 2 clears; the copy before clear #2 is EMPTY; the SMAA-pass depth holds the world (939 of
+1024). DETECTIVE - 3 clears; the SMAA-pass depth holds only Batman (140 of 1024); the copy before clear #3 holds the world (939).
+Depth direction: standard (0.977 at 4.8 m, sky 1.0, DC1), but dlss.cpp creates the features with DepthInverted (g_depthInv 1). This may be an
+old mismatch (VR_ESSENTIALS §9: DS3 had the same for days); A/B in RECON0 step 5. The rebuild decodes depth through the matrices, not the flag.
+
+### Where the brief and the evidence differ (JJ to know before the build)
+1. **Depth source.** "The copy before the second depth clear" holds the world only in DETECTIVE mode; in normal play it is empty and the world
+   is in the SMAA-pass depth (DP1). Plan: a MERGED depth per frame - per pixel the nearer of (SMAA-pass depth, the last pre-clear copy that
+   holds the world), with a 1-in-256 "world share" check of each, logged per second. That is "not the Batman-only depth" in every mode. The
+   rebuilt eye's DLSS + CAMMV then also get world depth in detective mode (DP1's open lead).
+2. **Infill step 4 (matched tiles).** PDF Part 12 lists it, but in the 0.7.32 source the tile pass only runs in the OLD centre-view method
+   (recon.cpp 3621), never with one eye drawn; ACODVR uses the 6-tap "background beside the gap" fill there (GAPFILL 3). Plan: port the tile
+   pass restricted to flagged 8x8 gap blocks (`recon tiles 1`), with the 6-tap fill where tiles find nothing; the default is chosen by the
+   measured invented share + flicker, and JJ's A/B decides.
+3. **Licence.** GOTGVR is GPL-3.0, and ACODVR's recon.cpp is a port of it. Porting its HLSL makes the AK release GPL (check the repo licence
+   before release).
+4. **Lens.** TURNEDEYE turns each eye 7 deg out; recon instead needs ONE centred lens covering both eyes (PDF Part 6 union, margin 1, +3 %
+   width, no height growth). On AK a centred lens is also what the light culling wants (it was TURNEDEYE's reason), so lights and shadows
+   stay right. Both eye cameras look straight ahead with the same pitch (the union's centre pitch); pixel density = the runtime's recommended
+   eye size over its own angle span, in whole pixels. Declared views = the union lens (declared = rendered, FAIL-STR-009). Canted displays:
+   the other eye's corners are turned into this eye's frame first (PDF 6.2), needed for the "three headset shapes" test.
+5. **Pacing.** AKVR today waits / begins / locates on the Present thread, and the camera uses that pose one frame later (POSESTAMP, delay 1).
+   Recon: the camera finalize (game thread, prepare) locates the pose itself for newest waited display + 2 periods, and the pair carries that
+   pose + time; the Present thread keeps wait / begin / end and submits with the carried pose (ACODVR RECON3: prediction error 0.00 ms).
+6. **Vignette.** AK's normal-play vignette has no known switch (Luma has none; DETVIG is detective only). It must be found: RECON0 step 4.
+
+### Where the rebuild will fail in AK, and what the mode does in each
+| case | why it fails | what the mode does | how it is judged |
+|---|---|---|---|
+| Batman / cape / ears up close (0.8-3 m) | largest parallax; soft silhouette pixels carry the background's depth; fresh disocclusion beside him | (1) drawn eye by depth with RIM 3 (background pixels hugging a nearer surface are not splatted), boundary clean 2; (2) the eye's own last real frame with its own depth (PDF 8.5 distance, 4 fixed-point steps, accepted only BEHIND the occluder x1.02); (3) LF match with the near clamp; (4) tiles / 6-tap background fill; near-object limit 0 (PDF 43.3) | error by depth band (near) + edge band vs the native eye of the same frame; gap shares with Batman close |
+| Batman's outline / detective x-ray outlines | screen-space glow with no depth of its own: moves with the wall behind it in the rebuilt eye | merged depth; automatic native while detective mode is on IF its check fails (eyesame L-R and rebuilt-vs-native error in the detective view above 2x the street's) | RECON step 8 |
+| Rain (RAINONCE / RAINDEPTH) | drops write no depth: the rebuilt eye moves them with the background = rain "painted on" far walls | one render per frame = one simulation per frame anyway (AFW showed RAINONCE needs no skip); RAINMASK (exists) marks rain pixels: `recon rain 1` puts them at the RAINDEPTH drop distance instead of the background's, `recon rain 2` = native while heavy rain; default after JJ's A/B with the RAIN TEST panel | rain band error + JJ |
+| Neon signs, glass, puddles (bloom halo, reflections, wet ground) | halos have no depth; reflections are view dependent - the rebuilt eye shows the drawn eye's reflection at the glass's depth = flat, swapping real/rebuilt each frame | LF match takes each eye's own slow brightness / tint; the method has nothing better; flagged honestly | flicker score head still on a neon street; JJ |
+| Detective overlay (honeycomb, AKVR's shared vignette, orange enemies) | screen-anchored pattern; SMAA depth = Batman only | merged depth fixes the geometry; AKVR draws its vignette after the pair (unaffected); native if the check fails | as Batman's outline row |
+| Gaps beside near objects (railings, gargoyles, Batmobile) | disocclusion neither eye saw this frame | steps 2 -> 3 -> 4 in order; step 5 edge fill only past the drawn view | per-step pixel shares logged every frame (1 s average) |
+| Head turns | the outer strip the drawn view did not cover | drawn view = union (margin 1), so ~0 at rest; history at any depth there, then edge fill | edge fill share ~0 % at rest |
+| Map (TAB), menus, loading, DLSS off, flat screens | no usable depth / flat screens with the game's own lens (MAPFLAT) | automatic native stereo (log "recon: native - <reason>"), back to rebuilt when it clears | RECON step 9 |
+| Exposure / temporal passes | one view state alternating eyes (DETSHARE vs 0, as AFW): per-view histories see the eye swap | as AFW (JJ "works really well"): exposure copy; check the rebuilt eye for cross-eye history (ACBF ping-pong lesson) | flicker score; still-pose L-R |
+
+### Design (to build after RECON0; each part a live switch, `recon <key>` + akvr_settings.ini `recon_<key>=`)
+- New `akvr_native/src/recon.cpp` = ACODVR recon.cpp ported to AKN (forward splat + RIM, resolve with Catmull-Rom, history fixed point, LF
+  match, GAPFILL 3, clean 2, edge fill) + the tile pass (gap blocks only). The 0.6 infill passes (steady infill, steady edges, PatchMatch,
+  memory) are NOT ported. Per-frame shares logged: "recon: drawn moved N % | own last frame N % | LF-matched N % | tiles N % | edge fill N %
+  | nothing N %" (step 3 counted as the share of seen pixels it changed by more than 1/255).
+- Game thread: the AFW branch of `stereo_calc` (no clone, `g_afwNext` alternation, the rebuilt eye's view + lens carried in the tag), with
+  the union lens instead of TURNEDEYE. Jitter: index = frame (NOT frame/2), so both eyes get the same offset every frame and each eye's
+  feature walks the whole sequence.
+- Render thread, `after_eye_render`, BEFORE the DLSS evaluate: rebuild the other eye at render size into ITS jittered lens (same jitter), plus
+  its own depth (R32F, the merged depth carried through the rebuild) -> CAMMV for the rebuilt eye uses that depth and its own previous camera
+  -> DLSS evaluate for BOTH eyes every frame (each its own feature) -> both into the pair. AFW (the after-DLSS warp) stays as it is.
+- DEPTHSRV rule: re-make cached views when the texture changes, never by size alone; texture-view slots in turn (ACODVR RECON6 use-after-free).
+- Fallbacks to native: DLSS off / no depth this frame / AKVR flat, map or menu / main menu / loading / detective check failed.
+- Vignette off in VR: `novignette 1` (pixel-shader skip of the pass found in RECON0 step 4), both modes.
+- Edge fill (both modes, AKVR): `edgefill <percent>` grows the submitted image + declared FOV by a margin filled from the picture's rim (PDF
+  EdgeFillAt: rim band repeated outward, LF matched, 12 px cross-fade), so what a head turn's reprojection uncovers is picture, not black.
+- Forced windowed: AKVR already writes Fullscreen=False / WindowDisplayMode=0 at start (earlyres.cpp FORCE keys); new: also refuse
+  SetFullscreenState(TRUE) and Windowed=FALSE swap chains at run time (`forcewindowed=1`, default 1).
+- Panel: STEREO RENDERING gets a third choice "one eye drawn, one rebuilt (fast)"; ini `stereo=native|afw|recon` (old `afw=` still read);
+  diagnostics behind TESTS.
+- Pacing: see difference 5 above; `recon pace 0|1` keeps today's path as the control.
+
+## TEST PLAN RECON0 - the native frame capture + baselines (ONE JJ launch, BEFORE any recon code)
+Build: AKN 412c229162ab = the installed 04fe2eb6 (CTXTWIN2) + the PASSMAP recorder only (`passmap` / `passmap 2`, off unless armed,
+900-line cap). JJ drives (Virtual Desktop, normal engine-stereo launcher, his settings, DLSS as set = balanced); I send commands via
+akn\command.txt (OVERWRITE, one command per tick) and read the log live. Before: copy JJ's logs, back up akvr_settings.ini. Spoken cues: one
+short sentence.
+| # | where / what JJ does | command(s) | what it proves | how to judge |
+|---|---|---|---|---|
+| 1 | city street, on foot, Batman in view, stand still, head still | `passmap`, then `depthprobe 1`, then `capmk r0_street` | the native frame in GPU order (eye order, 2 depth clears, SMAA depth, DLSS per eye, pair, HUD phase, Present); depth content per clear; reference pictures | PASSMAP lines from "frame begins" to "frame complete", depth clear lines inside both eye renders, DEPTHPROBE world share |
+| 2 | same pose, 20 s still | `pairshot r0f1` .. `r0f8` (one per tick) + the 1 s perf lines | flicker baseline (frame-to-frame change of one eye, head still) + native pairs/s + GPU busy at JJ's settings | ACODVR reconflicker method; pairs/s from AKVR's runtime timing lines |
+| 3 | same pose | `afw 1` 20 s, `pairshot r0a1..4`, then `afw 0` | one-eye-drawn cost on AK today (pairs/s, GPU busy) = the headroom recon can win | pairs/s + GPU busy vs step 2 |
+| 4 | same pose | `eyesame 2`, `pairshot r0v`, `eyesame 0`; then `psskip <crc>` for each full-screen post pass named by step 1 (one per tick, `pairshot` each), `psskip 0` | which pass is the vignette (column slope of L/R brightness at one point, ACBF method) | the slope goes away with exactly one pass skipped -> its crc = the `novignette` target |
+| 5 | same pose | `dlssdepthinv 0`, 10 s, `pairshot r0d0`, `dlssdepthinv 1` | whether the DLSS depth flag is right (standard depth measured) | JJ: shimmer / ghosting change at Batman's edges; log shows the feature rebuilt (if not: "restart needed", move on) |
+| 6 | detective mode on (X), same street | `passmap 2`, `depthprobe 1`, `capmk r0_det` | detective frame: 3 clears, which copy holds the world | DEPTHPROBE world shares (SMAA ~140, pre-clear-3 ~939) |
+| 7 | rain on (panel RAIN TEST) | `capmk r0_rain` | rain baseline (mode-off reference) | pictures kept |
+| 8 | a distance marker / grapple point in view, turn the head | `capmk r0_mk` | MK1130 (markers back on their objects with CTXTWIN2) + marker baseline | JJ's word + capture |
+| 9 | map (TAB), then pause menu | `capmk r0_map`, `capmk r0_pause` | baselines | pictures kept |
+| 10 | quit to the main menu | `capmk r0_menu` | main menu baseline | pictures kept |
+
+Outcomes and the next switch in the SAME launch (launch gate):
+- Step 1: PASSMAP lines complete -> step 2. No PASSMAP lines -> `trace` (existing per-eye target list + copies) + `after` give the order ->
+  step 2. Cut at 900 lines before "frame complete" -> `passmap 2` (no recorded binds) -> step 2.
+- Step 3: AFW pairs/s above native -> the gain is real at JJ's settings; equal (both at 90) -> the gain is GPU headroom (report GPU busy). If
+  the AFW switch crashes (it was the crash-prone row in AFW1), steps 4-10 continue after JJ restarts on native; JJ may move step 3 to the end.
+- Step 4: no slope at all -> no vignette in the eye picture -> note "nothing to remove", move on. Slope stays with every skip -> the vignette
+  is outside the listed passes -> `psinv 1` lists every pixel shader of one eye render for the next build.
+- Step 5: no visible change and no feature rebuild in the log -> needs a restart -> moves to the RECON launch.
+- Step 6: SMAA depth holds the world in detective mode too -> merged depth stays only as a safety net; otherwise as planned.
+
+## TEST PLAN RECON - acceptance (after the build; JJ drives; numbers from the log and captures)
+| # | switch / place | what it proves | pass mark |
+|---|---|---|---|
+| 1 | `stereo recon`, street, Batman in view, still | the rebuild runs, both eyes' DLSS every frame, no fallbacks | log "recon: rebuilding", eyes LRLR, DLSS evals/s per eye = pairs/s |
+| 2 | `recon cmp 1` (also draws the rebuilt eye natively every 2nd frame, same jitter) | rebuilt vs natively drawn eye, same frame | error by depth band (near / mid / far) + edge band logged; no band worse than ACODVR's rebuilt-vs-real 6.0 / 255; edges reported |
+| 3 | `eyesame 1` | matrix chain exact | rebuilt == drawn, L-R <= 0.2 / 255 (ACODVR 0.11) |
+| 4 | Batman close to the camera (back against a wall), still | gap shares | real pixels (step 2) <= ~4 %; invented (steps 4-5) <= ~0.4 %; edge fill ~0 % with the union lens |
+| 5 | 8 pairshots head still, recon vs native (RECON0 step 2) | flicker | recon <= native, all pixels and edges |
+| 6 | 20 s still, recon vs native, same settings | speed | pairs/s from AKVR's runtime timing log, both reported; prediction error ~0 ms |
+| 7 | rain panel, neon street | known weak cases | rain modes A/B (JJ); flicker on neon reported |
+| 8 | detective on/off x3 | detective check + fallback | the log names the decision; no stuck eye after exit |
+| 9 | map, pause, main menu, loading, `dlss 0` (restart) | automatic native | log "recon: native - <reason>" and back |
+| 10 | fake headset (only when JJ says so): xrsim shapes Quest 3, Pimax-like canted, narrow; SteamVR launcher | no code change across headsets | 1-4 pass in each; SteamVR: STAGE space, the picture fuses |
+| 11 | mode off: RECON0 steps 7-10 again | nothing broke | captures match RECON0 (HUD, markers, rain, detective, map, menus) |
+| 12 | `edgefill 8` in both modes, fast head turn | no black edge on turns | JJ; edge share logged |
+| 13 | game menu: switch to fullscreen | forced windowed holds | window stays windowed, log "refused fullscreen" |
+| 14 | live switch native <-> recon x6, then a 10-min soak (crash-prone, LAST) | stability | no hang (presents/s watchdog), no leak (VRAM) |
+
+Follow-ups prepared in the build: step 2 near band bad -> `recon rim 0|3|5`, `recon history 0` A/B; step 4 invented too high -> `recon tiles
+0|1`, `recon gapfill 1|3`; step 5 worse than native -> `recon lf 0|1`, `novignette 0|1`; step 6 slower -> `recon pace 0` (old pacing) to
+separate the pacing from the rebuild cost; step 8 fails -> native forced in detective (`recon det 0`).
+
+### RECON0 RESULTS 2026-12-06 22:18-22:25 (LIVE fake headset, xrsim Quest 3 shape, tools/Run-RECON0.ps1; build 412c229162ab; everything in re/run_2026-12-06_recon0/)
+Run on the fake headset with JJ's permission ("you are free to use the fake headset"); JJ's settings, logs, and DLL backed up to
+akvr/diagnostics/before-RECON0-20261206 and restored afterwards. Steps 7 (rain: needs the in-game RAIN TEST panel) and 10 (main menu) not run.
+1. **Frame map (LIVE, passmap_street_summary.txt).** Confirms the SOURCE order above: RIGHT eye render first (depth+stencil cleared TWICE at its
+   very start, 0.55 + 0.65 ms, before any scene draw), deferred lists replayed, post chain on the immediate context, a stencil-only clear, the
+   SMAA edge pass reads depth 1520x1656 f19, render end, DLSS evaluate (1520x1656 -> 2624x2860, ~0.13 ms CPU); then the LEFT eye the same; pair
+   published; HUD phase (binds redirected to our sheet, Scaleform C7B5962D / 311E0BDA); AKVR's draws (5248x2860 pair); Present. Nearly every
+   scene draw is on deferred lists (immediate binds show 0 draws except the post chain). Post-chain pixel shaders in order (before the stencil
+   clear): A94CB39B, DF4680B9, 401D415C, ADD61541, 501FB285, 5913742D, 35A468BB / 84CC8FEE (+ 2B10193F in detective). The passes after the last
+   clear (067FF80F, 2F55F98E, B0C63612, DBD2D46F) are the SMAA chain - my step-4 skip list took those by mistake, so the vignette is NOT found yet.
+2. **Depth (LIVE DEPTHPROBE, corrects the plan's difference 1).** Normal play: both clears come BEFORE the scene, so the "copy before the second
+   clear" is of an empty buffer (0 / 1024 world) and the SMAA-pass depth holds the world (1012 / 1024). Detective: a THIRD clear after the post
+   chain, followed by 25 draws of 3FB71C40 (the x-ray figures); SMAA-pass depth 84 / 1024, the copy before clear 3 1005 / 1024.
+   => Recon depth: normal play = SMAA-pass depth; detective = the pre-clear-3 world copy, overwritten by the foreground depth only where the
+   foreground pass WROTE (stencil / depth < 1). Not "the nearer of the two": that would glue the x-ray figures (drawn through walls) to the walls.
+3. **Speed (LIVE sim, JJ's sizes 1520x1656 render -> 2624x2860, DLSS balanced).** Native 71.7 pairs/s, GPU busy 92.9 %. AFW (one eye drawn) 90
+   pairs/s = the sim cap, GPU busy 76.6 %, warp 0.63 ms, AFW holes 11.9 % / edge 22.4 % / previous-picture 38 %. One-eye drawing has real
+   headroom on AK (GPU-bound in native).
+4. **Flicker baseline, native, head still (r0f1-8, valid).** Mean frame-to-frame change L 1.88 (edges 11.57), R 1.93 (edges 10.37) / 255.
+5. **Invalid (scene moved).** At 22:21:31.8 - one second BEFORE `afw 1` - the GAME's camera started moving by itself (new world markers 1 -> 3,
+   the game's own projection of fixed world points sliding smoothly; pictures: camera pressed against the pipes, then a new heading, then back).
+   The fake headset's head stayed at 0 0 0 the whole time (xrsim state + log: only the planned `head rot 15` at 22:24), and AFW writes the eye
+   only into the view's own matrices (eye_build), never the game camera. So a game-side event (scripted look-at / idle camera), not our code.
+   It spoils: the AFW flicker number, the depth-flag A/B (depthinv 0 ~1.35 / 7.8 vs 1 ~2.1 / 11 - inconclusive), and the vignette skips.
+   Next runs: re-place Batman before every comparison block and check the game camera is still (the PROJ "game's own" points constant).
+6. Detective, markers (head 15 deg / 0), map, pause captures kept as the mode-off baseline (pair_/hud_/mk_ r0_*).
+Next: RECON0b (sim, short): vignette skips on the 7 post-chain crcs at one still pose with eyesame 2; depth-flag A/B with the camera still;
+then the recon build.
+
+### RECON0b RESULTS 2026-12-06 22:32-22:39 (LIVE fake headset, tools/Run-RECON0b.ps1 + tools/vigscore.py; re/run_2026-12-06_recon0b/)
+- **DLSS depth flag (camera still: first vs last shot diff 2.7).** Frame-to-frame change, head still, 4 shots each: `dlssdepthinv 0` (= the
+  measured standard depth) all 1.13 / edges 12.05; `dlssdepthinv 1` (installed) 1.29 / 13.59 = 12 % more flicker with the wrong flag. RECON0
+  (camera moving) pointed the same way. Candidate default change: DLSS depth NOT inverted - to JJ's headset A/B before it ships (memory
+  sim-only-fix-broke-headset).
+- **Vignette: still open.** The game camera moved again during the skip block (stillness pair 14.4; the ADD61541 shot faces another way), while a
+  10 s check before and the 25 s depth block were still (2.7). So the camera drifts on its own for a minute or two at a time (game-side, as in
+  RECON0). Only A94CB39B (the FIRST post-chain pass) showed the vignette signature (edges +21 %, centre unchanged) and only in the moving block.
+  Next test (camera-proof): `psskip A94CB39B` / `psskip 0` toggled 1 s apart, 3 times, `pairshot` each; score the RADIAL brightness ratio
+  on/off (a vignette = smooth rise toward the corners, the same in every toggle pair).
+
+## RECON BUILD 1 (2026-12-06, SOURCE; AKN a3fa3d41 + AKVR 234ae1f6, NOT installed for JJ - the runner installs them for the sim run only)
+- `src/recon.cpp` (new): ACODVR's recon passes (forward splat + RIM 3 + clean 2, resolve with Catmull-Rom, eye history with 4 fixed-point
+  steps, LF match, GAPFILL 3, edge fill) with AK conventions: depth standard (`NdcZ`, `recon depthrev`), UE3 units (`recon unitm 100` scales
+  the LF near clamp), full view matrices made relative to the drawn eye in double. Each eye keeps copies of its last REAL picture + depth
+  (the window buffer has no shader view; the copies also serve as this frame's source). Rebuilt at render size BEFORE DLSS, into the other
+  eye's lens with the same jitter, + its own depth (R32F) -> that eye's own DLSS + CAMMV every frame. Shares logged every second
+  ("RECON on (rebuilding) | ... drawn eye moved / LF-changed / own last frame / gap fill beside / edge fill / nothing").
+- probe.cpp: the AFW branch of `stereo_calc` is reused for recon (no clone, eyes alternate, the other eye's view in the tag); jitter index =
+  frame in recon (both eyes DLSS'd every frame); fallbacks to native with the reason logged: DLSS off, flat screen / map (asym != 2),
+  detective (unless `recon det 1`), 3 failed rebuilds -> 2 s hold. `recon 0|1`, `recon <key> N`; ini `stereo=recon`, `recon_<key>=`.
+- AKVR: `akn_lens_src` = the UNION of the two runtime lenses, 3 % wider, for BOTH eyes when recon is selected (TURNEDEYE then turns neither
+  eye sideways: one centred lens, the union's centre pitch) - used for what AKN draws (tan8) AND what AKVR declares (views loop, HUD in the
+  eyes, SteamVR straightening, engine shape). Panel STEREO RENDERING: third choice "Fast (one eye drawn per frame, the other rebuilt)";
+  saved as `stereo=recon|afw|native` (old `afw=` still read).
+- Not in this build (next): the pacing change (pose at prepare + 2 periods), merged depth for detective mode (det 0 = native there),
+  `recon cmp` (rebuilt vs native in the same frame), novignette (pass not proven yet), edge fill for native, refuse-fullscreen.
+  Live lens switch: the engine shape (square pixels) follows the union lens at the NEXT start; until then pixels are slightly wide.
+
+## TEST PLAN RECON1 (fake headset, tools/Run-RECON1.ps1; JJ: "you are free to use the fake headset")
+| # | switch | proves | judge / next in the same launch |
+|---|---|---|---|
+| 0 | native, 2 shots 8 s apart | camera still | diff < 4, else note and compare within blocks only |
+| 1 | `recon 1` | the mode runs | "recon: rebuilding" + RECON status line -> 2; "native - <reason>" -> logged (detective -> `recon det 1`); no status -> `afw 0` + `recon 1` |
+| 2 | 4 shots + 10 s | flicker + speed | frame-to-frame change per eye vs n1..n4; frames/s vs native (71.7 in RECON0) |
+| 3 | `recon debug 1` | where each step filled | tinted shot (orange gap fill, blue own last frame, red nothing) |
+| 4 | `eyesame 1` | matrix chain exact | rebuilt == drawn: L-R ~0 |
+| 5 | `recon history 0` / `1` | step 2's share | shares in the status line |
+| 6 | `recon 0` | back to native | n3/n4 like n1/n2 |
+| 7 | `psskip A94CB39B` on/off x3 (native) | the vignette pass | radial ratio on/off, the same each pair |
+| 8 | recon on + detective / map / pause | fallbacks | each logs its native reason, back to rebuilding after |
+- Forced windowed (brief item): ALREADY in AKVR, `windowed=1` default (hooks.cpp hkSetFullscreenState refuses fullscreen and reports
+  success, hkCreateSwapChain forces Windowed + DXGI_MWA_NO_ALT_ENTER, earlyres.cpp writes Fullscreen=False / WindowDisplayMode=0) -
+  nothing to build; acceptance row 13 checks it.
+- Pacing (brief item): AKVR already waits / begins / ends the runtime frame on the game's Present thread, and AK presents once per frame in
+  native, AFW and recon alike - the Odyssey deadlock (prepare N+1 before Present N under a one-waited-frame handshake) cannot occur; AFW
+  already ran at the sim's 90 pairs/s. The pose-at-prepare (+2 periods) change waits for a measured prediction error in recon.
+
+### RECON1 RESULTS 2026-12-06 22:44-22:51 (LIVE fake headset, xrsim Quest 3 shape, tools/Run-RECON1.ps1 + tools/recon1score.py; re/run_2026-12-06_recon1/; installed DLLs + JJ's settings restored after)
+| # | result |
+|---|---|
+| 0-2 | runs: "recon: rebuilding". Native 78.0 pairs/s (GPU 97 %), recon 89.1 (GPU 88.6 %, sim capped at 90). Rebuild pass 0.29 ms GPU. |
+| 2 | shares of the rebuilt eye: drawn eye moved by depth 97.4 % (of it LF-changed ~18 %), own last real frame 2.5 %, gap fill 0.06 % (on a nearer surface 0.02-0.04 %), edge fill 0-0.04 %, nothing 0.008 %. Inside the brief's targets (real <= 4 %, invented <= 0.4 %) in this scene - NOT yet with Batman close. |
+| 2/6 | frame-to-frame change (mean / edges): native n1-n2 2.00 / 11.8, n3-n4 1.23 / 6.7; recon r1_1..4 1.06 / 7.1 = within native's range (camera drift limits this). |
+| 3 | debug tint: blue (own last frame) only in a thin band at the outer edge and a 1-2 px rim beside Batman; no orange/red patches visible. Pictures look clean (contact sheet scratchpad recon1.png: n1, r1_2, r1_dbg, r1_end). |
+| 4 | eyesame 1: rebuilt vs drawn L-R 0.27 mean, 99th pct 2.0 (includes each eye's own DLSS history) = matrix chain right. |
+| 5 | history 0: gap fill 2.66 %, edge fill 1.22 %, flicker 0.83 / 5.2; history 1 back to the numbers above. |
+| 7 | psskip A94CB39B on/off x3: ring ratios ~1.00 both ways = NOT a vignette. No normal-play vignette pass found by single skips (psskip has no hit counter, so the skip firing is unproven). |
+| 8 | detective -> "native - detective mode (recon det 1 allows it)"; map -> "native - flat screen / map"; both returned to rebuilding after. |
+- Minor: on capture frames the noted depth is f41 (R32F), so keep_real recreates the copies twice per capture (harmless churn; key on source).
+- Still open for acceptance: `recon cmp` (rebuilt vs native same frame, error by depth band + edges), Batman-close gap test, detective with merged depth,
+  edge fill in native mode, pose-prediction measurement, three headset shapes + SteamVR runs, mode-off regression captures, JJ headset look.

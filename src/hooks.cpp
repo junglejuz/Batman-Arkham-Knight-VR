@@ -203,6 +203,8 @@ long        akvr_cam_aim_head_frames();
 long        akvr_cam_exact_writes();            // camera.cpp: DIVEFIX
 bool        akvr_cam_exact_on();
 void        akvr_cam_aim_head_set(bool on);
+bool        akvr_cam_head_steer();            // HEADSTEER
+void        akvr_cam_head_steer_set(bool on);
 void        akvr_cam_swing_set(bool on);
 void        akvr_cam_restore_set(bool on);
 void        akvr_audiosync_shutdown();
@@ -1082,8 +1084,9 @@ namespace
     void select_rendering(int value)
     {
         g_monoRendering = value == 2;
-        g_afwSet = value == 1;
-        akn_command(g_afwSet ? "afw 1" : "afw 0");
+        g_afwSet = value == 1 ? 1 : (value == 3 ? 2 : 0);   // RECON: 3 = Fast (panel only; the pause menu lists 0-2)
+        akn_command(g_afwSet == 1 ? "afw 1" : "afw 0");
+        akn_command(g_afwSet == 2 ? "recon 1" : "recon 0");
         akn_command(g_monoRendering ? "stereo 0" : "stereo 1");
     }
 
@@ -1272,6 +1275,7 @@ namespace
         fprintf(f, "camsmooth=%d\n", akvr_cam_smooth() ? 1 : 0);   // CAMSMOOTH
         fprintf(f, "camswing=%d\n", akvr_cam_swing() ? 1 : 0);   // SWINGEASE
         fprintf(f, "camaimhead=%d\n", akvr_cam_aim_head() ? 1 : 0);   // AIMHEAD
+        fprintf(f, "headsteer=%d\n", akvr_cam_head_steer() ? 1 : 0);   // HEADSTEER
         fprintf(f, "menutextleft=%.3f\n", akvr_menu_text_left());   // MENUTEXT
         fprintf(f, "pitchkeep=%.3f\n", akvr_head_pitch_keep());
         fprintf(f, "pitchunlink=%d\n", akvr_head_pitch_unlink());
@@ -1341,8 +1345,9 @@ namespace
         fprintf(f, "dlss=%d\n",         akvr_dlss_mode());   // DLSSPANEL: read by earlyres.cpp at load
         if (!akvr_early_dxgi11_auto())
             fprintf(f, "dxgi11=%d\n",   akvr_early_dxgi11_mode());   // preserve explicit override across saves
-        fprintf(f, "afw=%d\n",          g_afwSet);           // AFW: read by AKN (afw.cpp) at start
+        fprintf(f, "afw=%d\n",          g_afwSet == 1 ? 1 : 0);           // AFW: read by AKN (afw.cpp) at start
         fprintf(f, "monorender=%d\n",   g_monoRendering ? 1 : 0);
+        fprintf(f, "stereo=%s\n",       g_afwSet == 2 ? "recon" : g_afwSet == 1 ? "afw" : "native");   // RECON: read by AKN (recon.cpp) at start
         fprintf(f, "first_person=%d\n", akvr_fp() ? 1 : 0);   // FIRSTPERSON
         fprintf(f, "batmobile_hide_roof=%d\n", akvr_batmobile_hide_roof() ? 1 : 0);
         fprintf(f, "batmobile_auto_recenter=%d\n", akvr_batmobile_recenter_enabled() ? 1 : 0);
@@ -1483,8 +1488,9 @@ namespace
             if (sscanf(line, "desktop_mirror_rate=%d", &iv) == 1)
                 g_desktopMirrorRate = (iv == 0 || iv == 60) ? iv : 30;
             if (sscanf(line, "afwmode=%d", &iv) == 1) g_afwModeSet = iv >= 1 && iv <= 3 ? iv : 3;   // AFW
-            if (sscanf(line, "afw=%d", &iv) == 1) g_afwSet = iv ? 1 : 0;
+            if (sscanf(line, "afw=%d", &iv) == 1 && g_afwSet != 2) g_afwSet = iv ? 1 : 0;
             if (sscanf(line, "monorender=%d", &iv) == 1) g_monoRendering = iv != 0;
+            if (!strncmp(line, "stereo=recon", 12)) g_afwSet = 2;   // RECON (written after afw=, so it wins)
             if (sscanf(line, "first_person=%d", &iv) == 1) akvr_fp_set(iv != 0);   // FIRSTPERSON
             if (sscanf(line, "batmobile_hide_roof=%d", &iv) == 1) InterlockedExchange(&g_batmobileHideRoof, iv != 0 ? 1 : 0);
             if (sscanf(line, "batmobile_auto_recenter=%d", &iv) == 1) akvr_batmobile_recenter_enabled_set(iv != 0);
@@ -1635,6 +1641,7 @@ namespace
             else if (sscanf(line, "camsmooth=%d", &iv) == 1) akvr_cam_smooth_set(iv != 0);   // CAMSMOOTH
             else if (sscanf(line, "camswing=%d", &iv) == 1) akvr_cam_swing_set(iv != 0);   // SWINGEASE
             else if (sscanf(line, "camaimhead=%d", &iv) == 1) akvr_cam_aim_head_set(iv != 0);   // AIMHEAD
+            else if (sscanf(line, "headsteer=%d", &iv) == 1) akvr_cam_head_steer_set(iv != 0);   // HEADSTEER
             else if (sscanf(line, "menutextleft=%f", &v) == 1) akvr_menu_text_left_set(v);   // MENUTEXT
             else if (sscanf(line, "pitchkeep=%f",  &v) == 1) akvr_head_pitch_keep_set(0.0f);   // settled: view level (v ignored)
             else if (sscanf(line, "pitchunlink=%d", &iv) == 1) akvr_head_pitch_unlink_set(iv == 2 ? 2 : 0);   // 1 (horizon-level tilt) retired; 2 = UEVR-style
@@ -2879,12 +2886,19 @@ namespace
             if (ImGui::CollapsingHeader("STEREO RENDERING"))
             {
                 const int st = akn_query("akn_afw_state");
-                if (st >= 0) { g_afwSet = st & 1; g_afwModeSet = (st >> 4) & 15; }   // AKN's live state (command.txt tests change it too)
+                if (st >= 0) { g_afwSet = (st & 2) ? 2 : (st & 1); g_afwModeSet = (st >> 4) & 15; }   // RECON: bit 1   // AKN's live state (command.txt tests change it too)
                 ImGui::TextUnformatted("3D rendering");   // AFWNAMES 2026-10-11 (JJ): named as in the Arkham City mod
                 if (ImGui::RadioButton("Native (both eyes drawn every frame)##afw0", !g_monoRendering && g_afwSet == 0)) { select_rendering(0); settings_save(); }
                 if (ImGui::RadioButton("AFW (one eye drawn per frame, the other warped)##afw1", !g_monoRendering && g_afwSet == 1)) { select_rendering(1); settings_save(); }
+                // RECON 2026-12-06 (JJ's brief: "fast AER" from Stereo_Recon_v2 as a third choice; native stays the default)
+                if (ImGui::RadioButton("Fast (one eye drawn per frame, the other rebuilt)##afw2", !g_monoRendering && g_afwSet == 2)) { select_rendering(3); settings_save(); }
                 if (ImGui::RadioButton("Mono##rendering", g_monoRendering)) { select_rendering(2); settings_save(); }
-                if (g_afwSet)
+                if (g_afwSet == 2)
+                {
+                    if (akvr_dlss_mode() <= 0) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "   needs DLSS on (any setting): without it both eyes are drawn as in Native");
+                    ImGui::TextDisabled("   map, menus and detective mode switch to Native by themselves; the picture is a little wider");
+                }
+                if (g_afwSet == 1)
                 {
                     static const char* kM[] = { "this frame", "previous frame", "both (best)" };
                     ImGui::TextUnformatted("warp from:");
@@ -3227,6 +3241,9 @@ namespace
                 ImGui::TreePop();
             }
 
+            ImGui::SeparatorText("On foot");   // HEADSTEER 2026-11-27 (JJ: grapple reticle should glide with the head, as in Arkham City)
+            { bool hst = akvr_cam_head_steer();
+              if (ImGui::Checkbox("grapple points follow your head (test - may pop getting in / out of the Batmobile)", &hst)) { akvr_cam_head_steer_set(hst); settings_save(); } }
             ImGui::SeparatorText("Batmobile");   // VIEWTIDY
             // CAMRESTORE 2026-10-02 (JJ: the camera "pops" getting in and out of the Batmobile)
             // PANELTIDY3: "smooth Batmobile get in / out" is settled ON (camrestore) - no toggle
