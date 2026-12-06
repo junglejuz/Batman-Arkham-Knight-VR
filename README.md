@@ -5,89 +5,90 @@
 
 # Batman: Arkham Knight VR
 
-Batman: Arkham Knight in PC VR, with per-eye DLSS, an AFW speed mode, and OpenXR for Virtual Desktop and SteamVR. The
-game draws both eyes itself, every frame, from the same moment (native stereo), so depth is correct and nothing lags
-behind when the camera swings.
+A full PC VR mod for **Batman: Arkham Knight** built on OpenXR, bringing native stereoscopic rendering, first-person roomscale movement, tracked VR hands, physical gadget holsters, hand-thrown Batarangs, a physical cape stun sweep, and an interactive Batmobile cockpit.
 
 ![The Bat-Signal over Gotham in the rain, seen from a rooftop](images/batsignal_hero.jpg)
 
-## What you get
+## What's Included
 
-- **DLSS for each eye** (NVIDIA RTX graphics cards): each eye is drawn smaller and upscaled by NVIDIA's DLSS, which
-  also gives clean anti-aliasing. Choose the quality in the VR menu.
-- **AFW (alternate frame warping)**, a choice in the VR menu beside full native stereo: the game draws one eye per
-  frame and the other eye is built from that same frame, so both eyes still show the same moment. More frames per
-  second on slower PCs.
-- **OpenXR, with Virtual Desktop and SteamVR**: runs on your PC VR software's own OpenXR runtime (no extra layers or
-  injectors). A separate SteamVR shortcut starts the game through SteamVR without changing your PC's VR settings.
-- **Native stereo 3D** with full head tracking (look around and lean in), on the game's own third-person camera.
+- **Native Stereo VR & Performance:** True stereoscopic rendering with OpenXR (Virtual Desktop, SteamVR, or Meta Quest Link), optional NVIDIA DLSS on RTX cards, alternate frame warping, and a configurable desktop mirror.
+- **First-Person & Roomscale Movement:** Full first-person VR view with direct head tracking, physical crouching/leaning, head-oriented locomotion, sprint steering, and automatic body follow.
+- **Tracked VR Hands & Full Arm IK:** Calibrated two-bone arm IK, dynamic finger posing, hand surface contact physics, and world/character contact grabbing.
+- **Physical Gadget Holsters:** Visual left and right waist holsters that move 1:1 with your body. Tap grip to draw/stow smoothly, hold-grip to pull and release to return, or hold grip at the holster to open the radial gadget wheel and assign gadgets to either side—complete with mirrored left-hand grips, aim rays, and blue stow highlights.
+- **Hand-Thrown Batarangs & Chest Emblem:** Reach to your chest emblem to grab and physically throw Batarangs, with custom emblem artwork and tuning.
+- **Physical Cape Glide & Cape Stun:** Spread your arms from your waist to glide off ledges, or physically sweep your arm (or press Cape Stun) to trigger the custom-shaped VR cape stun.
+- **Interactive Batmobile VR Cockpit:** First-person Batmobile cockpit with grab-and-steer handles and an integrated Battle Mode monitor.
+- **3D HUD & Widget Attachments:** Detachable HUD elements and widgets anchored in 3D space (wrist, cockpit, headset, or world), plus a floating theater screen for menus, maps, and loading screens.
+- **In-Headset VR Menu:** Tune world scale, render resolution, DLSS, holster positions, HUD attachments, and comfort options right inside VR, with all settings saved automatically.
+- **All-in-One Installer:** The release package bundles all pre-tuned offsets, custom cape and emblem presets, gadget holds, hand poses, and the required script loader so you can install with a single click—no separate downloads needed.
 
-  ![The same moment from the left and right eye, as the mod draws them for the headset](images/rooftop_stereo.jpg)
+## Requirements
 
-- **HUD on a panel in front of you**; the distance marker and the grapple reticle sit on their targets, at the
-  target's depth, and turn only with the game camera.
-- **Batmobile battle mode**: hold the left trigger and the cannon aims where you look; its reticle stays in front of your
-  eyes while the rest of the HUD stays in the room.
-- **Third-person camera to taste** (VR menu, VIEW): keep the view level while the game camera tilts, and move the camera
-  left / right, back / forward and up / down.
-- **Menus, the map and loading screens** on a large screen in the room; the main menu in live 3D.
-- **An in-headset VR menu**: hold both thumbsticks down (or press F8). World scale, DLSS, HUD size and distance, render
-  size, comfort options, and more. Settings are saved.
+- **Batman: Arkham Knight** on Steam (Windows 10 or 11).
+- A PC VR headset with motion controllers (tested primarily on Quest 3 via Virtual Desktop; SteamVR and Meta Quest Link are also supported).
+- An NVIDIA RTX GPU if you want to enable DLSS (optional).
 
-## What you need
+## Installing & Playing
 
-- **Batman: Arkham Knight** on Steam, on Windows 10 or 11.
-- **A PC VR headset and the software you use for PC VR games** (for example Virtual Desktop, SteamVR or the Meta Quest
-  Link app).
-- **A gamepad.** Quest Touch controllers work through Virtual Desktop, which presents them as a gamepad.
+1. Download `AKVR-ArkhamKnight.zip` from the [Releases](https://github.com/andyalpa/Batman-Arkham-Knight-VR/releases) page and extract it anywhere.
+2. Double-click **`Install-AKVR.bat`**.
+   - The installer finds your Steam copy of Batman: Arkham Knight automatically, backs up your original files and graphics settings, sets the VR frame-rate cap to 90 FPS, and installs the VR runtime, scripts, and pre-tuned presets.
+   - If you already have Ultimate ASI Loader or BmSDK installed for other mods, the installer keeps your existing setup intact and chains cleanly alongside it.
+3. Start your PC VR software (Virtual Desktop, SteamVR, etc.) and make sure its OpenXR runtime is active.
+4. Launch the game using the **`Batman Arkham Knight (VR)`** desktop shortcut (or **`Batman Arkham Knight (VR, SteamVR)`** for SteamVR).
+   - Starting the game normally through Steam still launches the regular flat-screen 2D version with your original 2D graphics settings untouched.
+   - *Tip:* On a brand-new game install, if hand tracking or arm IK doesn't kick in on the very first launch while the game generates its initial config files, simply restart the game once via the VR shortcut.
 
-Tested with: Quest 3 through Virtual Desktop, RTX 4070 Ti. A SteamVR launcher is included and was tested with SteamVR.
+## Controls
 
-## Installing
-
-1. Start the game once from Steam as normal, wait for the main menu, and quit (this makes the game's settings files).
-2. Download `AKVR-ArkhamKnight.zip` from [Releases](../../releases) and unpack it anywhere (7-Zip works). Most of its
-   size is NVIDIA's DLSS library; the mod itself is a few MB.
-3. Double-click `Install-AKVR.bat`. If Windows SmartScreen appears: More info, then Run anyway. The installer puts
-   everything into the game folder; you don't copy anything there yourself. An older version of this mod is updated in
-   place.
-4. Start your PC VR software and make sure it is the active OpenXR runtime (Virtual Desktop and SteamVR each have a
-   setting for this).
-5. Start the game with the **Batman Arkham Knight (VR)** shortcut on your desktop. To play through SteamVR instead, use
-   **Batman Arkham Knight (VR, SteamVR)**. Starting the game from Steam plays it normally, on your monitor.
-
-The installer saves your own graphics settings first; VR uses its own copy of them, so the normal game keeps yours.
-
-## In the game
-
-| | |
+| Action | Control |
 |---|---|
-| VR menu | hold both thumbsticks down for half a second, or F8 |
-| Recenter | hold the headset's menu / Meta button, or F12 |
-| Save a picture of both eyes | F2 |
+| Move / Turn | Left thumbstick / Right thumbstick |
+| Sprint | Click left thumbstick (releases when you stop moving) |
+| Crouch | Click right thumbstick on foot |
+| Grapple / Interact | Right **A** button |
+| Attack / Counter | **X** / **Y** |
+| Detective Mode | Briefly squeeze either grip near your temple |
+| Draw / Stow Holstered Gadget | Tap grip at your left or right waist holster (or hold-grip and pull out; release anywhere to stow) |
+| Assign Holster Gadget | Hold grip at either waist holster to open the gadget wheel, then select with that hand's thumbstick |
+| Batarang Throw | Grab from the chest emblem and throw |
+| Cape Stun | Physical cape sweep gesture (or press **B**) |
+| Cape Glide | Hold both grips near your waist and spread your arms off a ledge, perch, or fall |
+| Call / Enter Batmobile | Left grip |
+| Open / Close VR Menu | Hold both thumbsticks for 0.5 s, or press **F8** |
+| Navigate VR Menu | Left stick to move, **A** to select, **B** to close |
+| Recenter View | Hold the headset Menu/Meta button, or press **F12** |
+| Save Stereo Screenshot | **F2** |
 
-## If something is wrong
+## Mod Compatibility
 
-| What you see | What to do |
+The all-in-one installer handles Ultimate ASI Loader and BmSDK automatically and leaves any other third-party BmSDK scripts or plugins untouched. See [MOD_COMPATIBILITY.md](MOD_COMPATIBILITY.md) for technical details on loader chaining and compatibility notes.
+
+## Troubleshooting
+
+| Issue | What to try |
 |---|---|
-| Nothing in the headset, the game plays on the monitor | Start your PC VR software before the game, make it the active OpenXR runtime, and start the game from the Batman Arkham Knight (VR) shortcut. |
-| Low frame rate | VR menu: pick a faster DLSS setting, lower the picture size, or turn on AFW. |
-| No DLSS (graphics card without NVIDIA RTX) | VR menu: DLSS Off, and lower the picture size. |
-| The world feels too big or too small | VR menu: world scale. |
+| Game opens on monitor instead of headset | Start your PC VR software first, ensure OpenXR is set as active, then launch from the VR desktop shortcut. |
+| Hand tracking / IK didn't activate on first launch | Close the game and launch it a second time from the VR shortcut so the freshly generated config and scripts initialize together. |
+| Low frame rate | Lower **Render Size**, pick a faster **DLSS** preset, or enable **Alternate Frame Warping** in the VR menu. |
+| World scale or arm length feels off | Adjust **World Scale** or run **Arm Calibration** in the VR menu. |
 
-## Removing it
+## Uninstalling
 
-Run **Uninstall Batman Arkham Knight VR** from the Start menu (or `Uninstall-AKVR.bat` in the game folder). It removes
-the mod and the shortcuts, puts your game settings back as they were, and deletes the mod's own VR settings and logs.
+Run **Uninstall Batman Arkham Knight VR** from the Start menu or double-click **`Uninstall-AKVR.bat`** in `Binaries\Win64`. It removes the mod, scripts, shortcuts, and any loader files installed by AKVR, and restores your original game and graphics settings.
 
-## Credits
+## Building from Source
 
-Built with MinHook, Dear ImGui, the OpenXR SDK and SMAA. The per-eye DLSS method follows the
-[Luma Framework](https://github.com/Filoppi/Luma-Framework)'s Arkham Knight mod (licence:
-[LICENSE-luma-framework.md](LICENSE-luma-framework.md)). DLSS is NVIDIA's. Full list:
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-The picture at the top is the game's own Steam store artwork, shown from Steam (Batman: Arkham Knight © Warner Bros.
-Entertainment, Batman and all characters © DC); it is not part of this repository.
+This repository is the full source tree. To compile the runtime, native stereo DLL, ASI plugins, and Roomscale scripts yourself, see [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/COMBINED_BUILD.md](docs/COMBINED_BUILD.md).
 
-Batman: Arkham Knight © Warner Bros. Entertainment Inc. Batman and related characters are trademarks of DC Comics. This
-is an unofficial fan mod and needs your own copy of the game.
+To build the all-in-one release ZIP after compiling:
+
+```powershell
+python tools/make_package.py
+```
+
+## Credits & Legal
+
+Built with MinHook, Dear ImGui, the OpenXR SDK, OpenVR, SMAA, [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader), and [BmSDK](https://github.com/Team-BmSDK/BmSDK-AK). Per-eye DLSS integration follows the [Luma Framework](https://github.com/Filoppi/Luma-Framework) approach; see [LICENSE-luma-framework.md](LICENSE-luma-framework.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for license details.
+
+*Batman: Arkham Knight* © Warner Bros. Entertainment Inc. Batman and related characters are trademarks of DC Comics. This is an unofficial fan mod and requires a legitimate copy of the game.

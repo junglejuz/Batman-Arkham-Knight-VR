@@ -1,6 +1,15 @@
 #pragma once
 #include <cmath>
 
+inline void akvr_fit_hud_aspect(float& width, float& height, float aspect, float output_pixel_aspect = 1.0f)
+{
+    if (!(width > 0.0f && height > 0.0f && std::isfinite(aspect) && aspect > 0.0f &&
+          std::isfinite(output_pixel_aspect) && output_pixel_aspect > 0.0f)) return;
+    const float buffer_aspect = aspect / output_pixel_aspect;
+    if (width > height * buffer_aspect) width = height * buffer_aspect;
+    else height = width / buffer_aspect;
+}
+
 // Ratio of horizontal/vertical tangent distance per source pixel. Multiplying
 // Scaleform's pixel aspect by this keeps authored circles circular in the lens.
 inline float akvr_hud_pixel_aspect(int width, int height, float halfH, float halfV)

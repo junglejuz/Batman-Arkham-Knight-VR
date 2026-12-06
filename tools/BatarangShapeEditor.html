@@ -1,0 +1,312 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Batarang Shape Editor</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#101821;color:#e8f6ff}
+body{max-width:850px;margin:28px auto;padding:0 16px}
+h1{margin:0 0 12px}button,select,input{font:inherit}
+button,select{padding:6px 10px}label{display:inline-flex;align-items:center;gap:6px}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+svg{display:block;width:min(100%,620px);height:auto;background:#192b39;border:1px solid #537084;touch-action:none}
+[hidden]{display:none!important}
+svg circle[data-point]{cursor:grab}small{color:#b7cedc}
+</style>
+<h1>Batarang Shape Editor</h1>
+<div class="toolbar">
+<label>Shape <select id="part"><option value="chest">Chest emblem</option><option value="wing">Reticle wings</option><option value="arc">Reticle inner arcs</option><option value="battle">Batmobile Battle Mode switch</option><option value="roof">Batmobile roof switch</option></select></label>
+<label><input id="preview" type="checkbox"> Hide handles</label>
+<button id="add">Add point</button><button id="remove">Delete point</button>
+<label id="arcControls" hidden>Arc thickness <input id="arcWidth" type="range" min=".01" max=".16" step=".002"></label>
+</div>
+<div class="toolbar">
+<button id="referenceOpen">Open reference image</button>
+<button id="referenceClear" disabled>Remove image</button>
+<label><input id="referenceShow" type="checkbox" checked disabled> Show image</label>
+<input id="referenceFile" type="file" accept="image/*" hidden>
+</div>
+<div class="toolbar" id="referenceControls" hidden>
+<label>Image opacity <input id="referenceOpacity" type="range" min="0" max="1" step=".05" value=".7"></label>
+<label>Zoom <input id="referenceScale" type="range" min=".25" max="12" step=".025" value="1"></label>
+<label>Horizontal <input id="referenceX" type="range" min="-6" max="6" step=".01" value="0"></label>
+<label>Vertical <input id="referenceY" type="range" min="-6" max="6" step=".01" value="0"></label>
+<label>Shape opacity <input id="referenceShape" type="range" min="0" max="1" step=".05" value=".35"></label>
+</div>
+<svg id="canvas" viewBox="-1.08 -1.08 2.16 2.16" width="620" height="620" aria-label="Editable mirrored outline"></svg>
+<div class="toolbar">
+<label>Ring hole <input id="inner" type="range" min="0" max=".25" step=".005"></label>
+<label>Ring width <input id="width" type="range" min=".01" max=".2" step=".005"></label>
+</div>
+<div class="toolbar">
+<button id="save">Export game profile</button><button id="load">Open game profile</button><button id="reset">Reset shapes</button>
+<input id="file" type="file" accept=".txt" hidden>
+</div>
+<p id="pointHelp">Drag the points on the right. The left mirrors your changes. Select a point to add one after it or delete it.</p>
+<p id="arcHelp" hidden>Drag the end handles to set the span. Slide the center handle left or right to change the bend.</p>
+<small id="profileHint">Save akvr_batarang_art.txt next to BatmanAK.exe in Binaries\Win64 and relaunch the game.</small>
+<p id="status" role="status"></p>
+<script>
+'use strict';
+const defaults = {"chest": [[0.0, -0.29], [0.067, -0.29], [0.13, -0.57], [0.2, -0.24], [0.29, -0.19], [0.39, -0.18], [0.49, -0.21], [0.59, -0.27], [0.7, -0.36], [0.82, -0.47], [0.98, -0.58], [0.94, -0.34], [0.89, -0.12], [0.83, 0.06], [0.77, 0.19], [0.69, 0.13], [0.61, 0.1], [0.54, 0.11], [0.47, 0.16], [0.41, 0.25], [0.36, 0.38], [0.3, 0.33], [0.23, 0.3], [0.17, 0.32], [0.11, 0.39], [0.055, 0.5], [0.0, 0.65]], "wing": [[0.46, -0.29], [0.4916666666666667, -0.17998209619437544], [0.5233333333333333, -0.07666666666666667], [0.555, 0.01370057685088813], [0.5866666666666667, 0.08575632010475334], [0.6183333333333334, 0.13538514732317936], [0.65, 0.16000000000000003], [0.6816666666666666, 0.15871848065651267], [0.7133333333333334, 0.13242298677142006], [0.7450000000000001, 0.08370057685088814], [0.7766666666666667, 0.016666666666666677], [0.8083333333333333, -0.06331542952770866], [0.8400000000000001, -0.1499999999999999], [0.8400000000000001, 0.01999999999999998], [0.8083333333333333, -0.026544011451988148], [0.7766666666666667, -0.031666666666666676], [0.7450000000000001, 0.02178932188134529], [0.7133333333333334, 0.11666666666666672], [0.6816666666666666, 0.2115440114519881], [0.65, 0.265], [0.6183333333333334, 0.25987734478532143], [0.5866666666666667, 0.21333333333333335], [0.555, 0.1667893218813452], [0.5233333333333333, 0.16166666666666665], [0.4916666666666667, 0.21512265521467855], [0.46, 0.31]], "arc": [[0.31604, -0.26], [0.30777777777777776, -0.21666666666666667], [0.3010177777777778, -0.17333333333333334], [0.29575999999999997, -0.13], [0.2920044444444444, -0.08666666666666667], [0.28975111111111107, -0.043333333333333335], [0.289, 0.0], [0.28975111111111107, 0.043333333333333335], [0.2920044444444444, 0.08666666666666667], [0.29575999999999997, 0.12999999999999995], [0.3010177777777778, 0.17333333333333334], [0.30777777777777776, 0.21666666666666673], [0.31604, 0.26], [0.35804, 0.26], [0.3497777777777778, 0.21666666666666673], [0.3430177777777778, 0.17333333333333334], [0.33776, 0.12999999999999995], [0.33400444444444444, 0.08666666666666667], [0.3317511111111111, 0.043333333333333335], [0.331, 0.0], [0.3317511111111111, -0.043333333333333335], [0.33400444444444444, -0.08666666666666667], [0.33776, -0.13], [0.3430177777777778, -0.17333333333333334], [0.3497777777777778, -0.21666666666666667], [0.35804, -0.26]], "ring": [0.085, 0.136]};
+Object.assign(defaults,{
+  battle:[[0,-.84],[.37,-.71],[.78,-.14],[.68,.51],[.23,.74],[0,.56]],
+  roof:[[0,-.64],[.45,-.64],[.84,-.27],[.84,.46],[.54,.70],[0,.70]]
+});
+const cockpitPart = key => key==='battle'||key==='roof';
+const halfOutline = key => key==='chest'||cockpitPart(key);
+let art = structuredClone(defaults), selected = null, drag = null;
+const references = { chest:null, reticle:null, battle:null, roof:null };
+const activeReferenceKey = () => {
+  const key=$('part').value;
+  return halfOutline(key) ? key : 'reticle';
+};
+const referenceFields = {
+  referenceOpacity: 'opacity', referenceScale: 'scale',
+  referenceX: 'x', referenceY: 'y', referenceShape: 'shape'
+};
+const $ = id => document.getElementById(id), svg = $('canvas'), ns = 'http://www.w3.org/2000/svg';
+function node(name, attrs) {
+  const element = document.createElementNS(ns,name);
+  for (const [key,value] of Object.entries(attrs)) element.setAttribute(key,value);
+  svg.append(element);
+  return element;
+}
+function polygon(points, color, opacity) {
+  node('polygon',{points:points.map(p=>p.join(',')).join(' '),fill:color,opacity});
+}
+const mirror = points => points.map(([x,y])=>[-x,y]);
+const clamp = (value,min,max) => Math.max(min,Math.min(max,value));
+let arcCurve;
+function loadArcHandles() {
+  const outline=art.arc;
+  const top=Math.min(...outline.map(p=>p[1])), bottom=Math.max(...outline.map(p=>p[1]));
+  const mid=(top+bottom)/2;
+  function rangeAt(y) {
+    const xs=[];
+    outline.forEach(([x1,y1],i)=>{
+      const [x2,y2]=outline[(i+1)%outline.length];
+      if ((y1<=y && y<y2)||(y2<=y && y<y1)) xs.push(x1+(x2-x1)*(y-y1)/(y2-y1));
+    });
+    if (!xs.length) {
+      const [x]=outline.reduce((a,b)=>Math.abs(a[1]-y)<=Math.abs(b[1]-y)?a:b);
+      return [x,x];
+    }
+    return [Math.min(...xs),Math.max(...xs)];
+  }
+  const center = ([left,right]) => (left+right)/2;
+  const inset=Math.min(.001,(bottom-top)/4);
+  const [left,right]=rangeAt(mid);
+  arcCurve={
+    handles:[[center(rangeAt(top+inset)),top],[(left+right)/2,mid],[center(rangeAt(bottom-inset)),bottom]],
+    width:clamp(right-left,.01,.16)
+  };
+  $('arcWidth').value=arcCurve.width;
+}
+function updateArcOutline() {
+  const [[topX,topY],[midX],[bottomX,bottomY]]=arcCurve.handles;
+  arcCurve.handles[1][1]=(topY+bottomY)/2;
+  const controlX=2*midX-(topX+bottomX)/2, half=arcCurve.width/2;
+  const inner=[], outer=[];
+  for (let i=0;i<=16;i++) {
+    const t=i/16, a=1-t, y=topY+(bottomY-topY)*t;
+    const x=clamp(a*a*topX+2*a*t*controlX+t*t*bottomX,half,1-half);
+    inner.push([x-half,y]);
+    outer.push([x+half,y]);
+  }
+  art.arc=[...inner,...outer.reverse()];
+}
+function syncShapeControls() {
+  const key=$('part').value, arc=key==='arc', cockpit=cockpitPart(key);
+  $('inner').disabled=$('width').disabled=cockpit;
+  $('save').textContent=cockpit?'Export cockpit profile':'Export game profile';
+  $('profileHint').textContent='Save '+(cockpit?'akvr_cockpit_art.txt':'akvr_batarang_art.txt')+
+    ' next to BatmanAK.exe in Binaries\\Win64 and relaunch the game.';
+  $('add').hidden=$('remove').hidden=$('pointHelp').hidden=arc;
+  $('arcControls').hidden=$('arcHelp').hidden=!arc;
+}
+$('arcWidth').oninput=e=>{
+  arcCurve.width=Number(e.target.value);
+  updateArcOutline();
+  draw();
+};
+function draw() {
+  const key=$('part').value, handles=!$('preview').checked;
+  svg.replaceChildren();
+  const reference = references[activeReferenceKey()];
+  const visible = reference?.show;
+  const opacity = visible ? reference.shape : 1;
+  if (visible) {
+    const width = reference.width * reference.scale, height = reference.height * reference.scale;
+    node('image',{href:reference.url,x:reference.x-width/2,y:reference.y-height/2,
+      width,height,opacity:reference.opacity,'pointer-events':'none'});
+  }
+  if(handles) {
+    node('path',{d:'M -1,0 H 1 M 0,-1 V 1',stroke:'#56778c','stroke-width':'.005'});
+  }
+  if(halfOutline(key)) {
+    const outline=art[key];
+    polygon([...outline,...mirror(outline.slice(1,-1)).reverse()],key==='roof'?'#ffb155':'#40c7ff',opacity);
+  } else {
+    for(const group of [art.wing,art.arc]) {
+      polygon(group,'#d0f1ff',opacity);
+      polygon(mirror(group),'#d0f1ff',opacity);
+    }
+    const [inner,outer]=art.ring;
+    node('circle',{cx:0,cy:0,r:(inner+outer)/2,fill:'none',stroke:'#d0f1ff','stroke-width':outer-inner,opacity});
+  }
+  if(handles && key==='arc') {
+    const [top,mid,bottom]=arcCurve.handles;
+    node('path',{d:`M ${top.join(',')} Q ${2*mid[0]-(top[0]+bottom[0])/2},${mid[1]} ${bottom.join(',')}`,
+      fill:'none',stroke:'#ffe786','stroke-width':'.008','pointer-events':'none'});
+  }
+  const editPoints=key==='arc'?arcCurve.handles:art[key];
+  if(handles) editPoints.forEach(([x,y],i)=>node('circle',{
+    cx:x,cy:y,r:key==='arc'?'.043':'.025',fill:i===selected?'#ffe786':'#101821',stroke:'#ffe786','stroke-width':'.009','data-point':i
+  }));
+}
+svg.onpointerdown=e=>{
+  if(!e.target.hasAttribute('data-point')) return;
+  selected=Number(e.target.getAttribute('data-point'));
+  drag=e.pointerId;
+  svg.setPointerCapture(drag);
+  draw();
+};
+svg.onpointermove=e=>{
+  if(e.pointerId!==drag) return;
+  const point=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+  const key=$('part').value;
+  if (key==='arc') {
+    const points=arcCurve.handles, half=arcCurve.width/2;
+    points[selected][0]=clamp(point.x,half,1-half);
+    if (selected===0) points[0][1]=clamp(point.y,-1,Math.max(-1,points[2][1]-.04));
+    if (selected===2) points[2][1]=clamp(point.y,Math.min(1,points[0][1]+.04),1);
+    updateArcOutline();
+    draw();
+    return;
+  }
+  const outline=art[key], locked=halfOutline(key)&&(selected===0||selected===outline.length-1);
+  outline[selected]=[locked?0:Math.max(halfOutline(key)?.002:0,Math.min(1,point.x)),Math.max(-1,Math.min(1,point.y))];
+  draw();
+};
+svg.onpointerup=svg.onpointercancel=svg.onlostpointercapture=()=>{drag=null;};
+function syncReference() {
+  syncShapeControls();
+  const reference = references[activeReferenceKey()];
+  $('referenceControls').hidden = !reference;
+  $('referenceClear').disabled = $('referenceShow').disabled = !reference;
+  $('referenceShow').checked = reference?.show ?? true;
+  if (reference) {
+    for (const [id,key] of Object.entries(referenceFields)) $(id).value = reference[key];
+  }
+  draw();
+}
+$('referenceOpen').onclick=()=>$('referenceFile').click();
+$('referenceFile').onchange=e=>{
+  const file=e.target.files[0], key=activeReferenceKey();
+  e.target.value='';
+  if (!file) return;
+  const url=URL.createObjectURL(file), image=new Image();
+  image.onload=()=>{
+    const fit=2/Math.max(image.naturalWidth,image.naturalHeight);
+    if (references[key]) URL.revokeObjectURL(references[key].url);
+    references[key]={url,width:image.naturalWidth*fit,height:image.naturalHeight*fit,
+      x:0,y:0,scale:1,opacity:.7,shape:.35,show:true};
+    syncReference();
+    $('status').textContent='Reference image loaded. Use zoom and position to line it up.';
+  };
+  image.onerror=()=>{
+    URL.revokeObjectURL(url);
+    $('status').textContent='Could not open that image.';
+  };
+  image.src=url;
+};
+$('referenceClear').onclick=()=>{
+  const key=activeReferenceKey();
+  if (references[key]) URL.revokeObjectURL(references[key].url);
+  references[key]=null;syncReference();
+};
+$('referenceShow').onchange=e=>{
+  const reference=references[activeReferenceKey()];
+  if (reference) reference.show=e.target.checked;
+  draw();
+};
+for (const [id,key] of Object.entries(referenceFields)) {
+  $(id).oninput=e=>{
+    const reference=references[activeReferenceKey()];
+    if (reference) reference[key]=Number(e.target.value);
+    draw();
+  };
+}
+$('part').onchange=()=>{selected=null;syncReference();};
+$('preview').onchange=draw;
+$('add').onclick=()=>{
+  const key=$('part').value, outline=art[key];
+  if(outline.length>=64) return;
+  const i=Math.min(selected??0,outline.length-(halfOutline(key)?2:1));
+  const a=outline[i], b=outline[(i+1)%outline.length];
+  outline.splice(i+1,0,[(a[0]+b[0])/2,(a[1]+b[1])/2]); selected=i+1;draw();
+};
+$('remove').onclick=()=>{
+  const key=$('part').value, outline=art[key];
+  if(selected===null||outline.length<=3||(halfOutline(key)&&(selected===0||selected===outline.length-1))) return;
+  outline.splice(selected,1);selected=null;draw();
+};
+function sliders() {
+  loadArcHandles();
+  syncShapeControls();
+  $('inner').value=art.ring[0]; $('width').value=art.ring[1]-art.ring[0];draw();
+}
+$('inner').oninput=$('width').oninput=()=>{
+  const inner=Number($('inner').value);
+  art.ring=[inner,inner+Number($('width').value)];
+  if($('part').value==='chest') $('part').value='wing';
+  selected=null;syncReference();
+};
+$('reset').onclick=()=>{
+  const keys=cockpitPart($('part').value)?['battle','roof']:['chest','wing','arc','ring'];
+  for(const key of keys) art[key]=structuredClone(defaults[key]);
+  selected=null;sliders();$('status').textContent='Default shapes restored.';
+};
+$('save').onclick=()=>{
+  const cockpit=cockpitPart($('part').value);
+  const lines=[cockpit?'AKVR_COCKPIT_ART_1':'AKVR_ART_1'];
+  for(const name of cockpit?['battle','roof']:['chest','wing','arc']) {
+    lines.push(name+' '+art[name].length,...art[name].map(p=>p.map(n=>n.toFixed(5)).join(' ')));
+  }
+  if(!cockpit) lines.push('ring '+art.ring.map(n=>n.toFixed(5)).join(' '));
+  const url=URL.createObjectURL(new Blob([lines.join('\n')+'\n'],{type:'text/plain'}));
+  const a=document.createElement('a');a.href=url;a.download=cockpit?'akvr_cockpit_art.txt':'akvr_batarang_art.txt';a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+  $('status').textContent='Profile exported. Put it next to BatmanAK.exe and relaunch.';
+};
+$('load').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  const file=e.target.files[0]; e.target.value='';
+  if(!file) return;
+  try {
+    const tokens=(await file.text()).trim().split(/\s+/), parsed={};
+    let i=0;
+    const number=()=>{const value=Number(tokens[i++]);if(!Number.isFinite(value))throw Error();return value;};
+    const version=tokens[i++], cockpit=version==='AKVR_COCKPIT_ART_1';
+    if(!cockpit&&version!=='AKVR_ART_1') throw Error();
+    for(const key of cockpit?['battle','roof']:['chest','wing','arc']) {
+      if(tokens[i++]!==key) throw Error();
+      const count=number();
+      if(!Number.isInteger(count)||count<3||count>64) throw Error();
+      parsed[key]=Array.from({length:count},(_,j)=>{
+        const x=number(),y=number();
+        if(x<0||x>1||Math.abs(y)>1||(halfOutline(key)&&((j===0||j===count-1)?x!==0:x<=0)))throw Error();
+        return [x,y];
+      });
+    }
+    if(!cockpit) {
+      if(tokens[i++]!=='ring') throw Error();
+      parsed.ring=[number(),number()];
+      if(parsed.ring[0]<0||parsed.ring[0]>=parsed.ring[1]||parsed.ring[1]>.5)throw Error();
+    }
+    art={...art,...parsed};
+    if(cockpit!==cockpitPart($('part').value)) $('part').value=cockpit?'battle':'chest';
+    selected=null;sliders();syncReference();$('status').textContent='Profile loaded.';
+  } catch { $('status').textContent='This is not a valid shape profile.'; }
+};
+sliders();
+</script>

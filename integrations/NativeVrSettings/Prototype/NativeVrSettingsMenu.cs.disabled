@@ -1,0 +1,166 @@
+using System;
+using System.Runtime.InteropServices;
+using BmSDK;
+using BmSDK.BmGame;
+using BmSDK.Engine;
+using BmSDK.Framework;
+using Debug = BmSDK.Framework.Debug;
+
+namespace AKVRNativeSettings;
+
+// Quarantined after the startup crash. Never copy this file into a BmSDK scripts directory as C#.
+
+internal static partial class NativeVrSettingsMenu
+{
+    // Stock Pause.XI_SetupMenu uses ID 3 for OptionsGame. Run its stock click
+    // for the transition, then customize the PauseGame movie for this visit only.
+    private const int StockGameOptionsId = 3;
+    private const int VrSettingsId = 31001;
+    private const int FirstPersonId = 31002;
+    private const int DlssId = 31003;
+    private const string FirstPersonLabel = "FIRST PERSON";
+    private const string DlssLabel = "DLSS QUALITY";
+    private static readonly string[] DlssValues = { "Off", "DLAA", "Ultra Quality", "Quality", "Balanced", "Performance" };
+    private static readonly string[] RuntimeNames = { "dinput8Hooked.dll", "dinput8.dll", "version.dll" };
+    private static readonly Lazy<bool> MenuEnabled = new(() => IsEnabled("akvr_native_settings.enable"));
+    [ThreadStatic] private static nint _rootSetup;
+    [ThreadStatic] private static bool _hasStockGameRow;
+    [ThreadStatic] private static nint _buildingPage;
+    [ThreadStatic] private static bool _openingPage;
+    private static nint _entryOwner;
+    private static nint _pageOwner;
+    private static nint _launchOwner;
+    private static long _launchDeadline;
+    private static bool _awaitingSave;
+    private static bool _reportedBridgeUnavailable;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint GetModuleHandleW(string name);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetSetting(int setting);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int RequestSetting(int setting, int value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int PollSetting();
+    private static GetSetting? _get;
+    private static RequestSetting? _request;
+    private static PollSetting? _poll;
+
+    private static bool IsGameplayPause(RGFxMovieUI_Pause movie) =>
+        movie.RPC is { IsValid: true, Pawn: RPawnPlayer { IsValid: true } } && IsMovie(movie, "PauseMenu");
+
+    private static bool IsMovie(RGFxMovieUI movie, string name) =>
+        movie.MovieInfo is { IsValid: true } asset && HasName(asset, name);
+
+    private static bool HasName(GameObject instance, string name)
+    {
+        string path = instance.GetPathName();
+        return string.Equals(path[(path.LastIndexOf('.') + 1)..], name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ResolveBridge()
+    {
+        if (_get != null) return _get(0) >= 0 && _get(1) >= 0;
+
+        foreach (string name in RuntimeNames)
+        {
+            nint module = GetModuleHandleW(name);
+            if (module == 0 ||
+                !NativeLibrary.TryGetExport(module, "akvr_native_settings_get", out var get) ||
+                !NativeLibrary.TryGetExport(module, "akvr_native_settings_request", out var request) ||
+                !NativeLibrary.TryGetExport(module, "akvr_native_settings_poll", out var poll)) continue;
+            _request = Marshal.GetDelegateForFunctionPointer<RequestSetting>(request);
+            _poll = Marshal.GetDelegateForFunctionPointer<PollSetting>(poll);
+            _get = Marshal.GetDelegateForFunctionPointer<GetSetting>(get);
+            Debug.Log("AKVR native settings: settings bridge connected");
+            return _get(0) >= 0 && _get(1) >= 0;
+        }
+        if (!_reportedBridgeUnavailable)
+        {
+            _reportedBridgeUnavailable = true;
+            Debug.Log("AKVR native settings: settings bridge unavailable");
+        }
+        return false;
+    }
+
+    private static void AddRow(RGFxMovieUI movie, int id, string label)
+    {
+        using var text = new FString(label);
+        movie.UC_AddButton(id, text, true, false, false, default);
+    }
+
+    private static void SetValueLabel(RGFxMovieUI movie, string label, string value)
+    {
+        using var row = new FString(label);
+        using var text = new FString(value);
+        movie.UC_SetButtonExponent(row, text, default);
+    }
+
+    private static void RefreshValues(RGFxMovieUI movie)
+    {
+        int firstPerson = _get?.Invoke(0) ?? -1;
+        int dlss = _get?.Invoke(1) ?? -1;
+        SetValueLabel(movie, FirstPersonLabel, firstPerson == 1 ? "On" : "Off");
+        if (dlss >= 0 && dlss < DlssValues.Length)
+            SetValueLabel(movie, DlssLabel, DlssValues[dlss] + " (applies after restart)");
+    }
+
+    [Redirect(typeof(RGFxMovieUI_PauseOptionsGame), nameof(RGFxMovieUI_PauseOptionsGame.Init))]
+    private static void InitGameOptions(RGFxMovieUI_PauseOptionsGame movie, LocalPlayer localPlayer)
+    {
+        if (CanTrace) Trace($"game options init during stock pause transition={_tracingTransition}");
+        if (_openingPage) _pageOwner = movie.Ptr;
+        movie.Init(localPlayer);
+    }
+
+    [Redirect(typeof(RGFxMovieUI), nameof(RGFxMovieUI.XI_GetTitle))]
+    private static FString GetTitle(RGFxMovieUI movie) =>
+        movie.Ptr == _pageOwner && IsMovie(movie, "PauseGame") ? new FString("VR SETTINGS") : movie.XI_GetTitle();
+
+    [Redirect(typeof(RGFxMovieUI), nameof(RGFxMovieUI.UC_AddSlider))]
+    private static void AddSlider(RGFxMovieUI movie, int id, FString label, int step, bool makesSound, bool disabled, FString locBase)
+    {
+        if (_buildingPage != movie.Ptr)
+            movie.UC_AddSlider(id, label, step, makesSound, disabled, locBase);
+    }
+
+    [Redirect(typeof(RGFxMovieUI), nameof(RGFxMovieUI.XI_OnClicked))]
+    private static void ClickGameOptions(RGFxMovieUI movie, int id)
+    {
+        if (movie.Ptr != _pageOwner || (id != FirstPersonId && id != DlssId))
+        {
+            movie.XI_OnClicked(id);
+            return;
+        }
+        if (_awaitingSave) return;
+        // Clear an old result if BmSDK reloaded this script while a save was in progress.
+        if (_poll?.Invoke() == 1) return;
+        int setting = id == FirstPersonId ? 0 : 1;
+        int current = _get?.Invoke(setting) ?? -1;
+        int count = id == FirstPersonId ? 2 : DlssValues.Length;
+        if (current < 0 || current >= count || _request?.Invoke(setting, (current + 1) % count) != 1)
+        {
+            ShowSaveFailure(movie);
+            return;
+        }
+        _awaitingSave = true;
+    }
+
+    [Redirect(typeof(RGFxMovieUI), nameof(RGFxMovieUI.XI_Tick))]
+    private static void Tick(RGFxMovieUI movie)
+    {
+        movie.XI_Tick();
+        if (!_awaitingSave) return;
+        int result = _poll?.Invoke() ?? -2;
+        if (result > 0) return;
+        _awaitingSave = false;
+        if (movie.Ptr != _pageOwner) return;
+        RefreshValues(movie);
+        if (result != -1) ShowSaveFailure(movie);
+    }
+
+    private static void ShowSaveFailure(RGFxMovieUI movie)
+    {
+        Debug.Log("AKVR native settings: could not save setting");
+        using var ok = new FString("$Menu.OK");
+        using var message = new FString("Could not save the VR setting.");
+        movie.OpenPopupMessage1(ok, message, true);
+    }
+}

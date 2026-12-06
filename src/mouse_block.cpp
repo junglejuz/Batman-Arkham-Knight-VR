@@ -1,9 +1,11 @@
 // AKVR - the game's DirectInput MOUSE is still while the VR panel is open (PANELMOUSE, ported from Batman City
 // 2026-10-13, JJ: "Arkham City's mouse works now in the overlay, port it to ... Arkham Knight"). The game reads the mouse
-// through DirectInput, so moving it over the open panel also turned the camera. While the panel is open a mouse read
+// through DirectInput, so moving it over the open panel also turned the camera. While the panel or VR gameplay owns input, a mouse read
 // returns no movement and no buttons and buffered mouse events are dropped; keyboards and pads are never touched (the
 // pad has its own block in gamepad.cpp). The panel itself reads the cursor and the buttons through the window.
 #include "mouse_block.h"
+#include "desktop_mirror.h"
+#include "mouse_input_policy.h"
 
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
@@ -39,45 +41,55 @@ GetDeviceStateFn g_stateOrig = nullptr;
 GetDeviceDataFn g_dataOrig = nullptr;
 bool (*g_blocked)() = nullptr;
 
-struct Dev { void* ptr = nullptr; bool mouse = false; };
+using akvr::desktop::InputDevice;
+struct Dev { void* ptr = nullptr; InputDevice type = InputDevice::Other; };
 Dev g_devs[16];
 std::mutex g_mutex;
 std::atomic<unsigned> g_blockedReads{0};
+std::atomic<unsigned> g_windowReads{0},g_rawReads{0};
 
-bool is_mouse(void* dev) {
+InputDevice device_type(void* dev) {
     std::lock_guard<std::mutex> lk(g_mutex);
     for (Dev& d : g_devs)
-        if (d.ptr == dev) return d.mouse;
+        if (d.ptr == dev) return d.type;
     for (Dev& d : g_devs) {
         if (d.ptr) continue;
         d.ptr = dev;
         DIDEVCAPS caps{};
         caps.dwSize = sizeof(caps);
-        d.mouse = SUCCEEDED(static_cast<IDirectInputDevice8W*>(dev)->GetCapabilities(&caps)) &&
-                  GET_DIDEVICE_TYPE(caps.dwDevType) == DI8DEVTYPE_MOUSE;
-        if (d.mouse) note("PANELMOUSE: the game reads the mouse through DirectInput - still while the VR panel is open");
-        return d.mouse;
+        if (SUCCEEDED(static_cast<IDirectInputDevice8W*>(dev)->GetCapabilities(&caps))) {
+            const DWORD type = GET_DIDEVICE_TYPE(caps.dwDevType);
+            if (type == DI8DEVTYPE_MOUSE) d.type = InputDevice::Mouse;
+            if (type == DI8DEVTYPE_KEYBOARD) d.type = InputDevice::Keyboard;
+        }
+        if (d.type == InputDevice::Mouse) note("PANELMOUSE: DirectInput mouse detected");
+        return d.type;
     }
-    return false;
+    return InputDevice::Other;
 }
 
 HRESULT STDMETHODCALLTYPE state_detour(IDirectInputDevice8W* self, DWORD cb, LPVOID data) {
     const HRESULT hr = g_stateOrig(self, cb, data);
-    if (SUCCEEDED(hr) && data && cb && g_blocked && g_blocked() && is_mouse(self)) {
-        memset(data, 0, cb); // relative movement + buttons: all zero = still and released
-        g_blockedReads.fetch_add(1, std::memory_order_relaxed);
-    }
-    return hr;
+    const InputDevice device = device_type(self);
+    const bool blocked = device == InputDevice::Mouse && g_blocked && g_blocked();
+    if (blocked && g_blockedReads.fetch_add(1, std::memory_order_relaxed)==0)
+        note("VRMOUSE: first DirectInput mouse read suppressed");
+    return akvr::desktop::input_state(device, cb, data, hr, blocked);
 }
 
 HRESULT STDMETHODCALLTYPE data_detour(IDirectInputDevice8W* self, DWORD cbObj, LPDIDEVICEOBJECTDATA rg, LPDWORD inOut,
                                       DWORD flags) {
-    const HRESULT hr = g_dataOrig(self, cbObj, rg, inOut, flags);
-    if (SUCCEEDED(hr) && inOut && *inOut && g_blocked && g_blocked() && is_mouse(self)) {
-        *inOut = 0; // events while the panel is open are the panel's
+    const DWORD capacity = inOut ? *inOut : 0;
+    const InputDevice device = device_type(self);
+    const bool blocked = device == InputDevice::Mouse && g_blocked && g_blocked();
+    // Drain even a PEEK/query read while blocked so movement cannot replay on
+    // entering a menu. Other devices retain the original call and flags.
+    DWORD discard=INFINITE;
+    const HRESULT hr = blocked ? g_dataOrig(self,cbObj,nullptr,&discard,0)
+                               : g_dataOrig(self,cbObj,rg,inOut,flags);
+    if (blocked)
         g_blockedReads.fetch_add(1, std::memory_order_relaxed);
-    }
-    return hr;
+    return akvr::desktop::input_data(device, cbObj, rg, inOut, capacity, flags, hr, blocked);
 }
 
 } // namespace
@@ -119,3 +131,22 @@ void akvr_mouse_block_install(bool (*blocked)()) {
 }
 
 unsigned akvr_mouse_block_reads() { return g_blockedReads.load(std::memory_order_relaxed); }
+
+bool akvr_mouse_block_window_message(unsigned message,long long parameter) {
+    if(!g_blocked || !g_blocked()) return false;
+    bool rawMouse=false;
+    if(message==WM_INPUT) {
+        RAWINPUTHEADER header{}; UINT size=sizeof(header);
+        rawMouse=GetRawInputData(reinterpret_cast<HRAWINPUT>(parameter),RID_HEADER,&header,&size,sizeof(header))==sizeof(header) && header.dwType==RIM_TYPEMOUSE;
+    }
+    if(!akvr::mouse::window_input(message,rawMouse)) return false;
+    auto& count=rawMouse?g_rawReads:g_windowReads;
+    if(count.fetch_add(1,std::memory_order_relaxed)==0)
+        note("VRMOUSE: first %s mouse message suppressed",rawMouse?"raw":"window");
+    return true;
+}
+
+extern "C" __declspec(dllexport) void akvr_mouse_isolation_diagnostics(unsigned* counts) {
+    if(!counts) return;
+    counts[0]=g_blockedReads.load(); counts[1]=g_windowReads.load(); counts[2]=g_rawReads.load();
+}

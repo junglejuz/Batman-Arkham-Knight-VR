@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 struct ID3D11Device;
+struct ID3D11Texture2D;
 struct IDXGISwapChain;
 
 // Idempotent: safe to call repeatedly until it connects (runtime may not be up
@@ -16,6 +17,7 @@ void        akvr_xr_set_device(ID3D11Device* dev);  // hooks.cpp hands us the ga
 // Session/pose (Milestone 4a-1): live head orientation, degrees.
 bool        akvr_xr_session_running();
 bool        akvr_xr_head_pos_valid();    // true once 6DOF position tracking has been valid
+uint64_t    akvr_xr_head_tracking_generation(); // 0 without fresh tracking, changes after a loss
 const char* akvr_xr_session_status();
 void        akvr_xr_head_deg(float& yaw, float& pitch, float& roll);  // absolute head euler
 // Full head pose: euler (deg) + position (meters, OpenXR LOCAL space, +X right/+Y up/-Z fwd).
@@ -45,6 +47,7 @@ void        akvr_xr_frame_begin();
 // floats in place instead of being stuck to your face.
 void        akvr_xr_frame_submit(IDXGISwapChain* swapChain, float gameFovDeg, bool gameplay);
 bool        akvr_xr_displaying();       // true once we're submitting frames to the HMD
+ID3D11Texture2D* akvr_xr_desktop_panel();
 const char* akvr_xr_display_status();   // headset-display line for the overlay
 void        akvr_xr_screen_mode_toggle(); // F6: force the image to float world-fixed (menus)
 bool        akvr_xr_screen_mode();
@@ -92,6 +95,7 @@ bool        akvr_xr_menu_scene();                  // MENUSIDE5: the menu scene 
 int         akvr_xr_menu_phase();                  // AUDIOSYNC: 0 = start-up, 1 = main menu, 2 = after it
 void        akvr_xr_set_screen_hold(bool on);      // ENTRYHOLD: floating screen keeps its last picture
 void        akvr_xr_set_anamorphic(bool on);       // this frame's 3D went through projVR (present at its shape)
+void akvr_xr_mode_note(const char* what);
 const char* akvr_xr_mode_log();                   // timeline of mode changes since launch
 void        akvr_xr_set_camera_pos(bool ok, float x, float y, float z);  // game camera, for main-menu recognition
 float       akvr_xr_eye_v_offset();                // FULLVIEW off-centre vertical shift (NDC) for the projection
@@ -185,6 +189,9 @@ float       akvr_xr_yawfold();
 void        akvr_xr_yawfold_set(float gain);
 const char* akvr_xr_yawfold_diag();
 void        akvr_xr_eye_half_fov(float& h, float& v); // Quest per-eye half-angles (rad) for the projection hook
+float       akvr_xr_fov_scale();                      // engine stereo: tangent-space FOV scale (0.65..1.00, live)
+void        akvr_xr_fov_scale_set(float s);
+bool        akvr_xr_ppd_diag(float& fovH, float& fovV, float& ppdH, float& ppdV);
 void        akvr_xr_fov_report(char* buf, int n);     // raw per-eye frusta vs the symmetric FOV we submit
 bool        akvr_xr_fov_measured();                   // false until xrLocateViews has given us REAL frusta
 void        akvr_xr_notify_resize();   // hooks.cpp calls on ResizeBuffers so the eye swapchains rebuild
@@ -230,6 +237,7 @@ float       akvr_xr_hud_half_ipd();
 void        akvr_xr_eye_image_size(uint32_t& w, uint32_t& h);   // ONE eye's image (half the width in geo-11 SBS)
 void        akvr_xr_submitted_fov_deg(float& h, float& v);      // FULL angles we actually submitted last frame
 ID3D11Texture2D* akvr_xr_eyes_texture();
+ID3D11Texture2D* akvr_xr_capture_pair(); // caller releases the returned texture
 const char*      akvr_xr_card_diag();                           // EYESHOT: the first marker card's numbers                        // EYESHOT: both eyes as sent to the headset, HUD drawn in (engine stereo)
 ID3D11Texture2D* akvr_xr_katanga_texture();                     // geo-11's shared surface (F2 grab), may be null
 // What the OpenXR runtime asks for per eye, and its hard ceiling. The recommended
@@ -277,3 +285,9 @@ void        akvr_xr_kat_feed_set(bool on);    // A/B switch for the whole geo-11
 
 // Measured CPU duration of this frame's xrWaitFrame; zero if not called.
 double akvr_xr_wait_ms();
+
+namespace akvr::input { struct InputSnapshot; }
+// Present-thread only. No game input routing or external ABI.
+const akvr::input::InputSnapshot& akvr_xr_input_snapshot();
+bool akvr_xr_input_enabled();
+void akvr_xr_input_enable(bool enabled);

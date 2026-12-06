@@ -1,4 +1,4 @@
-"""Build the AKVR download package (native stereo, 0.3.0 on): akvr/dist/AKVR-ArkhamKnight/ and akvr/dist/AKVR-ArkhamKnight.zip.
+"""Build the AKVR download package in the sibling builds/current/packages directory.
 
 The zip has no top folder (Windows' "Extract All" already makes one named after the zip) and uses
 standard forward-slash entry names. 2026-09-29: a zip made with PowerShell 5.1 (Compress-Archive /
@@ -7,30 +7,90 @@ built-in extractor refused the whole archive as "invalid" (JJ's test run).
 
 Usage (from anywhere): python akvr/tools/make_package.py
 """
+import glob
 import os
 import shutil
 import zipfile
 
 AKVR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DIST = os.path.join(AKVR, 'dist')
+DIST = os.path.join(os.path.dirname(AKVR), 'builds', 'current', 'packages')
 PKG = os.path.join(DIST, 'AKVR-ArkhamKnight')
 ZIP = PKG + '.zip'
 
 FILES = {  # package path -> source path (relative to akvr/)
     'Install-AKVR.bat': 'install/Install-AKVR.bat',
     'Install-AKVR.ps1': 'install/Install-AKVR.ps1',
+    'ModLoader.ps1': 'install/ModLoader.ps1',
     'Uninstall-AKVR.bat': 'install/Uninstall-AKVR.bat',
     'Uninstall-AKVR.ps1': 'install/Uninstall-AKVR.ps1',
+    'grapnel_prompt_locale.ps1': 'tools/grapnel_prompt_locale.ps1',
     'AKVR-Launch-VR.bat': 'install/AKVR-Launch-VR.bat',                  # the installer puts both in the game folder + shortcuts
     'AKVR-Launch-VR-SteamVR.bat': 'install/AKVR-Launch-VR-SteamVR.bat',
-    'dinput8.dll': 'build-dinput8/Release/dinput8.dll',                  # head tracking, headset output, panel
-    'XINPUT9_1_0.dll': 'native/build/Release/XINPUT9_1_0.dll',          # native stereo + DLSS
+    'dinput8.dll': '../builds/current/runtime/Release/dinput8.dll',     # head tracking, headset output, panel
+    'XINPUT9_1_0.dll': '../builds/current/native/Release/XINPUT9_1_0.dll', # native stereo + DLSS
+    'openvr_api.dll': '../references/openvr/bin/win64/openvr_api.dll', # imported by the legacy beacon
     'README.md': 'README.md',
+    'MOD_COMPATIBILITY.md': 'MOD_COMPATIBILITY.md',
+    'LICENSE-openvr.txt': '../references/openvr/LICENSE',
     'LICENSE-luma-framework.md': 'LICENSE-luma-framework.md',            # Luma's licence: names must be kept
+    'LICENSE-BmSDK.md': '../BmSDK-AK/LICENSE.md',                      # MIT licence for bundled BmSDK runtime
+    'LICENSE-Ultimate-ASI-Loader.txt': '../references/Ultimate-ASI-Loader/license',  # MIT licence for bundled UAL
     'files/nvngx_dlss.dll': 'native/third_party/ngx/bin/nvngx_dlss.dll', # NVIDIA DLSS 310.9.1 (the tested copy)
     'files/akvr_settings.ini': 'install/files/akvr_settings.ini',       # the tested setup, first install only
+    'files/akvr_batarang_art.txt': 'install/files/akvr_batarang_art.txt',
+    'files/akvr_batmobile_handles.txt': 'install/files/akvr_batmobile_handles.txt',
+    'files/akvr_cockpit_art.txt': 'install/files/akvr_cockpit_art.txt',
+    'files/akvr_enemy_reactions.json': 'install/files/akvr_enemy_reactions.json',
+    'files/akvr_combat_tuning.json': 'install/files/akvr_combat_tuning.json',
+    'files/akvr_motion_combat.enabled': 'install/files/akvr_motion_combat.enabled',
+    'files/akvr_imported_pose_preview.enabled': 'install/files/akvr_imported_pose_preview.enabled',
+    'files/akn/cape_shape.json': 'install/files/akn/cape_shape.json',
+    'files/akn/cape_stun_preview.enable': 'install/files/akn/cape_stun_preview.enable',
+    'files/akn/forearm_offsets.json': 'install/files/akn/forearm_offsets.json',
+    'files/akn/hand-poses/gadget_holds.json': 'install/files/akn/hand-poses/gadget_holds.json',
+    'files/akn/hand-poses/gadget_aim_axis.json': 'install/files/akn/hand-poses/gadget_aim_axis.json',
+    'files/akn/hand-poses/poses.json': 'install/files/akn/hand-poses/poses.json',
+    'files/plugins/AkvrArmRegistration.asi': '../builds/current/arm-registration/Release/AkvrArmRegistration.asi',
+    'files/plugins/AkvrSprintSteering.asi': '../builds/current/sprint-steering/Release/AkvrSprintSteering.asi',
     'files/README.txt': 'install/files/README.txt',
 }
+
+# Bundle all Roomscale BmSDK scripts so the release includes VR hands, holsters, cape, and cockpit.
+for _cs in sorted(glob.glob(os.path.join(AKVR, 'integrations', 'Roomscale', '*.cs'))):
+    _name = os.path.basename(_cs)
+    FILES[f'files/scripts/AKVRRoomscale/{_name}'] = f'integrations/Roomscale/{_name}'
+
+# Bundle all mod assets (e.g. combat indicator PNGs under assets/combat/) into files/akvr_assets/.
+_assets_dir = os.path.join(AKVR, 'assets')
+if os.path.isdir(_assets_dir):
+    for _root, _dirs, _fnames in os.walk(_assets_dir):
+        for _fn in sorted(_fnames):
+            _full = os.path.join(_root, _fn)
+            _rel = os.path.relpath(_full, _assets_dir).replace('\\', '/')
+            FILES[f'files/akvr_assets/{_rel}'] = f'assets/{_rel}'
+
+# Bundle custom imported enemy reaction animation clips.
+_clips_dir = os.path.join(AKVR, 'install', 'files', 'akvr_imported_enemy_clips')
+if os.path.isdir(_clips_dir):
+    for _clip in sorted(glob.glob(os.path.join(_clips_dir, '*.json'))):
+        _name = os.path.basename(_clip)
+        FILES[f'files/akvr_imported_enemy_clips/{_name}'] = f'install/files/akvr_imported_enemy_clips/{_name}'
+
+# Bundle custom Batman gesture animation clips.
+_gesture_clips_dir = os.path.join(AKVR, 'install', 'files', 'akvr_batman_gesture_clips')
+if os.path.isdir(_gesture_clips_dir):
+    for _clip in sorted(glob.glob(os.path.join(_gesture_clips_dir, '*.json'))):
+        _name = os.path.basename(_clip)
+        FILES[f'files/akvr_batman_gesture_clips/{_name}'] = f'install/files/akvr_batman_gesture_clips/{_name}'
+
+# Bundle self-contained Ultimate ASI Loader + BmSDK runtime so players need zero extra downloads.
+_bmsdk_rt = os.path.normpath(os.path.join(AKVR, '..', 'references', 'bmsdk-runtime'))
+if os.path.isdir(_bmsdk_rt):
+    for _root, _dirs, _fnames in os.walk(_bmsdk_rt):
+        for _fn in sorted(_fnames):
+            _full = os.path.join(_root, _fn)
+            _rel = os.path.relpath(_full, _bmsdk_rt).replace('\\', '/')
+            FILES[f'files/bmsdk-runtime/{_rel}'] = os.path.relpath(_full, AKVR).replace('\\', '/')
 
 
 def main():

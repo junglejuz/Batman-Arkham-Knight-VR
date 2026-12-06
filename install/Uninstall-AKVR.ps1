@@ -8,6 +8,7 @@
 param([string]$GameDir, [switch]$Yes, [switch]$RemoveBackups)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ModLoader.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 
 $Exe         = 'BatmanAK.exe'
@@ -122,16 +123,56 @@ foreach ($place in @([Environment]::GetFolderPath('Desktop'), [Environment]::Get
     foreach ($s in 'Batman Arkham Knight (VR).lnk', 'Batman Arkham Knight (VR, SteamVR).lnk', 'Uninstall Batman Arkham Knight VR.lnk') { $n += Remove-IfThere (Join-Path $place $s) }
 }
 # dinput8.dll only if it is ours (the name is common to other mods).
-$proxy = Join-Path $GameDir 'dinput8.dll'
-if ((Test-Path $proxy) -and ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($proxy))).Contains('AKVR')) {
-    Remove-Item -LiteralPath $proxy -Force; $n++
+foreach ($name in 'dinput8.dll', 'dinput8Hooked.dll') {
+    $proxy = Join-Path $GameDir $name
+    if ((Test-ModExport $proxy 'akvr_finalize_now') -and -not (Test-ModExport $proxy 'IsUltimateASILoader')) {
+        Remove-Item -LiteralPath $proxy -Force; $n++
+    }
 }
 # XINPUT9_1_0.dll (native stereo + DLSS) likewise only if it is ours; its folder akn holds DLSS and its logs.
+# Keep an OpenVR runtime or UAL/BmSDK runtime replaced by or owned by another mod.
+$manifest = Join-Path $GameDir 'akvr_runtime_manifest.json'
+$installed = $null
+if (Test-Path -LiteralPath $manifest) {
+    try { $installed = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json } catch { }
+}
+$runtime = Join-Path $GameDir 'openvr_api.dll'
+if ($installed -and (Test-Path -LiteralPath $runtime)) {
+    if ((Get-ModHash $runtime) -eq $installed.'openvr_api.dll') {
+        Remove-Item -LiteralPath $runtime -Force; $n++
+    }
+}
+if ($installed -and $installed.PSObject.Properties['ual_dinput8'] -and $installed.ual_dinput8) {
+    $ualPath = Join-Path $GameDir 'dinput8.dll'
+    if ((Test-Path -LiteralPath $ualPath) -and (Get-ModHash $ualPath) -eq $installed.ual_dinput8) {
+        Remove-Item -LiteralPath $ualPath -Force; $n++
+    }
+}
+if ($installed -and $installed.PSObject.Properties['bmsdk_host'] -and $installed.bmsdk_host) {
+    $hostPath = Join-Path $GameDir 'plugins\BmSDK.Host.asi'
+    if ((Test-Path -LiteralPath $hostPath) -and (Get-ModHash $hostPath) -eq $installed.bmsdk_host) {
+        Remove-Item -LiteralPath $hostPath -Force; $n++
+    }
+}
+if ($installed -and $installed.PSObject.Properties['bmsdk_sdk'] -and $installed.bmsdk_sdk -eq $true) {
+    $n += Remove-IfThere (Join-Path $GameDir 'sdk')
+}
 $xin = Join-Path $GameDir 'XINPUT9_1_0.dll'
 if ((Test-Path $xin) -and ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($xin))).Contains('akn_api_version')) {
     Remove-Item -LiteralPath $xin -Force; $n++
 }
 foreach ($f in 'akn', 'geo11.dll', 'dxgi.dll.wrapmode', 'akvr_fix_backup') { $n += Remove-IfThere (Join-Path $GameDir $f) }
+# Roomscale ASI plugins, BmSDK scripts, and localization tweak (leave other mods' files untouched).
+foreach ($asi in 'plugins\AkvrArmRegistration.asi', 'plugins\AkvrSprintSteering.asi') {
+    $n += Remove-IfThere (Join-Path $GameDir $asi)
+}
+$n += Remove-IfThere (Join-Path $GameDir '..\..\BmGame\Scripts\AKVRRoomscale')
+$localeTarget = Join-Path $GameDir '..\..\BmGame\Localization\INT\GFxUI.int'
+if (Test-Path -LiteralPath "$localeTarget.akvr-original") {
+    Copy-Item -LiteralPath "$localeTarget.akvr-original" -Destination $localeTarget -Force
+    Remove-Item -LiteralPath "$localeTarget.akvr-original" -Force
+    $n++
+}
 # The mod's settings, logs and captures.
 foreach ($item in Get-ChildItem -LiteralPath $GameDir -Filter 'akvr_*') { Remove-Item -LiteralPath $item.FullName -Recurse -Force; $n++ }
 Say "   $n file(s) removed" 'Green'
@@ -256,7 +297,10 @@ if ($all.Count -gt 0) {
 }
 
 # Run from the game folder: remove this uninstaller too (the .bat deletes itself when this file is gone).
-if ((Resolve-Path $PSScriptRoot).Path -eq $GameDir) { Remove-Item -LiteralPath $PSCommandPath -Force }
+if ((Resolve-Path $PSScriptRoot).Path -eq $GameDir) {
+    Remove-Item -LiteralPath (Join-Path $GameDir 'ModLoader.ps1') -Force
+    Remove-Item -LiteralPath $PSCommandPath -Force
+}
 
 Write-Host ''
 Write-Host '  Done. Batman: Arkham Knight is back to normal.' -ForegroundColor Green

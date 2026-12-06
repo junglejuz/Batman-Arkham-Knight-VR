@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <ArtifactsPath Condition="'$(ArtifactsPath)' == ''">$(MSBuildThisFileDirectory)../../../builds/current/managed</ArtifactsPath>
+  </PropertyGroup>
+</Project>

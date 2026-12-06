@@ -1,5 +1,14 @@
 // AKVR — camera capture (Milestone 2)
 #pragma once
+
+enum AkvrGazeOption : unsigned {
+    AKVR_GAZE_HEAD = 1,
+    AKVR_GAZE_GRAPPLE = 2,
+    AKVR_GAZE_TRACE = 4,
+    AKVR_GAZE_DIRECT_HEAD = 8,
+};
+unsigned akvr_gaze_options();
+void akvr_gaze_set(AkvrGazeOption option, bool enabled);
 #include <cstdint>
 
 struct CameraView
@@ -21,12 +30,14 @@ uint64_t     akvr_camera_write_count();    // PAUSESTAMP: finalizes + the pause 
 CameraView   akvr_camera_read();     // snapshot of the live camera fields
 float        akvr_camera_game_fov(); // ZOOMVIG: the game's own FOV this frame (deg, before the headset lock)
 bool         akvr_camera_main_view_live();   // PAUSELOOK: main view still drawn through the player camera
+bool         akvr_camera_fp_wheel_held();
 const char*  akvr_camera_main_view_diag();   // PAUSEFOV2: what the pause test saw last
 bool         akvr_camera_base_axes(float fwd[3], float right[3], float up[3]);   // NEARRAIN: game camera without the head
 bool         akvr_camera_live_axes(float fwd[3], float right[3], float up[3]);   // TARGETUP2: the drawn camera now (live fields)
 void         akvr_camera_record_rotators();   // NEARRAIN2: once per Present
 bool         akvr_camera_pos_delta_ago(int k, float d[3]);   // NEARRAIN3: the head's position offset k Presents ago
 bool         akvr_camera_pose_ago(int k, float f[3], float r[3], float u[3], float pos[3]);   // FRAMEPAIR: drawn camera k Presents ago
+bool         akvr_arm_camera_center(float position[3]); // fresh, centered first-person camera
 bool         akvr_camera_axes_ago(int k, float bf[3], float br[3], float bu[3], float ff[3], float fr[3], float fu[3]);
 long         akvr_camera_pause_writes();     // PAUSELOOK: head writes into the paused camera so far
 void         akvr_camera_shutdown(); // restore all hand-assembled patches (DLL detach / exit)
@@ -63,6 +74,10 @@ struct HeadTrackState
 };
 bool           akvr_head_install();    // build the epilogue additive stub (lazy, idempotent)
 void           akvr_head_toggle();     // on/off; auto-recenters on enable, disables freecam
+void           akvr_batmobile_recenter_enabled_set(bool enabled);
+bool           akvr_batmobile_recenter_enabled();
+unsigned       akvr_batmobile_recenter_remaining();
+void           akvr_batmobile_recenter_warning_drawn();
 void           akvr_head_recenter();   // set the current head pose as the zero reference
 void           akvr_head_update();     // call each Present: pose -> delta -> cave int32 slots
 HeadTrackState akvr_head_state();
@@ -86,6 +101,18 @@ void           akvr_head_set_eye(int e);          // AER: 0=left,1=right (xr set
 // Head rotation must NOT be included here or the stale eye would be corrected twice.
 // Returns false when there is nothing meaningful to report (stub idle / VR off).
 bool           akvr_camera_base_yaw_deg(float& deg);
+// Present-thread query: recent positive first-person/on-foot identification,
+// with the camera's existing yaw-only OpenXR recenter reference in radians.
+bool           akvr_camera_locomotion_reference(float& referenceYaw);
+bool           akvr_camera_arm_reference(float& referenceYaw);
+bool           akvr_camera_cockpit_arm_reference(float& referenceYaw);
+bool           akvr_camera_roomscale_allowed();
+bool           akvr_cam_aim_head_now(); // existing native head-aim state
+bool           akvr_batmobile_battle_active();
+bool           akvr_batmobile_exterior_battle_active();
+bool           akvr_batmobile_cockpit_controls_active();
+bool           akvr_batmobile_battle_reticle_depth(float& meters);
+bool           akvr_batmobile_battle_reticle_hit(float hitWorld[3], float eyeWorld[3], float& unitsPerMeter, float& meters);
 void           akvr_head_stereo_add(float d);     // dial stereo separation / depth strength
 float          akvr_head_stereo();                // current half eye-separation (world units)
 void           akvr_head_stereo_set(float v);     // set depth strength directly (slider)
@@ -158,12 +185,27 @@ void           akvr_projvr_diag2(float& origH, float& origV, float& postH, float
 void        akvr_fp_set(bool on);
 bool        akvr_fp();
 bool        akvr_fp_active();          // applied at the last camera update (Batman on foot, not a menu)
+bool        akvr_fp_level_view();      // fresh, ordinary first-person gameplay
+long        akvr_gadget_hand_frames();  // GADGETAIM: read-backs aimed at the hand ray
 void        akvr_fp_fwd_set(float cm); // camera in front of his face
+inline constexpr float kAkvrFpForwardMinCm = -40.0f, kAkvrFpForwardMaxCm = 80.0f;
+inline constexpr float kAkvrFpUpMinCm = -60.0f, kAkvrFpUpMaxCm = 40.0f;
+inline constexpr float kAkvrFpCrouchOffsetMinCm = -30.0f, kAkvrFpCrouchOffsetMaxCm = 30.0f;
 float       akvr_fp_fwd();
 void        akvr_fp_up_set(float cm);
 float       akvr_fp_up();
+void        akvr_fp_crouch_fwd_set(float cm); // optional camera delta when crouched / perched
+float       akvr_fp_crouch_fwd();
+void        akvr_fp_crouch_up_set(float cm);
+float       akvr_fp_crouch_up();
+void        akvr_fp_crouch_torso_upright_set(float fraction); // 0..1 spine straighten toward upright while crouched / perched / on rails
+float       akvr_fp_crouch_torso_upright();
+void        akvr_fp_crouch_torso_lift_set(float cm);          // -10..20 cm vertical spine lift while crouched / perched / on rails
+float       akvr_fp_crouch_torso_lift();
 void        akvr_fp_head_set(bool on); // camera follows his head (off = steady point above the body)
 bool        akvr_fp_head();
+void        akvr_fp_remove_locomotion_bob_set(bool on);
+bool        akvr_fp_remove_locomotion_bob();
 void        akvr_fp_smooth_set(float s);
 float       akvr_fp_smooth();
 void        akvr_fp_lean_min_set(float cm); // LEANBACK: closest to his face when you lean back (cm, 0-40)

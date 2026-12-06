@@ -1,0 +1,137 @@
+name: Build and Release AKVR
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-package:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout Batman-Arkham-Knight-VR
+        uses: actions/checkout@v4
+        with:
+          path: Batman-Arkham-Knight-VR
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch pinned build dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path references | Out-Null
+
+          function Clone-Pinned([string]$url, [string]$dir, [string]$rev) {
+            git init $dir
+            git -C $dir remote add origin $url
+            git -C $dir fetch --depth 1 origin $rev
+            git -C $dir checkout FETCH_HEAD
+          }
+
+          Clone-Pinned 'https://github.com/TsudaKageyu/minhook.git'             'references/minhook'           '8af6b4acae5a9388fd742b56fa79ece89d96f823'
+          Clone-Pinned 'https://github.com/KhronosGroup/OpenXR-SDK-Source.git' 'references/OpenXR-SDK-Source' 'a9f14c416e383d05c142f5a2539a91fe3931b52a'
+          Clone-Pinned 'https://github.com/ocornut/imgui.git'                  'references/imgui'             'c9a52f48e9e88b3fc920aae271e20290431b5357'
+          Clone-Pinned 'https://github.com/ValveSoftware/openvr.git'           'references/openvr'            '0924064316de3effbcd1acf1e309182a2deb1c05'
+          Clone-Pinned 'https://github.com/NVIDIA/DLSS.git'                    'references/DLSS'              '9981c6350dc58c0ce21f024fd65e31e851c31689'
+
+          # Stage NVIDIA NGX SDK headers, import lib, and runtime DLL where native/ expects them
+          $ngx = 'Batman-Arkham-Knight-VR/native/third_party/ngx'
+          New-Item -ItemType Directory -Force -Path "$ngx/include", "$ngx/lib", "$ngx/bin" | Out-Null
+          Copy-Item 'references/DLSS/include/*.h' "$ngx/include/" -Force
+          Copy-Item 'references/DLSS/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib' "$ngx/lib/nvsdk_ngx_d.lib" -Force
+          Copy-Item 'references/DLSS/lib/Windows_x86_64/rel/nvngx_dlss.dll' "$ngx/bin/nvngx_dlss.dll" -Force
+
+      - name: Fetch self-contained Ultimate ASI Loader + BmSDK runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'references/Ultimate-ASI-Loader', 'BmSDK-AK', 'references/bmsdk-runtime/plugins', 'references/bmsdk-runtime/sdk' | Out-Null
+
+          # Licenses for bundled MIT components
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/ThirteenAG/Ultimate-ASI-Loader/master/license' -OutFile 'references/Ultimate-ASI-Loader/license'
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/Team-BmSDK/BmSDK-AK/main-bm4/LICENSE.md' -OutFile 'BmSDK-AK/LICENSE.md'
+
+          # Download latest BmSDK-AK release archive
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'akvr-ci' }
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/Team-BmSDK/BmSDK-AK/releases/latest' -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -notmatch 'epic' } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match '\.zip$' } | Select-Object -First 1 }
+          if (-not $asset) { throw 'Could not find BmSDK-AK release zip asset.' }
+
+          Write-Host "Downloading BmSDK-AK asset: $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile 'bmsdk.zip'
+          Expand-Archive -Path 'bmsdk.zip' -DestinationPath 'bmsdk-extract' -Force
+
+          # Locate BmSDK.Host.asi and sdk/ inside the extracted archive
+          $hostAsi = Get-ChildItem 'bmsdk-extract' -Recurse -Filter 'BmSDK.Host.asi' -File | Select-Object -First 1
+          $sdkDll  = Get-ChildItem 'bmsdk-extract' -Recurse -Filter 'BmSDK.dll' -File | Select-Object -First 1
+          if (-not $hostAsi -or -not $sdkDll) { throw 'Extracted BmSDK archive is missing BmSDK.Host.asi or BmSDK.dll.' }
+
+          Copy-Item -LiteralPath $hostAsi.FullName -Destination 'references/bmsdk-runtime/plugins/BmSDK.Host.asi' -Force
+          Get-ChildItem -LiteralPath $sdkDll.DirectoryName -File | Where-Object {
+            $_.Extension -ne '.pdb' -and $_.Name -ne 'BmSDK.xml'
+          } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination "references/bmsdk-runtime/sdk/$($_.Name)" -Force
+          }
+
+          # Locate or download x64 Ultimate ASI Loader (dinput8.dll)
+          $ual = Get-ChildItem 'bmsdk-extract' -Recurse -Filter 'dinput8.dll' -File | Select-Object -First 1
+          if ($ual) {
+            Copy-Item -LiteralPath $ual.FullName -Destination 'references/bmsdk-runtime/dinput8.dll' -Force
+          } else {
+            Invoke-WebRequest -Uri 'https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/x64-latest/dinput8-x64.zip' -OutFile 'ual.zip'
+            Expand-Archive -Path 'ual.zip' -DestinationPath 'ual-extract' -Force
+            $ual = Get-ChildItem 'ual-extract' -Recurse -Filter 'dinput8.dll' -File | Select-Object -First 1
+            Copy-Item -LiteralPath $ual.FullName -Destination 'references/bmsdk-runtime/dinput8.dll' -Force
+          }
+
+      - name: Build AKVR runtime (dinput8.dll)
+        run: |
+          cmake -S Batman-Arkham-Knight-VR -B builds/current/runtime -A x64 -DAKVR_PROXY=dinput8 -DAKVR_GAME_DIR=
+          cmake --build builds/current/runtime --config Release --target akvr --parallel
+
+      - name: Build native stereo + DLSS (XINPUT9_1_0.dll)
+        run: |
+          cmake -S Batman-Arkham-Knight-VR/native -B builds/current/native -A x64
+          cmake --build builds/current/native --config Release --target akn --parallel
+
+      - name: Build Roomscale ASI plugins
+        run: |
+          cmake -S Batman-Arkham-Knight-VR/tools/arm_registration -B builds/current/arm-registration -A x64
+          cmake --build builds/current/arm-registration --config Release --parallel
+          cmake -S Batman-Arkham-Knight-VR/tools/sprint_steering -B builds/current/sprint-steering -A x64
+          cmake --build builds/current/sprint-steering --config Release --parallel
+          ctest --test-dir builds/current/sprint-steering -C Release --output-on-failure
+
+      - name: Package AKVR-ArkhamKnight.zip
+        run: |
+          python Batman-Arkham-Knight-VR/tools/make_package.py
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AKVR-ArkhamKnight
+          path: builds/current/packages/AKVR-ArkhamKnight.zip
+          if-no-files-found: error
+
+      - name: Attach AKVR-ArkhamKnight.zip to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" builds/current/packages/AKVR-ArkhamKnight.zip --clobber

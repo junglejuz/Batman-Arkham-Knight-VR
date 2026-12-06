@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AKVR CPU sampling profile for tools/akvr_perf_trace.ps1: sampled CPU with call stacks, plus process/thread/image
+     events so samples can be named. No system-call, context-switch or Direct3D providers: recording stacks for those
+     cost as much CPU as the game work being measured (kernel time doubled in the first trace). Kept in memory. -->
+<WindowsPerformanceRecorder Version="1.0" Author="AKVR">
+  <Profiles>
+    <SystemCollector Id="AkvrSystemCollector" Name="NT Kernel Logger">
+      <BufferSize Value="1024"/>
+      <Buffers Value="512"/>
+    </SystemCollector>
+    <SystemProvider Id="AkvrSystemProvider">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="SampledProfile"/>
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile"/>
+      </Stacks>
+    </SystemProvider>
+    <Profile Id="AkvrCpu.Verbose.Memory" Name="AkvrCpu" Description="AKVR sampled CPU with stacks" LoggingMode="Memory" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="AkvrSystemCollector">
+          <SystemProviderId Value="AkvrSystemProvider"/>
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>
