@@ -38,15 +38,28 @@ function Read-Text([string]$path) {
     if (Test-Path -LiteralPath $path -PathType Leaf) { return [IO.File]::ReadAllText($path, $utf8) }
     return $null
 }
+function Get-InstalledBank { Join-Path $script:GameRoot 'Binaries\Win64\akvr_imported_enemy_clips' }
 function Get-ResearchClips {
     $manifest = Read-Text (Join-Path $researchBank 'import-results.json')
     if (!$manifest) { return }
     foreach ($entry in ($manifest | ConvertFrom-Json).checked) {
         if ($entry.tracks -cmatch '^AKVR_Shadow_[A-Za-z0-9_]{1,51}\.json$') {
             $name = [IO.Path]::GetFileNameWithoutExtension($entry.tracks)
-            @{ name = $name; label = $entry.name; frames = $entry.frames; family = $entry.family }
+            @{ name = $name; label = $entry.name; frames = $entry.frames; family = $entry.family
+                canAssign = $entry.frames -ge 2 -and $entry.frames -le 2401
+                requiresPairedActor = [bool]$entry.requiresPairedActor }
         }
     }
+}
+function Prepare-ResearchClip([string]$name, [string]$output = '') {
+    $source = Join-Path $researchBank ($name + '.json')
+    $rig = Join-Path (Split-Path -Parent $researchBank) 'arm-orientation-revision\rig-config.json'
+    $prepare = Join-Path $here 'prepare-shadow-reaction.cjs'
+    $arguments = @($prepare, $source, $rig)
+    if ($output) { $arguments += $output }
+    $result = & node @arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare this clip for the Knight enemy rig.' }
+    return $result
 }
 # Write via a temp file in the same folder, then swap it in, so the game never reads a half-written file.
 function Write-Atomic([string]$path, [string]$text) {
@@ -156,19 +169,67 @@ try {
             }
             switch ("$($req.HttpMethod) $path") {
                 'GET /api/status' { SendJson $res 200 (Get-Status) }
+                'GET /api/batman-clip' {
+                    $name = $req.QueryString['name']
+                    if ($name -cnotmatch '^CH_Btmn_[A-Za-z0-9_]{1,88}$') { throw 'Invalid Batman clip name' }
+                    $bank = Join-Path $script:GameRoot 'Binaries\Win64\akvr_batman_gesture_clips'
+                    $file = Get-Item -LiteralPath (Join-Path $bank ($name + '.json')) -ErrorAction SilentlyContinue
+                    if (!$file -or $file.Length -gt 2000000) {
+                        SendJson $res 404 @{ok=$false; error='Batman clip is missing from the installed animation bank.'}
+                    } else {
+                        Send $res 200 'application/json; charset=utf-8' (Read-Text $file.FullName)
+                    }
+                }
+                'GET /api/installed-clips' {
+                    $names = @(Get-ChildItem -LiteralPath (Get-InstalledBank) -File -Filter 'AKVR_Shadow_*.json' -ErrorAction SilentlyContinue |
+                        ForEach-Object { if ($_.BaseName -cmatch '^AKVR_Shadow_[A-Za-z0-9_]{1,51}$') {$_.BaseName} })
+                    SendJson $res 200 @{ok=$true; names=$names}
+                }
+                'GET /api/installed-clip' {
+                    $name = $req.QueryString['name']
+                    if ($name -cnotmatch '^AKVR_Shadow_[A-Za-z0-9_]{1,51}$') { throw 'Invalid clip name' }
+                    $clip = Read-Text (Join-Path (Get-InstalledBank) ($name + '.json'))
+                    if (!$clip -or $clip.Length -gt 16000000) { throw 'Installed animation is unavailable' }
+                    Send $res 200 'application/json; charset=utf-8' $clip
+                }
+                'POST /api/install-research-clip' {
+                    $name = ($body | ConvertFrom-Json).name
+                    if ($name -isnot [string] -or $name -cnotmatch '^AKVR_Shadow_[A-Za-z0-9_]{1,51}$') { throw 'Invalid clip name' }
+                    if (!(Test-GameRoot $GameRoot)) { throw 'Set the Knight game folder before adding a reaction.' }
+                    $entry = Get-ResearchClips | Where-Object name -CEQ $name | Select-Object -First 1
+                    if (!$entry.canAssign) { throw 'This clip is outside the supported Knight track limits.' }
+                    $bank = Get-InstalledBank
+                    $target = Join-Path $bank ($name + '.json')
+                    if (!(Test-Path -LiteralPath $target -PathType Leaf)) {
+                        [IO.Directory]::CreateDirectory($bank) | Out-Null
+                        $temp = $target + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+                        try {
+                            Prepare-ResearchClip $name $temp
+                            try { [IO.File]::Move($temp,$target) }
+                            catch [IO.IOException] {
+                                if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw }
+                            }
+                        } finally {
+                            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+                        }
+                    }
+                    Send $res 200 'application/json; charset=utf-8' (Read-Text $target)
+                }
                 'GET /api/research-clips' { SendJson $res 200 @{ ok = $true; clips = @(Get-ResearchClips) } }
                 'GET /api/research-clip' {
                     $name = $req.QueryString['name']
-                    if (!$name -or !(Get-ResearchClips | Where-Object { $_.name -ceq $name })) {
+                    $entry = if ($name) { Get-ResearchClips | Where-Object name -CEQ $name | Select-Object -First 1 }
+                    if (!$entry) {
                         SendJson $res 404 @{ ok = $false; error = 'Unknown research clip' }
                         continue
                     }
                     $file = Get-Item -LiteralPath (Join-Path $researchBank ($name + '.json')) -ErrorAction SilentlyContinue
-                    if (!$file -or $file.Length -gt 5000000) {
+                    if (!$file -or $file.Length -gt 10000000) {
                         SendJson $res 404 @{ ok = $false; error = 'Clip is missing or too large for the viewer' }
                         continue
                     }
-                    Send $res 200 'application/json; charset=utf-8' (Read-Text $file.FullName)
+                    $clip = if ($entry.canAssign) { Prepare-ResearchClip $name } else { Read-Text $file.FullName }
+                    Send $res 200 'application/json; charset=utf-8' $clip
                 }
                 'GET /api/config' {
                     $text = Read-Text $repoJson

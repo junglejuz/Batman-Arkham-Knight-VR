@@ -170,6 +170,72 @@ internal static class HandPhysicsGeometry
         return depth > 0f ? new ContactResult(true, plane.Normal, depth, projected) : default;
     }
 
+    // One-sided contact correction: smoothing may lag tangentially, but along the contact normal the
+    // shown offset is never shallower than the raw push-out, so a filtered hand cannot sink into a surface.
+    internal static Vector3 ConstrainOffset(Vector3 raw, Vector3 filtered, Vector3 normal)
+    {
+        float missing = Vector3.Dot(raw, normal) - Vector3.Dot(filtered, normal);
+        return missing > 0f ? filtered + normal * missing : filtered;
+    }
+
+    // Push a rigid set of proxy spheres (offsets from `origin`) out of one capsule.
+    // Returns the push applied to `origin`; zero when no sphere penetrates deeper than `minDepth`.
+    internal static Vector3 PushProxyOutOfCapsule(Vector3 origin, ReadOnlySpan<Vector3> offsets,
+        ReadOnlySpan<float> radii, in Capsule obstacle, float minDepth, out Vector3 normal)
+    {
+        normal = Vector3.Zero;
+        float deepest = minDepth;
+        for (int i = 0; i < offsets.Length; ++i)
+        {
+            var contact = SphereVsCapsule(origin + offsets[i], radii[i], obstacle);
+            if (contact.Hit && contact.Depth > deepest)
+            {
+                deepest = contact.Depth;
+                normal = contact.PushOutNormal;
+            }
+        }
+        return normal == Vector3.Zero ? Vector3.Zero : normal * deepest;
+    }
+
+    // Deepest contact of a whole hand (proxy spheres plus finger segment capsules, offsets from `origin`) with one
+    // capsule, measured with `skin` added: > 0 means touching, > skin means penetrating by (depth - skin).
+    // Finger segments and points from `fingerPointsFrom` on are compliant: their depth is reduced by
+    // `fingerAllowance` (the fingers bend that far first), but they still count as touching.
+    internal static float DeepestHandContact(Vector3 origin, ReadOnlySpan<Vector3> points, ReadOnlySpan<float> radii,
+        ReadOnlySpan<Vector3> segA, ReadOnlySpan<Vector3> segB, ReadOnlySpan<float> segR,
+        in Capsule obstacle, float skin, out Vector3 normal, int fingerPointsFrom = int.MaxValue, float fingerAllowance = 0f)
+    {
+        normal = Vector3.Zero;
+        float deepest = 0f;
+        for (int i = 0; i < points.Length; ++i)
+        {
+            var contact = SphereVsCapsule(origin + points[i], radii[i], obstacle, skin);
+            if (!contact.Hit) continue;
+            float depth = i >= fingerPointsFrom ? Compliant(contact.Depth, skin, fingerAllowance) : contact.Depth;
+            if (depth > deepest)
+            {
+                deepest = depth;
+                normal = contact.PushOutNormal;
+            }
+        }
+        for (int i = 0; i < segA.Length; ++i)
+        {
+            var contact = CapsuleVsCapsule(new Capsule(origin + segA[i], origin + segB[i], segR[i]), obstacle, skin);
+            if (!contact.Hit) continue;
+            float depth = Compliant(contact.Depth, skin, fingerAllowance);
+            if (depth > deepest)
+            {
+                deepest = depth;
+                normal = contact.PushOutNormal;
+            }
+        }
+        return deepest;
+    }
+
+    // Keeps a compliant contact "touching" (within the skin) until it is deeper than the allowance.
+    private static float Compliant(float depth, float skin, float allowance) =>
+        depth <= skin ? depth : MathF.Max(MathF.Min(depth, skin), depth - allowance);
+
     // Critically damped spring step (smooth, overshoot-free approach with max speed cap).
     internal static void DampedStep(ref float value, ref float velocity, float target, float omega, float dt, float maxSpeed)
     {
@@ -198,42 +264,35 @@ internal static class HandPhysicsGeometry
         }
     }
 
-    // Adaptive 1-Euro low-pass filter for Vector3 hand offsets (rock-steady when resting, zero lag when moving).
-    internal struct OneEuroFilter3
+    // Critically damped spring toward `target` (Game Programming Gems 4, 1.10): continuous velocity, no overshoot,
+    // frame-rate independent. `maxSpeed` caps how fast the value may travel.
+    internal static Vector3 SmoothDamp(Vector3 current, Vector3 target, ref Vector3 velocity, float smoothTime,
+        float maxSpeed, float dt)
     {
-        private Vector3 _value;
-        private Vector3 _deriv;
-        private bool _initialized;
-
-        public void Reset(Vector3 value)
+        if (!IsFinite(current) || !IsFinite(target) || !IsFinite(velocity))
         {
-            _value = value;
-            _deriv = Vector3.Zero;
-            _initialized = true;
+            velocity = Vector3.Zero;
+            return IsFinite(target) ? target : Vector3.Zero;
         }
-
-        public Vector3 Filter(Vector3 input, float dt, float minCutoff = 2.2f, float beta = 0.08f, float dCutoff = 1.0f)
+        smoothTime = MathF.Max(1e-4f, smoothTime);
+        dt = Math.Clamp(dt, 1e-4f, 0.1f);
+        float omega = 2f / smoothTime;
+        float x = omega * dt;
+        float exp = 1f / (1f + x + 0.48f * x * x + 0.235f * x * x * x);
+        Vector3 change = current - target;
+        float maxChange = maxSpeed * smoothTime;
+        float changeLen = change.Length();
+        if (changeLen > maxChange) change *= maxChange / changeLen;
+        Vector3 clampedTarget = current - change;
+        Vector3 temp = (velocity + omega * change) * dt;
+        velocity = (velocity - omega * temp) * exp;
+        Vector3 output = clampedTarget + (change + temp) * exp;
+        if (Vector3.Dot(target - current, output - target) > 0f)
         {
-            if (!_initialized || dt <= 1e-5f || !IsFinite(input))
-            {
-                Reset(IsFinite(input) ? input : Vector3.Zero);
-                return _value;
-            }
-            float dtClamped = Math.Clamp(dt, 1e-4f, 0.1f);
-            Vector3 dx = (input - _value) / dtClamped;
-            float aD = Alpha(dCutoff, dtClamped);
-            _deriv = Vector3.Lerp(_deriv, dx, aD);
-            float cutoff = minCutoff + beta * _deriv.Length();
-            float a = Alpha(cutoff, dtClamped);
-            _value = Vector3.Lerp(_value, input, a);
-            return _value;
+            output = target;
+            velocity = Vector3.Zero;
         }
-
-        private static float Alpha(float cutoff, float dt)
-        {
-            float tau = 1f / (2f * MathF.PI * MathF.Max(cutoff, 0.01f));
-            return 1f / (1f + tau / dt);
-        }
+        return output;
     }
 
     internal static bool IsFinite(Vector3 v) =>

@@ -39,6 +39,7 @@ internal static class EnemyAnimPlayer
         public bool Consumed, Trimmed, Turned, HasBaseFacingYaw, HasAnchor, SmoothTurnActive, HasPrevMeshPose, IsPromptPose, InjectOwnBlend, InjectBlendOut, Replayed;
         public int Logged;
         public RPawnCombat? KoAttacker;
+        public Action? WhenPresented;
         public RAnimUtil_PosePlayer.FTransitionId Transition;
     }
 
@@ -69,8 +70,10 @@ internal static class EnemyAnimPlayer
         (KoPendingEnemies.Contains(enemy.Ptr) || ImportedPosePreview.IsKoPendingOrSettled(enemy));
 
     internal static bool CanPlay(RPawnVillain enemy, ReactionProfile profile, int side)
+        => CanPlay(enemy, EnemyReactionConfig.AnimationFor(profile, side));
+
+    internal static bool CanPlay(RPawnVillain enemy, ClipChoice choice)
     {
-        var choice = EnemyReactionConfig.AnimationFor(profile, side);
         if (!choice.IsSet || enemy is not { IsValid: true }) return false;
         if (ImportedPosePreview.IsImportedName(choice.Clip))
             return ImportedPosePreview.CanPlayReaction(enemy, choice);
@@ -78,9 +81,10 @@ internal static class EnemyAnimPlayer
     }
 
     // side: -1 = the hit pushes toward Batman's left, +1 = toward his right, 0 = straight (picks the tuner variant).
-    internal static void Arm(RPawnVillain enemy, ReactionProfile profile, int side, RPawnCombat? koAttacker = null, Actor? faceTarget = null)
+    internal static void Arm(RPawnVillain enemy, ReactionProfile profile, int side, RPawnCombat? koAttacker = null,
+        Actor? faceTarget = null, ClipChoice? selected = null)
     {
-        var choice = EnemyReactionConfig.AnimationFor(profile, side);
+        var choice = selected ?? EnemyReactionConfig.AnimationFor(profile, side);
         PendingImports.Remove(enemy.Ptr);
         if (!choice.IsSet) return;
         string gesture = side == 0 ? profile.Gesture : profile.Gesture + (side < 0 ? " to-left" : " to-right");
@@ -346,7 +350,7 @@ internal static class EnemyAnimPlayer
 
     // The hit landed. Unless the node hook already swapped the clip in, start it now from the node's real stances.
     // Returns true only when an imported visual pose actually started.
-    internal static bool Commit(RPawnVillain enemy)
+    internal static bool Commit(RPawnVillain enemy, bool vaultContact = false, Action? whenPresented = null)
     {
         if (PendingImports.Remove(enemy.Ptr, out var imported))
         {
@@ -358,11 +362,14 @@ internal static class EnemyAnimPlayer
                 RestoreMeshPose(enemy);
             }
             bool started = Environment.TickCount64 <= imported.Until &&
-                ImportedPosePreview.PlayReaction(enemy, imported.Choice, imported.KoAttacker, imported.Facing, imported.CueSide);
+                ImportedPosePreview.PlayReaction(enemy, imported.Choice, imported.KoAttacker, imported.Facing, imported.CueSide, vaultContact);
+            if (started) whenPresented?.Invoke();
+            else ImportedPosePreview.BlendToNative(enemy);
             if (!started && imported.KoAttacker is { IsValid: true } attacker) FinishDeferredKo(enemy, attacker);
             return started;
         }
         if (!PendingByEnemy.TryGetValue(enemy.Ptr, out var pending)) return false;
+        pending.WhenPresented = whenPresented;
         if (pending.KoAttacker != null)
             KoPendingEnemies.Add(enemy.Ptr);
         if (pending.Consumed) return false;
@@ -385,8 +392,7 @@ internal static class EnemyAnimPlayer
     // The hit didn't land: never play the clip.
     internal static void Cancel(RPawnVillain enemy)
     {
-        PendingImports.Remove(enemy.Ptr);
-        PendingByEnemy.Remove(enemy.Ptr);
+        if (!PendingImports.Remove(enemy.Ptr)) PendingByEnemy.Remove(enemy.Ptr);
     }
 
     internal static void Tick(long now)
@@ -431,6 +437,11 @@ internal static class EnemyAnimPlayer
     private static void Advance(RPawnVillain enemy, Pending p, long now)
     {
         bool ours = OurClipPlaying(enemy, p, out var head, out string dominant);
+        if (ours && p.WhenPresented is { } presented)
+        {
+            p.WhenPresented = null;
+            presented();
+        }
         float length = MathF.Max(0.01f, p.Sequence.SequenceLength);
         float animSec = ours ? enemy.GetTransitionTimeInSeconds(head) : -1f;
 
@@ -772,11 +783,11 @@ internal static class EnemyAnimPlayer
     }
 
     // Vault contact is visual only. Damage and the optional dive impact are separate.
-    internal static void PlayRedirectStumble(RPawnVillain enemy, Actor player)
+    internal static bool PlayRedirectStumble(RPawnVillain enemy, Actor player)
     {
         try
         {
-            if (enemy is not { IsValid: true } || enemy.Health <= 0) return;
+            if (enemy is not { IsValid: true } || enemy.Health <= 0) return false;
             var profile = EnemyReactionConfig.Get(ReactionGesture.VaultContact);
             var choice = profile.Animation;
             AnimSequence? seq = null;
@@ -785,14 +796,14 @@ internal static class EnemyAnimPlayer
                 if (ImportedPosePreview.IsImportedName(choice.Clip))
                 {
                     Arm(enemy,profile,0,faceTarget:player);
-                    if (Commit(enemy)) return;
+                    if (Commit(enemy, vaultContact: true)) return true;
                 }
                 else seq = FindSequence(choice.Clip);
             }
             if (seq is null)
             {
                 seq = FindSequence("Redirect_Stumble") ?? FindSequence("Combat_Stumble_Left");
-                if (seq is null) return;
+                if (seq is null) return false;
                 choice = new ClipChoice(seq.SequenceName.ToString(), End: 1.15f);
             }
             EnsureHooked(enemy);
@@ -806,6 +817,7 @@ internal static class EnemyAnimPlayer
             PlayClipNow(enemy, pending, now);
         }
         catch (Exception) { }
+        return false;
     }
 
     private static AnimSequence? FindSequence(string clip)

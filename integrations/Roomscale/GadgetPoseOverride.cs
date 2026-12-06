@@ -231,6 +231,7 @@ public sealed unsafe class GadgetPoseOverride : Script
         if (runtime == IntPtr.Zero) { Write("hand aim off: runtime not loaded"); return; }
         _config = (delegate* unmanaged<int*, int*, void>)GetProcAddress(runtime, "akvr_gadget_pose_config");
         _current = (delegate* unmanaged<byte*, void>)GetProcAddress(runtime, "akvr_gadget_current");
+        _gadgetHudHand = (delegate* unmanaged<int, void>)GetProcAddress(runtime, "akvr_gadget_hud_hand");
         _mode = (delegate* unmanaged<byte*, int>)GetProcAddress(runtime, "akvr_gadget_aim_mode");
         _useIkMode = (delegate* unmanaged<byte*, int>)GetProcAddress(runtime, "akvr_gadget_use_ik_mode");
         _keepIkNow = (delegate* unmanaged<int, void>)GetProcAddress(runtime, "akvr_gadget_keep_ik_now");
@@ -438,7 +439,8 @@ public sealed unsafe class GadgetPoseOverride : Script
             Finite(ray) && units > 0 && ray.LengthSquared() > .5f;
         Vector3 start, dir;
         string source;
-        if (Environment.TickCount64 < _throwAimUntil && Finite(_throwOrigin) && Finite(_throwDir) && _throwDir.LengthSquared() > .5f)
+        if (!(_gadget is RSmokeBomb && mode == 0) &&
+            Environment.TickCount64 < _throwAimUntil && Finite(_throwOrigin) && Finite(_throwDir) && _throwDir.LengthSquared() > .5f)
         {
             start = _throwOrigin;
             dir = Vector3.Normalize(_throwDir);
@@ -453,7 +455,7 @@ public sealed unsafe class GadgetPoseOverride : Script
             // CRASHFIX2 (2026-11-20: three crashes right after the Smoke Bomb left a holster, last line "barrel axis
             // loaded"): a gadget ray is used only when it starts near Batman and is finite, else the controller ray.
             // CRASHHUNT stage 3: never read the gadget model for its aim (controller ray only)
-            bool modelRay = !(HolsterHeld() && HolsterSafeStage >= 3);
+            bool modelRay = _gadget is not RSmokeBomb && !(HolsterHeld() && HolsterSafeStage >= 3);
             if (modelRay && MuzzleRay(_gadget!, out start, out dir, out string socket) && SaneRay(pawn, start, dir, "muzzle"))
             {
                 source = "gadget " + socket;
@@ -752,7 +754,7 @@ public sealed unsafe class GadgetPoseOverride : Script
     // reflects the gadget across its own local Z. A gun is symmetric across its local Y instead, so it needs the
     // half-turn about the barrel (X) to come out upright. A Batarang is a flat, mirror-symmetric blade, and that
     // half-turn turns it over, so it takes the straight mirror. Other gadgets keep the barrel half-turn.
-    private static readonly HashSet<string> s_noLeftFlip = new() { "RBatarangBm", "RBatarang_Controllable" };
+    private static readonly HashSet<string> s_noLeftFlip = new() { "RBatarangBm", "RBatarang_Controllable", "RBatarang_MultiTarget" };
 
     private static HoldOffset MirrorOffset(HoldOffset o, string gadget)
     {
@@ -775,6 +777,8 @@ public sealed unsafe class GadgetPoseOverride : Script
     {
         if (component.Owner?.Ptr == gadget.Ptr) return true;
         nint ptr = component.Ptr;
+        if (gadget is RBatarang_MultiTarget multi &&
+            (multi.ExtraBatarangMeshes_0?.Ptr == ptr || multi.ExtraBatarangMeshes_1?.Ptr == ptr)) return true;
         return (gadget.Mesh is { IsValid: true } m && m.Ptr == ptr) || (gadget.Mesh2 is { IsValid: true } m2 && m2.Ptr == ptr);
     }
 
@@ -909,9 +913,7 @@ public sealed unsafe class GadgetPoseOverride : Script
                 {
                     // parts we re-attached to a hand bone: AttachToBelt does not move components it did not attach
                     // (probe 2026-11-20), so take them off first; the holster script re-hangs holster gadgets
-                    if (pawn?.Mesh is { IsValid: true } pm)
-                        foreach (var part in new[] { held.Mesh, held.Mesh2 })
-                            if (part is { IsValid: true } && OnHandBone(pm, part)) pm.DetachComponent(part);
+                    if (pawn?.Mesh is { IsValid: true } pm) DetachHandParts(pm, held);
                     held.AttachToBelt();
                     if (pawn != null) PlayGadgetSound(pawn, held, false);
                 }
@@ -1010,6 +1012,15 @@ public sealed unsafe class GadgetPoseOverride : Script
         _fingerHoldOn = on;
     }
 
+    internal static void DetachHandParts(SkeletalMeshComponent mesh, RInventoryGadget gadget)
+    {
+        if (gadget.Mesh is { IsValid: true } primary && OnHandBone(mesh, primary)) mesh.DetachComponent(primary);
+        if (gadget.Mesh2 is { IsValid: true } secondary && OnHandBone(mesh, secondary)) mesh.DetachComponent(secondary);
+        if (gadget is RBatarang_MultiTarget multi)
+            foreach (var part in multi.ExtraBatarangMeshes)
+                if (part is { IsValid: true } && OnHandBone(mesh, part)) mesh.DetachComponent(part);
+    }
+
     private static bool OnHandBone(SkeletalMeshComponent mesh, ActorComponent part)
     {
         var attachments = mesh.Attachments;
@@ -1041,6 +1052,21 @@ public sealed unsafe class GadgetPoseOverride : Script
     private static int _aimMode;
     private static Vector3 _throwOrigin, _throwDir;
     private static long _throwAimUntil;
+    private static Vector3 _smokeRelease;
+    private static Vector3 _smokeReleaseTarget;
+    private static bool _smokeReleaseTargetValid;
+    private static long _smokeReleaseUntil;
+    private static bool _launchingForearmSmoke;
+    internal static void SetSmokeRelease(Vector3 position, long durationMs)
+    {
+        if (!Finite(position)) return;
+        _throwAimUntil = 0;
+        _smokeRelease = position;
+        _smokeReleaseTargetValid = _gadget is RSmokeBomb && _aimMode == 0 &&
+            Environment.TickCount64 - _aimPointTick < 150 && Finite(_aimPoint);
+        if (_smokeReleaseTargetValid) _smokeReleaseTarget = _aimPoint;
+        _smokeReleaseUntil = Environment.TickCount64 + durationMs;
+    }
     internal static void SetThrowAim(Vector3 origin, Vector3 dir, long durationMs = 480)
     {
         if (!Finite(origin) || !Finite(dir) || dir.LengthSquared() < .01f) return;
@@ -1057,7 +1083,13 @@ public sealed unsafe class GadgetPoseOverride : Script
     private static bool HandAimPoint(out Vector3 point)
     {
         point = _aimPoint;
-        return _aimMode == 1 && Enabled && _controller is { IsValid: true } && GadgetInUse() &&
+        bool forearmSmoke = _gadget is RSmokeBomb smoke && GadgetHolsters.IsForearmSmokeHeld(smoke);
+        if (forearmSmoke && _aimMode == 0 && _smokeReleaseTargetValid && Environment.TickCount64 < _smokeReleaseUntil)
+        {
+            point = _smokeReleaseTarget;
+            return true;
+        }
+        return (_aimMode == 1 || forearmSmoke) && Enabled && _controller is { IsValid: true } && GadgetInUse() &&
             Environment.TickCount64 - _aimPointTick < 150 && Finite(point);
     }
 
@@ -1113,6 +1145,30 @@ public sealed unsafe class GadgetPoseOverride : Script
         if (_gadget?.Ptr != self.Ptr || !HandAimPoint(out var point)) return stock;
         Seen("GetLowAimCameraTarget", $"{ClassName(self)} stock={V(stock)} -> {V(point)}");
         return point;
+    }
+
+    [Redirect(typeof(RProjectileGadgetBase), nameof(RProjectileGadgetBase.GetProjectileTargetLocation))]
+    private static Vector3 SmokeProjectileTarget(RProjectileGadgetBase self) =>
+        GadgetHolsters.IsForearmSmokeHeld(self) && _gadget?.Ptr == self.Ptr && HandAimPoint(out var point)
+            ? point : self.GetProjectileTargetLocation();
+
+    [Redirect(typeof(RProjectileGadgetBase), nameof(RProjectileGadgetBase.GetLaunchLocation))]
+    private static Vector3 SmokeLaunchLocation(RProjectileGadgetBase self) =>
+        _launchingForearmSmoke && GadgetHolsters.IsForearmSmokeHeld(self) &&
+        Environment.TickCount64 < _smokeReleaseUntil ? _smokeRelease : self.GetLaunchLocation();
+
+    [Redirect(typeof(RProjectileGadgetBase), nameof(RProjectileGadgetBase.GetThrowStartLocation))]
+    private static Vector3 SmokeThrowStart(RProjectileGadgetBase self) =>
+        _launchingForearmSmoke && GadgetHolsters.IsForearmSmokeHeld(self) &&
+        Environment.TickCount64 < _smokeReleaseUntil ? _smokeRelease : self.GetThrowStartLocation();
+
+    [Redirect(typeof(RProjectileGadgetBase), nameof(RProjectileGadgetBase.ServerThrowProjectile))]
+    private static void DispatchSmokeProjectile(RProjectileGadgetBase self, Vector3 origin, Vector3 target,
+        Vector3 velocity, bool secondary, Actor actor, Vector3 actualTarget)
+    {
+        self.ServerThrowProjectile(origin, target, velocity, secondary, actor, actualTarget);
+        if (_launchingForearmSmoke && GadgetHolsters.IsForearmSmokeHeld(self))
+            Seen("forearm smoke projectile dispatched", $"from={V(origin)} target={V(actualTarget)}");
     }
 
     private static string V(Vector3 v) => $"({v.X:F0},{v.Y:F0},{v.Z:F0})";
@@ -1172,6 +1228,37 @@ public sealed unsafe class GadgetPoseOverride : Script
     private static bool FireBaseHand(RInventoryGadget self) => WithHandAim(self, "FireGadgetCombat", () => self.FireGadgetCombat());
     [Redirect(typeof(RProjectileGadgetBase), nameof(RProjectileGadgetBase.FireGadgetCombat))]
     private static bool FireProjectileGadgetHand(RProjectileGadgetBase self) => WithHandAim(self, "FireGadgetCombat(projectile)", () => self.FireGadgetCombat());
+    [Redirect(typeof(RProjectileGadgetBase), nameof(RProjectileGadgetBase.PlayThrowAnim))]
+    private static void PlayProjectileThrowAnim(RProjectileGadgetBase self)
+    {
+        if (!GadgetHolsters.IsForearmSmokeHeld(self))
+        {
+            self.PlayThrowAnim();
+            return;
+        }
+        WithHandAim(self, "forearm smoke launch", () =>
+        {
+            try
+            {
+                _launchingForearmSmoke = true;
+                if (HandAimPoint(out _) && self.UpdateTrajectory(out var velocity, false, false) &&
+                    Finite(velocity) && velocity.LengthSquared() > 1f)
+                {
+                    self.InitialVelocity = velocity;
+                    Seen("forearm smoke trajectory", $"mode={(_aimMode == 0 ? "headset" : "controller")} target={V(self.TargetLocation)}");
+                }
+                self.ThrowProjectile();
+                self.ThrowFinished();
+                GadgetHolsters.SmokeLaunched();
+            }
+            finally
+            {
+                _launchingForearmSmoke = false;
+                _smokeReleaseUntil = 0;
+            }
+            return 0;
+        });
+    }
     [Redirect(typeof(RHarpoonGun), nameof(RHarpoonGun.FireGadgetCombat))]
     private static bool FireHarpoonCombatHand(RHarpoonGun self) => WithHandAim(self, "FireGadgetCombat(Batclaw)", () => self.FireGadgetCombat());
     [Redirect(typeof(RMagneticBlast), nameof(RMagneticBlast.FireGadgetCombat))]
@@ -1455,6 +1542,7 @@ public sealed unsafe class GadgetPoseOverride : Script
     // GADGETHOLSTERS (docs/GADGET_HOLSTERS.md steps 3-4): a gadget taken from a holster stays in the chosen hand
     // (0 left, 1 right) with no LT held, until the holster script releases it. Only one gadget at a time.
     private static RInventoryGadget? _holsterGadget;
+    private static delegate* unmanaged<int, void> _gadgetHudHand;
     private static int _holsterSide = 1;
     internal static int HoldSide => _holsterGadget is { IsValid: true } ? _holsterSide : 1;
     internal static RInventoryGadget? LastHolsterGadget;   // the one just put back (GadgetHolsters deactivates it)
@@ -1468,8 +1556,10 @@ public sealed unsafe class GadgetPoseOverride : Script
             foreach (var part in new[] { gadget.Mesh, gadget.Mesh2 })
                 if (part is { IsValid: true } && OnHandBone(mesh, part)) mesh.DetachComponent(part);
         _equipCalled = false;
+        _nextAttach = 0;
         _holsterGadget = gadget;
         _holsterSide = side == 0 ? 0 : 1;
+        if (_gadgetHudHand != null) _gadgetHudHand(_holsterSide);
         if (_holsterSide == 1) { _leftAnimLatchUntil = 0; _leftMovePtr = 0; }
         if (pawn.InvManager is RInventoryManager inv && (inv.CurrentGadget is not { IsValid: true } c || c.Ptr != gadget.Ptr))
             inv.SetCurrentGadget(gadget, true);
@@ -1485,6 +1575,7 @@ public sealed unsafe class GadgetPoseOverride : Script
         LastHolsterGadget = _holsterGadget;
         _holsterGadget = null;
         _holsterSide = 1;
+        if (_gadgetHudHand != null) _gadgetHudHand(-1);
         HolsterSafeStage = 0;
         _lastGadgetUse = 0;   // no LT-use grace period: the gadget goes back now
     }

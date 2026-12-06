@@ -26,6 +26,25 @@ std::string akvr_holster_offset_text(int side);   // "f,o,u,p,y,r"
 void akvr_holster_offset_parse(int side, const char* text);
 bool akvr_holster_save_take();
 
+struct SmokeHolsterOffset {
+    float along = .5f;
+    float outward = 0.f;
+    float underside = 7.f;
+};
+SmokeHolsterOffset akvr_smoke_holster_offset();
+void akvr_smoke_holster_offset_set(SmokeHolsterOffset value);
+void akvr_smoke_holster_preview_set(bool visible);
+float akvr_smoke_holster_glow();
+void akvr_smoke_holster_glow_set(float strength);
+struct SmokeHeldTransform {
+    float forward = 7.f;
+    float across = 0.f;
+    float palm = 2.f;
+    float scale = 1.f;
+};
+SmokeHeldTransform akvr_smoke_held_transform();
+void akvr_smoke_held_transform_set(SmokeHeldTransform value);
+
 // Step 8: left-hand fine-tune applied on top of the mirrored right-hand offset (offset x,y,z in the hand bone's
 // space, cm; then pitch, yaw, roll in the gadget's own frame, degrees). Saved as left_hand_adjust=.
 void akvr_left_hand_adjust(float out[HolsterOffsetCount]);

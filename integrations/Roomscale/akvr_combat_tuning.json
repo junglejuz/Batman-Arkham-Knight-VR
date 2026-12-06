@@ -1,0 +1,43 @@
+{
+  "_about": "Motion combat feel. Edit beside BatmanAK.exe while the game runs; re-read every 0.5 s. Defaults follow Arkham Shadow 350961. Keys starting with _ are notes.",
+
+  "_swing": "A punch counts only after a full stroke: travel (m) from the guard position at peak speed (m/s). Per-hand cooldown after each hit.",
+  "FistGrip": 0.50,
+  "PunchMinSpeed": 2.00,
+  "PunchMinTravel": 0.15,
+  "SwingMinSpeed": 2.00,
+  "SwingMinTravel": 0.15,
+  "HandCooldownSeconds": 0.50,
+  "BeatdownMinSpeed": 1.80,
+  "BeatdownMinTravel": 0.15,
+  "SwingRunMinSpeed": 0.80,
+
+  "_rhythm": "Minimum time between combo steps (Shadow IsGoodPunch).",
+  "MinMoveSeconds": 0.31,
+  "BeatdownMinMoveSeconds": 0.08,
+
+  "_contact": "The hit lands when the fist slows below this share of its peak speed, or after the cap.",
+  "ContactDecelRatio": 0.55,
+  "ContactMaxDelaySeconds": 0.12,
+
+  "_reactions": "1 = Shadow enemy reactions carry the enemy with the clip's own movement; 0 = keep inPlace clips pinned where the hit landed.",
+  "ImportedClipRootMotion": 1,
+  "_smoothing": "Seconds of smoothing on Shadow reaction poses to remove per-frame jitter. 0 = off; higher = softer but laggier.",
+  "ReactionPoseSmoothing": 0.025,
+
+  "_slomo": "Impact time dip (Shadow PlayerCombatSlomo). 1 = full curve (regular dips to 0.30x, KO to 0.20x), 0 = off. Scaled by swing speed relative to SlomoSpeedReference.",
+  "SlomoRegularStrength": 0.45,
+  "SlomoCriticalStrength": 0.75,
+  "SlomoKoStrength": 1.00,
+  "SlomoSpeedReference": 2.20,
+
+  "_haptics": "Controller rumble clip length and fade-out, in seconds.",
+  "HapticRegularSeconds": 0.25,
+  "HapticRegularFade": 0.05,
+  "HapticCriticalSeconds": 0.75,
+  "HapticCriticalFade": 0.30,
+  "HapticKoSeconds": 1.00,
+  "HapticKoFade": 0.35,
+  "HapticCounterSeconds": 0.50,
+  "HapticCounterFade": 0.20
+}

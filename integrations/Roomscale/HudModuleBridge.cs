@@ -14,6 +14,9 @@ namespace AKVRRoomscale;
 [Script]
 public sealed class HudModuleBridge : Script
 {
+    private const string EquippedGadgetModule = "mod/RadialGadgetSelect";
+    private const float EquippedGadgetStageX = 325f;
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr GetModuleHandleW(string name);
 
@@ -39,6 +42,9 @@ public sealed class HudModuleBridge : Script
     private delegate int ModuleIsAttached([MarshalAs(UnmanagedType.LPStr)] string id);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int IsVrLayout();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void SetBatmobileRig(IntPtr meshPtr, float lx, float ly, float lz);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -50,6 +56,7 @@ public sealed class HudModuleBridge : Script
     private ClearModules? _clear;
     private RadialWheelSet? _radialWheelSet;
     private ModuleIsAttached? _isAttached;
+    private IsVrLayout? _isVrLayout;
     private SetBatmobileRig? _setBatmobileRig;
     private SetOverheadGrapple? _setOverheadGrapple;
 
@@ -57,6 +64,8 @@ public sealed class HudModuleBridge : Script
     private long _nextPoll;
     private IntPtr _lastHudPtr;
     private IntPtr _lastRadialPtr;
+    private long _nextEquippedGadgetLayout;
+    private bool _equippedGadgetMoved;
     private IntPtr _lastScorePtr;
     private IntPtr _lastMissionWheelPtr;
     private IntPtr _lastBatmobileMesh;
@@ -83,6 +92,8 @@ public sealed class HudModuleBridge : Script
     {
         _lastHudPtr = IntPtr.Zero;
         _lastRadialPtr = IntPtr.Zero;
+        _nextEquippedGadgetLayout = 0;
+        _equippedGadgetMoved = false;
         _lastScorePtr = IntPtr.Zero;
         _lastMissionWheelPtr = IntPtr.Zero;
         _lastBatmobileMesh = IntPtr.Zero;
@@ -128,6 +139,9 @@ public sealed class HudModuleBridge : Script
             var pAttached = GetProcAddress(module, "akvr_hud_module_is_attached");
             if (pAttached != IntPtr.Zero)
                 _isAttached = Marshal.GetDelegateForFunctionPointer<ModuleIsAttached>(pAttached);
+            var pVrLayout = GetProcAddress(module, "akvr_radial_wheel_vr_layout");
+            if (pVrLayout != IntPtr.Zero)
+                _isVrLayout = Marshal.GetDelegateForFunctionPointer<IsVrLayout>(pVrLayout);
             var pBmRig = GetProcAddress(module, "akvr_hud_set_batmobile_rig");
             if (pBmRig != IntPtr.Zero)
                 _setBatmobileRig = Marshal.GetDelegateForFunctionPointer<SetBatmobileRig>(pBmRig);
@@ -384,6 +398,38 @@ public sealed class HudModuleBridge : Script
         catch { }
     }
 
+    private void FitEquippedGadgetSource(RGFxMovieRadialGadgetSelect movie)
+    {
+        long now = Environment.TickCount64;
+        if (now < _nextEquippedGadgetLayout) return;
+        _nextEquippedGadgetLayout = now + 125;
+        bool attached = _isVrLayout?.Invoke() == 1 && _isAttached?.Invoke(EquippedGadgetModule) == 1;
+        if (!attached && !_equippedGadgetMoved) return;
+
+        using var path = new FString("_root.GrandLeftParent");
+        var clip = movie.GetVariableObject(path);
+        if (clip is not { IsValid: true } || !clip.GetPosition(out float x, out float y) ||
+            !float.IsFinite(x) || !float.IsFinite(y)) return;
+
+        // The stock aspect callback subtracts a widescreen band from this clip.
+        // Use its unshifted position as the capture source, away from the eye texture's left edge.
+        if (attached && x < EquippedGadgetStageX - 0.5f)
+        {
+            clip.SetPosition(EquippedGadgetStageX, y);
+            _equippedGadgetMoved = true;
+        }
+        else if (!attached)
+        {
+            if (MathF.Abs(x - EquippedGadgetStageX) < 0.5f)
+            {
+                using var band = new FString("_root.GFxWidescreenAdjustBand");
+                float shift = movie.GetVariableNumber(band);
+                if (float.IsFinite(shift)) clip.SetPosition(EquippedGadgetStageX - shift, y);
+            }
+            _equippedGadgetMoved = false;
+        }
+    }
+
     public override void OnTick()
     {
         Resolve();
@@ -430,13 +476,16 @@ public sealed class HudModuleBridge : Script
                 if (radial.Ptr != _lastRadialPtr)
                 {
                     _lastRadialPtr = radial.Ptr;
-                    ProbeObject("mod/RadialGadgetSelect", "Equipped Gadget & Wheel", false, radial, "_root");
+                    _nextEquippedGadgetLayout = 0;
+                    _equippedGadgetMoved = false;
+                    ProbeObject(EquippedGadgetModule, "Equipped Gadget & Wheel", false, radial, "_root");
                 }
-                _setVisible?.Invoke("mod/RadialGadgetSelect", 1);
+                if (wheelOpen == 0) FitEquippedGadgetSource(radial);
+                _setVisible?.Invoke(EquippedGadgetModule, 1);
             }
             else if (_lastRadialPtr != IntPtr.Zero)
             {
-                _setVisible?.Invoke("mod/RadialGadgetSelect", 0);
+                _setVisible?.Invoke(EquippedGadgetModule, 0);
             }
         }
         catch { }

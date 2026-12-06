@@ -58,9 +58,10 @@ struct CapeReplay {
         input.hands[1].grip.value.position = {.45f + shift, -.28f, -.10f};
     }
 
-    XINPUT_GAMEPAD step(uint64_t ms = 0, bool cockpit = false, bool menu = false) {
+    XINPUT_GAMEPAD step(uint64_t ms = 0, bool cockpit = false, bool menu = false, bool gameplayOnFoot = false) {
         tick += ms;
-        pad.publish(input, tick, false, false, 0, 0, cockpit, 0, false, cockpit, .5f, 0, false, frame, 0, 0, 0, menu);
+        pad.publish(input, tick, false, false, 0, 0, cockpit, 0, false, cockpit, .5f, 0, false, frame, 0, 0, 0,
+            menu, false, false, false, false, gameplayOnFoot);
         XINPUT_STATE result{};
         CHECK(pad.read(0, &result, tick) == ERROR_SUCCESS);
         return result.Gamepad;
@@ -149,6 +150,127 @@ void test_prompt_bindings() {
     replay.input.focused = false;
     replay.step(1);
     CHECK(replay.pad.prompt_button(PromptAction::Grapnel, replay.tick) == 0);
+}
+
+void test_batmobile_tap_and_hold() {
+    CapeReplay replay;
+    replay.frame.mode = CapePawnMode::OnFoot;
+    auto& x = replay.input.hands[0].primary;
+    x = {false, true};
+    const auto held = [&] { return replay.pad.poll_batmobile_hold(replay.tick); };
+    const auto call = [&](uint64_t advance) {
+        return (replay.step(advance).wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+    };
+    CHECK(!held());
+    CHECK(!call(10));
+    x.value = true;
+    CHECK(!call(10));
+    CHECK(!held());
+    CHECK(!call(200));
+    CHECK(!held());
+    x.value = false;
+    CHECK(call(200));
+    CHECK(!held());
+    CHECK(!call(100));
+    x.value = true;
+    CHECK(!call(10));
+    CHECK(!held());
+    CHECK(!call(200));
+    CHECK(!held());
+    CHECK(!call(200));
+    CHECK(!held());
+    CHECK(!call(100));
+    CHECK(held());
+    CHECK(!held());
+    x.value = false;
+    CHECK(!call(10));
+    CHECK(!held());
+    x.value = true;
+    CHECK(!call(10));
+    replay.pad.suspend();
+    CHECK(!call(200));
+    CHECK(!held());
+    x.value = false;
+    CHECK(!call(10));
+}
+
+void test_batmobile_hold_without_cape_sample() {
+    CapeReplay replay;
+    replay.frame = {};
+    auto& x = replay.input.hands[0].primary;
+    x = {false, true};
+    CHECK(!replay.pad.poll_batmobile_hold(replay.tick));
+    replay.step(10, false, false, true);
+    x.value = true;
+    CHECK(replay.step(10, false, false, true).wButtons == 0);
+    for (int i = 0; i < 4; ++i) {
+        replay.step(100, false, false, true);
+        CHECK(!replay.pad.poll_batmobile_hold(replay.tick));
+    }
+    replay.step(100, false, false, true);
+    CHECK(replay.pad.poll_batmobile_hold(replay.tick));
+    CHECK(!replay.pad.poll_batmobile_hold(replay.tick));
+}
+
+void test_batarang_cycle_trigger_reservation() {
+    CapeReplay replay;
+    replay.frame.mode = CapePawnMode::OnFoot;
+    auto& trigger = replay.input.hands[0].trigger;
+    replay.step();
+    CHECK(!replay.pad.take_gadget_cycle_trigger(0, replay.tick));
+    trigger.value = .3f;
+    CHECK(replay.step(10).bLeftTrigger == 0);
+    trigger.value = .8f;
+    CHECK(replay.step(10).bLeftTrigger == 0);
+    CHECK(replay.pad.take_gadget_cycle_trigger(0, replay.tick));
+    CHECK(replay.step(150).bLeftTrigger == 0);
+    trigger.value = 0;
+    CHECK(replay.step(10).bLeftTrigger == 0);
+    trigger.value = .8f;
+    CHECK(replay.step(10).bLeftTrigger > 0);
+}
+
+void test_smoke_swing_fire() {
+    CapeReplay replay;
+    replay.frame.mode = CapePawnMode::OnFoot;
+    replay.pad.set_gadget_hand(1, replay.tick, true);
+    CHECK(replay.step().bLeftTrigger == 0);
+    replay.pad.set_gadget_hand(1, replay.tick, true, true);
+    CHECK(replay.step().bLeftTrigger > 0);
+    auto held = replay.step(160);
+    CHECK(held.bLeftTrigger > 0 && held.bRightTrigger == 0);
+    replay.pad.set_gadget_hand(1, replay.tick, true, true);
+    held = replay.step(140);
+    CHECK(held.bLeftTrigger > 0 && held.bRightTrigger == 0);
+    replay.pad.set_gadget_hand(1, replay.tick, true);
+    replay.pad.request_throw_fire(replay.tick);
+    CHECK(replay.step(139).bRightTrigger == 0);
+    CHECK(replay.step(1).bRightTrigger > 0);
+    replay.pad.set_gadget_hand(1, replay.tick, true);
+    CHECK(replay.step(150).bRightTrigger == 0);
+    replay.pad.set_gadget_hand(1, replay.tick, true);
+    CHECK(replay.step(91).bRightTrigger == 0);
+}
+
+void test_holster_aim_on_draw() {
+    CapeReplay replay;
+    replay.frame.mode = CapePawnMode::OnFoot;
+    auto& trigger = replay.input.hands[0].trigger;
+    trigger = {.85f, true};
+    replay.pad.set_gadget_hand(0, replay.tick, false, true);
+    auto drawn = replay.step();
+    CHECK(drawn.bLeftTrigger > 0 && drawn.bRightTrigger == 0);
+    drawn = replay.step(160);
+    CHECK(drawn.bLeftTrigger > 0 && drawn.bRightTrigger == 0);
+    trigger.value = 0;
+    replay.pad.set_gadget_hand(0, replay.tick, false, true);
+    drawn = replay.step(10);
+    CHECK(drawn.bLeftTrigger > 0 && drawn.bRightTrigger == 0);
+    trigger.value = .85f;
+    CHECK(replay.step(10).bRightTrigger > 0);
+    trigger.value = 0;
+    replay.pad.set_gadget_hand(-1, replay.tick);
+    CHECK(replay.step(10).bLeftTrigger == 0);
 }
 
 void test_cape_glide() {
@@ -562,10 +684,24 @@ int main() {
         CHECK(menuButtons(382) == XINPUT_GAMEPAD_RIGHT_SHOULDER);
         menuPad.request_wheel(1);
         CHECK(menuButtons(383) == XINPUT_GAMEPAD_DPAD_DOWN);
+        menuInput.hands[0].stick = {{0.f, .8f}, true};
+        CHECK(menuButtons(384) == XINPUT_GAMEPAD_DPAD_DOWN);
+        XINPUT_STATE wheel{};
+        CHECK(menuPad.read(0, &wheel, 384) == ERROR_SUCCESS);
+        CHECK(wheel.Gamepad.sThumbLX == 0 && wheel.Gamepad.sThumbRX == 0);
+        CHECK(wheel.Gamepad.sThumbLY > 24000 && wheel.Gamepad.sThumbRY == wheel.Gamepad.sThumbLY);
+        menuInput.hands[1].stick = {{.6f, -.8f}, true};
+        CHECK(menuButtons(385) == XINPUT_GAMEPAD_DPAD_DOWN);
+        CHECK(menuPad.read(0, &wheel, 385) == ERROR_SUCCESS);
+        CHECK(wheel.Gamepad.sThumbLX > 18000 && wheel.Gamepad.sThumbRX == wheel.Gamepad.sThumbLX);
+        CHECK(wheel.Gamepad.sThumbLY < -24000 && wheel.Gamepad.sThumbRY == wheel.Gamepad.sThumbLY);
         menuInput.hands[1].squeeze.value = .4f;
-        CHECK(menuButtons(384) == XINPUT_GAMEPAD_A);
+        menuInput.hands[0].stick.active = menuInput.hands[1].stick.active = false;
+        CHECK(menuButtons(386) == XINPUT_GAMEPAD_A);
+        CHECK(menuPad.read(0, &wheel, 386) == ERROR_SUCCESS);
+        CHECK(wheel.Gamepad.sThumbRX > 18000 && wheel.Gamepad.sThumbRY < -24000);
         menuInput.hands[1].squeeze.active = false;
-        CHECK(menuButtons(485) == 0);
+        CHECK(menuButtons(487) == 0);
     }
 
     // Focused checks for the L3 run latch and right-A (A + grapple).
@@ -723,6 +859,11 @@ int main() {
         CHECK(state.Gamepad.sThumbLY==v && state.Gamepad.sThumbRX==v && state.Gamepad.sThumbRY==v); ++reads;
     } while(!done.load());
     producer.join(); CHECK(reads>0);
+    test_batmobile_tap_and_hold();
+    test_batmobile_hold_without_cape_sample();
+    test_batarang_cycle_trigger_reservation();
+    test_smoke_swing_fire();
+    test_holster_aim_on_draw();
     test_on_foot_controls();
     test_prompt_bindings();
     test_cape_glide();

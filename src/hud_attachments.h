@@ -40,6 +40,10 @@ static_assert(sizeof(RigPose) == 200);
 // Separate from the room and world marker tags. All values are binary fractions.
 inline constexpr int slot_count = 64;
 inline constexpr int kGadgetReticleSlot = slot_count - 1;   // reserved for HAL::Draw-isolated on-foot gadget reticle
+inline constexpr int kHealthXpSlot = slot_count - 2;
+inline constexpr int kHealthFillSlot = kHealthXpSlot - 1;
+inline constexpr int kHealthFrameSlot = kHealthFillSlot - 1;
+inline constexpr int kHealthChildSlots = 3;
 inline constexpr float tag(int slot) { return -(6400.0f + 4.0f * slot) / 4194304.0f; }
 inline bool is_tag(float value) {
     const float slot = (-value * 4194304.0f - 6400.0f) / 4.0f;
@@ -47,6 +51,39 @@ inline bool is_tag(float value) {
 }
 
 struct LayoutBounds { unsigned left, top, right, bottom; };
+
+struct GadgetPromptLayout {
+    LayoutBounds crop{};
+    // Normal prompt center measured on the 3296 × 3596 gameplay sheet.
+    float normal_u = 1678.5f / 3296.0f;
+    float normal_v = 2246.5f / 3596.0f;
+    bool remote = false;
+
+    void sample(LayoutBounds bounds, unsigned width, unsigned height) {
+        if (bounds.left >= bounds.right || bounds.top >= bounds.bottom ||
+            bounds.right > width || bounds.bottom > height) return;
+        crop = bounds;
+        const float u = 0.5f * (bounds.left + bounds.right) / width;
+        const float v = 0.5f * (bounds.top + bounds.bottom) / height;
+        // Exit Remote Control is authored in the lower-right prompt region.
+        remote = u > 0.72f && v > 0.70f;
+        if (!remote) {
+            normal_u = u;
+            normal_v = v;
+        }
+    }
+};
+
+struct HudChildAdjustment {
+    float position[3]{};
+    float rotation[3]{};
+    bool hidden = false;
+
+    bool adjusted() const {
+        return hidden || position[0] || position[1] || position[2] ||
+            rotation[0] || rotation[1] || rotation[2];
+    }
+};
 
 // PIECES: the bounds pass also builds an occupancy grid of the captured sheet, one bit per cell.
 // A tag can only separate by part, so one part that draws two widgets (the compass draw that also
@@ -56,6 +93,13 @@ inline constexpr int grid = 64;
 using CellRow = uint64_t;   // one bit per column
 
 struct Route {
+    bool health_group = false;
+    HudChildAdjustment health_children[kHealthChildSlots]{};
+    uint64_t tuning_preview = 0;
+    bool show_tuning_preview = false;
+    bool grapple_segmented_bar = false;
+    bool diagnostic_widget = false;
+    bool gadget_prompt = false;
     int slot = -1;
     Placement placement{};
     bool highlight = false;
@@ -117,6 +161,13 @@ struct LayoutReference {
     }
 };
 
+inline bool radial_gadget_widget_bounds(LayoutBounds bounds, unsigned width, unsigned height) {
+    // A fragment touching the capture edge would be enlarged to the entire hand card.
+    return bounds.left > 0 && bounds.top > 0 && bounds.right < width && bounds.bottom < height &&
+           bounds.right > bounds.left && bounds.bottom > bounds.top &&
+           bounds.right - bounds.left <= width / 2 && bounds.bottom - bounds.top <= height / 2;
+}
+
 inline bool clip_point(const float* matrix, float x, float y, float z, float* clip) {
     for (int k : {0, 1, 3}) clip[k] = x * matrix[k] + y * matrix[k + 4] + z * matrix[k + 8] + matrix[k + 12];
     clip[2] = 0.5f * clip[3];
@@ -125,6 +176,23 @@ inline bool clip_point(const float* matrix, float x, float y, float z, float* cl
 
 // The measured bounds size the card. Project its entire isolated texture so a
 // late glyph, icon, or animation can extend outside the previous measurement.
+inline void orient_left_gadget_card(float (&corners)[2][20]) {
+    // Judge the visible face in projected space and keep one UV orientation for both eyes.
+    const auto winding = [](const float* eye) {
+        const float x = eye[0] / eye[3], y = eye[1] / eye[3];
+        const float right_x = eye[4] / eye[7] - x, right_y = eye[5] / eye[7] - y;
+        const float down_x = eye[8] / eye[11] - x, down_y = eye[9] / eye[11] - y;
+        return right_x * down_y - right_y * down_x;
+    };
+    const float left = winding(corners[0]), right = winding(corners[1]);
+    if ((std::abs(left) >= std::abs(right) ? left : right) <= 0.0f) return;
+    for (auto& eye : corners)
+        for (int axis = 0; axis < 4; ++axis) {
+            std::swap(eye[axis], eye[4 + axis]);
+            std::swap(eye[8 + axis], eye[12 + axis]);
+        }
+}
+
 inline void expand_clip_to_sheet(float* corners, float left, float top, float right, float bottom) {
     for (int component = 0; component < 4; ++component) {
         const float x = (corners[4 + component] - corners[component]) / (right - left);
@@ -247,6 +315,9 @@ bool panel();
 void load_line(const char* line);
 void save(FILE* file);
 int route_keys(RouteKey (&output)[slot_count]);
+uint64_t diagnostic_capture_deadline();
+bool detective_diagnostic_capture();
+int health_child_audit_index();
 bool route(int slot, Route& output);
 void report(int slot, unsigned draws, bool incomplete);
 // COVERAGE + PIECES: the capture's occupancy grid and the sheet size it maps to. This is also what
@@ -259,6 +330,8 @@ bool use_piece(const char* key, int index);
 bool use_whole(const char* key);
 int piece_index(const char* key);   // -1 = the whole part
 void allow_detach(int slot, bool allowed);
+void set_native_gadget_wheel(bool open);
+bool native_gadget_wheel();
 void set_frame_available(bool available);
 bool frame_available();
 bool read_rig(uint64_t stamp, RigPose& output);

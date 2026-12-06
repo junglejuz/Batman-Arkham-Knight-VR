@@ -1,4 +1,5 @@
 #pragma once
+bool akvr_batarang_remote_camera_active();
 #include <cstdint>
 
 // Batarang hold-to-aim: the BatarangHandThrow script keeps the game's batarang aim (stock LT hold)

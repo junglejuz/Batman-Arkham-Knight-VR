@@ -282,6 +282,7 @@ int g_submitEye =
 // per-frame loop state (Present thread only)
 bool g_frameBegun = false;
 XrTime g_predicted = 0;
+int g_posePredict = 0; XrTime g_poseTime = 0, g_posePrevPredicted = 0;   // POSEPREDICT (see akvr_xr_frame_begin)
 // Nominal headset frame period (ns) straight from xrWaitFrame. This is the rate the
 // runtime is pacing us to, which is NOT necessarily the headset's maximum — Virtual
 // Desktop's chosen refresh drives it. Reported in the panel so a low framerate can be
@@ -1350,6 +1351,79 @@ bool room_screen_draw(ID3D11Texture2D *bb, const D3D11_TEXTURE2D_DESC &d, UINT h
   if (!g_roomScrFrames++) mode_log(toQuad ? "SCREENQUAD: start-up / loading screen as a room-fixed headset panel" : "SCREENROOM: start-up / loading screen drawn as a room panel");
   return true;
 }
+// SHARPEN 2026-12-04: contrast-adaptive sharpening of the finished eye pair on its way to the headset (DLSS output and the
+// game's own anti-aliased picture alike, so it also serves players without DLSS). Each pixel is pushed away from its four
+// neighbours by an amount that shrinks where the neighbourhood already has strong contrast (no halos on hard edges); the
+// eyes are sharpened separately (neighbours never cross the middle). The HUD is drawn afterwards, unsharpened.
+// akvr_settings.ini sharpen=0.00..1.00 (default 0 = a plain copy, as before).
+float g_sharpen = 0.0f;
+ID3D11PixelShader *g_shpPS = nullptr; ID3D11Buffer *g_shpCB = nullptr; int g_shpOk = 0;
+ID3D11Texture2D *g_shpSrcTex = nullptr; ID3D11ShaderResourceView *g_shpSrcSRV = nullptr;
+long g_shpFrames = 0, g_shpFallback = 0;
+bool sharpen_build() {
+  if (g_shpOk) return g_shpOk == 1;
+  g_shpOk = -1;
+  if (!stretch_build()) return false;   // the shared vertex shader and private context state
+  HMODULE m = LoadLibraryW(L"d3dcompiler_47.dll");
+  StrCompileFn compile = m ? (StrCompileFn)GetProcAddress(m, "D3DCompile") : nullptr;
+  if (!compile) return false;
+  static const char ps[] =
+      "Texture2D t : register(t0);\n"
+      "cbuffer C : register(b0) { float sharp; float halfW; float2 pad; };\n"
+      "float4 main(float4 p : SV_Position) : SV_Target {\n"
+      "  uint w, h; t.GetDimensions(w, h);\n"
+      "  int2 q = int2(p.xy); int hw = (int)halfW; int lo = q.x < hw ? 0 : hw; int hi = lo + hw - 1;\n"
+      "  float4 c4 = t.Load(int3(q, 0)); float3 c = c4.rgb;\n"
+      "  float3 a = t.Load(int3(q.x, max(q.y - 1, 0), 0)).rgb, f = t.Load(int3(q.x, min(q.y + 1, (int)h - 1), 0)).rgb;\n"
+      "  float3 b = t.Load(int3(max(q.x - 1, lo), q.y, 0)).rgb, e = t.Load(int3(min(q.x + 1, hi), q.y, 0)).rgb;\n"
+      "  float3 mn = min(c, min(min(a, b), min(e, f))), mx = max(c, max(max(a, b), max(e, f)));\n"
+      "  float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1e-5)));\n"
+      "  float3 wt = amp * (-1.0 / lerp(8.0, 5.0, saturate(sharp)));\n"
+      "  return float4(saturate((c + (a + b + e + f) * wt) / (1.0 + 4.0 * wt)), c4.a);\n"
+      "}\n";
+  ID3DBlob *pb = nullptr, *err = nullptr;
+  bool ok = SUCCEEDED(compile(ps, sizeof(ps) - 1, "sharpen", nullptr, nullptr, "main", "ps_5_0", 0, 0, &pb, &err)) && pb &&
+            SUCCEEDED(g_device->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &g_shpPS));
+  if (err) { mode_log((const char *)err->GetBufferPointer()); err->Release(); }
+  if (pb) pb->Release();
+  D3D11_BUFFER_DESC bd{16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+  ok = ok && SUCCEEDED(g_device->CreateBuffer(&bd, nullptr, &g_shpCB));
+  g_shpOk = ok ? 1 : -1;
+  mode_log(ok ? "SHARPEN: ready" : "SHARPEN: setup FAILED - plain copy");
+  return ok;
+}
+// the pair into g_aknSbs, sharpened; false = not possible (the caller copies as before)
+bool sharpen_pair(ID3D11Texture2D *pair, UINT w, UINT h) {
+  if (!sharpen_build()) return false;
+  if (g_shpSrcTex != pair) {   // a new pair texture (resize): its view
+    if (g_shpSrcSRV) { g_shpSrcSRV->Release(); g_shpSrcSRV = nullptr; }
+    g_shpSrcTex = pair;
+    if (FAILED(g_device->CreateShaderResourceView(pair, nullptr, &g_shpSrcSRV))) g_shpSrcSRV = nullptr;
+  }
+  if (!g_shpSrcSRV) return false;
+  if (!g_sbsRTV && FAILED(g_device->CreateRenderTargetView(g_aknSbs, nullptr, &g_sbsRTV))) return false;
+  ID3D11DeviceContext1 *c1 = nullptr; ID3DDeviceContextState *prev = nullptr;
+  if (FAILED(g_ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&c1)) || !c1) return false;
+  c1->SwapDeviceContextState(g_strState, &prev);
+  D3D11_MAPPED_SUBRESOURCE ms{};
+  if (SUCCEEDED(c1->Map(g_shpCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms)) && ms.pData) {
+    const float cb[4] = {g_sharpen, (float)(w / 2), 0.0f, 0.0f}; memcpy(ms.pData, cb, sizeof(cb)); c1->Unmap(g_shpCB, 0);
+  }
+  { const FLOAT bf0[4] = {0, 0, 0, 0}; c1->OMSetBlendState(nullptr, bf0, 0xffffffff); c1->OMSetDepthStencilState(nullptr, 0); c1->RSSetState(nullptr); }
+  c1->OMSetRenderTargets(1, &g_sbsRTV, nullptr);
+  c1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  c1->VSSetShader(g_strVS, nullptr, 0); c1->PSSetShader(g_shpPS, nullptr, 0);
+  c1->PSSetShaderResources(0, 1, &g_shpSrcSRV); c1->PSSetConstantBuffers(0, 1, &g_shpCB);
+  const D3D11_VIEWPORT vp{0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f};
+  c1->RSSetViewports(1, &vp);
+  c1->Draw(3, 0);
+  ID3D11ShaderResourceView *none = nullptr; c1->PSSetShaderResources(0, 1, &none);
+  ID3D11RenderTargetView *nrt = nullptr; c1->OMSetRenderTargets(1, &nrt, nullptr);
+  if (prev) { c1->SwapDeviceContextState(prev, nullptr); prev->Release(); }
+  c1->Release();
+  ++g_shpFrames;
+  return true;
+}
 // TRANSFULL: the bats (the game's sound, AKN BATEVENT) or a dark cover over the sheet's 16:9 band (AKN HUDCOVER: the fade to black)
 bool tr_decide() {
   using AgeFn = long (*)(); using CovFn = int (*)(float *, float *);
@@ -1396,7 +1470,8 @@ bool aknSbsUpdate(IDXGISwapChain *sc, bool blackGap) {
   // pair stays black while the menu TEXT is already up - AKN draws no HUD in start-up, the text is only in the game's own
   // window picture): the window picture
   bright_probe(bb, d.Width, d.Height);
-  if (fresh) { g_ctx->CopyResource(g_aknSbs, pair); g_sbsHasHud = false; g_aknSeq = seq; ++g_aknPairs; if (sbsH != d.Height) g_mirrorPending = true; }   // MIRRORLATE
+  if (fresh) { if (!(g_sharpen > 0.001f && sharpen_pair(pair, sbsW, sbsH))) { if (g_sharpen > 0.001f) ++g_shpFallback; g_ctx->CopyResource(g_aknSbs, pair); }   // SHARPEN
+    g_sbsHasHud = false; g_aknSeq = seq; ++g_aknPairs; if (sbsH != d.Height) g_mirrorPending = true; }   // MIRRORLATE
   else if (blackGap && (g_sbsRTV || SUCCEEDED(g_device->CreateRenderTargetView(g_aknSbs, nullptr, &g_sbsRTV)))) {   // BLACKGAP
     const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     g_ctx->ClearRenderTargetView(g_sbsRTV, black);
@@ -2622,7 +2697,7 @@ bool hie_build() {
         "  float2 uv = float2((p.x - vpar.x) * vpar.y, p.y * vpar.z);"
         "  int2 px = clamp(int2(uv * float2(dw, dh)), int2(0, 0), int2(dw - 1, dh - 1));"
         "  float sceneZ = sceneDepth.Load(int3(px, 0));"
-        "  float cueZ = dpar.x + dpar.y / max(linZ * dpar.w, 1.0);"
+        "  float cueZ = dpar.x + dpar.y / max(linZ * dpar.w - vpar.w, 1.0);"
         "  if (dpar.z * (cueZ - sceneZ) > 0.0) discard;"
         " }"
         " return col; }";
@@ -2862,7 +2937,8 @@ static ID3D11ShaderResourceView *g_gadgetStowSRV = nullptr;
 static volatile long g_gadgetStowDraws = 0;
 extern "C" __declspec(dllexport) long akvr_gadget_stow_draws() { return g_gadgetStowDraws; }
 static ID3D11ShaderResourceView *gadget_stow_srv() {
-  if (g_gadgetStowSRV || !g_device) return g_gadgetStowSRV;
+  auto &view = g_gadgetStowSRV;
+  if (view || !g_device) return view;
   constexpr int N = 128;
   static uint32_t px[N * N];
   for (int y = 0; y < N; ++y)
@@ -2888,10 +2964,10 @@ static ID3D11ShaderResourceView *gadget_stow_srv() {
   D3D11_SUBRESOURCE_DATA init{px, N * 4, 0};
   ID3D11Texture2D *tex = nullptr;
   if (SUCCEEDED(g_device->CreateTexture2D(&td, &init, &tex)) && tex) {
-    if (FAILED(g_device->CreateShaderResourceView(tex, nullptr, &g_gadgetStowSRV))) g_gadgetStowSRV = nullptr;
+    if (FAILED(g_device->CreateShaderResourceView(tex, nullptr, &view))) view = nullptr;
     tex->Release();
   }
-  return g_gadgetStowSRV;
+  return view;
 }
 
 // Original swept wing motifs for the chest cue and the Batarang aim indicator.
@@ -2996,11 +3072,11 @@ static bool batarang_inside(const std::vector<BatarangPoint> &outline, float x, 
   return inside;
 }
 
-static ID3D11ShaderResourceView *load_combat_cue_png(const wchar_t *fileName) {
+static ID3D11ShaderResourceView *load_hud_png(const wchar_t *folder, const wchar_t *fileName) {
   if (!g_device || !fileName) return nullptr;
   HMODULE self = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCWSTR>(&load_combat_cue_png), &self))
+                          reinterpret_cast<LPCWSTR>(&load_hud_png), &self))
     return nullptr;
   wchar_t modulePath[MAX_PATH]{};
   if (!GetModuleFileNameW(self, modulePath, MAX_PATH)) return nullptr;
@@ -3008,8 +3084,8 @@ static ID3D11ShaderResourceView *load_combat_cue_png(const wchar_t *fileName) {
   const auto slash = dir.find_last_of(L"\\/");
   if (slash != std::wstring::npos) dir.resize(slash + 1);
   const std::wstring candidates[] = {
-    dir + L"akvr_assets\\combat\\" + fileName,
-    dir + L"assets\\combat\\" + fileName,
+    dir + L"akvr_assets\\" + folder + L"\\" + fileName,
+    dir + L"assets\\" + folder + L"\\" + fileName,
   };
   const std::wstring *found = nullptr;
   for (const auto &c : candidates) {
@@ -3057,6 +3133,29 @@ static ID3D11ShaderResourceView *load_combat_cue_png(const wchar_t *fileName) {
   return srv;
 }
 
+static std::atomic<bool> g_forearmIconsReady{false};
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> g_forearmIconViews[6];
+
+extern "C" __declspec(dllexport) int akvr_forearm_icons_ready() {
+  return g_forearmIconsReady.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+static void prepare_forearm_icon_views() {
+  static ID3D11Device *loadedDevice = nullptr;
+  if (!g_device || loadedDevice == g_device) return;
+  loadedDevice = g_device;
+  static constexpr const wchar_t *files[] = {
+    L"launcher.png", L"map.png", L"most-wanted.png", L"ar-challenges.png",
+    L"call-batmobile.png", L"batmobile-remote.png"
+  };
+  bool ready = true;
+  for (unsigned i = 0; i < 6; ++i) {
+    g_forearmIconViews[i].Attach(load_hud_png(L"forearm", files[i]));
+    ready &= g_forearmIconViews[i].Get() != nullptr;
+  }
+  g_forearmIconsReady.store(ready, std::memory_order_release);
+}
+
 static ID3D11ShaderResourceView *combat_cue_srv(unsigned kind) {
   static constexpr unsigned kCombatCueCount = 64;
   static ID3D11ShaderResourceView *views[kCombatCueCount]{};
@@ -3099,7 +3198,7 @@ static ID3D11ShaderResourceView *combat_cue_srv(unsigned kind) {
     L"batclaw_cable.png",
     L"batclaw_pull_arrow.png",
   };
-  if (auto *loaded = load_combat_cue_png(kCueFiles[kind])) {
+  if (auto *loaded = load_hud_png(L"combat", kCueFiles[kind])) {
     view = loaded;
     return view;
   }
@@ -3871,13 +3970,18 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   bool aimWorldProjected = false; float aimWorldClip[2][16]{}; bool aimWorldEyeOk[2]{};
   float batarangHit[3]{}, nativeBatarangWidth = 0.f;
   bool batarangLocked = false;
-  const bool haveBatarangFocus = akvr_batarang_focus_point(batarangHit, batarangLocked);
+  const XrVector3f reticleForward = quat_rotate(headPose.orientation, XrVector3f{0, 0, -1});
+  const float reticleHead[3] = {headPose.position.x, headPose.position.y, headPose.position.z};
+  const float reticleDir[3] = {reticleForward.x, reticleForward.y, reticleForward.z};
+  const bool nativeGadgetReticleOnly = akvr_gadget_native_reticle_only();
+  const bool haveBatarangFocus = !nativeGadgetReticleOnly &&
+      akvr_batarang_focus_point(reticleHead, reticleDir, batarangHit, batarangLocked);
   bool onFootAimSheet = false;
   bool nativeReticleAtHit = false;   // GADGETRETICLE3: the game's gadget reticle hangs at the hit point (no ring then)
+  using ReadPairVpFn = int (*)(float *); static ReadPairVpFn s_pairVp = nullptr;
   if (!cut && !trFull && !keyNow) {
     using AimHudFn = ID3D11Texture2D *(*)(long *); static AimHudFn s_ah = nullptr; static bool s_aht = false;
     using ReadAttachImgFn = int (*)(int, long, hud_attachments::Image *); static ReadAttachImgFn s_retImg = nullptr;
-    using ReadPairVpFn = int (*)(float *); static ReadPairVpFn s_pairVp = nullptr;
     if (!s_aht) {
       HMODULE am = GetModuleHandleW(L"XINPUT9_1_0.dll");
       if (am) {
@@ -4078,6 +4182,23 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   float combatQuads[8][4][3]{};
   unsigned combatKinds[8]{};
   const unsigned combatCount = !trFull && !keyNow ? akvr_combat_cue_quads(combatQuads, combatKinds) : 0;
+  prepare_forearm_icon_views();
+  float forearmQuads[12][4][3]{};
+  unsigned forearmKinds[12]{};
+  float forearmPairVp[32]{};
+  const bool forearmVisible = !trFull && !keyNow && akvr_forearm_icons_ready();
+  const bool forearmWorld = forearmVisible && s_pairVp && s_pairVp(forearmPairVp);
+  bool forearmFromSkin = false;
+  const unsigned forearmCount = forearmVisible
+      ? akvr_forearm_icon_quads(forearmQuads, forearmKinds, forearmWorld, forearmFromSkin) : 0;
+  if (forearmCount && forearmFromSkin) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      mode_log(forearmWorld ? "Forearm PNGs using uploaded arm pose and rendered stereo matrices"
+                            : "Forearm PNGs using uploaded arm pose and tracking-space projection");
+    }
+  }
   const unsigned recenterMs = !trFull && !keyNow ? akvr_batmobile_recenter_remaining() : 0;
   ID3D11ShaderResourceView *seatWarning = recenterMs ? cockpit_recenter_srv(recenterMs) : nullptr;
   XrVector3f seatWarningCorner[4]{};
@@ -4105,14 +4226,12 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   // GADGETRETICLE3: our own circle reticle at the aim ray's hit point (kept for chest Batarang; gadgets with native
   // reticles use only their native reticle in slot 63 without alternating with the circle).
   ID3D11ShaderResourceView *retSRV = nullptr; XrVector3f retCorner[4];
-  const bool genericReticle = (!nativeReticleAtHit || akvr_batarang_reticle()) &&
+  const bool genericReticle = !nativeGadgetReticleOnly && (!nativeReticleAtHit || akvr_batarang_reticle()) &&
       akvr_gadget_reticle_active() && akvr_gadget_wants_circle_reticle();
   if (!cut && !trFull && !keyNow && (haveBatarangFocus || genericReticle)) {
-    const XrVector3f fwd = quat_rotate(headPose.orientation, XrVector3f{0.0f, 0.0f, -1.0f});
-    const float at[3] = {headPose.position.x, headPose.position.y, headPose.position.z}, dir[3] = {fwd.x, fwd.y, fwd.z};
     float hit[3];
     if (haveBatarangFocus) std::copy_n(batarangHit, 3, hit);
-    if (haveBatarangFocus || akvr_gadget_reticle_point(at, dir, hit)) {
+    if (haveBatarangFocus || akvr_gadget_reticle_point(reticleHead, reticleDir, hit)) {
       const XrVector3f H = headPose.position;
       XrVector3f to{hit[0] - H.x, hit[1] - H.y, hit[2] - H.z};
       const float len = sqrtf(to.x * to.x + to.y * to.y + to.z * to.z);
@@ -4122,8 +4241,14 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         // Leave clearance in front of the target's aim bone or the traced surface.
         const float displayDist = haveBatarangFocus ? dist - (batarangLocked ? .20f : .04f) : dist;
         const XrVector3f P{H.x + to.x * displayDist, H.y + to.y * displayDist, H.z + to.z * displayDist};
-        // square to the line of sight, kept upright (world up projected), about 1.1 degrees in radius at any depth
-        XrVector3f right{to.y * 0.0f - to.z * 1.0f, to.z * 0.0f - to.x * 0.0f, to.x * 1.0f - to.y * 0.0f};   // to x (0,1,0)
+        XrVector3f right{-to.z, 0.f, to.x};
+        if (haveBatarangFocus) {
+          // Keep the shape upright in the headset, including when looking straight down.
+          const XrVector3f eyeRight = quat_rotate(headPose.orientation, XrVector3f{1, 0, 0});
+          const float along = eyeRight.x * to.x + eyeRight.y * to.y + eyeRight.z * to.z;
+          const XrVector3f projected{eyeRight.x - along * to.x, eyeRight.y - along * to.y, eyeRight.z - along * to.z};
+          if (fabsf(along) < .99f) right = projected;
+        }
         float rl = sqrtf(right.x * right.x + right.y * right.y + right.z * right.z);
         if (rl < 1e-3f) { right = quat_rotate(headPose.orientation, XrVector3f{1, 0, 0}); rl = 1.0f; }
         right = {right.x / rl, right.y / rl, right.z / rl};
@@ -4267,13 +4392,11 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         g_eyeDepthSRV[e] = nullptr;
     }
     const bool hasSceneDepth = eyeDepthTex && g_eyeDepthSRV[e] && g_cueVS && g_cuePS && g_cuePCB;
-    if (hasSceneDepth) {
-      const float depthCB[8] = {
-          projZ2[0], projZ2[1], (projZ2[1] > 0.0f ? -1.0f : 1.0f), akvr_combat_units_per_meter(),
-          (e == 1 ? halfW : 0.0f), 1.0f / halfW, 1.0f / (float)sd.Height, 0.0f
-      };
-      g_ctx->UpdateSubresource(g_cuePCB, 0, nullptr, depthCB, 0, 0);
-    }
+    const float depthCB[8] = {
+        projZ2[0], projZ2[1], (projZ2[1] > 0.0f ? -1.0f : 1.0f), akvr_combat_units_per_meter(),
+        (e == 1 ? halfW : 0.0f), 1.0f / halfW, 1.0f / (float)sd.Height, 0.0f
+    };
+    if (hasSceneDepth) g_ctx->UpdateSubresource(g_cuePCB, 0, nullptr, depthCB, 0, 0);
     auto drawCue = [&](ID3D11ShaderResourceView *cueSRV, const XrVector3f *cueCorner, bool useHardwareDepth = false) {
       if (!cueSRV) return false;
       float cs4[16]{}; bool front = true;
@@ -4328,6 +4451,48 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         }
       }
     }
+    if (forearmCount && hasSceneDepth) {
+      const float forearmDepthCB[8] = {
+        depthCB[0], depthCB[1], depthCB[2], forearmWorld ? 1.f : depthCB[3],
+        depthCB[4], depthCB[5], depthCB[6], .008f * depthCB[3]
+      };
+      g_ctx->UpdateSubresource(g_cuePCB, 0, nullptr, forearmDepthCB, 0, 0);
+    }
+    for (unsigned i = 0; i < forearmCount; ++i) {
+      XrVector3f corners[4];
+      for (int j = 0; j < 4; ++j)
+        corners[j] = {forearmQuads[i][j][0], forearmQuads[i][j][1], forearmQuads[i][j][2]};
+      auto* texture = g_forearmIconViews[forearmKinds[i]].Get();
+      if (!forearmWorld) {
+        drawCue(texture, corners, true);
+        continue;
+      }
+      float clip[16]{};
+      bool front = true;
+      for (int j = 0; j < 4; ++j) {
+        float* vertex = clip + j*4;
+        front &= hud_attachments::clip_point(forearmPairVp + e*16, corners[j].x, corners[j].y, corners[j].z, vertex)
+              && vertex[3] > .001f;
+        vertex[2] = .5f * vertex[3];
+      }
+      if (!front) continue;
+      g_ctx->UpdateSubresource(g_hieCB, 0, nullptr, clip, 0, 0);
+      g_ctx->VSSetShader(hasSceneDepth ? g_cueVS : g_hieVS, nullptr, 0);
+      g_ctx->VSSetConstantBuffers(0, 1, &g_hieCB);
+      g_ctx->PSSetShader(hasSceneDepth ? g_cuePS : g_hiePS, nullptr, 0);
+      if (hasSceneDepth) {
+        g_ctx->PSSetConstantBuffers(0, 1, &g_cuePCB);
+        g_ctx->PSSetShaderResources(2, 1, &g_eyeDepthSRV[e]);
+      }
+      g_ctx->PSSetShaderResources(0, 1, &texture);
+      g_ctx->Draw(4, 0);
+      if (hasSceneDepth) {
+        ID3D11ShaderResourceView *noDepth = nullptr;
+        g_ctx->PSSetShaderResources(2, 1, &noDepth);
+      }
+      g_ctx->PSSetShaderResources(0, 1, &g_hieSRV);
+    }
+    if (forearmCount && hasSceneDepth) g_ctx->UpdateSubresource(g_cuePCB, 0, nullptr, depthCB, 0, 0);
     auto drawEmblem = [&](const XrVector3f (&corner)[4], XrVector3f rear,
                           const std::vector<BatarangPoint>& outline,
                           ID3D11ShaderResourceView *face, ID3D11ShaderResourceView *edge, bool depth) {
@@ -4661,6 +4826,14 @@ float hie_dim_alpha() {
 XrCompositionLayerQuad g_dimQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
 bool g_dimHas = false;
 } // namespace
+
+void akvr_xr_pose_predict_set(int mode) { g_posePredict = (mode >= 0 && mode <= 2) ? mode : 0; }   // POSEPREDICT (hooks.cpp settings)
+int  akvr_xr_pose_predict() { return g_posePredict; }
+void  akvr_xr_sharpen_set(float s) { g_sharpen = s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s; }   // SHARPEN (hooks.cpp settings)
+float akvr_xr_sharpen() { return g_sharpen; }
+const char *akvr_xr_sharpen_diag() {   // SHARPEN: for the start-up diagnostics file
+  static char b[96]; snprintf(b, sizeof(b), "sharpen %.2f: sharpened pairs %ld, plain copies instead %ld", g_sharpen, g_shpFrames, g_shpFallback); return b;
+}
 
 
 
@@ -5012,7 +5185,24 @@ void akvr_xr_input_enable(bool enabled) {
   if (!enabled) { akvr::trace::enable(false); akvr_gameplay_suspend(); }
 }
 
+// RTPRIO 2026-12-04: akvr_settings.ini rtprio=1 raises the game's render thread (the one that presents and waits for the
+// headset here) one step above normal, so it is not held up behind the game's worker threads. Set on this thread only, once
+// per change; rtprio=0 (default) puts back the priority the thread had.
+int g_rtPrio = 0;
+void akvr_xr_rt_prio_set(int v) { g_rtPrio = v ? 1 : 0; }
+int  akvr_xr_rt_prio() { return g_rtPrio; }
 void akvr_xr_frame_begin() {
+  {   // RTPRIO
+    static thread_local int s_applied = 0, s_orig = THREAD_PRIORITY_ERROR_RETURN;
+    if (g_rtPrio != s_applied) {
+      if (s_orig == THREAD_PRIORITY_ERROR_RETURN) s_orig = GetThreadPriority(GetCurrentThread());
+      const int base = s_orig == THREAD_PRIORITY_ERROR_RETURN ? THREAD_PRIORITY_NORMAL : s_orig;
+      const int want = g_rtPrio ? (base < THREAD_PRIORITY_ABOVE_NORMAL ? THREAD_PRIORITY_ABOVE_NORMAL : base) : base;
+      SetThreadPriority(GetCurrentThread(), want);
+      s_applied = g_rtPrio;
+      char t[96]; snprintf(t, sizeof(t), "RTPRIO: render thread priority %d (was %d)", want, base); mode_log(t);
+    }
+  }
   s_waitMs = 0.0;
   g_frameBegun = false;
   g_ovDrewThisFrame = false; // UI re-asserts this each Present it renders
@@ -5144,6 +5334,21 @@ void akvr_xr_frame_begin() {
   g_predicted = fs.predictedDisplayTime;
   g_displayPeriod = fs.predictedDisplayPeriod;
   g_shouldRender = fs.shouldRender;
+  // POSEPREDICT 2026-12-04: the head / hand poses sampled here drive the game's NEXT frame, which is shown at least one
+  // display period after this frame's display time - so the picture always needed one period (more in dips) of reprojection.
+  // akvr_settings.ini posepredict= 0 (default: this frame's display time, as before) | 1 (+ one display period = when the
+  // next frame is shown at full rate) | 2 (+ the last measured frame-to-frame display interval, at least one period, at most
+  // four - follows dips). The submitted layer still carries the exact pose its picture was rendered with (POSESTAMP).
+  {
+    XrTime ahead = 0;
+    if (g_posePredict == 1 && g_displayPeriod > 0) ahead = g_displayPeriod;
+    else if (g_posePredict == 2 && g_displayPeriod > 0) {
+      const XrTime step = g_posePrevPredicted ? g_predicted - g_posePrevPredicted : g_displayPeriod;
+      ahead = step < g_displayPeriod ? g_displayPeriod : step > 4 * g_displayPeriod ? 4 * g_displayPeriod : step;
+    }
+    g_posePrevPredicted = g_predicted;
+    g_poseTime = g_predicted + ahead;
+  }
 
   XrFrameBeginInfo fbi{XR_TYPE_FRAME_BEGIN_INFO};
   if (XR_FAILED(xrBeginFrame(g_session, &fbi))) {
@@ -5154,7 +5359,7 @@ void akvr_xr_frame_begin() {
   }
   g_frameBegun = true;
   if (g_inputEnabled) {
-    g_input.sample(g_predicted, g_localSpace, g_state == XR_SESSION_STATE_FOCUSED);
+    g_input.sample(g_poseTime, g_localSpace, g_state == XR_SESSION_STATE_FOCUSED);   // POSEPREDICT (= g_predicted when off)
     for (unsigned h = 0; h < 2; ++h) {
       CombatHapticReq req{};
       if (g_combatHaptic[h].read(req) && req.seq && req.seq != g_combatHapticApplied[h]) {
@@ -5168,7 +5373,7 @@ void akvr_xr_frame_begin() {
   // backbuffer we're about to submit is last Present's pose (g_curPose) — shift
   // it into g_layerPose, then take the fresh sample as the new g_curPose.
   XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-  const XrResult headResult = xrLocateSpace(g_viewSpace, g_localSpace, g_predicted, &loc);
+  const XrResult headResult = xrLocateSpace(g_viewSpace, g_localSpace, g_poseTime, &loc);   // POSEPREDICT (= g_predicted when off)
   XrSpaceLocation movementHead=loc;
   if(XR_FAILED(headResult)) movementHead.locationFlags=0;
   constexpr XrSpaceLocationFlags tracked = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
@@ -5334,7 +5539,7 @@ void akvr_xr_frame_begin() {
   {
     XrViewLocateInfo vli{XR_TYPE_VIEW_LOCATE_INFO};
     vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-    vli.displayTime = g_predicted;
+    vli.displayTime = g_poseTime;   // POSEPREDICT: the eyes for the same moment as the head pose above
     vli.space = g_localSpace;
     XrViewState vst{XR_TYPE_VIEW_STATE};
     uint32_t nv = 0;

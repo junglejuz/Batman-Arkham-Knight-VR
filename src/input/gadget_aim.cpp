@@ -179,13 +179,14 @@ extern "C" __declspec(dllexport) void akvr_batarang_focus_publish(uintptr_t pawn
     batarangFocus.publish({pawn, actor, {x, y, z}, {freeX, freeY, freeZ}, pawn ? GetTickCount64() : 0});
 }
 
-bool akvr_batarang_focus_point(float out[3], bool& locked)
+bool akvr_batarang_focus_point(const float head[3], const float forward[3], float out[3], bool& locked)
 {
-    // The stereo compositor calls this once per pair. Glide in world space, so headset motion
-    // never drags the marker off the target. After the glide, follow the live point directly.
+    // Target selection ticks on the game thread. Use the compositor pose for free-aim direction
+    // and use the sampled hit for depth, so slow raycasts never step the reticle across the view.
     static uintptr_t pawn = 0, actor = 0;
     static uint64_t start = 0, lastFrame = 0;
     static float shown[3]{}, offset[3]{};
+    static float depth = 0.f;
     BatarangFocus focus{};
     XrAim aim{};
     akvr::ik::ArmView view{};
@@ -196,21 +197,42 @@ bool akvr_batarang_focus_point(float out[3], bool& locked)
     }
 
     const uint64_t now = GetTickCount64();
-    if (pawn != focus.pawn || !recent(lastFrame)) {
+    const bool reset = pawn != focus.pawn || !recent(lastFrame);
+    const float hitDepth = std::hypot(focus.free[0] - view.eye.x, focus.free[1] - view.eye.y,
+        focus.free[2] - view.eye.z) / aim.units;
+    if (!std::isfinite(hitDepth)) { pawn = 0; return false; }
+    const float goalDepth = std::clamp(hitDepth, .5f, 80.f);
+    const float dt = reset ? 0.f : float(now - lastFrame);
+    const float response = goalDepth < depth ? 25.f : 65.f;
+    depth = reset ? goalDepth : depth + (goalDepth - depth) * -std::expm1(-dt / response);
+
+    // Invert world_to_tracking for the live free-aim point so lock transitions can still
+    // interpolate in world space across both eyes, even as the player turns.
+    const auto basis = akvr::roomscale::Basis::from(aim.referenceYaw, aim.baseYaw, aim.units);
+    const float x = (head[0] + forward[0] * depth - aim.head[0]) * aim.units;
+    const float y = (head[1] + forward[1] * depth - aim.head[1]) * aim.units;
+    const float z = (head[2] + forward[2] * depth - aim.head[2]) * aim.units;
+    const float localX = basis.a * x + basis.b * z, localY = basis.c * x + basis.d * z;
+    const float turn = view.heading - aim.baseYaw, c = std::cos(turn), s = std::sin(turn);
+    const float freePoint[3] = {view.eye.x + c * localX - s * localY,
+        view.eye.y + s * localX + c * localY, view.eye.z + y};
+    const float* goal = focus.actor ? focus.point : freePoint;
+
+    if (reset) {
         pawn = focus.pawn;
         actor = 0;
         start = 0;
-        std::copy_n(focus.free, 3, shown);
+        std::copy_n(freePoint, 3, shown);
     }
     if (actor != focus.actor) {
         actor = focus.actor;
         start = now;
-        for (int i = 0; i < 3; ++i) offset[i] = shown[i] - focus.point[i];
+        for (int i = 0; i < 3; ++i) offset[i] = shown[i] - goal[i];
     }
     constexpr float glideMs = 140.f;
     const float t = start ? (std::min)(1.f, float(now - start) / glideMs) : 1.f;
     const float remainder = 1.f - t * t * (3.f - 2.f * t);
-    for (int i = 0; i < 3; ++i) shown[i] = focus.point[i] + offset[i] * remainder;
+    for (int i = 0; i < 3; ++i) shown[i] = goal[i] + offset[i] * remainder;
     lastFrame = now;
     locked = actor != 0;
     return world_to_tracking(shown, out, aim, view);
@@ -220,6 +242,9 @@ namespace {
 akvr::AtomicSnapshot<akvr::forearm::Settings> forearmOptions;
 std::atomic<bool> forearmOptionsReady{false};
 std::atomic<bool> forearmBeamEnabled{true};
+akvr::AtomicSnapshot<akvr::forearm::Offsets> forearmOffsets;
+akvr::AtomicSnapshot<akvr::forearm::Angles> forearmAngles;
+std::atomic<float> forearmLauncherScale{1.f};
 }
 
 akvr::forearm::Settings akvr::forearm::settings()
@@ -238,6 +263,62 @@ void akvr::forearm::set_settings(Settings value)
 extern "C" __declspec(dllexport) void akvr_forearm_settings(akvr::forearm::Settings* value)
 {
     if (value) *value = akvr::forearm::settings();
+}
+
+akvr::forearm::Offsets akvr::forearm::offsets()
+{
+    Offsets value{};
+    forearmOffsets.read(value);
+    return value;
+}
+
+void akvr::forearm::set_offsets(Offsets value)
+{
+    for (auto axes : {value.launcher, value.panel})
+        for (int axis = 0; axis < 3; ++axis)
+            axes[axis] = std::isfinite(axes[axis]) ? std::clamp(axes[axis], -20.f, 20.f) : 0.f;
+    forearmOffsets.publish(value);
+}
+
+extern "C" __declspec(dllexport) void akvr_forearm_read_offsets(akvr::forearm::Offsets* value)
+{
+    if (value) *value = akvr::forearm::offsets();
+}
+
+akvr::forearm::Angles akvr::forearm::angles()
+{
+    Angles value{};
+    forearmAngles.read(value);
+    return value;
+}
+
+void akvr::forearm::set_angles(Angles value)
+{
+    for (auto pair : {value.launcher, value.panel})
+        for (int axis = 0; axis < 2; ++axis)
+            pair[axis] = std::isfinite(pair[axis]) ? std::clamp(pair[axis], -60.f, 60.f) : 0.f;
+    forearmAngles.publish(value);
+}
+
+extern "C" __declspec(dllexport) void akvr_forearm_read_angles(akvr::forearm::Angles* value)
+{
+    if (value) *value = akvr::forearm::angles();
+}
+
+float akvr::forearm::launcher_scale()
+{
+    return forearmLauncherScale.load(std::memory_order_relaxed);
+}
+
+void akvr::forearm::set_launcher_scale(float value)
+{
+    forearmLauncherScale.store(std::isfinite(value) ? std::clamp(value, .6f, 1.4f) : 1.f,
+        std::memory_order_relaxed);
+}
+
+extern "C" __declspec(dllexport) float akvr_forearm_launcher_scale()
+{
+    return akvr::forearm::launcher_scale();
 }
 
 bool akvr::forearm::beam_enabled()
@@ -439,19 +520,38 @@ bool akvr_gadget_stow_point(float point[3])
 namespace {
 struct ChestCue { float point[3], yaw, units; uint64_t tick; uintptr_t pawn; };
 akvr::AtomicSnapshot<ChestCue> chestCue;
-struct CounterCues { float corners[8][4][3]; uint64_t tick; unsigned count; unsigned kinds[8]; };
-akvr::AtomicSnapshot<CounterCues> counterCues;
+template <unsigned Size>
+struct ImageQuads { float corners[Size][4][3]; uint64_t tick; unsigned count; unsigned kinds[Size]; };
+akvr::AtomicSnapshot<ImageQuads<8>> counterCues;
+akvr::AtomicSnapshot<ImageQuads<12>> forearmIcons;
+struct LocalForearmIcons {
+    uintptr_t mesh;
+    ImageQuads<12> quads;
+    int boneIndices[12];
+};
+struct UploadedForearmBone {
+    akvr::ik::Quat rotation;
+    akvr::ik::Vec3 translation;
+    float scale;
+};
+static_assert(sizeof(UploadedForearmBone) == 32);
+std::atomic<uintptr_t> forearmMesh{};
+akvr::AtomicSnapshot<LocalForearmIcons> localForearmIcons;
+struct UploadedForearmIcons { uintptr_t mesh; ImageQuads<12> quads; };
+akvr::AtomicSnapshot<UploadedForearmIcons> uploadedForearmIcons;
 }
 
-extern "C" __declspec(dllexport) void akvr_publish_combat_cues_v2(const float* vertices, unsigned count)
+template <unsigned Size>
+void publish_image_quads(akvr::AtomicSnapshot<ImageQuads<Size>>& destination,
+    const float* vertices, unsigned count, unsigned maxKind)
 {
-    CounterCues cues{};
-    if (vertices && count <= 8) {
+    ImageQuads<Size> cues{};
+    if (vertices && count <= Size) {
         cues.tick = GetTickCount64();
         unsigned written = 0;
         for (unsigned i = 0; i < count; ++i) {
             const float kind = vertices[i * 13 + 12];
-            if (!(kind >= 0 && kind <= 63)) continue;
+            if (!(kind >= 0 && kind <= static_cast<float>(maxKind))) continue;
             cues.kinds[written] = static_cast<unsigned>(kind);
             for (int corner = 0; corner < 4; ++corner)
                 for (int axis = 0; axis < 3; ++axis)
@@ -460,15 +560,84 @@ extern "C" __declspec(dllexport) void akvr_publish_combat_cues_v2(const float* v
         }
         cues.count = written;
     }
-    counterCues.publish(cues);
+    destination.publish(cues);
 }
 
-unsigned akvr_combat_cue_quads(float (&corners)[8][4][3], unsigned (&kinds)[8])
+extern "C" __declspec(dllexport) void akvr_publish_combat_cues_v2(const float* vertices, unsigned count)
 {
-    CounterCues cues{};
+    publish_image_quads(counterCues, vertices, count, 63);
+}
+
+extern "C" __declspec(dllexport) void akvr_publish_forearm_icons(const float* vertices, unsigned count)
+{
+    publish_image_quads(forearmIcons, vertices, count, 5);
+}
+
+extern "C" __declspec(dllexport) void akvr_publish_forearm_icons_local(
+    uintptr_t mesh, const float* vertices, const int* indices, unsigned count)
+{
+    if (!mesh || !vertices || !indices || !count || count > 12) {
+        forearmMesh.store(0, std::memory_order_release);
+        return;
+    }
+
+    LocalForearmIcons request{};
+    request.mesh = mesh;
+    request.quads.tick = GetTickCount64();
+    request.quads.count = count;
+    for (unsigned i = 0; i < count; ++i) {
+        const float kind = vertices[13*i+12];
+        if (!(kind >= 0 && kind <= 5)) return;
+        request.quads.kinds[i] = static_cast<unsigned>(kind);
+        request.boneIndices[i] = indices[i];
+        std::memcpy(request.quads.corners[i], vertices + 13*i, 12*sizeof(float));
+    }
+    localForearmIcons.publish(request);
+    forearmMesh.store(mesh, std::memory_order_release);
+}
+
+void akvr_forearm_icons_skin_upload(uintptr_t mesh, const void* data, int boneCount, const float* basis)
+{
+    if (forearmMesh.load(std::memory_order_acquire) != mesh) return;
+    LocalForearmIcons request{};
+    if (!localForearmIcons.read(request) || request.mesh != mesh || !recent(request.quads.tick)) return;
+    const auto* bones = static_cast<const UploadedForearmBone*>(data);
+    const auto transform = [basis](akvr::ik::Vec3 v) {
+        return akvr::ik::Vec3{
+            v.x*basis[0] + v.y*basis[4] + v.z*basis[8] + basis[12],
+            v.x*basis[1] + v.y*basis[5] + v.z*basis[9] + basis[13],
+            v.x*basis[2] + v.y*basis[6] + v.z*basis[10] + basis[14]};
+    };
+    ImageQuads<12> world{};
+    world.tick = GetTickCount64();
+    for (unsigned i = 0; i < request.quads.count; ++i) {
+        const int index = request.boneIndices[i];
+        if (index < 0 || index >= boneCount) continue;
+        const auto& bone = bones[index];
+        akvr::ik::Quat rotation{};
+        if (!akvr::ik::unit(bone.rotation, rotation) || !akvr::ik::finite(bone.translation) ||
+            !std::isfinite(bone.scale) || bone.scale <= 0.f) continue;
+        bool valid = true;
+        for (unsigned corner = 0; corner < 4; ++corner) {
+            const float* in = request.quads.corners[i][corner];
+            const auto point = transform(bone.translation + akvr::ik::rotate(rotation,
+                akvr::ik::Vec3{in[0],in[1],in[2]} * bone.scale));
+            float* out = world.corners[world.count][corner];
+            out[0]=point.x; out[1]=point.y; out[2]=point.z;
+            valid &= akvr::ik::finite(point);
+        }
+        if (valid) world.kinds[world.count++] = request.quads.kinds[i];
+    }
+    if (forearmMesh.load(std::memory_order_acquire) == mesh) uploadedForearmIcons.publish({mesh, world});
+}
+
+template <unsigned Size>
+unsigned tracking_image_quads(const ImageQuads<Size>& cues,
+    float (&corners)[Size][4][3], unsigned (&kinds)[Size])
+{
     XrAim aim{};
     akvr::ik::ArmView view{};
-    if (!counterCues.read(cues) || !cues.count || !recent(cues.tick) ||
+    if (!cues.count || !recent(cues.tick) ||
         GetTickCount64() - cues.tick > 100 || !fresh_aim(aim) || !akvr_arm_ik_latest_view(view))
         return 0;
     unsigned written = 0;
@@ -479,6 +648,27 @@ unsigned akvr_combat_cue_quads(float (&corners)[8][4][3], unsigned (&kinds)[8])
         if (valid) kinds[written++] = cues.kinds[i];
     }
     return written;
+}
+
+unsigned akvr_combat_cue_quads(float (&corners)[8][4][3], unsigned (&kinds)[8])
+{
+    ImageQuads<8> cues{};
+    return counterCues.read(cues) ? tracking_image_quads(cues, corners, kinds) : 0;
+}
+
+unsigned akvr_forearm_icon_quads(float (&corners)[12][4][3], unsigned (&kinds)[12], bool worldSpace, bool& fromSkin)
+{
+    ImageQuads<12> world{};
+    const auto mesh = forearmMesh.load(std::memory_order_acquire);
+    UploadedForearmIcons upload{};
+    fromSkin = mesh && uploadedForearmIcons.read(upload) && upload.mesh == mesh &&
+        upload.quads.count && GetTickCount64() - upload.quads.tick <= 100;
+    if (fromSkin) world = upload.quads;
+    else if (!forearmIcons.read(world) || GetTickCount64() - world.tick > 100) return 0;
+    if (!worldSpace) return tracking_image_quads(world, corners, kinds);
+    std::memcpy(corners, world.corners, sizeof(corners));
+    std::memcpy(kinds, world.kinds, sizeof(kinds));
+    return world.count;
 }
 
 float akvr_combat_units_per_meter()
@@ -823,4 +1013,10 @@ bool akvr_batarang_reticle()
 {
     std::lock_guard guard(lock);
     return current == "RBatarangBm" || current == "RBatarang_Controllable" || current == "RBatarang_MultiTarget";
+}
+
+bool akvr_gadget_native_reticle_only()
+{
+    std::lock_guard guard(lock);
+    return current == "RBatarang_MultiTarget";
 }

@@ -32,6 +32,10 @@ internal enum ReactionGesture
     BatclawSlowMoSlam,
     VaultContact,
     AerialVaultPunch,
+    DodgeLeft,
+    DodgeRight,
+    DodgeBack,
+    VaultRunUp,
 }
 
 // One gesture's enemy reaction. Units: Unreal units (100 uu = 1 m), uu/s, degrees, milliseconds.
@@ -60,6 +64,10 @@ internal sealed record ClipChoice(
 
 internal sealed class ReactionProfile
 {
+    public string BatmanAnimation = "";
+    public BatmanAnimationMask BatmanMask = BatmanAnimationMask.Legs;
+    public bool AdaptiveEnabled;
+    public ReactionVariant[] ReactionVariants = [];
     public string Reaction = "RDmgType_BeatDown";        // hit-reaction class played while the enemy survives
     public string KoReaction = "RDmgType_BeatDownEnd";   // class used when the hit knocks the enemy out
     public string TargetBone = "Auto";                   // Auto | Head | Chest
@@ -91,6 +99,12 @@ internal sealed class ReactionProfile
 
     internal ReactionProfile Clone() => (ReactionProfile)MemberwiseClone();
 }
+
+internal enum ReactionPhase { None, Opener, FollowUp, Finisher, Knockout }
+internal enum ReactionSide { Any, Left, Center, Right }
+internal enum ReactionZone { Any, Head, Chest }
+internal enum BatmanAnimationMask { Legs, Arms, FullBody }
+internal sealed record ReactionVariant(ReactionPhase Phase, ReactionSide Side, ReactionZone Zone, ClipChoice Choice);
 
 internal static class EnemyReactionConfig
 {
@@ -151,6 +165,74 @@ internal static class EnemyReactionConfig
             side > 0 && p.AnimationToRight.IsSet ? p.AnimationToRight : p.Animation;
         return p.Gesture == "DiagUpLeft" && choice.Clip == "AKVR_Shadow_BsAi_030_Kdwn"
             ? choice with { Clip = "AKVR_Shadow_BsAi_030_Kdwn_CueLeft" } : choice;
+    }
+
+    internal static bool SupportsAdaptive(string gesture) => gesture is
+        "Straight" or "FlurryHit" or "FlurryFinisher" or "SwingLeft" or "SwingRight" or
+        "Uppercut" or "HammerDown" or "DiagUpLeft" or "DiagUpRight" or "DiagDownLeft" or "DiagDownRight";
+
+    // Filter context and playback availability before drawing from the most specific group.
+    internal static ClipChoice? SelectVariant(ReactionVariant[] variants, ReactionPhase phase, ReactionSide side,
+        ReactionZone zone, string? previousClip, uint draw, Func<ClipChoice, bool> available)
+    {
+        var choices = new List<ClipChoice>();
+        int best = -1;
+        foreach (var variant in variants)
+        {
+            if (variant.Phase != phase || (variant.Side != ReactionSide.Any && variant.Side != side) ||
+                (variant.Zone != ReactionZone.Any && variant.Zone != zone)) continue;
+            int specificity = (variant.Side == ReactionSide.Any ? 0 : 1) + (variant.Zone == ReactionZone.Any ? 0 : 1);
+            if (specificity < best || !available(variant.Choice)) continue;
+            if (specificity > best) { best = specificity; choices.Clear(); }
+            if (!choices.Exists(choice => choice.Clip == variant.Choice.Clip && choice.Mirror == variant.Choice.Mirror))
+                choices.Add(variant.Choice);
+        }
+        if (choices.Count == 0) return null;
+        if (choices.Exists(choice => choice.Clip != previousClip)) choices.RemoveAll(choice => choice.Clip == previousClip);
+        return choices[(int)(draw % (uint)choices.Count)];
+    }
+
+    private static ReactionVariant[] ReadVariants(JsonElement value, string gesture, List<string> warnings)
+    {
+        if (value.ValueKind != JsonValueKind.Array)
+        {
+            warnings.Add($"{gesture}.reactionVariants must be an array");
+            return [];
+        }
+        var variants = new List<ReactionVariant>();
+        int index = 0;
+        foreach (var row in value.EnumerateArray())
+        {
+            if (index >= 24) { warnings.Add($"{gesture}.reactionVariants accepts up to 24 entries"); break; }
+            string field = $"reactionVariants[{index++}]";
+            if (row.ValueKind != JsonValueKind.Object ||
+                !row.TryGetProperty("phase", out var phaseValue) || !ReadVariantEnum(phaseValue, out ReactionPhase phase) ||
+                phase == ReactionPhase.None || !row.TryGetProperty("choice", out var choiceValue))
+            {
+                warnings.Add($"{gesture}.{field} requires a phase and clip choice");
+                continue;
+            }
+            ReactionSide side = ReactionSide.Any;
+            ReactionZone zone = ReactionZone.Any;
+            if ((row.TryGetProperty("side", out var sideValue) && !ReadVariantEnum(sideValue, out side)) ||
+                (row.TryGetProperty("zone", out var zoneValue) && !ReadVariantEnum(zoneValue, out zone)))
+            {
+                warnings.Add($"{gesture}.{field} has an unknown side or impact zone");
+                continue;
+            }
+            var choice = ReadClip(choiceValue, ClipChoice.None, gesture, field + ".choice", warnings);
+            if (choice.IsSet) variants.Add(new(phase, side, zone, choice));
+        }
+        return variants.ToArray();
+    }
+
+    private static bool ReadVariantEnum<T>(JsonElement value, out T result) where T : struct, Enum
+    {
+        result = default;
+        if (value.ValueKind != JsonValueKind.String) return false;
+        string? text = value.GetString();
+        return Enum.TryParse(text, ignoreCase: true, out result) &&
+            string.Equals(result.ToString(), text, StringComparison.OrdinalIgnoreCase);
     }
 
     private static ClipChoice ReadClip(JsonElement v, ClipChoice fallback, string gesture, string name, List<string> warnings)
@@ -268,7 +350,11 @@ internal static class EnemyReactionConfig
         all[(int)ReactionGesture.AerialVaultPunch] = Arrow("RDmgType_BatClawSlam", 500f, 180f, 180f);
         all[(int)ReactionGesture.AerialVaultPunch].Damage = 12f;
         all[(int)ReactionGesture.AerialVaultPunch].TargetBone = "Chest";
-        foreach (var gesture in Enum.GetValues<ReactionGesture>()) all[(int)gesture].Gesture = gesture.ToString();
+        foreach (var gesture in Enum.GetValues<ReactionGesture>())
+        {
+            all[(int)gesture] ??= new();
+            all[(int)gesture].Gesture = gesture.ToString();
+        }
         return all;
     }
 
@@ -390,6 +476,17 @@ internal static class EnemyReactionConfig
                 case "endanimation": p.EndAnimation = ReadClip(v, p.EndAnimation, gesture, prop.Name, warnings); break;
                 case "animationtoleft": p.AnimationToLeft = ReadClip(v, p.AnimationToLeft, gesture, prop.Name, warnings); break;
                 case "animationtoright": p.AnimationToRight = ReadClip(v, p.AnimationToRight, gesture, prop.Name, warnings); break;
+                case "adaptiveenabled": p.AdaptiveEnabled = ReadBool(v, false, gesture, prop.Name, warnings); break;
+                case "batmananimation":
+                    if (v.ValueKind == JsonValueKind.String && IsValidAnimationName(v.GetString() ?? ""))
+                        p.BatmanAnimation = v.GetString() ?? "";
+                    else warnings.Add($"{gesture}.batmanAnimation must be a clip name");
+                    break;
+                case "batmanmask":
+                    if (ReadVariantEnum(v,out BatmanAnimationMask mask)) p.BatmanMask = mask;
+                    else warnings.Add($"{gesture}.batmanMask must be Legs, Arms or FullBody");
+                    break;
+                case "reactionvariants": p.ReactionVariants = ReadVariants(v, gesture, warnings); break;
                 case "label": case "notes": break; // free text written by the tuner
                 default: warnings.Add($"{gesture}.{prop.Name} is not a known setting"); break;
             }
@@ -450,6 +547,23 @@ internal static class EnemyReactionConfig
                 WriteClip(w, "endAnimation", p.EndAnimation);
                 WriteClip(w, "animationToLeft", p.AnimationToLeft);
                 WriteClip(w, "animationToRight", p.AnimationToRight);
+                if (p.AdaptiveEnabled) w.WriteBoolean("adaptiveEnabled", true);
+                if (p.BatmanAnimation.Length > 0) w.WriteString("batmanAnimation",p.BatmanAnimation);
+                if (p.BatmanMask != BatmanAnimationMask.Legs) w.WriteString("batmanMask",p.BatmanMask.ToString());
+                if (p.ReactionVariants.Length > 0)
+                {
+                    w.WriteStartArray("reactionVariants");
+                    foreach (var variant in p.ReactionVariants)
+                    {
+                        w.WriteStartObject();
+                        w.WriteString("phase", variant.Phase.ToString());
+                        if (variant.Side != ReactionSide.Any) w.WriteString("side", variant.Side.ToString());
+                        if (variant.Zone != ReactionZone.Any) w.WriteString("zone", variant.Zone.ToString());
+                        WriteClip(w, "choice", variant.Choice);
+                        w.WriteEndObject();
+                    }
+                    w.WriteEndArray();
+                }
                 w.WriteNumber("damage", p.Damage);
                 w.WriteNumber("pushPower", p.PushPower);
                 w.WriteNumber("sideThrow", p.SideThrow);
@@ -479,6 +593,8 @@ internal static class EnemyReactionConfig
         a.Reaction == b.Reaction && a.KoReaction == b.KoReaction && a.TargetBone == b.TargetBone &&
         a.StartAnimation == b.StartAnimation && a.Animation == b.Animation && a.EndAnimation == b.EndAnimation &&
         a.AnimationToLeft == b.AnimationToLeft && a.AnimationToRight == b.AnimationToRight &&
+        a.AdaptiveEnabled == b.AdaptiveEnabled && a.ReactionVariants.AsSpan().SequenceEqual(b.ReactionVariants) &&
+        a.BatmanAnimation == b.BatmanAnimation && a.BatmanMask == b.BatmanMask &&
         a.Damage == b.Damage && a.PushPower == b.PushPower && a.SideThrow == b.SideThrow &&
         a.LiftPower == b.LiftPower && a.ImpulseHorizontal == b.ImpulseHorizontal &&
         a.ImpulseVertical == b.ImpulseVertical && a.LiftHeight == b.LiftHeight && a.FloatMs == b.FloatMs &&

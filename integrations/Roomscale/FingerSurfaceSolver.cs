@@ -379,7 +379,11 @@ internal sealed class FingerSurfaceSolver
             }
             for (int i = 0; i < capsules.Count; ++i)
             {
-                var hit = HandPhysicsGeometry.CapsuleVsCapsule(seg, capsules[i]);
+                // Both hands' fingers yield to each other, so each keeps only half the skin margin
+                // and touching pads meet instead of curling away from a doubled gap.
+                float margin = capsules[i].OwnerId is HandPhysicsGeometry.LeftHandOwnerId or HandPhysicsGeometry.RightHandOwnerId
+                    ? -0.5f * SkinMarginCm : 0f;
+                var hit = HandPhysicsGeometry.CapsuleVsCapsule(seg, capsules[i], margin);
                 if (hit.Hit && hit.Depth > deepest) deepest = hit.Depth;
             }
         }

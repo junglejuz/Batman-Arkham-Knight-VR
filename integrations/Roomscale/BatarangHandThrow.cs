@@ -119,6 +119,29 @@ public sealed unsafe class BatarangHandThrow : Script
     private bool _resolved, _enabled;
     private readonly Hand[] _hands = { new(), new() };
     private RBatarang? _equipped;
+    private RBatarang? _swapTo;
+    private const long SwapHalfMs = 100;
+    private const float SwapDipDegrees = 34f;
+    private readonly record struct SwapPart(nint Component, Vector3 Position, Rotator Rotation);
+    private readonly SwapPart[] _swapParts = new SwapPart[4];
+    private int _swapPartCount;
+    private nint _swapPoseGadget;
+    private Vector3? _swapGripPivot;
+    private long _swapStarted, _triggerPressed;
+    private bool _triggerDown, _swapChanged;
+    private RBatarang? _variantThrow;
+    private long _variantThrowUntil;
+    private Vector3 _variantLaunch, _variantDirection, _variantAim;
+    private float _variantUnits;
+    private uint _variantSide;
+    private int _multiLaunched;
+    private nint _multiTargetScan;
+    private Vector3 _multiTargetEye;
+    private Rotator _multiTargetView;
+    private RBatarangProjectile_Controllable? _remoteFlight;
+    private long _remoteLaunchTick;
+    private delegate* unmanaged<int, void> _remoteCamera;
+    private delegate* unmanaged<uint, int> _readTrigger;
     private bool _heldByGadgetHold;
     private long _lastThrow, _lastStatus;
     private bool _status, _ticked;
@@ -142,6 +165,31 @@ public sealed unsafe class BatarangHandThrow : Script
         if (_aimHold != null && (_hands[0].Phase == Phase.Aiming || _hands[1].Phase == Phase.Aiming)) _aimHold(0);
         Unequip("reset", true);
         foreach (var hand in _hands) { hand.Phase = Phase.Idle; hand.History.Clear(); hand.HaveWorld = false; }
+    }
+
+    private void TrackRemoteCamera(RPlayerController? pc, long now)
+    {
+        if (_remoteFlight == null) return;
+        if (pc is not { IsValid: true } ||
+            _remoteFlight is not { IsValid: true, bDeleteMe: false } projectile ||
+            (projectile.bDisableUserControl && now - _remoteLaunchTick > 150))
+        {
+            _remoteFlight = null;
+            if (_remoteCamera != null) _remoteCamera(0);
+            Write("remote Batarang camera released");
+            return;
+        }
+        if (pc.BatarangCamera is { IsValid: true, bDeleteMe: false } camera &&
+            camera.TrackingBatarang?.Ptr == projectile.Ptr)
+        {
+            if (_remoteCamera != null) _remoteCamera(1);
+            if (pc.GetViewTarget()?.Ptr != camera.Ptr) pc.SetViewTargetWithBlend(camera, 0);
+        }
+        else if (now - _remoteLaunchTick > 250)
+        {
+            _remoteFlight = null;
+            if (_remoteCamera != null) _remoteCamera(0);
+        }
     }
 
     // BATARANGCHEST: the drawn Batarang is held like the holster gadgets (GadgetPoseOverride.HolsterHold): the
@@ -168,15 +216,27 @@ public sealed unsafe class BatarangHandThrow : Script
                 batarang.AttachToHand(side == 0 ? new FName("Gundummy02") : default);
                 _heldByGadgetHold = false;
             }
+            if (batarang is RBatarang_MultiTarget multi) multi.UpdateTargetsFromUnlocks(false);
+            if (batarang is RBatarang_MultiTarget or RBatarang_Controllable)
+                batarang.AttachToHand(new FName(side == 0 ? "Gundummy02" : "Gundummy"));
             batarang.PlayGadgetAnim(new FName("Open"));
+            SetMultiMeshesVisible(batarang, true);
             _equipped = batarang;
             Write($"equip side={side} gadget-hold={_heldByGadgetHold} state={StateName(batarang)}");
         }
         catch (Exception e) { Write("equip error: " + e.Message); }
     }
 
-    private void Unequip(string why, bool close)
+    private void Unequip(string why, bool close, bool keepVariantLaunch = false)
     {
+        _swapTo = null;
+        _swapStarted = _triggerPressed = 0;
+        ClearSwapPose();
+        if (!keepVariantLaunch)
+        {
+            _variantThrow = null;
+            _variantThrowUntil = 0;
+        }
         ClearChestCue();
         var batarang = _equipped;
         _equipped = null;
@@ -192,7 +252,11 @@ public sealed unsafe class BatarangHandThrow : Script
                     GadgetPoseOverride.PlayGadgetSound(bm, batarang, false);
             }
             else batarang.AttachToBelt();
-            if (close) batarang.PlayGadgetAnim(new FName("Close"));
+            if (close)
+            {
+                batarang.PlayGadgetAnim(new FName("Close"));
+                SetMultiMeshesVisible(batarang, false);
+            }
             Write($"unequip ({why}) state={StateName(batarang)}");
         }
         catch (Exception e) { Write("unequip error: " + e.Message); }
@@ -233,6 +297,8 @@ public sealed unsafe class BatarangHandThrow : Script
                 return;
             }
             _instance = this;
+            _readTrigger = (delegate* unmanaged<uint, int>)GetProcAddress(runtime, "akvr_gadget_physical_trigger");
+            _remoteCamera = (delegate* unmanaged<int, void>)GetProcAddress(runtime, "akvr_batarang_remote_camera");
             Write($"ready enabled={_enabled} view-grip={(_readViewGrip != null)} hold-to-aim={(_aimHold != null)} focus-reticle={(_publishReticle != null)}");
         }
         catch (Exception e) { _enabled = false; Write("disabled: " + e.Message); }
@@ -247,6 +313,7 @@ public sealed unsafe class BatarangHandThrow : Script
             long now = Environment.TickCount64;
             if (!_ticked) { _ticked = true; Write("tick running"); }
             var pc = Game.GetPlayerController(0);
+            TrackRemoteCamera(pc, now);
             var pawn = pc is { IsValid: true } ? pc.Pawn as RPawnPlayer : null;
             var batarang = pawn is { IsValid: true } ? pawn.Batarang : null;
             int drive = _driveActive();
@@ -261,10 +328,12 @@ public sealed unsafe class BatarangHandThrow : Script
                 return;
             }
             pc.GetPlayerViewPoint(out _, out Rotator view);
+            if (_variantThrow != null && now >= _variantThrowUntil)
+                Unequip("variant launch finished", false);
             _status = now - _lastStatus >= 1000;
             for (uint side = 0; side < 2; side++)
                 Update(side, _hands[side], pc, pawn, batarang, view, now);
-            UpdateReticle(pc, pawn, batarang, view, now);
+            UpdateReticle(pc, pawn, _equipped ?? batarang, view, now);
             if (_status) _lastStatus = now;
         }
         catch (Exception e) { ClearReticle(); Write("tick error: " + e.Message); }
@@ -282,6 +351,11 @@ public sealed unsafe class BatarangHandThrow : Script
     private void UpdateReticle(RPlayerController pc, RPawnPlayer pawn, RBatarang batarang, Rotator view, long now)
     {
         if (_publishReticle == null) return;
+        if (_equipped is RBatarang_MultiTarget)
+        {
+            ClearReticle();
+            return;
+        }
         bool chestHeld = _equipped is { IsValid: true } ||
             _hands[0].Phase == Phase.Aiming || _hands[1].Phase == Phase.Aiming;
         bool nativeHeld = pc.GetCurrentGadget()?.Ptr == batarang.Ptr &&
@@ -363,13 +437,16 @@ public sealed unsafe class BatarangHandThrow : Script
         {
             case Phase.Idle:
                 if (!pressed) break;
-                if (inChest && BatarangReady(batarang))
+                if (_variantThrow != null) { hand.Phase = Phase.Blocked; break; }
+                if (inChest && _equipped == null && BatarangReady(batarang))
                 {
                     hand.Phase = Phase.Drawn;
                     hand.DrawLocal = local;
                     hand.DrawTick = now;
                     Write($"draw side={side} chest={V(chestOffset * 100)}cm grip={fingers.Grip:F2}");
                     Equip(pawn, batarang, side);
+                    _triggerDown = _readTrigger != null && _readTrigger(side) != 0;
+                    _triggerPressed = 0;
                 }
                 else
                 {
@@ -384,8 +461,23 @@ public sealed unsafe class BatarangHandThrow : Script
                 if (!pressed) hand.Phase = Phase.Idle;
                 break;
             case Phase.Drawn:
+                if (_equipped is not { IsValid: true } heldBatarang ||
+                    (_heldByGadgetHold && GadgetPoseOverride.HolsterGadget?.Ptr != heldBatarang.Ptr))
+                {
+                    hand.Phase = Phase.Blocked;
+                    Unequip("hand taken by another gadget", false);
+                    break;
+                }
                 if (pressed)
                 {
+                    UpdateVariant(pawn, batarang, heldBatarang, side, now);
+                    if (_equipped is RBatarang_MultiTarget { IsValid: true } multi && tracked &&
+                        !pc.bCinematicMode && pawn.DrivenVehicle == null && pawn.Health > 0)
+                    {
+                        UpdateMultiTargets(multi, pc, hand.LastEye, view);
+                        if (pc.ModularHud is { IsValid: true, TargetsModule: { IsValid: true } })
+                            multi.DrawAimingHUD();
+                    }
                     if (inChest && _equipped is { IsValid: true })
                         PublishChestCue(pawn, chest, forward, units);
                     else
@@ -403,6 +495,7 @@ public sealed unsafe class BatarangHandThrow : Script
                     break;
                 }
                 hand.Phase = Phase.Idle;
+                if (_swapStarted != 0) { Unequip("swap cancelled", true); break; }
                 if (!hand.HaveWorld) { Write($"cancel side={side} (untracked)"); Unequip("untracked", true); break; }
                 float travel = tracked ? Vector3.Distance(local, hand.DrawLocal) : 0;
                 float speed = PeakSpeed(hand.History);
@@ -414,8 +507,15 @@ public sealed unsafe class BatarangHandThrow : Script
                 }
                 if (now - _lastThrow < Cooldown) { Write($"cancel side={side} (cooldown)"); Unequip("cooldown", true); break; }
                 Vector3 swing = SwingDirection(hand.History, pawn);
-                Unequip("thrown", false);
-                Throw(side, pc, pawn, batarang, hand.LastWorld, hand.Units, hand.LastEye, view, travel, speed, swing);
+                if (heldBatarang.Ptr == batarang.Ptr)
+                {
+                    Unequip("thrown", false);
+                    Throw(side, pc, pawn, batarang, hand.LastWorld, hand.Units, hand.LastEye, view, travel, speed, swing);
+                }
+                else
+                {
+                    LaunchVariant(side, pc, pawn, heldBatarang, hand, swing, view, now);
+                }
                 _lastThrow = now;
                 break;
             case Phase.Aiming:
@@ -427,6 +527,258 @@ public sealed unsafe class BatarangHandThrow : Script
                 Write($"aim release side={side} aimingWithBatarang={pc.bAimingWithBatarang}");
                 break;
         }
+    }
+
+    private void UpdateVariant(RPawnPlayer pawn, RBatarang regular, RBatarang held, uint side, long now)
+    {
+        bool down = _readTrigger != null && _readTrigger(side) != 0;
+        if (down && !_triggerDown) _triggerPressed = now;
+        if (!down && _triggerDown && _triggerPressed != 0 && now - _triggerPressed <= 250 && _swapStarted == 0)
+        {
+            _swapTo = NextVariant(pawn, regular, held);
+            if (_swapTo != null)
+            {
+                _swapStarted = now;
+                _swapChanged = false;
+                ClearSwapPose();
+            }
+        }
+        if (!down) _triggerPressed = 0;
+        _triggerDown = down;
+        if (_swapStarted == 0) return;
+        long elapsed = now - _swapStarted;
+        if (elapsed >= SwapHalfMs && !_swapChanged)
+        {
+            if (_swapTo is not { IsValid: true } next)
+            {
+                ApplySwapDip(pawn, held, side, 0f);
+                _swapStarted = 0;
+                _swapTo = null;
+                ClearSwapPose();
+                return;
+            }
+
+            ApplySwapDip(pawn, held, side, 0f);
+            held.PlayGadgetAnim(new FName("Close"));
+            held.AttachToBelt();
+            SetMultiMeshesVisible(held, false);
+            Equip(pawn, next, side);
+            _swapChanged = true;
+            held = next;
+        }
+        float fraction = Math.Clamp(elapsed / (float)SwapHalfMs, 0, 2);
+        float dip = 1f - MathF.Abs(fraction - 1f);
+        ApplySwapDip(pawn, held, side, dip * dip * (3f - 2f * dip));
+        if (fraction >= 2)
+        {
+            _swapStarted = 0;
+            _swapTo = null;
+            ClearSwapPose();
+        }
+    }
+
+    private static void SetMultiMeshesVisible(RBatarang held, bool visible)
+    {
+        if (held is not RBatarang_MultiTarget multi) return;
+        if (multi.ExtraBatarangMeshes_0 is { IsValid: true } first)
+            first.SetHidden(!visible || multi.NumTargets < 2);
+        if (multi.ExtraBatarangMeshes_1 is { IsValid: true } second)
+            second.SetHidden(!visible || multi.NumTargets < 3);
+    }
+
+    private void UpdateMultiTargets(RBatarang_MultiTarget multi, RPlayerController pc, Vector3 fallbackEye, Rotator view)
+    {
+        if (pc.PlayerCamera is not { IsValid: true }) return;
+        ReadAimGaze(view, fallbackEye, out _multiTargetEye, out Vector3 gaze);
+        _multiTargetView = Rotator.FromDirection(gaze);
+        // Reuse the stock candidate, body-part and line-of-sight filters. The override
+        // lives only for this scan so native aimed throws keep their own camera.
+        _multiTargetScan = multi.Ptr;
+        try { multi.UpdateTarget(); }
+        finally { _multiTargetScan = 0; }
+    }
+
+    [Redirect(typeof(RInventoryGadget), nameof(RInventoryGadget.GetAutoTargetRotation))]
+    private static Rotator GetMultiTargetRotation(RInventoryGadget self) =>
+        _instance is { } owner && owner._multiTargetScan == self.Ptr
+            ? owner._multiTargetView : self.GetAutoTargetRotation();
+
+    [Redirect(typeof(RInventoryGadget), nameof(RInventoryGadget.GetAutoTargetOrigin))]
+    private static Vector3 GetMultiTargetOrigin(RInventoryGadget self, Rotator rotation) =>
+        _instance is { } owner && owner._multiTargetScan == self.Ptr
+            ? owner._multiTargetEye : self.GetAutoTargetOrigin(rotation);
+
+    private void LaunchVariant(uint side, RPlayerController pc, RPawnPlayer pawn, RBatarang held, Hand hand,
+        Vector3 swing, Rotator view, long now)
+    {
+        if (held is RBatarang_MultiTarget targeting) UpdateMultiTargets(targeting, pc, hand.LastEye, view);
+        Vector3 aim = HeadsetAim(pawn, held, hand.Units, hand.LastEye, pc, out _, out var gaze, out _, out _);
+        Vector3 straight = SafeNormalize(aim - hand.LastWorld);
+        if (Vector3.Dot(straight, gaze) < .5f) straight = gaze;
+        _variantThrow = held;
+        _variantSide = side;
+        _variantLaunch = hand.LastWorld;
+        _variantUnits = hand.Units;
+        _variantDirection = held is RBatarang_Controllable ? straight : CurvedLaunch(straight, swing, side);
+        _variantAim = Vector3.Dot(SafeNormalize(aim - hand.LastWorld), gaze) >= .5f
+            ? aim : hand.LastWorld + gaze * (FreeThrowMeters * hand.Units);
+        // Multi-target throws can dispatch later blades after the first native launch call returns.
+        _variantThrowUntil = now + 900;
+        held.AimLocation = _variantLaunch + straight * (LaunchForward * hand.Units);
+        held.AimDirection = _variantDirection;
+        held.TargetPosition = _variantAim;
+        FName bone = new(side == 0 ? "Gundummy02" : "Gundummy");
+        try
+        {
+            _multiLaunched = 0;
+            held.ThrowBatarangHand(bone);
+            if (held is RBatarang_MultiTarget multi)
+            {
+                int blades = Math.Clamp(multi.NumTargets, 1, 3);
+                var targets = multi.CurrentTargets;
+                int order = Math.Min(blades, Math.Min(multi.BatarangThrowOrder.Count, targets.Count));
+                int locked = 0;
+                for (int i = 0; i < order; i++)
+                    if (IsLiveAimTarget(targets[i])) locked++;
+                for (int i = 0; i < order && multi.NextBatarangToThrow >= 0 && multi.NextBatarangToThrow < order; i++)
+                    multi.ThrowNextBatarang();
+                // The native animation only spends the slots it could lock. The rest fly as
+                // unguided projectiles of the same variant, spaced around the gesture's aim.
+                if (multi.BatarangProjectileClass is { IsValid: true } projectileClass)
+                    for (int i = _multiLaunched; i < blades; i++)
+                    {
+                        int sign = i == 1 ? -1 : 1;
+                        float spread = i == 0 ? 0 : sign * 5f * MathF.PI / 180f;
+                        Vector3 flight = Vector3.Transform(straight, Quaternion.CreateFromAxisAngle(Vector3.UnitZ, spread));
+                        Vector3 origin = _variantLaunch + flight * (LaunchForward * _variantUnits);
+                        Vector3 target = origin + flight * Vector3.Distance(origin, _variantAim);
+                        _selfSpawn = true;
+                        try
+                        {
+                            if (multi.SpawnBatarangProjectile(projectileClass, origin, flight, target, null!,
+                                default, 0, false, side == 0, true, true) is { IsValid: true }) _multiLaunched++;
+                        }
+                        finally { _selfSpawn = false; }
+                    }
+                Write($"multi Batarang volley: {_multiLaunched}/{blades} projectiles (native launch slots={order}, locks={locked})");
+                Unequip("thrown", false, keepVariantLaunch: true);
+                if (pawn.Mesh is { IsValid: true } mesh) GadgetPoseOverride.DetachHandParts(mesh, multi);
+                multi.AttachToBelt();
+                SetMultiMeshesVisible(multi, false);
+                Write($"multi Batarang hand models released side={side} state={StateName(multi)}");
+            }
+            Write($"variant throw {ClassName(held)} side={side} from={V(_variantLaunch)}");
+            if (held is RBatarang_Controllable)
+            {
+                TrackRemoteCamera(pc, now);
+                if (pc.BatarangCamera is { IsValid: true, bDeleteMe: false } camera)
+                {
+                    pc.SetViewTargetWithBlend(camera, 0);
+                    Write("remote Batarang camera cut at launch");
+                }
+                else Write("remote Batarang camera unavailable at launch");
+                Unequip("remote launched", false);
+            }
+        }
+        catch
+        {
+            Unequip("variant launch failed", true);
+            throw;
+        }
+    }
+
+    [Redirect(typeof(RBatarang_MultiTarget), nameof(RBatarang_MultiTarget.ThrowBatarangIndex))]
+    private static RBatarangProjectile TrackMultiBatarangLaunch(RBatarang_MultiTarget self, int index, int order)
+    {
+        var projectile = self.ThrowBatarangIndex(index, order);
+        if (_instance is { } owner && owner._variantThrow?.Ptr == self.Ptr &&
+            Environment.TickCount64 < owner._variantThrowUntil && projectile is { IsValid: true })
+        {
+            owner._multiLaunched++;
+            Write($"multi Batarang projectile {ClassName(projectile)} index={index} order={order}");
+        }
+        return projectile;
+    }
+
+    private static RBatarang? NextVariant(RPawnPlayer pawn, RBatarang regular, RBatarang held)
+    {
+        if (pawn.InvManager is not RInventoryManager { IsValid: true } inventory) return null;
+        var multi = inventory.GetGadgetByName(new FName("RBatarang_MultiTarget"), false) as RBatarang_MultiTarget;
+        var remote = inventory.GetGadgetByName(new FName("RBatarang_Controllable"), false) as RBatarang_Controllable;
+        if (held.Ptr == regular.Ptr && multi is { IsValid: true })
+        {
+            multi.UpdateTargetsFromUnlocks(false);
+            if (multi.NumTargets > 1) return multi;
+        }
+        if (held is not RBatarang_Controllable && remote is { IsValid: true }) return remote;
+        return held.Ptr != regular.Ptr ? regular : null;
+    }
+
+    private void ClearSwapPose()
+    {
+        _swapPartCount = 0;
+        _swapPoseGadget = 0;
+        _swapGripPivot = null;
+    }
+
+    private void ApplySwapDip(RPawnPlayer pawn, RBatarang held, uint side, float amount)
+    {
+        if (pawn.Mesh is not { IsValid: true } mesh ||
+            !GadgetPoseOverride.HandPose(held, (int)side, out var bone, out var translation, out _)) return;
+        var handBone = new FName(bone);
+        var attachments = mesh.Attachments;
+        if (_swapPoseGadget != held.Ptr)
+        {
+            _swapPartCount = 0;
+            for (int i = 0; i < attachments.Count && _swapPartCount < _swapParts.Length; i++)
+            {
+                var attachment = attachments[i];
+                if (attachment.BoneName != handBone || attachment.Component is not { IsValid: true } part) continue;
+                if (part.Ptr == held.Mesh?.Ptr || part.Ptr == held.Mesh2?.Ptr ||
+                    held is RBatarang_MultiTarget multi &&
+                    (part.Ptr == multi.ExtraBatarangMeshes_0?.Ptr || part.Ptr == multi.ExtraBatarangMeshes_1?.Ptr))
+                    _swapParts[_swapPartCount++] = new SwapPart(part.Ptr, attachment.RelativeLocation, attachment.RelativeRotation);
+            }
+            if (_swapPartCount == 0) return;
+            _swapPoseGadget = held.Ptr;
+            _swapGripPivot ??= ReadSwapGripPivot(mesh, handBone, side, translation);
+        }
+
+        var pivot = _swapGripPivot.GetValueOrDefault(translation);
+        var turn = SwapDipRotation(side, amount);
+        for (int i = 0; i < attachments.Count; i++)
+        {
+            var attachment = attachments[i];
+            if (attachment.BoneName != handBone || attachment.Component is not { IsValid: true } part) continue;
+            for (int j = 0; j < _swapPartCount; j++)
+            {
+                var basePose = _swapParts[j];
+                if (basePose.Component != part.Ptr) continue;
+                attachment.RelativeLocation = amount == 0f
+                    ? basePose.Position : pivot + Vector3.Transform(basePose.Position - pivot, turn);
+                attachment.RelativeRotation = amount == 0f
+                    ? basePose.Rotation : GadgetPoseOverride.ToRotator(turn * GadgetPoseOverride.FromRotator(basePose.Rotation));
+                attachments[i] = attachment;
+                break;
+            }
+        }
+    }
+
+    private static Vector3 ReadSwapGripPivot(SkeletalMeshComponent mesh, FName handBone, uint side, Vector3 fallback)
+    {
+        var thumb = new FName(side == 0 ? "Bip01_L_Finger02" : "Bip01_R_Finger02");
+        var index = new FName(side == 0 ? "Bip01_L_Finger12" : "Bip01_R_Finger12");
+        if (mesh.MatchRefBone(thumb) < 0 || mesh.MatchRefBone(index) < 0) return fallback;
+        var grip = (mesh.GetBoneLocation(thumb) + mesh.GetBoneLocation(index)) * .5f;
+        mesh.TransformToBoneSpace(handBone, grip, default, out var local, out _);
+        return float.IsFinite(local.LengthSquared()) && local.LengthSquared() < 400f ? local : fallback;
+    }
+
+    private static Quaternion SwapDipRotation(uint side, float amount)
+    {
+        // The hand rigs mirror across local Z; the turn axes mirror as axial vectors.
+        var axis = Vector3.Normalize(new Vector3(0f, side == 0 ? -1f : 1f, -.5f));
+        return Quaternion.CreateFromAxisAngle(axis, SwapDipDegrees * (MathF.PI / 180f) * amount);
     }
 
     // Stock batarang throws (aim release here, or LT): start at the tracked hand. Keep the game's locked
@@ -444,6 +796,24 @@ public sealed unsafe class BatarangHandThrow : Script
         try
         {
             long now = Environment.TickCount64;
+            if (owner._variantThrow?.Ptr == self.Ptr && now < owner._variantThrowUntil)
+            {
+                bool locked = target is { IsValid: true, bDeleteMe: false };
+                Vector3 aim = locked ? targetPos : owner._variantAim;
+                Vector3 heading = SafeNormalize(aim - owner._variantLaunch);
+                Vector3 origin = owner._variantLaunch + heading * (LaunchForward * owner._variantUnits);
+                Vector3 flight = locked ? SafeNormalize(dir) : owner._variantDirection;
+                var spawned = self.SpawnBatarangProjectile(cls, origin, flight, aim, target, bone, rope, secondary,
+                    owner._variantSide == 0, canCombo, managed);
+                if (spawned is RBatarangProjectile_Controllable { IsValid: true } remote)
+                {
+                    owner._remoteFlight = remote;
+                    owner._remoteLaunchTick = now;
+                    if (owner._remoteCamera != null) owner._remoteCamera(1);
+                }
+                Write($"variant projectile {ClassName(self)} class={ClassName(spawned)} locked={locked} from={V(origin)}");
+                return spawned;
+            }
             uint side = now < owner._aimReleaseUntil ? owner._aimSide : mirror ? 0u : 1u;
             var hand = owner._hands[side];
             if (hand.HaveWorld && now - hand.WorldTick <= HandFreshMs && hand.Units > 1 &&

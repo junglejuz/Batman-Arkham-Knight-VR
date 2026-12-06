@@ -100,6 +100,16 @@ details.adv > summary { cursor: pointer; color: var(--dim); padding: 7px 12px; f
 #toast.bad { border-color: var(--bad); }
 dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; max-width: 560px; }
 dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid var(--line); border-radius: 5px; padding: 6px; }
+#reactionPane { position: relative; min-width: 0; min-height: 0; }
+#reactionPane > #panel { height: 100%; }
+#shadowClipsDlg { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  border-radius: 0; border-width: 0 0 0 1px; z-index: 2; padding: 12px; overflow: auto; }
+#shadowClipsDlg[open] { display: flex; flex-direction: column; gap: 8px; }
+#shadowClipList { flex: 1; min-height: 110px; }
+.shadow-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.shadow-assignment { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px; align-items: end; }
+.shadow-assignment label { display: grid; gap: 3px; min-width: 0; }
+#shadowClipDetails, #shadowClipStatus, #shadowClipAssignStatus { margin: 0; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -140,23 +150,41 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
         <label><input type="checkbox" id="optPath" checked> Show path</label>
       </div>
     </div>
-    <aside id="panel"></aside>
-  </main>
-</div>
-<div id="toast"></div>
-<dialog id="shadowClipsDlg">
-  <h3 style="margin-top:0">Shadow enemy animations</h3>
+    <div id="reactionPane">
+      <aside id="panel"></aside>
+<dialog id="shadowClipsDlg" aria-labelledby="shadowClipTitle">
+  <h3 id="shadowClipTitle" style="margin:0">Shadow enemy animations</h3>
+  <div class="shadow-assignment">
+    <label>Gesture <select id="shadowClipGesture"></select></label>
+    <button id="shadowClipAssign" class="primary" type="button" aria-describedby="shadowClipAssignStatus" disabled>Assign to gesture</button>
+  </div>
+  <p id="shadowClipAssignStatus" class="note" role="status"></p>
+  <select id="shadowClipSource" aria-label="Shadow clip availability">
+    <option value="all">All Shadow clips</option>
+    <option value="addable">Research clips you can add</option>
+    <option value="installed">Installed clips</option>
+    <option value="preview">Preview-only research clips</option>
+  </select>
   <input id="shadowClipSearch" type="search" placeholder="Search clip name or family" aria-label="Search Shadow animations">
   <select id="shadowClipFamily" aria-label="Shadow animation family">
     <option value="">All families</option>
   </select>
-  <select id="shadowClipList" size="10" aria-label="Shadow enemy animations" style="width:100%;margin-top:8px"></select>
+  <select id="shadowClipList" size="10" aria-label="Shadow enemy animations"></select>
+  <p id="shadowClipDetails" role="status"></p>
   <p id="shadowClipStatus" role="status"></p>
-  <p style="text-align:right;margin-bottom:0">
-    <button id="shadowClipClose" type="button">Close</button>
-    <button id="shadowClipPlay" class="primary" type="button">Preview clip</button>
-  </p>
+  <div class="shadow-actions">
+    <button id="shadowClipPrevious" type="button">Previous</button>
+    <button id="shadowClipNext" type="button">Next</button>
+    <button id="shadowClipPlay" type="button">Replay</button>
+  </div>
+  <div class="shadow-actions">
+    <button id="shadowClipClose" type="button">Back to gesture</button>
+  </div>
 </dialog>
+    </div>
+  </main>
+</div>
+<div id="toast"></div>
 <dialog id="gameDlg">
   <h3 style="margin-top:0">Game folder</h3>
   <p style="color:var(--dim)">The folder that contains <code>Binaries\Win64\BatmanAK.exe</code>.</p>
@@ -668,7 +696,10 @@ const TOKEN = '__AKVR_TOKEN__';
 const SERVER = location.protocol.startsWith('http') && !TOKEN.startsWith('__');
 const DEFAULTS = JSON.parse(document.getElementById('akvr-defaults').textContent).gestures;
 DEFAULTS.VaultContact = {...DEFAULTS.Straight, reaction: 'RDmgType_ShockedStumble', damage: 0, keepStanding: true, allowKo: false};
+DEFAULTS.VaultRunUp = {...DEFAULTS.Straight,animation:'',damage:0,allowKo:false};
 DEFAULTS.AerialVaultPunch = {...DEFAULTS.FlurryFinisher, animation: '', targetBone: 'Chest', damage: 12, pushPower: 500, liftPower: 180};
+for (const key of ['DodgeLeft','DodgeRight','DodgeBack'])
+  DEFAULTS[key] = {...DEFAULTS.Straight,animation:'',damage:0,allowKo:false};
 const FIELD_ORDER = ['reaction', 'koReaction', 'targetBone', 'startAnimation', 'animation', 'endAnimation', 'animationToLeft', 'animationToRight', 'damage', 'pushPower', 'sideThrow', 'liftPower',
   'impulseHorizontal', 'impulseVertical', 'liftHeight', 'floatMs', 'slowMo', 'flipPitch', 'flipRoll', 'flipMs',
   'stunSeconds', 'keepStanding', 'allowKo', 'heavyImpact', 'deferOthers'];
@@ -740,8 +771,12 @@ const GESTURES = [
   { id: 'BatclawPull', group: 'Batclaw', name: 'Batclaw Pull', glyph: '⇠', desc: 'Yank pulling enemy toward Batman', dir: [-1, 0], scene: 'pull', throwHit: false, uses: ['reaction', 'animation', 'damage', 'pushPower', 'sideThrow', 'liftPower', 'keepStanding', 'deferOthers'] },
   { id: 'BatclawLaunch', group: 'Batclaw', name: 'Batclaw Launch', glyph: '⤒', desc: 'Teleport punch → upside-down slow-mo float', dir: [1, 0], scene: 'launch', throwHit: true, uses: ALL_HIT },
   { id: 'BatclawSlowMoSlam', group: 'Batclaw', name: 'Batclaw Slow-Mo Slam', glyph: '⤓', desc: 'Downward hammer slam finisher from slow-mo', dir: [1, 0], scene: 'slam', throwHit: true, uses: ALL_HIT },
+  { id: 'VaultRunUp', group: 'Jump over', name: 'Vault Run-Up', glyph: '↗', desc: 'Batman’s approach before vault contact', dir: [1,0], scene: 'hit', playerOnly: true, uses: [] },
   { id: 'VaultContact', group: 'Jump over', name: 'Vault Contact', glyph: '⤴', desc: 'Enemy reaction when Batman pushes off their shoulders', dir: [1, 0], scene: 'hit', throwHit: false, onHitOnly: true, uses: ['animation'] },
   { id: 'AerialVaultPunch', group: 'Jump over', name: 'Aerial Vault Punch', glyph: '↘', desc: 'Enemy reaction when the optional dive punch connects', dir: [1, 0], scene: 'hit', throwHit: true, onHitOnly: true, uses: ['animation'] },
+  { id: 'DodgeLeft', group: 'Dodge', name: 'Dodge Left', glyph: '←', desc: 'Batman’s left-stick evade', dir: [0,-1], scene: 'hit', playerOnly: true, uses: [] },
+  { id: 'DodgeRight', group: 'Dodge', name: 'Dodge Right', glyph: '→', desc: 'Batman’s left-stick evade', dir: [0,1], scene: 'hit', playerOnly: true, uses: [] },
+  { id: 'DodgeBack', group: 'Dodge', name: 'Dodge Back', glyph: '↓', desc: 'Batman’s left-stick evade', dir: [-1,0], scene: 'hit', playerOnly: true, uses: [] },
 ];
 for (const g of GESTURES) {
   if (g.uses.includes('animation') && !g.onHitOnly) {
@@ -780,8 +815,31 @@ let config = clone(DEFAULTS);
 let savedSnapshot = JSON.stringify(config);
 let current = 'Straight';
 let libraryPreview = null;
+let reactionVariantPreview = null;
+let batmanSoloGesture = null;
+const batmanTracks = new Map();
+const batmanTrackRequests = new Map();
+const batmanTrackErrors = new Map();
 const undoStack = [], redoStack = [];
 let gameInfo = null;
+const adaptiveGestures = new Set(['Straight','FlurryHit','FlurryFinisher','SwingLeft','SwingRight',
+  'Uppercut','HammerDown','DiagUpLeft','DiagUpRight','DiagDownLeft','DiagDownRight']);
+const reactionPhases = ['Opener','FollowUp','Finisher','Knockout'];
+const reactionSides = ['Any','Left','Center','Right'];
+const reactionZones = ['Any','Head','Chest'];
+const MAX_REACTION_VARIANTS = 24;
+const defaultVariantPhase = gesture => gesture === 'Straight' ? 'Opener' : gesture === 'FlurryHit' ? 'FollowUp' : 'Finisher';
+
+function normalizeReactionVariants(rows) {
+  if (!Array.isArray(rows)) return [];
+  return rows.slice(0,MAX_REACTION_VARIANTS).flatMap(row => {
+    if (!row || !reactionPhases.includes(row.phase)) return [];
+    const side = row.side ?? 'Any', zone = row.zone ?? 'Any';
+    if (!reactionSides.includes(side) || !reactionZones.includes(zone)) return [];
+    const choice = normalizeClip(row.choice, '');
+    return clipOf(choice).clip ? [{phase:row.phase,side,zone,choice}] : [];
+  });
+}
 
 function normalizeProfile(src, fallback) {
   const out = {};
@@ -798,6 +856,11 @@ function normalizeProfile(src, fallback) {
     }
     out[f] = v;
   }
+  if (src?.adaptiveEnabled === true) out.adaptiveEnabled = true;
+  if (/^CH_Btmn_[A-Za-z0-9_]{1,88}$/.test(src?.batmanAnimation || '')) out.batmanAnimation = src.batmanAnimation;
+  if (['Arms','FullBody'].includes(src?.batmanMask)) out.batmanMask = src.batmanMask;
+  const variants = normalizeReactionVariants(src?.reactionVariants);
+  if (variants.length) out.reactionVariants = variants;
   return out;
 }
 function normalizeConfig(doc) {
@@ -817,8 +880,8 @@ function pushUndo() {
   if (undoStack.length > 200) undoStack.shift();
   redoStack.length = 0;
 }
-function undo() { if (!undoStack.length) return; redoStack.push(JSON.stringify(config)); config = JSON.parse(undoStack.pop()); afterChange(true); }
-function redo() { if (!redoStack.length) return; undoStack.push(JSON.stringify(config)); config = JSON.parse(redoStack.pop()); afterChange(true); }
+function undo() { if (!undoStack.length) return; redoStack.push(JSON.stringify(config)); config = JSON.parse(undoStack.pop()); reactionVariantPreview = null; afterChange(true); }
+function redo() { if (!redoStack.length) return; undoStack.push(JSON.stringify(config)); config = JSON.parse(redoStack.pop()); reactionVariantPreview = null; afterChange(true); }
 function isDirty() { return JSON.stringify(config) !== savedSnapshot; }
 function sameProfile(a, b) { return JSON.stringify(normalizeProfile(a, b)) === JSON.stringify(normalizeProfile(b, b)); }
 
@@ -853,7 +916,16 @@ function renderSidebar() {
     el.innerHTML = `<div class="glyph">${g.glyph}</div><div><div class="nm"></div><div class="ds"></div></div><div class="mod" title="Changed from default"></div>`;
     el.querySelector('.nm').textContent = g.name;
     el.querySelector('.ds').textContent = g.desc;
-    el.onclick = () => { libraryPreview = null; current = g.id; renderSidebar(); renderPanel(); resetCameraForScene(); playPreview(); };
+    el.onclick = () => {
+      current = g.id;
+      batmanSoloGesture = null;
+      renderSidebar(); renderPanel();
+      if ($('shadowClipsDlg').open && !$('shadowClipGesture').disabled && G[current].uses.includes('animation')) {
+        $('shadowClipGesture').value = current;
+        $('shadowClipGesture').onchange();
+      }
+      else { libraryPreview = null; resetCameraForScene(); playPreview(); }
+    };
     nav.appendChild(el);
   }
 }
@@ -920,6 +992,173 @@ function section(title, sub) {
   return s;
 }
 
+const suggestedFreeflow = {
+  Straight: [
+    ['Opener','Combo_PunchTo_01'], ['Opener','Combo_PunchTo_02'], ['Opener','Combo_PunchTo_03'],
+    ['FollowUp','020_Gutpunch'], ['FollowUp','020_ChestPunch'],
+  ],
+  FlurryHit: [['FollowUp','020_ChestPunch','Chest'], ['FollowUp','030_ChestPunch','Chest'],
+    ['FollowUp','Combo_BeatDown_Head','Head'], ['FollowUp','Combo_BeatDown_Chest']],
+  FlurryFinisher: [['Finisher','KDwn_StraightBack'], ['Knockout','Combo_4Hit_02_Knockout'], ['Knockout','KDwn_StraightBack']],
+  SwingLeft: [['Finisher','030_Kdwn_CueLeft'], ['Knockout','Knockout_LeftHook_01']],
+  SwingRight: [['Finisher','030_Kdwn'], ['Knockout','KDwn_StraightBack']],
+  HammerDown: [['Knockout','020_Hammer_KO']],
+};
+
+function batmanAnimationEditor(gesture, profile) {
+  const area = section('Batman Animation','first-person body pose');
+  const clip = document.createElement('select');
+  clip.setAttribute('aria-label','Batman animation');
+  clip.add(new Option(gesture.id === 'DodgeLeft' ? 'Mirror Dodge Right' : 'None',''));
+  const library = [
+    ['CH_Btmn_010_Redirect_StepOn','Vault Step On'], ['CH_Btmn_010_Redirect_RunUp','Vault Run-Up'],
+    ['CH_Btmn_CapeEvade_R','Cape Evade Right'], ['CH_Btmn_CapeEvade_L','Cape Evade Left (authored)'],
+    ['CH_Btmn_CapeEvade_B','Cape Evade Back'],
+  ];
+  if (profile.batmanAnimation && !library.some(([id]) => id === profile.batmanAnimation))
+    library.push([profile.batmanAnimation,profile.batmanAnimation]);
+  for (const [id,label] of library) clip.add(new Option(label,id));
+  clip.value = profile.batmanAnimation || '';
+  const mask = document.createElement('select');
+  mask.setAttribute('aria-label','Batman body mask');
+  for (const [value,label] of [['Legs','Legs only'],['Arms','Arms only'],['FullBody','Full body']])
+    mask.add(new Option(label,value));
+  mask.value = profile.batmanMask || 'Legs';
+  const controls = document.createElement('div');
+  controls.className = 'shadow-actions';
+  controls.append(clip,mask);
+  area.appendChild(controls);
+  const moveRunUp = gesture.id === 'VaultContact' ? document.createElement('button') : null;
+  if (moveRunUp) {
+    moveRunUp.type = 'button';
+    moveRunUp.textContent = 'Move Run-Up to approach';
+    moveRunUp.hidden = profile.batmanAnimation !== 'CH_Btmn_010_Redirect_RunUp';
+    moveRunUp.disabled = Boolean(config.VaultRunUp.batmanAnimation &&
+      config.VaultRunUp.batmanAnimation !== 'CH_Btmn_010_Redirect_RunUp');
+    moveRunUp.title = moveRunUp.disabled ? 'Vault Run-Up already has a different assignment.' :
+      'Keep Run-Up for the approach and use Step On at contact.';
+    moveRunUp.onclick = () => {
+      pushUndo();
+      config.VaultRunUp.batmanAnimation = profile.batmanAnimation;
+      if (!config.VaultRunUp.batmanMask && profile.batmanMask)
+        config.VaultRunUp.batmanMask = profile.batmanMask;
+      profile.batmanAnimation = 'CH_Btmn_010_Redirect_StepOn';
+      afterChange(true);
+    };
+    controls.appendChild(moveRunUp);
+  }
+  const saveChoice = () => {
+    pushUndo();
+    if (clip.value) profile.batmanAnimation = clip.value;
+    else delete profile.batmanAnimation;
+    if (mask.value !== 'Legs') profile.batmanMask = mask.value;
+    else delete profile.batmanMask;
+    mask.disabled = !clip.value;
+    if (solo) solo.disabled = !clip.value;
+    if (moveRunUp) moveRunUp.hidden = clip.value !== 'CH_Btmn_010_Redirect_RunUp';
+    afterChange(false);
+  };
+  const solo = gesture.playerOnly ? null : document.createElement('button');
+  if (solo) {
+    solo.type = 'button';
+    solo.textContent = batmanSoloGesture === gesture.id ? 'Show both characters' : 'Preview Batman alone';
+    solo.disabled = !clip.value;
+    solo.onclick = () => {
+      batmanSoloGesture = batmanSoloGesture === gesture.id ? null : gesture.id;
+      renderPanel();
+      resetCameraForScene();
+      playPreview();
+    };
+    controls.appendChild(solo);
+  }
+  clip.onchange = mask.onchange = saveChoice;
+  mask.disabled = !clip.value;
+  const hint = document.createElement('p');
+  hint.className = 'hint';
+  hint.textContent = gesture.id === 'VaultRunUp'
+    ? 'This pose plays during the approach. Set the push-off pose separately under Vault Contact.'
+    : gesture.playerOnly
+    ? 'Click the left stick and push in this direction to evade. This move needs no enemy.'
+    : 'Arms only and Full body add authored shoulder motion. Both wrists stay tracked in game.';
+  area.appendChild(hint);
+  return area;
+}
+
+function adaptiveReactionEditor() {
+  const gesture = current, profile = config[gesture];
+  const rows = profile.reactionVariants || [];
+  const editor = document.createElement('details');
+  editor.className = 'adv';
+  editor.open = !!profile.adaptiveEnabled || rows.length > 0;
+  editor.innerHTML = `<summary>Adaptive reactions</summary>
+    <label class="tog"><input class="adaptiveEnabled" type="checkbox"><span>Choose reactions by combo phase and impact</span></label>
+    <div class="hint">Applies to grounded Freeflow hits on standard thugs. The On hit clip remains the fallback. Imported variants use in-place playback.</div>
+    <div class="shadow-actions"></div><div class="variantRows"></div>`;
+  const enabled = editor.querySelector('.adaptiveEnabled');
+  enabled.checked = !!profile.adaptiveEnabled;
+  enabled.onchange = () => {
+    pushUndo();
+    if (enabled.checked) profile.adaptiveEnabled = true;
+    else delete profile.adaptiveEnabled;
+    afterChange(false);
+  };
+  const actions = editor.querySelector('.shadow-actions');
+  const button = (parent, label, fn) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = label; b.onclick = fn; parent.appendChild(b);
+    return b;
+  };
+  const updateRows = next => {
+    pushUndo();
+    reactionVariantPreview = null;
+    profile.reactionVariants = next;
+    afterChange(true);
+  };
+  const onHit = clipOf(profile.animation);
+  button(actions,'Copy On hit to set',() => updateRows([...rows,{
+    phase:defaultVariantPhase(gesture),side:'Any',zone:'Any',choice:packClip(onHit),
+  }])).disabled = !onHit.clip || rows.length >= MAX_REACTION_VARIANTS;
+  button(actions,'Add Shadow variant…',() => openShadowClips('variant','addable')).disabled = !SERVER || !LIB || rows.length >= MAX_REACTION_VARIANTS;
+  const suggestions = (suggestedFreeflow[gesture] || []).flatMap(([phase,suffix,zone = 'Any']) => {
+    const clip = 'AKVR_Shadow_BsAi_' + suffix;
+    return CLIPS[clip] && !rows.some(row => row.phase === phase && row.side === 'Any' &&
+      row.zone === zone && clipOf(row.choice).clip === clip)
+      ? [{phase,side:'Any',zone,choice:packClip({...clipOf(clip),inPlace:true})}] : [];
+  });
+  if (suggestions.length) button(actions,'Add suggested clips',() => {
+    updateRows([...rows,...suggestions].slice(0,MAX_REACTION_VARIANTS));
+  }).disabled = rows.length >= MAX_REACTION_VARIANTS;
+  const list = editor.querySelector('.variantRows');
+  rows.forEach((row,index) => {
+    const card = document.createElement('div');
+    card.className = 'ctl';
+    const name = document.createElement('div');
+    name.className = 'hint';
+    name.textContent = clipOf(row.choice).clip;
+    card.appendChild(name);
+    const fields = document.createElement('div');
+    fields.className = 'shadow-actions';
+    card.appendChild(fields);
+    for (const [field,label,values] of [
+      ['phase','Combo phase',reactionPhases],['side','Impact side',reactionSides],['zone','Impact zone',reactionZones],
+    ]) {
+      const select = document.createElement('select');
+      select.setAttribute('aria-label',label);
+      for (const value of values) select.add(new Option(value === 'FollowUp' ? 'Follow-up' : value,value));
+      select.value = row[field];
+      select.onchange = () => updateRows(rows.map((item,i) => i === index ? {...item,[field]:select.value} : item));
+      fields.appendChild(select);
+    }
+    button(fields,'Preview',() => { reactionVariantPreview = {gesture,index}; renderPanel(); playPreview(); });
+    button(fields,'Remove',() => updateRows(rows.filter((_,i) => i !== index)));
+    list.appendChild(card);
+  });
+  if (reactionVariantPreview?.gesture === gesture) button(actions,'Preview saved On hit',() => {
+    reactionVariantPreview = null; renderPanel(); playPreview();
+  });
+  return editor;
+}
+
 function renderPanel() {
   const g = G[current], p = config[current];
   const panel = $('panel');
@@ -929,6 +1168,8 @@ function renderPanel() {
   head.querySelector('h2').textContent = `${g.glyph}  ${g.name}`;
   head.querySelector('p').textContent = `${g.desc} · JSON key "${g.id}"`;
   panel.appendChild(head);
+  if (g.id !== 'CapeStun') panel.appendChild(batmanAnimationEditor(g,p));
+  if (g.playerOnly) return;
 
   const pre = document.createElement('div'); pre.className = 'presets';
   const addBtn = (label, title, fn) => { const b = document.createElement('button'); b.textContent = label; b.title = title; b.onclick = fn; pre.appendChild(b); return b; };
@@ -941,6 +1182,7 @@ function renderPanel() {
   // 1. Reaction style
   const s1 = section('Reaction Style', 'which game animation plays');
   s1.appendChild(animationPicker());
+  if (adaptiveGestures.has(current)) s1.appendChild(adaptiveReactionEditor());
   const c1 = document.createElement('div'); c1.className = 'ctl'; c1.dataset.field = 'reaction';
   c1.innerHTML = `<div class="row"><span class="lbl">Reaction Style</span></div><div class="slot" style="margin-top:4px"></div><div class="hint">Animation the enemy plays when the hit lands and they survive.</div>`;
   c1.querySelector('.slot').appendChild(reactionSelect('reaction'));
@@ -1072,6 +1314,7 @@ function animationPicker() {
     </div>
     <div class="animrow"><input type="search" class="animSearch"><button class="prev" title="Previous clip">◀</button><button class="next" title="Next clip">▶</button></div>
     <select class="animList" size="9"></select>
+    <button class="browseShadow" type="button">Add from Shadow Research…</button>
     <label class="tog" style="margin-top:4px"><input type="checkbox" class="animMirror"><span>Mirror (play it toward the opposite side)</span></label>
     <label class="tog" style="margin-top:4px"><input type="checkbox" class="animInPlace"><span>Keep in place (lock root position — no sliding/teleporting)</span></label>
     <div class="clipEdit">
@@ -1098,6 +1341,11 @@ function animationPicker() {
   const cp = wrap.querySelector('.clipPitch'), cr = wrap.querySelector('.clipRoll');
   const ox = wrap.querySelector('.clipOffX'), oy = wrap.querySelector('.clipOffY'), oz = wrap.querySelector('.clipOffZ');
   const tabs = wrap.querySelector('.slotTabs');
+  const browseShadow = wrap.querySelector('.browseShadow');
+  const canUseShadow = !['startAnimation', 'endAnimation'].includes(clipSlot);
+  browseShadow.hidden = !canUseShadow;
+  browseShadow.disabled = !SERVER || !LIB;
+  browseShadow.onclick = () => openShadowClips(clipSlot, 'addable');
   const pairBar = wrap.querySelector('.mirrorPairBar');
   for (const [field, label] of slots) {
     const hasClip = !!clipOf(config[current][field]).clip;
@@ -1142,6 +1390,7 @@ function animationPicker() {
   let dragging = false;
   const store = (changes, commit) => {
     libraryPreview = null;
+    reactionVariantPreview = null;
     if (commit) pushUndo(); else if (!dragging) { pushUndo(); dragging = true; }
     config[current][clipSlot] = packClip(Object.assign(cur(), changes));
     if (oppId && autoMirrorPair) mirrorToOpposite(current);
@@ -1177,14 +1426,14 @@ function animationPicker() {
         (!q || c.name.toLowerCase().includes(q) || set.label.toLowerCase().includes(q)));
       if (!clips.length) continue;
       const og = document.createElement('optgroup'); og.label = `${set.label} · ${set.set}`;
-      for (const c of clips) { const o = document.createElement('option'); o.value = c.name; o.textContent = `${c.name}  (${c.duration.toFixed(1)} s)`; og.appendChild(o); }
+      for (const c of clips) { const o = document.createElement('option'); o.value = c.name; o.textContent = c.unloaded ? c.name : `${c.name}  (${c.duration.toFixed(1)} s)`; og.appendChild(o); }
       list.appendChild(og);
     }
     list.value = cur().clip;
   };
   const show = () => {
     const ch = cur(), c = CLIPS[ch.clip];
-    val.textContent = ch.clip ? (c ? `${c.duration.toFixed(2)} s${ch.mirror ? ' · mirrored' : ''}` : 'not in library')
+    val.textContent = ch.clip ? (c?.unloaded ? 'Loading clip…' : c ? `${c.duration.toFixed(2)} s${ch.mirror ? ' · mirrored' : ''}` : 'not in library')
       : (clipSlot === 'startAnimation' || clipSlot === 'endAnimation' ? 'none' : clipSlot === 'animation' ? 'game default' : 'same as Main');
     mirror.checked = ch.mirror; mirror.disabled = !ch.clip || !!c?.imported;
     inPlace.checked = !!ch.inPlace; inPlace.disabled = !ch.clip;
@@ -1195,8 +1444,8 @@ function animationPicker() {
     else if (!ch.clip && current === 'AerialVaultPunch') hint.textContent = 'An empty slot uses the Flurry Finisher animation.';
     else if (!ch.clip && current === 'VaultContact') hint.textContent = 'An empty slot uses Knight’s Redirect Stumble.';
     else hint.textContent = defaultHint;
-    edit.style.display = c ? '' : 'none';
-    if (!c) return;
+    edit.style.display = c && !c.unloaded ? '' : 'none';
+    if (!c || c.unloaded) return;
     const dur = c.duration;
     for (const el of [ws, we]) { el.min = 0; el.max = dur.toFixed(2); el.step = 0.01; }
     const w = clipWindow(c, ch);
@@ -1435,8 +1684,9 @@ function addImportedTracks(library, encoded, motionKeys) {
     // Group exact exported playback matches while keeping every clip key valid for saved profiles.
     const key = JSON.stringify([raw.Rate,raw.Bones,raw.Frames,raw.OpeningFacing ?? null,
       raw.RootReferenceZ ?? null,raw.SupportFloor ?? null,clip.groundedContact,clip.cueKnockdown]);
-    clip.motionAlias = motionKeys.get(key);
-    if (!clip.motionAlias) motionKeys.set(key,clip.name);
+    const identical = motionKeys.get(key);
+    if (identical) identical.push(clip);
+    else motionKeys.set(key,[clip]);
     let group = library.sets.find(set => set.set === 'AKVR_Shadow');
     if (!group) {
       group = {set: 'AKVR_Shadow', label: 'Shadow imports', clips: []};
@@ -1448,9 +1698,44 @@ function addImportedTracks(library, encoded, motionKeys) {
 {
   const motionKeys = new Map();
   for (const payload of '__AKVR_IMPORTED_TRACKS_B64__'.split('.')) addImportedTracks(LIB, payload, motionKeys);
+  for (const matches of motionKeys.values()) {
+    if (matches.length < 2) continue;
+    matches.sort((a,b) => a.name.length-b.name.length || a.name.localeCompare(b.name));
+    for (const alias of matches.slice(1)) alias.motionAlias = matches[0].name;
+  }
 }
 const CLIPS = {};
 if (LIB) for (const set of LIB.sets) for (const c of set.clips) CLIPS[c.name] = Object.assign(c, { set: set.set, label: set.label });
+const loadingShadowClips = new Map();
+function registerShadowClip(clip) {
+  let group = LIB.sets.find(set => set.set === 'AKVR_Shadow');
+  if (!group) {
+    group = {set:'AKVR_Shadow',label:'Shadow imports',clips:[]};
+    LIB.sets.push(group);
+  }
+  const index = group.clips.findIndex(entry => entry.name === clip.name);
+  Object.assign(clip,{set:group.set,label:group.label});
+  if (index < 0) group.clips.push(clip);
+  else group.clips[index] = clip;
+  CLIPS[clip.name] = clip;
+  return clip;
+}
+async function indexInstalledShadowClips() {
+  if (!SERVER || !LIB) return;
+  const {names} = await api('/api/installed-clips');
+  for (const name of names) if (!CLIPS[name]) registerShadowClip({name,imported:true,unloaded:true});
+}
+function loadShadowClip(name) {
+  if (!CLIPS[name]?.unloaded) return Promise.resolve(CLIPS[name]);
+  if (!loadingShadowClips.has(name)) {
+    loadingShadowClips.set(name,api('/api/installed-clip?name='+encodeURIComponent(name)).then(raw => {
+      const clip = decodeImportedTracks(LIB,raw);
+      if (!clip || clip.name !== name) throw Error('Installed clip does not match the preview rig.');
+      return registerShadowClip(clip);
+    }).finally(() => loadingShadowClips.delete(name)));
+  }
+  return loadingShadowClips.get(name);
+}
 const BONE = LIB ? Object.fromEntries(LIB.bones.map((b, i) => [b.name, i])) : {};
 function decodeI16(b64) {
   const bin = atob(b64), u8 = new Uint8Array(bin.length);
@@ -1535,7 +1820,7 @@ function previewSide(g) {
 }
 function clipData(name) {
   const c = typeof name === 'object' ? name : name && CLIPS[name];
-  if (!c) return null;
+  if (!c || c.unloaded) return null;
   if (!c.r) {
     c.r = decodeI16(c.rot); c.p = decodeI16(c.root);
   }
@@ -1610,6 +1895,7 @@ function decideKo(g, p, finalBlow) {
 
 function simulate(gid, p, opt) {
   const g = G[gid], scene = g.scene;
+  const previewOnly = Boolean(opt.importClip);
   const aerialVault = gid === 'AerialVaultPunch';
   if (aerialVault) {
     const inherited = config.FlurryFinisher;
@@ -1633,7 +1919,7 @@ function simulate(gid, p, opt) {
   if (gid === 'DiagUpLeft' && choice.clip === 'AKVR_Shadow_BsAi_030_Kdwn' && CLIPS.AKVR_Shadow_BsAi_030_Kdwn_CueLeft)
     choice.clip = 'AKVR_Shadow_BsAi_030_Kdwn_CueLeft';
   const clip = clipData(opt.importClip || choice.clip);
-  if (clip?.cueKnockdown) choice.inPlace = true;
+  if (opt.importClip || clip?.cueKnockdown) choice.inPlace = true;
   const cueLane = clip?.cueKnockdown && !opt.importClip
     ? gid === 'DiagUpLeft' ? -24 : gid === 'DiagUpRight' ? 24 : 0 : 0;
   const win = clip ? clipWindow(clip, choice) : null;
@@ -1661,6 +1947,7 @@ function simulate(gid, p, opt) {
   const mainEndT = win ? (win.len <= importedWindow * importedSlow
     ? win.len / importedSlow : win.len + (1-importedSlow)*importedWindow) : 0;
   if (clip) tEnd = Math.max(tEnd, mainEndT + (endWin ? endWin.len + 0.8 : (choice.end > 0 ? 1.1 : 0.8)));
+  if (previewOnly) { t0 = 0; tEnd = Math.max(DT,Math.ceil(mainEndT / DT) * DT); }
   const launchProfile = config.BatclawLaunch;
 
   // Air effect window (real time): generic hits restore after max(flip, float) + 60 ms; launch hangs for floatMs.
@@ -1682,7 +1969,7 @@ function simulate(gid, p, opt) {
       if (scene === 'pull' && t > -0.3) { st.hookT = 1; }
     }
     // ── Impact
-    if (t >= 0 && !impactDone) {
+    if (!previewOnly && t >= 0 && !impactDone) {
       impactDone = true;
       events.push({ t: 0, type: 'impact' });
       if (scene === 'launch') { st.x = STANDOFF; if (!clip) st.z += 42; }
@@ -1766,7 +2053,7 @@ function simulate(gid, p, opt) {
       lieSign: st.lieSign, yaw: st.yaw, dil, down: st.down, getUp: st.getUpAt > 0 ? t - st.getUpAt : -1,
       hook: (scene === 'hook' || scene === 'pull') && t > -0.25 && (scene === 'hook' || st.pullT < 0 || t < 0.25) });
   }
-  return { frames, events, kind, rid, ko, scene, gid, h, airEnd, airActive, t0,
+  return { frames, events, kind, rid, ko, scene, gid, h, airEnd, airActive, t0, previewOnly,
     startClip, startChoice, startWin, clip, choice, win, mainEndT, clipElapsed, endClip, endChoice, endWin, side: pushSide };
 }
 
@@ -1859,13 +2146,63 @@ function batmanPose(sim, t) {
 
 // ───────────────────────────── Mannequin geometry ─────────────────────────────
 const ENEMY_COL = { jacket: '#5d7088', shirt: '#9aa6b5', pants: '#343a46', skin: '#c99877', boot: '#1d2026' };
-const BAT_COL = { jacket: '#2a2e36', shirt: '#2a2e36', pants: '#22252c', skin: '#2a2e36', boot: '#15171b', belt: '#d6a92e' };
+const BAT_COL = { jacket: '#404854', shirt: '#373d48', pants: '#343c49', skin: '#404854', boot: '#272d36', belt: '#d6a92e' };
+
+function playerTrackRotation(track, name, t) {
+  if (!track?.data || t < 0 || t >= track.duration) return null;
+  const leg = /(Thigh|Calf|Foot|Toe0)$/.test(name);
+  const arm = /(Clavicle|UpperArm|Forearm|Hand)$/.test(name);
+  if ((track.mask === 'Legs' && !leg) || (track.mask === 'Arms' && !arm)) return null;
+  let bone = name;
+  if (track.mirror) bone = name.replace(/^([LR])_/, (_,side) => side === 'L' ? 'R_' : 'L_');
+  const keys = track.data.Bones['Bip01_' + bone];
+  if (!keys?.length) return null;
+  let sourceTime = t / track.duration * track.sourceDuration;
+  if (track.redirectPlant) {
+    const plantSeconds = 0.20, plantSourceSeconds = 0.036;
+    const release = clamp((t - plantSeconds) / (track.duration - plantSeconds), 0, 1);
+    sourceTime = t < plantSeconds ? t / plantSeconds * plantSourceSeconds
+      : plantSourceSeconds + release * (track.sourceDuration - plantSourceSeconds);
+  }
+  const frame = clamp(sourceTime * track.data.Rate, 0, keys.length - 1);
+  const index = Math.floor(frame);
+  const a = keys[index], b = keys[Math.min(index + 1, keys.length - 1)];
+  const sign = a.reduce((sum,v,i) => sum + v*b[i],0) < 0 ? -1 : 1;
+  let q = a.map((v,i) => lerp(v,sign*b[i],frame-index));
+  if (track.mirror) { q[0] *= -1; q[2] *= -1; }
+  if (name === 'L_Thigh' && (track.redirectRunUp || track.redirectPlant)) {
+    const reach = track.redirectRunUp ? smooth(clamp((t - 0.10) / 0.15,0,1))
+      : 1 - smooth(clamp((t - 0.15) / 0.30,0,1));
+    const s = Math.sin(-0.185 * reach), c = Math.cos(-0.185 * reach);
+    const [x,y,z,w] = q;
+    q = [c*x+s*z, c*y+s*w, c*z-s*x, c*w-s*y];
+  }
+  const weight = smooth(clamp(t / 0.10,0,1)) *
+    (track.redirectRunUp ? 1 : smooth(clamp((track.duration - t) / 0.12,0,1)));
+  const wSign = q[3] < 0 ? -1 : 1;
+  const blended = q.map((v,i) => lerp(i === 3 ? 1 : 0,wSign*v,weight));
+  const length = Math.hypot(...blended) || 1;
+  return quatMat(...blended.map(v=>v/length));
+}
 
 function buildFigure(root, P, col, out, opts = {}) {
   const box = (f, c, s, color, tag) => out.push({ f, c, s, color, tag });
+  const joint = (name, parent, offset, rest = I3) => {
+    if (!opts.track) return child(parent,offset,rest);
+    const base = parent.base || parent.R;
+    const delta = /(?:UpperArm|Forearm|Hand)$/.test(name) ? null : playerTrackRotation(opts.track,name,opts.time);
+    const inverse = [base[0],base[3],base[6],base[1],base[4],base[7],base[2],base[5],base[8]];
+    const local = delta ? mm(mm(mm(inverse,delta),base),rest) : rest;
+    return {...child(parent,offset,local),base:mm(base,rest)};
+  };
+  if (opts.track) root = joint('Pelvis',root,[0,0,0]);
   box(root, [0, 0, 2], [20, 32, 16], col.belt || col.pants);
-  const spine = child(root, [0, 0, 6], mm(mm(ry(P.spineP), rx(P.spineR)), rz(P.spineY)));
+  let spine = joint('Spine',root,[0,0,6],mm(mm(ry(P.spineP),rx(P.spineR)),rz(P.spineY)));
   box(spine, [0, 0, 14], [19, 30, 22], col.shirt);
+  if (opts.track) {
+    spine = joint('Spine1',spine,[0,0,0]);
+    spine = joint('Spine2',spine,[0,0,0]);
+  }
   box(spine, [0, 0, 38], [25, 42, 28], col.jacket, 'chest');
   const neck = child(spine, [0, 0, 53], mm(ry(P.neckP), rz(P.headY)));
   box(neck, [1, 0, 13], [21, 19, 24], col.skin, 'head');
@@ -1873,20 +2210,29 @@ function buildFigure(root, P, col, out, opts = {}) {
   const hands = [];
   for (let i = 0; i < 2; i++) {
     const s = i === 1 ? 1 : -1;
-    const sh = child(spine, [0, s * 24, 46], mm(mm(rz(P.shY[i] || 0), ry(-P.shP[i])), rx(s * P.shR[i])));
+    const prefix = i === 0 ? 'L_' : 'R_';
+    const clavicle = joint(prefix+'Clavicle',spine,[0,s*24,46]);
+    const sh = joint(prefix+'UpperArm',clavicle,[0,0,0],mm(mm(rz(P.shY[i] || 0),ry(-P.shP[i])),rx(s*P.shR[i])));
     box(sh, [0, 0, -14], [10, 10, 28], col.jacket);
-    const el = child(sh, [0, 0, -28], ry(-P.elb[i]));
+    const el = joint(prefix+'Forearm',sh,[0,0,-28],ry(-P.elb[i]));
     box(el, [0, 0, -13], [9, 9, 26], col.jacket);
-    box(el, [0, 0, -30], [10, 9, 10], opts.bat ? '#1b1d22' : col.skin);
-    hands.push(child(el, [0, 0, -30]));
+    const hand = joint(prefix+'Hand',el,[0,0,-30]);
+    box(hand, [0, 0, 0], [10, 9, 10], opts.bat ? '#1b1d22' : col.skin);
+    hands.push(hand);
   }
   for (let i = 0; i < 2; i++) {
     const s = i === 1 ? 1 : -1;
-    const hip = child(root, [0, s * 10, -4], mm(ry(-P.hipP[i]), rx(s * P.hipR[i])));
+    const prefix = i === 0 ? 'L_' : 'R_';
+    const hip = joint(prefix+'Thigh',root,[0,s*10,-4],mm(ry(-P.hipP[i]),rx(s*P.hipR[i])));
     box(hip, [0, 0, -22], [14, 14, 44], col.pants);
-    const kn = child(hip, [0, 0, -44], ry(P.knee[i]));
+    const kn = joint(prefix+'Calf',hip,[0,0,-44],ry(P.knee[i]));
     box(kn, [0, 0, -21], [12, 12, 42], col.pants);
-    box(kn, [7, 0, -45], [26, 11, 8], col.boot);
+    const foot = joint(prefix+'Foot',kn,[0,0,-45]);
+    if (opts.track) {
+      const toe = joint(prefix+'Toe0',foot,[8,0,0]);
+      box(foot,[0,0,0],[14,11,8],col.boot);
+      box(toe,[6,0,-1],[13,11,7],col.boot);
+    } else box(foot,[7,0,0],[26,11,8],col.boot);
   }
   return { spine, neck, hands };
 }
@@ -1981,7 +2327,7 @@ function activeClipStage(sim, t) {
       const et = t - endT;
       return { stage: 'After hit', clip: sim.endClip, choice: sim.endChoice, win: sim.endWin, localT: clamp(et, 0, sim.endWin.len), blendOut: sim.endChoice.end > 0 && et > sim.endWin.len, over: et - sim.endWin.len };
     }
-    const blendOut = (sim.choice.end > 0 || sim.clip.imported && !sim.ko.endsKo) && t > endT;
+    const blendOut = !sim.previewOnly && (sim.choice.end > 0 || sim.clip.imported && !sim.ko.endsKo) && t > endT;
     return { stage: 'On hit', clip: sim.clip, choice: sim.choice, win: sim.win,
       localT: clamp(sim.clipElapsed ? sim.clipElapsed(t) : t, 0, sim.win.len), blendOut, over: t - endT };
   }
@@ -2123,12 +2469,14 @@ function draw() {
   }
   // shadows
   for (const [i, s] of [[0, 0, 0], [f.x, f.y, f.z + f.lift]].entries()) {
+    if (sim.previewOnly && i === 0) continue;
+    if (sim.batmanOnly && i === 1) continue;
     const k = 1 / (1 + s[2] / 150);
     const poly = floorPoly(B, s[0], s[1], 34 * k + (i === 0 ? 0 : f.lying * 40), 26 * k);
     if (poly) { ctx.fillStyle = `rgba(0,0,0,${0.45 * k})`; pathPoly(ctx, poly); ctx.fill(); }
   }
   // trajectory
-  if ($('optPath').checked) {
+  if (!sim.batmanOnly && $('optPath').checked) {
     ctx.setLineDash([4, 5]); ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(242,179,61,.75)';
     ctx.beginPath(); let started = false;
     for (let i = 0; i < sim.frames.length; i += 3) {
@@ -2148,33 +2496,34 @@ function draw() {
 
   // characters
   const boxes = [];
-  const bp = batmanPose(sim, f.t);
+  const bp = sim.batmanOnly || sim.gid === 'VaultContact' && sim.batman ? guardPose() : batmanPose(sim, f.t);
   const bRoot = { R: rz(0), T: [0, 0, legHeight(bp)] };
-  const bat = buildFigure(bRoot, bp, BAT_COL, boxes, { bat: true });
-  const batBoxCount = boxes.length;
+  const bat = sim.previewOnly ? null : buildFigure(bRoot, bp, BAT_COL, boxes, { bat:true, track:sim.batman, time:f.t });
   const enemyBoxes = [];
   let en;
-  const stage = activeClipStage(sim, f.t);
+  const stage = sim.batmanOnly ? null : activeClipStage(sim, f.t);
   if (stage) {
     const pts = buildClipFigure(sim, stage, f, enemyBoxes);
     const fake = T => ({ R: I3, T });
     en = { spine: fake(sub(pts.chest, [0, 0, 36])), neck: fake(sub(pts.head, [0, 0, 13])) };
-  } else {
+  } else if (!sim.batmanOnly) {
     const ef = enemyFrame(f, sim);
     en = buildFigure(ef.root, ef.P, ENEMY_COL, enemyBoxes);
   }
   const p = config[sim.gid];
   const boneTag = p.targetBone === 'Chest' ? 'chest' : p.targetBone === 'Head' ? 'head' : (G[sim.gid].throwHit ? 'head' : 'chest');
-  const hl = f.t > -0.45 && f.t < 0.12 && !['cape', 'hook', 'pull'].includes(sim.scene) ? { tag: boneTag, color: '#ffcc55' } : null;
+  const hl = !sim.previewOnly && f.t > -0.45 && f.t < 0.12 && !['cape', 'hook', 'pull'].includes(sim.scene) ? { tag: boneTag, color: '#ffcc55' } : null;
   const faces = [];
   emitFaces(B, boxes, faces, null);
   emitFaces(B, enemyBoxes, faces, hl);
   // Batman's cape (two quads hanging behind the shoulders)
-  const capeTop = [add(bat.spine.T, mv(bat.spine.R, [-14, -26, 50])), add(bat.spine.T, mv(bat.spine.R, [-14, 26, 50]))];
-  const flare = sim.gid === 'CapeStun' ? smooth(clamp((f.t + 0.25) / 0.25, 0, 1)) * clamp(1 - (f.t - 0.1) / 0.5, 0, 1) : 0;
-  const capeBot = [[-30 - 10 * flare, -45 - 70 * flare, 14 + 60 * flare], [-30 - 10 * flare, 45 + 70 * flare, 14 + 60 * flare]];
-  const cq = [capeTop[0], capeTop[1], capeBot[1], capeBot[0]].map(q => project(B, q));
-  if (cq.every(Boolean)) faces.push({ pts: cq, depth: (cq[0][2] + cq[2][2]) / 2 + 6, color: '#181a1f' });
+  if (bat) {
+    const capeTop = [add(bat.spine.T, mv(bat.spine.R, [-14, -26, 50])), add(bat.spine.T, mv(bat.spine.R, [-14, 26, 50]))];
+    const flare = sim.gid === 'CapeStun' ? smooth(clamp((f.t + 0.25) / 0.25, 0, 1)) * clamp(1 - (f.t - 0.1) / 0.5, 0, 1) : 0;
+    const capeBot = [[-30 - 10 * flare, -45 - 70 * flare, 14 + 60 * flare], [-30 - 10 * flare, 45 + 70 * flare, 14 + 60 * flare]];
+    const cq = [capeTop[0], capeTop[1], capeBot[1], capeBot[0]].map(q => project(B, q));
+    if (cq.every(Boolean)) faces.push({ pts: cq, depth: (cq[0][2] + cq[2][2]) / 2 + 6, color: '#181a1f' });
+  }
   faces.sort((a, b) => b.depth - a.depth);
   for (const fc of faces) {
     ctx.fillStyle = fc.color; pathPoly(ctx, fc.pts); ctx.fill();
@@ -2182,14 +2531,14 @@ function draw() {
   }
 
   // Batclaw cable
-  if (f.hook) {
+  if (bat && en && f.hook) {
     const a = project(B, bat.hands[1].T), b = project(B, add(en.spine.T, mv(en.spine.R, [0, 0, 36])));
     if (a && b) { ctx.strokeStyle = '#9fb4c8'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
   }
   // impact flashes
   for (const e of sim.events) {
     const age = f.t - e.t;
-    if (e.type === 'impact' && age >= 0 && age < 0.22) {
+    if (en && e.type === 'impact' && age >= 0 && age < 0.22) {
       const at = boneTag === 'head' ? add(en.neck.T, mv(en.neck.R, [0, 0, 13])) : add(en.spine.T, mv(en.spine.R, [0, 0, 38]));
       const pp = project(B, at); if (!pp) continue;
       const r = 10 + age * 160, a = 1 - age / 0.22;
@@ -2200,7 +2549,7 @@ function draw() {
     }
   }
   // shock sparks / stun stars
-  const head = project(B, add(en.neck.T, mv(en.neck.R, [0, 0, 30])));
+  const head = en ? project(B, add(en.neck.T, mv(en.neck.R, [0, 0, 30]))) : null;
   if (sim.kind === 'shock' && f.t >= 0 && f.t < 1.1 && head) {
     ctx.strokeStyle = '#7fd8ff'; ctx.lineWidth = 1.6;
     for (let i = 0; i < 6; i++) {
@@ -2221,9 +2570,17 @@ function draw() {
   }
   // HUD tags
   const hudR = R[sim.rid];
-  tags.unshift(['', stage
-    ? `${stage.stage}: ${stage.clip.name}${stage.choice.mirror ? ' (mirrored)' : ''} · plays ${stage.win.start.toFixed(2)}–${stage.win.end.toFixed(2)} s of ${stage.clip.duration.toFixed(2)} s${stage.choice.turn ? ` · turned ${stage.choice.turn}°` : ''} (${stage.clip.set})`
+  if (!sim.batmanOnly) tags.unshift(['', stage
+    ? `${sim.previewOnly ? 'Clip preview' : stage.stage}: ${stage.clip.name}${stage.choice.mirror ? ' (mirrored)' : ''} · plays ${stage.win.start.toFixed(2)}–${stage.win.end.toFixed(2)} s of ${stage.clip.duration.toFixed(2)} s${stage.choice.turn ? ` · turned ${stage.choice.turn}°` : ''} (${stage.clip.set})`
     : `${hudR ? hudR.label : sim.rid} · ${sim.rid}`]);
+  if (sim.batman) {
+    const track = sim.batman;
+    const status = batmanTrackErrors.get(track.name);
+    const label = track.mask === 'FullBody' ? 'Full body' : track.mask + ' only';
+    tags.unshift([status ? 'warn' : '', status || (track.data
+      ? `Batman · ${track.name}${track.mirror ? ' (mirrored)' : ''} · ${label}`
+      : `Loading Batman animation · ${track.name}`)]);
+  } else if (sim.batmanOnly) tags.unshift(['','Batman · No animation assigned']);
   if (f.z + f.lift > 4 && f.t >= 0) tags.push(['', `airborne ${((f.z + f.lift) / 100).toFixed(2)} m`]);
   if (sim.events.some(e => e.type === 'ko' && f.t >= e.t)) tags.push(['ko', 'KO']);
   if (f.getUp >= 0 && f.getUp < 0.9) tags.push(['', 'getting back up']);
@@ -2238,15 +2595,94 @@ function draw() {
 
 // ───────────────────────────── Playback ─────────────────────────────
 let previewTimer = 0, scrubbing = false;
+function previewVariant() {
+  return reactionVariantPreview?.gesture === current
+    ? config[current].reactionVariants?.[reactionVariantPreview.index] : null;
+}
+function previewProfile() {
+  const profile = config[current], variant = previewVariant();
+  if (!variant) return profile;
+  const choice = clipOf(variant.choice);
+  if (CLIPS[choice.clip]?.imported) choice.inPlace = true;
+  return {...profile, animation:packClip(choice), animationToLeft:'', animationToRight:''};
+}
+function batmanPreviewChoice(gesture) {
+  const mirror = gesture === 'DodgeLeft' && !config[gesture].batmanAnimation;
+  let profile = config[mirror ? 'DodgeRight' : gesture];
+  if (gesture === 'VaultRunUp' && !profile.batmanAnimation &&
+      config.VaultContact.batmanAnimation === 'CH_Btmn_010_Redirect_RunUp') profile = config.VaultContact;
+  const name = gesture === 'VaultContact' && profile.batmanAnimation === 'CH_Btmn_010_Redirect_RunUp'
+    ? 'CH_Btmn_010_Redirect_StepOn' : profile.batmanAnimation;
+  if (!name) return null;
+  const data = batmanTracks.get(name);
+  const dodge = gesture.startsWith('Dodge');
+  const duration = dodge ? 0.65 : gesture === 'VaultRunUp' ? 0.44 : gesture === 'VaultContact' ? 0.62 : data?.Duration || 1;
+  const redirectRunUp = gesture === 'VaultRunUp' && name === 'CH_Btmn_010_Redirect_RunUp';
+  const redirectPlant = gesture === 'VaultContact' && name === 'CH_Btmn_010_Redirect_StepOn';
+  return {name, data, mirror, duration, mask:profile.batmanMask || 'Legs',
+    redirectPlant, redirectRunUp, sourceDuration:Math.min(dodge ? 1 : redirectRunUp ? 0.43 :
+      gesture === 'VaultRunUp' ? duration*1.6 : Infinity,data?.Duration || 1)};
+}
+
+function loadBatmanPreview(choice) {
+  const {name} = choice;
+  if (!SERVER) { batmanTrackErrors.set(name,'Open the tuner server to preview Batman’s installed clips.'); return null; }
+  if (batmanTrackRequests.has(name)) return batmanTrackRequests.get(name);
+  batmanTrackErrors.delete(name);
+  const promise = api('/api/batman-clip?name='+encodeURIComponent(name)).then(data => {
+    if (data.Name !== name || data.Space !== 'BatmanForwardRightUpDeltaV1' || data.Rate !== 30 ||
+        !Number.isFinite(data.Duration) || data.Duration <= 0 || !data.Bones)
+      throw new Error('Batman animation data is invalid.');
+    batmanTracks.set(name,data);
+    return true;
+  }).catch(error => {
+    batmanTrackErrors.set(name,error.message);
+    return false;
+  }).finally(() => batmanTrackRequests.delete(name));
+  batmanTrackRequests.set(name,promise);
+  return promise;
+}
+
 function buildSim() {
   if (libraryPreview) {
     const base = { ...DEFAULTS.Straight, animation:'', animationToLeft:'', animationToRight:'', startAnimation:'', endAnimation:'' };
     sim = simulate('Straight', base, { finalBlow:false, chainSlam:false, importClip:libraryPreview });
   } else {
-    sim = simulate(current, config[current], { finalBlow: $('optKo').checked, chainSlam: false });
+    const batman = batmanPreviewChoice(current);
+    if (G[current].playerOnly || batmanSoloGesture === current) {
+      const end = Math.ceil(((batman?.duration || 0.52) + 0.25) / DT);
+      const frames = Array.from({length:end+1},(_,i) => ({t:i*DT,x:0,y:0,z:0,lift:0,lying:0,dil:1}));
+      sim = {gid:current, t0:0, frames, events:[], batmanOnly:true, batman};
+      return;
+    }
+    const variant = previewVariant();
+    sim = simulate(current, previewProfile(), { finalBlow: variant ? variant.phase === 'Knockout' : $('optKo').checked, chainSlam: false });
+    sim.batman = batman;
   }
 }
-function playPreview() { buildSim(); playT = sim.t0; playing = true; $('btnPlay').textContent = '⏸ Pause'; }
+function playPreview() {
+  const gesture = current;
+  const batman = !libraryPreview && batmanPreviewChoice(gesture);
+  if (batman && !batman.data) loadBatmanPreview(batman)?.then(loaded => {
+    if (loaded && current === gesture && !libraryPreview && batmanPreviewChoice(gesture)?.name === batman.name) {
+      buildSim(); playT = sim.t0;
+    }
+  });
+  const profile = previewProfile();
+  const requested = new Set(['animation','startAnimation','endAnimation','animationToLeft','animationToRight']
+    .map(field => clipOf(profile[field]).clip).filter(name => CLIPS[name]?.unloaded));
+  if (current === 'AerialVaultPunch' && !clipOf(profile.animation).clip) {
+    const inherited = clipOf(clipSpecFor(config.FlurryFinisher,previewSide(G[current]))).clip;
+    if (CLIPS[inherited]?.unloaded) requested.add(inherited);
+  }
+  if (!libraryPreview && !G[gesture].playerOnly && batmanSoloGesture !== gesture && requested.size) {
+    Promise.all([...requested].map(loadShadowClip)).then(() => {
+      if (current === gesture && !libraryPreview) { renderPanel(); playPreview(); }
+    }).catch(error => toast(error.message,true));
+  }
+  buildSim(); playT = sim.t0; playing = true; $('btnPlay').textContent = '⏸ Pause';
+  $('optKo').disabled = $('optSide').disabled = Boolean(libraryPreview || sim.batmanOnly);
+}
 function schedulePreview() { clearTimeout(previewTimer); previewTimer = setTimeout(playPreview, 120); }
 function tick(now) {
   const dt = lastWall ? Math.min(0.05, (now - lastWall) / 1000) : 0; lastWall = now;
@@ -2261,7 +2697,12 @@ function tick(now) {
   requestAnimationFrame(tick);
 }
 function resetCameraForScene() {
+  if (!libraryPreview && (G[current].playerOnly || batmanSoloGesture === current)) {
+    if (cam.mode === 'pov') { cam.mode = 'orbit'; cam.yaw = 65; cam.pitch = 10; }
+    cam.target = [0,0,85]; cam.dist = 315; return;
+  }
   if (cam.mode === 'pov') return;
+  if (libraryPreview) { cam.target = [STANDOFF,0,85]; cam.dist = 520; return; }
   const s = G[current].scene;
   cam.target = s === 'hook' || s === 'pull' ? [300, 0, 80] : [190, 0, 85];
   cam.dist = s === 'hook' || s === 'pull' ? 820 : 520;
@@ -2293,6 +2734,10 @@ $('btnPlay').onclick = () => {
 };
 
 const shadowLibrary = { installed: [], research: [] };
+const recentShadowPreviews = new Map();
+let shadowPreviewRequest = 0, shadowSearchTimer = 0, shadowReturnCamera = null;
+let shadowAssignmentBusy = false;
+let shadowAssignmentSlot = 'animation';
 const shadowFamilies = {
   strike_and_impact: 'Strikes and combos', counter_and_blade: 'Counters and blade reactions',
   beatdown_and_cape: 'Beatdown and cape stun', batclaw: 'Batclaw',
@@ -2311,28 +2756,110 @@ function fillShadowClips() {
   const selected = list.value;
   const query = $('shadowClipSearch').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const filter = $('shadowClipFamily').value;
+  const source = $('shadowClipSource').value;
   list.replaceChildren();
   for (const [kind, label] of [['installed','Installed clips'],['research','Research previews']]) {
     const group = document.createElement('optgroup');
     group.label = label;
     const entries = shadowLibrary[kind];
     for (const entry of entries) {
+      if (source === 'installed' && kind !== 'installed') continue;
+      if (source === 'addable' && (kind !== 'research' || !entry.canAssign)) continue;
+      if (source === 'preview' && (kind !== 'research' || entry.canAssign)) continue;
       const family = shadowClipFamily(entry);
       if (filter && family !== filter) continue;
       const searchable = [entry.name,entry.label,entry.family,shadowFamilies[family]].join(' ').toLowerCase();
       if (!query.every(term => searchable.includes(term))) continue;
       const option = document.createElement('option');
       option.value = kind + '/' + entry.name;
-      option.textContent = `${entry.label} · ${shadowFamilies[family]}`;
+      const availability = kind === 'research' ? (entry.canAssign ? ' · Can add' : ' · Preview only') : '';
+      option.textContent = `${entry.label} · ${shadowFamilies[family]}${availability}`;
       group.append(option);
     }
     if (group.children.length) list.append(group);
   }
   if (selected) list.value = selected;
   if (!list.value && list.options.length) list.selectedIndex = 0;
-  $('shadowClipPlay').disabled = !list.value;
+  updateShadowSelection();
 }
-async function openShadowClips() {
+function updateShadowSelection() {
+  const list = $('shadowClipList');
+  const [kind,name] = list.value.split('/');
+  $('shadowClipPlay').disabled = !name;
+  $('shadowClipPrevious').disabled = list.selectedIndex <= 0;
+  $('shadowClipNext').disabled = list.selectedIndex < 0 || list.selectedIndex >= list.options.length - 1;
+  const clip = shadowLibrary.research.find(entry => entry.name===name);
+  const button = $('shadowClipAssign');
+  const gesture = G[$('shadowClipGesture').value];
+  const variant = shadowAssignmentSlot === 'variant';
+  const slotLabel = (gesture?.id === 'CapeStun' ? CAPE_SLOTS : STAGE_SLOTS)
+    .find(([field]) => field === shadowAssignmentSlot)?.[1];
+  const assignable = Boolean(LIB && ((kind === 'installed' && CLIPS[name]) || (kind === 'research' && clip?.canAssign)));
+  const gameNeeded = kind === 'research' && !gameInfo?.gameFound;
+  const full = variant && (config[gesture?.id]?.reactionVariants?.length || 0) >= MAX_REACTION_VARIANTS;
+  button.textContent = variant ? 'Add variant' : kind === 'research' ? 'Add & assign' : 'Assign to gesture';
+  button.disabled = shadowAssignmentBusy || !assignable || gameNeeded || full || !gesture?.uses.includes('animation');
+  $('shadowClipAssignStatus').textContent = shadowAssignmentBusy ? 'Preparing clip…'
+    : !name ? 'Select a clip to assign.'
+    : !assignable ? 'Preview only. Choose “Research clips you can add” to see compatible reactions.'
+    : gameNeeded ? 'Set the Knight folder using the Game button before adding a research clip.'
+    : full ? 'Remove a variant before adding another.'
+    : variant ? 'Adds an enemy reaction to the adaptive set. Export to Game applies the change.'
+    : kind === 'research' && clip.requiresPairedActor ? `Adds the enemy motion for ${slotLabel}. Batman’s motion and grab timing are separate. Export to Game applies the assignment.`
+    : kind === 'research' ? `Adds this clip to Knight and selects it for ${slotLabel}. Export to Game applies the assignment.`
+    : `Sets the ${slotLabel} clip. Export to Game applies the assignment.`;
+}
+async function previewShadowSelection(replay = false) {
+  const dialog = $('shadowClipsDlg');
+  if (!dialog.open) return;
+  const selected = $('shadowClipList').value;
+  const [kind,name] = selected.split('/');
+  const request = ++shadowPreviewRequest;
+  const details = $('shadowClipDetails');
+  updateShadowSelection();
+  if (!name) { details.textContent = 'No clips match this search.'; return; }
+  if (!replay && libraryPreview?.name === name) return;
+  details.textContent = 'Loading clip…';
+  try {
+    let clip = kind === 'installed' ? await loadShadowClip(name) : recentShadowPreviews.get(name);
+    if (!clip && kind === 'research') {
+      clip = decodeImportedTracks(LIB,await api('/api/research-clip?name=' + encodeURIComponent(name)));
+      if (clip) {
+        if (recentShadowPreviews.size >= 8) recentShadowPreviews.delete(recentShadowPreviews.keys().next().value);
+        recentShadowPreviews.set(name,clip);
+      }
+    }
+    if (request !== shadowPreviewRequest || selected !== $('shadowClipList').value || !dialog.open) return;
+    if (!clip) throw new Error('Clip does not match the preview skeleton.');
+    libraryPreview = clip;
+    const entry = shadowLibrary[kind].find(row => row.name === name);
+    details.textContent = `${entry?.label || clip.name} · ${clip.duration.toFixed(2)} s`;
+    playPreview();
+  } catch (error) {
+    if (request === shadowPreviewRequest && dialog.open) details.textContent = error.message;
+  }
+}
+function closeShadowClips() {
+  shadowPreviewRequest++;
+  clearTimeout(shadowSearchTimer);
+  const dialog = $('shadowClipsDlg');
+  if (!dialog.open) return;
+  dialog.close();
+  if (shadowReturnCamera) Object.assign(cam,shadowReturnCamera);
+  shadowReturnCamera = null;
+  libraryPreview = null;
+  $('optKo').disabled = $('optSide').disabled = false;
+  $('btnShadowClips').focus();
+  playPreview();
+}
+async function openShadowClips(slot = 'animation', source = 'all') {
+  const dialog = $('shadowClipsDlg');
+  if (dialog.open) { closeShadowClips(); return; }
+  shadowAssignmentSlot = slot;
+  $('shadowClipSource').value = source;
+  shadowReturnCamera = {...cam, target:[...cam.target]};
+  if (cam.mode === 'pov') setCam('side');
+  cam.target = [STANDOFF,0,85];
   const names = new Map([
     ['BsAi_Knockout_Uppercut_01','Enforcer uppercut'],
     ['BsAi_030_Kdwn','Basic goon knockdown'],
@@ -2351,15 +2878,22 @@ async function openShadowClips() {
     const id = c.name.slice('AKVR_Shadow_'.length);
     return {name:c.name, label:names.get(id) || id};
   });
-  shadowLibrary.research = [];
   const status = $('shadowClipStatus');
   const families = $('shadowClipFamily');
-  families.replaceChildren(new Option('All families',''));
-  for (const [key,label] of Object.entries(shadowFamilies)) families.add(new Option(label,key));
-  $('shadowClipsDlg').showModal();
-  $('shadowClipSearch').value = '';
+  if (families.options.length === 1)
+    for (const [key,label] of Object.entries(shadowFamilies)) families.add(new Option(label,key));
+  dialog.show();
+  const gestures = $('shadowClipGesture');
+  if (!gestures.options.length)
+    for (const gesture of GESTURES.filter(g => g.uses.includes('animation')))
+      gestures.add(new Option(`${gesture.group} · ${gesture.name}`,gesture.id));
+  gestures.value = G[current].uses.includes('animation') ? current : gestures.options[0]?.value || '';
+  gestures.disabled = slot === 'variant';
+  $('optKo').disabled = $('optSide').disabled = true;
+  $('shadowClipSearch').focus();
   status.textContent = SERVER ? 'Loading research clips…' : 'Open the tuner server to browse the local animation bank.';
   fillShadowClips();
+  previewShadowSelection();
   if (!SERVER) return;
   try {
     const result = await api('/api/research-clips');
@@ -2367,31 +2901,68 @@ async function openShadowClips() {
     for (const entry of shadowLibrary.installed) entry.family = archive.get(entry.name)?.family;
     shadowLibrary.research = [...archive.values()].filter(entry => !importedNames.has(entry.name))
       .sort((a,b) => shadowClipFamily(a).localeCompare(shadowClipFamily(b)) || a.label.localeCompare(b.label));
-    status.textContent = `${shadowLibrary.installed.length} installed · ${shadowLibrary.research.length} research previews`;
+    const addable = shadowLibrary.research.filter(entry => entry.canAssign).length;
+    status.textContent = `${shadowLibrary.installed.length} installed · ${addable} research clips you can add · ${shadowLibrary.research.length - addable} preview only`;
   } catch {
     status.textContent = `${shadowLibrary.installed.length} installed. This server needs a restart to show the research previews.`;
   }
-  fillShadowClips();
+  if (dialog.open) { fillShadowClips(); previewShadowSelection(); }
 }
-$('btnShadowClips').onclick = openShadowClips;
-$('shadowClipClose').onclick = () => $('shadowClipsDlg').close();
-$('shadowClipSearch').oninput = fillShadowClips;
-$('shadowClipFamily').onchange = fillShadowClips;
-$('shadowClipPlay').onclick = async () => {
-  const [kind, name] = $('shadowClipList').value.split('/');
-  if (!name) return;
-  $('shadowClipPlay').disabled = true;
-  try {
-    const clip = kind === 'installed' ? CLIPS[name] :
-      decodeImportedTracks(LIB, await api('/api/research-clip?name=' + encodeURIComponent(name)));
-    if (!clip) throw new Error('Clip does not match the preview skeleton.');
-    if (!$('shadowClipsDlg').open) return;
-    libraryPreview = clip;
-    $('shadowClipsDlg').close();
-    playPreview();
-  } catch (error) { $('shadowClipStatus').textContent = error.message; }
-  finally { $('shadowClipPlay').disabled = !$('shadowClipList').value; }
+$('btnShadowClips').onclick = () => openShadowClips();
+$('shadowClipClose').onclick = closeShadowClips;
+$('shadowClipSearch').oninput = () => {
+  fillShadowClips();
+  clearTimeout(shadowSearchTimer);
+  shadowSearchTimer = setTimeout(previewShadowSelection,180);
 };
+$('shadowClipFamily').onchange = () => { fillShadowClips(); previewShadowSelection(); };
+$('shadowClipSource').onchange = () => { fillShadowClips(); previewShadowSelection(); };
+$('shadowClipGesture').onchange = () => {
+  if ($('shadowClipGesture').value !== 'CapeStun') shadowAssignmentSlot = 'animation';
+  updateShadowSelection();
+};
+$('shadowClipList').onchange = () => previewShadowSelection();
+function stepShadowClip(direction) {
+  const list = $('shadowClipList');
+  if (!list.options.length) return;
+  list.selectedIndex = clamp(list.selectedIndex + direction,0,list.options.length-1);
+  previewShadowSelection();
+}
+$('shadowClipPrevious').onclick = () => stepShadowClip(-1);
+$('shadowClipNext').onclick = () => stepShadowClip(1);
+$('shadowClipAssign').onclick = async () => {
+  const [kind,name] = $('shadowClipList').value.split('/');
+  const gesture = $('shadowClipGesture').value;
+  const slot = shadowAssignmentSlot;
+  const button = $('shadowClipAssign');
+  if (!name || button.disabled) return;
+  shadowAssignmentBusy = true;
+  updateShadowSelection();
+  try {
+    const clip = kind === 'installed' ? await loadShadowClip(name) :
+      decodeImportedTracks(LIB,await api('/api/install-research-clip',JSON.stringify({name})));
+    if (!clip || clip.name !== name) throw Error('Installed clip does not match the preview rig.');
+    registerShadowClip(clip);
+    if (!$('shadowClipsDlg').open || shadowAssignmentSlot !== slot ||
+        $('shadowClipGesture').value !== gesture || $('shadowClipList').value !== kind+'/'+name) return;
+    pushUndo();
+    reactionVariantPreview = null;
+    if (slot === 'variant') {
+      const profile = config[gesture];
+      profile.reactionVariants = [...(profile.reactionVariants || []),{
+        phase:defaultVariantPhase(gesture),side:'Any',zone:'Any',choice:packClip({...clipOf(name),inPlace:true}),
+      }];
+    } else if (clipOf(config[gesture][slot]).clip !== name)
+      config[gesture][slot] = packClip({...clipOf(name),inPlace:true});
+    current = gesture;
+    clipSlot = slot === 'variant' ? 'animation' : slot;
+    closeShadowClips();
+    afterChange(true);
+    toast(`Added to ${G[gesture].name}. Export to Game to apply the change.`);
+  } catch (error) { $('shadowClipStatus').textContent = error.message; }
+  finally { shadowAssignmentBusy = false; updateShadowSelection(); }
+};
+$('shadowClipPlay').onclick = () => previewShadowSelection(true);
 $('optKo').onchange = playPreview;
 $('optSide').onchange = playPreview;
 $('scrub').addEventListener('input', () => {
@@ -2412,6 +2983,9 @@ $('gameDlgOk').onclick = async () => {
   catch (e) { toast(e.message, true); }
 };
 document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('shadowClipsDlg').open && !$('gameDlg').open) {
+    e.preventDefault(); closeShadowClips(); return;
+  }
   if (e.target.tagName === 'INPUT' && e.target.type === 'number') return;
   if (e.ctrlKey && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
   else if (e.ctrlKey && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) { e.preventDefault(); redo(); }
@@ -2429,6 +3003,7 @@ async function init() {
       config = normalizeConfig(JSON.parse(res.text));
       savedSnapshot = JSON.stringify(config);
       gameInfo = res.status;
+      await indexInstalledShadowClips();
     } catch (e) { toast('Could not load the repo JSON: ' + e.message, true); }
     setInterval(refreshGame, 4000);
   } else {

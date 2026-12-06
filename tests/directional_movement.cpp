@@ -1,5 +1,6 @@
 #include "../src/input/gameplay_pad.h"
 #include "../src/input/movement_intent.h"
+#include "../src/input/forearm_wheel_input.h"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -9,6 +10,29 @@ bool approx(float a,float b) { return std::fabs(a-b)<1e-4f; }
 XrQuaternionf yaw(float angle) { return {0,std::sin(angle/2),0,std::cos(angle/2)}; }
 int main() {
     using namespace akvr::input;
+    for (int hand = 0; hand < 2; ++hand) {
+        ForearmWheelInput wheel;
+        InputSnapshot raw{};
+        raw.ready = raw.focused = true;
+        raw.hands[0].stick = {{.25f, -.75f}, true};
+        raw.hands[1].stick = {{-.5f, .8f}, true};
+        auto routed = raw;
+        float x, y;
+        wheel.route(routed, 100, true);
+        CHECK(wheel.read(hand, 100, &x, &y));
+        wheel.route(routed, 101, true);
+        CHECK(routed.hands[hand].stick.value.x == 0 && routed.hands[hand].stick.value.y == 0);
+        CHECK(routed.hands[1-hand].stick.value.x == raw.hands[1-hand].stick.value.x);
+        CHECK(routed.hands[1-hand].stick.value.y == raw.hands[1-hand].stick.value.y);
+        CHECK(wheel.read(hand, 101, &x, &y));
+        CHECK(x == raw.hands[hand].stick.value.x && y == raw.hands[hand].stick.value.y);
+        routed = raw;
+        wheel.route(routed, 300, true);
+        CHECK(routed.hands[hand].stick.value.x == raw.hands[hand].stick.value.x);
+        routed.focused = false;
+        wheel.route(routed, 301, true);
+        CHECK(!wheel.read(hand, 301, &x, &y));
+    }
     constexpr float pi=3.14159265359f;
     float heading=0;
     CHECK(horizontal_heading(yaw(0),0,heading) && approx(heading,0));

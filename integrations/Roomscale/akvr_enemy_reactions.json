@@ -26,7 +26,75 @@
       "keepStanding": false,
       "allowKo": true,
       "heavyImpact": false,
-      "deferOthers": false
+      "deferOthers": false,
+      "adaptiveEnabled": true,
+      "reactionVariants": [
+        {
+          "phase": "Opener",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_Combo_PunchTo_01",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "Opener",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_Combo_PunchTo_02",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "Opener",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_Combo_PunchTo_03",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "FollowUp",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_020_Gutpunch",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "FollowUp",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_020_ChestPunch",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        }
+      ]
     },
     "FlurryHit": {
       "reaction": "RDmgType_BeatDown",
@@ -53,7 +121,8 @@
       "keepStanding": false,
       "allowKo": true,
       "heavyImpact": false,
-      "deferOthers": false
+      "deferOthers": false,
+      "adaptiveEnabled": true
     },
     "FlurryFinisher": {
       "reaction": "RDmgType_BatClawSlam",
@@ -86,7 +155,49 @@
       "keepStanding": false,
       "allowKo": true,
       "heavyImpact": true,
-      "deferOthers": false
+      "deferOthers": false,
+      "adaptiveEnabled": true,
+      "reactionVariants": [
+        {
+          "phase": "Finisher",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_KDwn_StraightBack",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "Knockout",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_Combo_4Hit_02_Knockout",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "Knockout",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_KDwn_StraightBack",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        }
+      ]
     },
     "SwingLeft": {
       "reaction": "RDmgType_BigHit",
@@ -119,7 +230,36 @@
       "keepStanding": false,
       "allowKo": true,
       "heavyImpact": true,
-      "deferOthers": false
+      "deferOthers": false,
+      "adaptiveEnabled": true,
+      "reactionVariants": [
+        {
+          "phase": "Finisher",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_030_Kdwn_CueLeft",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "Knockout",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_Knockout_LeftHook_01",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        }
+      ]
     },
     "SwingRight": {
       "reaction": "RDmgType_BigHit",
@@ -152,7 +292,36 @@
       "keepStanding": false,
       "allowKo": true,
       "heavyImpact": true,
-      "deferOthers": false
+      "deferOthers": false,
+      "adaptiveEnabled": true,
+      "reactionVariants": [
+        {
+          "phase": "Finisher",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_030_Kdwn",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "Knockout",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_KDwn_StraightBack",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        }
+      ]
     },
     "Uppercut": {
       "reaction": "RDmgType_AirStrike",
@@ -193,11 +362,12 @@
       "targetBone": "Head",
       "startAnimation": "",
       "animation": {
-        "clip": "Counter_Leg_Front_06",
+        "clip": "AKVR_Shadow_BsAi_020_Hammer_KO",
         "mirror": false,
-        "start": 0.51,
+        "start": 0,
         "end": 0,
-        "turn": 0
+        "turn": -30,
+        "inPlace": true
       },
       "endAnimation": "",
       "animationToLeft": "",
@@ -226,11 +396,12 @@
       "targetBone": "Head",
       "startAnimation": "",
       "animation": {
-        "clip": "AKVR_Shadow_BsAi_Knockout_Uppercut_01",
+        "clip": "AKVR_Shadow_BsAi_Combo_Short_KO_Cross_01_KO",
         "mirror": false,
         "start": 0,
         "end": 0,
-        "turn": -21
+        "turn": -21,
+        "inPlace": true
       },
       "endAnimation": "",
       "animationToLeft": "",
@@ -259,11 +430,12 @@
       "targetBone": "Head",
       "startAnimation": "",
       "animation": {
-        "clip": "AKVR_Shadow_BsAi_Knockout_Uppercut_01",
+        "clip": "AKVR_Shadow_BsAi_Combo_Short_KO_Cross_01_KO",
         "mirror": false,
         "start": 0,
         "end": 0,
-        "turn": -93
+        "turn": 21,
+        "inPlace": true
       },
       "endAnimation": "",
       "animationToLeft": "",
@@ -299,15 +471,11 @@
         "inPlace": true
       },
       "animation": {
-        "clip": "Combat_Takedown_11",
+        "clip": "AKVR_Shadow_BsAi_020_Hammer_KO",
         "mirror": false,
-        "start": 1.71,
+        "start": 0,
         "end": 0,
-        "turn": 122,
-        "pitch": -35,
-        "offsetX": -28,
-        "offsetY": 58,
-        "inPlace": true
+        "turn": -66
       },
       "endAnimation": "",
       "animationToLeft": "",
@@ -343,15 +511,11 @@
         "inPlace": true
       },
       "animation": {
-        "clip": "Combat_Takedown_11",
-        "mirror": true,
-        "start": 1.71,
+        "clip": "AKVR_Shadow_BsAi_020_Hammer_KO",
+        "mirror": false,
+        "start": 0,
         "end": 0,
-        "turn": -122,
-        "pitch": -35,
-        "offsetX": -28,
-        "offsetY": -58,
-        "inPlace": true
+        "turn": 66
       },
       "endAnimation": "",
       "animationToLeft": "",
@@ -521,12 +685,14 @@
       "targetBone": "Chest",
       "startAnimation": "",
       "animation": {
-        "clip": "AKVR_Shadow_BsAi_ReDirect_Forward_Aerial",
+        "clip": "AKVR_Shadow_BsAi_Batclaw_Followup_010_PunchTo",
         "mirror": false,
         "start": 0,
         "end": 0,
-        "turn": 0,
-        "offsetX": -52,
+        "turn": -32,
+        "roll": -1,
+        "offsetX": -36,
+        "offsetY": 29,
         "inPlace": true
       },
       "endAnimation": "",
@@ -610,7 +776,9 @@
       "keepStanding": true,
       "allowKo": false,
       "heavyImpact": false,
-      "deferOthers": false
+      "deferOthers": false,
+      "batmanAnimation": "CH_Btmn_010_Redirect_RunUp",
+      "batmanMask": "FullBody"
     },
     "AerialVaultPunch": {
       "reaction": "RDmgType_BatClawSlam",
@@ -638,6 +806,93 @@
       "allowKo": true,
       "heavyImpact": true,
       "deferOthers": false
+    },
+    "DodgeLeft": {
+      "reaction": "RDmgType_BeatDown",
+      "koReaction": "RDmgType_BeatDownEnd",
+      "targetBone": "Auto",
+      "startAnimation": "",
+      "animation": "",
+      "endAnimation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 0,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": false,
+      "heavyImpact": false,
+      "deferOthers": false,
+      "batmanAnimation": "CH_Btmn_CapeEvade_L",
+      "batmanMask": "FullBody"
+    },
+    "DodgeRight": {
+      "reaction": "RDmgType_BeatDown",
+      "koReaction": "RDmgType_BeatDownEnd",
+      "targetBone": "Auto",
+      "startAnimation": "",
+      "animation": "",
+      "endAnimation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 0,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": false,
+      "heavyImpact": false,
+      "deferOthers": false,
+      "batmanAnimation": "CH_Btmn_CapeEvade_R",
+      "batmanMask": "FullBody"
+    },
+    "DodgeBack": {
+      "reaction": "RDmgType_BeatDown",
+      "koReaction": "RDmgType_BeatDownEnd",
+      "targetBone": "Auto",
+      "startAnimation": "",
+      "animation": "",
+      "endAnimation": "",
+      "animationToLeft": "",
+      "animationToRight": "",
+      "damage": 0,
+      "pushPower": 0,
+      "sideThrow": 0,
+      "liftPower": 0,
+      "impulseHorizontal": 0,
+      "impulseVertical": 0,
+      "liftHeight": 0,
+      "floatMs": 0,
+      "slowMo": 1,
+      "flipPitch": 0,
+      "flipRoll": 0,
+      "flipMs": 240,
+      "stunSeconds": 0,
+      "keepStanding": false,
+      "allowKo": false,
+      "heavyImpact": false,
+      "deferOthers": false,
+      "batmanAnimation": "CH_Btmn_CapeEvade_B",
+      "batmanMask": "FullBody"
     }
   }
 }

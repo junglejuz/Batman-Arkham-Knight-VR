@@ -4,6 +4,7 @@
 #include "gadget_holsters.h"
 #include "gameplay_pad.h"
 #include "movement_intent.h"
+#include "forearm_wheel_input.h"
 #include "../camera.h"
 #include "../hud_attachments.h"
 #include "../core/atomic_snapshot.h"
@@ -20,6 +21,7 @@ struct BattleTurn { uint64_t tick; float axis; };
 akvr::AtomicSnapshot<BattleTurn> battleTurn;
 struct CombatEvadeInput { uint64_t tick; float right, forward; unsigned stickClicks; float rStickX, rStickY; };
 akvr::AtomicSnapshot<CombatEvadeInput> combatEvadeInput;
+akvr::input::ForearmWheelInput forearmWheel;
 
 struct CapePawn { uint64_t tick; uintptr_t pawn; akvr::input::CapePawnMode mode; bool grounded; };
 akvr::AtomicSnapshot<CapePawn> capePawn;
@@ -187,8 +189,13 @@ extern "C" __declspec(dllexport) int akvr_combat_right_stick_read(float* x, floa
 void akvr_gameplay_enable(bool value) { pad.enable(value); }
 void akvr_gameplay_suspend() { pad.suspend(); ejectRequest.store(0); }
 void akvr_gameplay_recenter() { pad.suspend(); }
-void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
+extern "C" __declspec(dllexport) int akvr_forearm_select_stick(int side, float* x, float* y) {
+    return forearmWheel.read(side, GetTickCount64(), x, y);
+}
+void akvr_gameplay_publish(const akvr::input::InputSnapshot& rawSnapshot,
     const XrSpaceLocation& head,float referenceYaw,bool onFoot,bool gameplayView) {
+    auto snapshot = rawSnapshot;
+    forearmWheel.route(snapshot, GetTickCount64(), onFoot && gameplayView);
     const bool orient=direction.load()==1 && onFoot;
     float heading=0;
     const bool valid=(head.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
@@ -276,7 +283,7 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& snapshot,
         calibrating, steering, wheel.steering, reserve ? battle.grips : 0, reserve, cape,
         usableGrab && samePawn ? offer.eligible : 0, usableGrab && samePawn ? offer.nearby : 0,
         (mask >> 4) & 3, !gameplayView, batarangAim,
-        akvr_holsters_on(), activeBattle, cockpitBattle);
+        akvr_holsters_on(), activeBattle, cockpitBattle, onFoot);
     CapeStunOffer stunOffer{};
     int gadgetHand = -1;
     pad.gadget_pad_diag(nullptr, nullptr, &gadgetHand);
@@ -337,10 +344,33 @@ extern "C" __declspec(dllexport) void akvr_gadget_hand_hold(int hand)
     pad.set_gadget_hand(hand, GetTickCount64());
     hud_attachments::set_equipped_gadget_hand(hand == 0 ? 0 : 1);
 }
+
+extern "C" __declspec(dllexport) void akvr_gadget_hand_hold_v2(int hand, int gestureOnly)
+{
+    pad.set_gadget_hand(hand, GetTickCount64(), gestureOnly != 0);
+    if (hand >= 0) hud_attachments::set_equipped_gadget_hand(hand);
+}
+
+extern "C" __declspec(dllexport) void akvr_gadget_hand_hold_v3(int hand, int gestureOnly, int aimOnHold)
+{
+    pad.set_gadget_hand(hand, GetTickCount64(), gestureOnly != 0, aimOnHold != 0);
+    if (hand >= 0) hud_attachments::set_equipped_gadget_hand(hand);
+}
+
+extern "C" __declspec(dllexport) void akvr_gadget_hud_hand(int hand)
+{
+    hud_attachments::set_equipped_gadget_hand(hand);
+}
 // GADGETFIRE2 diagnostics: the LT / RT values last sent to the game (0..255) and the gadget hand the pad applied.
 extern "C" __declspec(dllexport) void akvr_gadget_pad_diag(int* lt, int* rt, int* hand) { pad.gadget_pad_diag(lt, rt, hand); }
 extern "C" __declspec(dllexport) void akvr_gadget_stowed() { pad.gadget_stowed(GetTickCount64()); }
 extern "C" __declspec(dllexport) void akvr_gadget_throw_fire() { pad.request_throw_fire(GetTickCount64()); }
+extern "C" __declspec(dllexport) int akvr_batmobile_remote_hold() {
+    return pad.enabled() && pad.poll_batmobile_hold(GetTickCount64());
+}
+extern "C" __declspec(dllexport) int akvr_gadget_physical_trigger(unsigned hand) {
+    return pad.enabled() && pad.take_gadget_cycle_trigger(hand, GetTickCount64());
+}
 
 extern "C" __declspec(dllexport) int akvr_gameplay_prompt_button(int action)
 {

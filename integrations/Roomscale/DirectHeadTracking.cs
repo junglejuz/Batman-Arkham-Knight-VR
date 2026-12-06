@@ -93,7 +93,8 @@ internal sealed class DirectHeadTracking
         if (read(out Pose sample) == 0 || !mesh.bEnableSkeletalMeshSkelControls ||
             mesh.Animations is not AnimTree tree ||
             pawn.Anim is not { IsValid: true } anim ||
-            anim.IsInAnyNonAutomaticTransition(RAnimUtil.EFuzziness.FUZZ_Exact))
+            (!MotionCombat.OwnsGestureView(pawn) && !BatmanGestureAnimation.OwnsPose(pawn) &&
+             anim.IsInAnyNonAutomaticTransition(RAnimUtil.EFuzziness.FUZZ_Exact)))
         {
             Release();
             return;

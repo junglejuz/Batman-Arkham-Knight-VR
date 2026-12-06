@@ -127,10 +127,12 @@ for (int prev = 0; prev < 6; ++prev)
     // Now reverse and swing LEFT (-Y) across the enemy's face
     hookHand.Sample(100, 1, new(0.31f, 0.08f, 0f), 0.95f, 0.8f, swing: true);
     hookHand.Sample(130, 1, new(0.32f, 0.00f, 0f), 0.95f, 0.8f, swing: true);
-    Check(hookHand.TryMatchDirectionalArrow(130, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _), "Leftward swing MUST trigger << (SwingRight) immediately after wind-up");
+    Check(!hookHand.TryMatchDirectionalArrow(130, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _), "A 14 cm hook is shorter than the 15 cm Shadow swing and must NOT trigger yet");
+    hookHand.Sample(160, 1, new(0.33f, -0.08f, 0f), 0.95f, 0.8f, swing: true);
+    Check(hookHand.TryMatchDirectionalArrow(160, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _), "Full leftward swing MUST trigger << (SwingRight) after wind-up");
 }
 
-// 7. Beatdown zero-cooldown, any-speed (slow & fast), strictly 1-hit-per-punch hysteresis checks
+// 7. Beatdown: same Shadow PunchDetector (>= 15 cm at >= 1.0 m/s), no time cooldown, strictly 1 hit per punch
 {
     CombatHandMotion beatHand = default;
     // Arm at guard
@@ -140,20 +142,35 @@ for (int prev = 0; prev < 6; ++prev)
     beatHand.Sample(50, 1, new(0.265f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
     Check(!beatHand.TryMatchBeatdownPunch(50, new(0.265f, 0f, 0f), directFistHit: true, locMatched: true, out _, out _),
         "Tiny 1.5cm off-hand sway must NOT trigger Beatdown punch");
-    // Slow deliberate punch (~0.45 m/s over >= 6.5cm) registers cleanly
-    beatHand.Sample(90, 1, new(0.285f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
-    beatHand.Sample(130, 1, new(0.315f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
-    Check(beatHand.TryMatchBeatdownPunch(130, new(0.315f, 0f, 0f), directFistHit: true, locMatched: true, out _, out _),
-        "Slow Beatdown punch into circle MUST register");
+    // A 10 cm punch is too short for Shadow's 15 cm swing
+    beatHand.Sample(70, 1, new(0.30f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
+    beatHand.Sample(90, 1, new(0.35f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
+    Check(!beatHand.TryMatchBeatdownPunch(90, new(0.35f, 0f, 0f), directFistHit: true, locMatched: true, out _, out _),
+        "10 cm beatdown punch must NOT register");
+    // Full punch (~3 m/s over >= 15 cm) registers
+    beatHand.Sample(110, 1, new(0.42f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
+    Check(beatHand.TryMatchBeatdownPunch(110, new(0.42f, 0f, 0f), directFistHit: true, locMatched: true, out _, out _),
+        "Full beatdown punch into circle MUST register");
     // Continued forward follow-through MUST NOT double-trigger!
-    beatHand.Sample(170, 1, new(0.36f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
-    Check(!beatHand.TryMatchBeatdownPunch(170, new(0.36f, 0f, 0f), directFistHit: true, locMatched: true, out _, out _),
+    beatHand.Sample(130, 1, new(0.45f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
+    Check(!beatHand.TryMatchBeatdownPunch(130, new(0.45f, 0f, 0f), directFistHit: true, locMatched: true, out _, out _),
         "Single Beatdown punch follow-through must NEVER double-trigger");
-    // Pull back >= 6cm and punch fast immediately (zero artificial cooldown!)
-    beatHand.Sample(190, 1, new(0.28f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
-    beatHand.Sample(210, 1, new(0.35f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
-    Check(beatHand.TryMatchBeatdownPunch(210, new(0.35f, 0f, 0f), directFistHit: true, locMatched: true, out _, out _),
+    // Pull back and punch fast immediately (zero artificial cooldown!)
+    beatHand.Sample(150, 1, new(0.38f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
+    beatHand.Sample(170, 1, new(0.45f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
+    beatHand.Sample(190, 1, new(0.54f, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
+    Check(beatHand.TryMatchBeatdownPunch(190, new(0.54f, 0f, 0f), directFistHit: true, locMatched: true, out _, out _),
         "Same-hand Beatdown punch MUST rearm immediately on pull-back with zero cooldown");
+    // Slow 0.5 m/s push over 20 cm must NOT register
+    CombatHandMotion slowBeat = default;
+    bool slowHit = false;
+    for (int i = 0; i <= 22; ++i)
+    {
+        float x = 0.25f + System.Math.Max(0, i - 2) * 0.01f;
+        slowBeat.Sample(i * 20, 1, new(x, 0f, 0f), 0.95f, 0.8f, rapidFlurry: true);
+        slowHit |= slowBeat.TryMatchBeatdownPunch(i * 20, new(x, 0f, 0f), directFistHit: true, locMatched: true, out _, out _);
+    }
+    Check(!slowHit, "Slow 0.5 m/s beatdown push must NOT register");
 }
 
 // 8. Diagonal 45-deg arrow swipes (↗, ↖) + Regular 3-hit countdown (3 -> 2 -> 1 without stun)
@@ -186,6 +203,137 @@ for (int prev = 0; prev < 6; ++prev)
         "Yanking Batclaw hand back >= 8.5cm at >= 0.75 m/s MUST trigger pull");
 }
 Console.WriteLine("Passed gaze lock-on and Arkham Shadow RE 1-to-1 checks");
+
+// 10. Shadow swing acceptance, contact timing, rhythm and impact feel (CombatTuning defaults)
+{
+    var t = CombatTuning.Current;
+    Check(t.PunchMinSpeed == 2.0f && t.SwingMinSpeed == 2.0f && t.PunchMinTravel == 0.15f && t.HandCooldownSeconds == 0.50f && t.MinMoveSeconds == 0.31f,
+        "Defaults: real-velocity punches (2.0 m/s), Shadow travel, cooldown and rhythm");
+
+    // Fast 8 cm flick: speed is there, travel is not.
+    CombatHandMotion flick = default;
+    flick.Sample(0, 1, new(0.30f, 0f, 0f), 0.95f, 0.8f);
+    flick.Sample(10, 1, new(0.30f, 0f, 0f), 0.95f, 0.8f);
+    flick.Sample(20, 1, new(0.30f, 0f, 0f), 0.95f, 0.8f);
+    bool flickHit = flick.Sample(40, 1, new(0.34f, 0f, 0f), 0.95f, 0.8f) == CombatStroke.Strike;
+    flickHit |= flick.Sample(60, 1, new(0.38f, 0f, 0f), 0.95f, 0.8f) == CombatStroke.Strike;
+    flickHit |= flick.TryMatchDirectCircleHit(60, Vector3.UnitX, out _, out _);
+    Check(!flickHit, "8 cm flick must NOT register as a punch");
+
+    // Slow 20 cm push: travel is there, speed (0.5 m/s) is not.
+    CombatHandMotion push = default;
+    bool pushed = false;
+    for (int i = 0; i <= 20; ++i)
+    {
+        long ms = i * 20;
+        float x = 0.30f + Math.Max(0, i - 2) * 0.01f;
+        pushed |= push.Sample(ms, 1, new(x, 0f, 0f), 0.95f, 0.8f) == CombatStroke.Strike;
+        pushed |= push.TryMatchDirectCircleHit(ms, Vector3.UnitX, out _, out _);
+    }
+    Check(!pushed, "Slow 0.5 m/s push must NOT register as a punch");
+
+    // Steady 1.5 m/s push over 30 cm (what in-headset "slow" pushes measured): still not a punch.
+    CombatHandMotion firmPush = default;
+    bool firmPushed = false;
+    for (int i = 0; i <= 25; ++i)
+    {
+        long ms = i * 20;
+        float x = 0.25f + Math.Max(0, i - 3) * 0.03f * Math.Min(1f, Math.Max(0, i - 3) / 3f);
+        firmPushed |= firmPush.Sample(ms, 1, new(x, 0f, 0f), 0.95f, 0.8f) == CombatStroke.Strike;
+        firmPushed |= firmPush.TryMatchDirectCircleHit(ms, Vector3.UnitX, out _, out _);
+    }
+    Check(!firmPushed, "Steady 1.5 m/s push must NOT register as a punch");
+
+    // Same speed sideways: not an arrow swipe either.
+    CombatHandMotion slowSwipe = default;
+    bool slowSwiped = false;
+    for (int i = 0; i <= 25; ++i)
+    {
+        long ms = i * 20;
+        float y = 0.20f - Math.Max(0, i - 3) * 0.03f;
+        slowSwipe.Sample(ms, 1, new(0.35f, y, 0f), 0.95f, 0.8f, swing: true);
+        slowSwiped |= slowSwipe.TryMatchDirectionalArrow(ms, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _);
+    }
+    Check(!slowSwiped, "Steady 1.5 m/s sideways move must NOT register as a swipe");
+
+    // Full punch: 16 cm at ~3 m/s registers, then lands at the deceleration contact moment.
+    CombatHandMotion full = default;
+    full.Sample(0, 1, new(0.30f, 0f, 0f), 0.95f, 0.8f);
+    full.Sample(10, 1, new(0.30f, 0f, 0f), 0.95f, 0.8f);
+    full.Sample(20, 1, new(0.30f, 0f, 0f), 0.95f, 0.8f);
+    full.Sample(40, 1, new(0.35f, 0f, 0f), 0.95f, 0.8f);
+    full.Sample(60, 1, new(0.40f, 0f, 0f), 0.95f, 0.8f);
+    bool fullHit = full.Sample(80, 1, new(0.46f, 0f, 0f), 0.95f, 0.8f) == CombatStroke.Strike;
+    Check(fullHit, "Full 16 cm / 3 m/s punch registers");
+    Check(full.ContactPending && !full.TryReachContact(80), "Hit does not land while the fist is still moving at full speed");
+    full.Sample(100, 1, new(0.48f, 0f, 0f), 0.95f, 0.8f);
+    full.Sample(120, 1, new(0.485f, 0f, 0f), 0.95f, 0.8f);
+    Check(full.TryReachContact(120), "Hit lands once the fist decelerates (contact)");
+    Check(!full.ContactPending, "Contact is consumed once");
+
+    // Same hand: a second full punch inside the 0.50 s cooldown is ignored, after it registers.
+    bool earlyRepeat = false;
+    long tt = 140;
+    foreach (float x in new[] { 0.35f, 0.30f, 0.30f, 0.35f, 0.41f, 0.47f })
+    { earlyRepeat |= full.Sample(tt, 1, new(x, 0f, 0f), 0.95f, 0.8f) == CombatStroke.Strike; tt += 20; }
+    Check(!earlyRepeat, "Same-hand punch inside 0.50 s cooldown is ignored");
+    bool laterRepeat = false;
+    tt = 620;
+    foreach (float x in new[] { 0.30f, 0.30f, 0.30f, 0.35f, 0.41f, 0.47f })
+    { laterRepeat |= full.Sample(tt, 1, new(x, 0f, 0f), 0.95f, 0.8f) == CombatStroke.Strike; tt += 20; }
+    Check(laterRepeat, "Same-hand punch after the cooldown registers");
+
+    // Contact cap: a strike that never decelerates still lands after ContactMaxDelaySeconds.
+    CombatHandMotion steady = default;
+    float sx = 0.30f;
+    for (long ms = 900; ms <= 1000; ms += 10) { steady.Sample(ms, 1, new(sx, 0f, 0f), 0.95f, 0.8f); sx += 0.02f; }
+    steady.CommitStrike(1000, new(0.2f, 0f, 0f), 2.0f);
+    for (long ms = 1010; ms <= 1050; ms += 10) { steady.Sample(ms, 1, new(sx, 0f, 0f), 0.95f, 0.8f); sx += 0.02f; }
+    Check(!steady.TryReachContact(1050), "Contact waits while the fist keeps its speed");
+    for (long ms = 1060; ms <= 1120; ms += 10) { steady.Sample(ms, 1, new(sx, 0f, 0f), 0.95f, 0.8f); sx += 0.02f; }
+    Check(steady.TryReachContact(1000 + (long)(t.ContactMaxDelaySeconds * 1000f)), "Contact cap lands the hit");
+
+    // PlayerCombatSlomo curves.
+    Check(CombatTuning.SlomoDilation(ImpactKind.Regular, 0.05f, 1f) == 1f, "Regular slomo holds full speed first 0.10 s");
+    Check(MathF.Abs(CombatTuning.SlomoDilation(ImpactKind.Regular, 0.20f, 1f) - 0.30f) < 0.001f, "Regular slomo dips to 0.30 at 0.20 s");
+    Check(CombatTuning.SlomoDilation(ImpactKind.Regular, 0.50f, 1f) == 1f, "Regular slomo ends at 0.50 s");
+    Check(MathF.Abs(CombatTuning.SlomoDilation(ImpactKind.Knockout, 0.50f, 1f) - 0.20f) < 0.001f, "KO slomo dips to 0.20 at 0.50 s");
+    Check(MathF.Abs(CombatTuning.SlomoDilation(ImpactKind.Regular, 0.20f, 0.5f) - 0.65f) < 0.001f, "Strength 0.5 halves the dip");
+    Check(CombatTuning.SlomoStrength(t, ImpactKind.Regular, 4f) > CombatTuning.SlomoStrength(t, ImpactKind.Regular, 1f), "Harder swings feel heavier");
+    Check(CombatTuning.SlomoStrength(t, ImpactKind.Counter, 3f) == 0f, "Counters take no impact slomo");
+    Check(CombatTuning.HapticEnvelope(0.1f, 1.0f, 0.35f) == 1f && CombatTuning.HapticEnvelope(0.9f, 1.0f, 0.35f) < 0.35f &&
+        CombatTuning.HapticEnvelope(1.0f, 1.0f, 0.35f) == 0f, "Haptic clip holds then fades");
+
+    // Live tuning file.
+    var parsedTuning = CombatTuning.Parse("{ \"_note\": \"x\", \"PunchMinTravel\": 0.12, \"Bogus\": 1, \"MinMoveSeconds\": -1 }", out var tuningWarnings);
+    Check(parsedTuning.PunchMinTravel == 0.12f && parsedTuning.MinMoveSeconds == 0.31f && tuningWarnings.Count == 2, "Tuning JSON overrides known keys and warns on bad ones");
+    var tuningRoundTrip = CombatTuning.Parse(CombatTuning.ToJson(new CombatTuningValues()), out var tuningRtWarnings);
+    Check(tuningRtWarnings.Count == 0 && tuningRoundTrip.SlomoKoStrength == 1f, "Tuning JSON round trip");
+    string shippedTuningPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "../../../../../integrations/Roomscale/akvr_combat_tuning.json"));
+    if (!System.IO.File.Exists(shippedTuningPath)) shippedTuningPath = System.IO.Path.GetFullPath("../../integrations/Roomscale/akvr_combat_tuning.json");
+    CombatTuning.Parse(System.IO.File.ReadAllText(shippedTuningPath), out var shippedTuningWarnings);
+    Check(shippedTuningWarnings.Count == 0, "Shipped akvr_combat_tuning.json loads cleanly: " + string.Join("; ", shippedTuningWarnings));
+}
+// 11. Same-millisecond frames (TickCount64 advances in ~15.6 ms steps) must not wipe motion history.
+{
+    CombatHandMotion tick = default;
+    float ty = 0.10f;
+    long tt = 0;
+    for (int i = 0; i < 4; ++i) { tick.Sample(tt, 1, new(0.35f, ty, 0f), 0.95f, 0.8f, swing: true); tt += 16; }
+    bool committed = false;
+    for (int i = 0; i < 12 && !committed; ++i)
+    {
+        ty -= 0.06f;
+        tick.Sample(tt, 1, new(0.35f, ty, 0f), 0.95f, 0.8f, swing: true);
+        tick.Sample(tt, 1, new(0.35f, ty - 0.01f, 0f), 0.95f, 0.8f, swing: true); // second frame on the same tick
+        committed = tick.TryMatchDirectionalArrow(tt, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _);
+        tt += 16;
+    }
+    Check(committed, "Swipe still registers when frames share a clock tick");
+    tick.Sample(tt - 16, 1, new(0.35f, ty - 0.08f, 0f), 0.95f, 0.8f, swing: true);
+    Check(tick.ContactPending, "Same-tick frame keeps the pending contact");
+}
+Console.WriteLine("Passed Shadow swing, contact, rhythm and impact checks");
 
 // 10. Enemy reaction tuner config (akvr_enemy_reactions.json) round-trip with MotionCombat + tools/EnemyReactionTuner
 {

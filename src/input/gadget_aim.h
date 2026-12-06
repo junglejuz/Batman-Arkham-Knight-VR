@@ -29,7 +29,7 @@ bool akvr_gadget_hand_target(float point[3], float& meters);
 // xr.cpp reticle: the aim ray's hit point in tracking space while a gadget is in use on foot - along the right
 // controller's aim ray in hand mode, along the head's forward in headset mode (headPos / headForward, tracking space).
 bool akvr_gadget_reticle_point(const float headPos[3], const float headForward[3], float point[3]);
-bool akvr_batarang_focus_point(float point[3], bool& locked);
+bool akvr_batarang_focus_point(const float head[3], const float forward[3], float point[3], bool& locked);
 
 std::string akvr_gadget_current_name();
 int akvr_gadget_mode(const std::string& gadget);
@@ -75,6 +75,7 @@ int  akvr_holster_probe_state();           // 0 idle, 1 requested, 2 running (se
 
 // GADGETSTOW: the holster to put the held gadget back into (tracking space), while the hand is over it.
 bool akvr_gadget_stow_point(float point[3]);
+
 struct BatarangEmblemTuning {
     float width = .30f, height = .127f, thickness = .022f;
     float pitch = 64.f, yaw = 0.f, roll = 0.f;
@@ -86,8 +87,11 @@ void akvr_batarang_emblem_geometry(const BatarangEmblemTuning& tuning, float cor
 void akvr_batarang_emblem_menu_preview(const BatarangEmblemTuning& tuning);
 bool akvr_batarang_chest_quad(float corners[4][3], float rear[3]);
 unsigned akvr_combat_cue_quads(float (&corners)[8][4][3], unsigned (&kinds)[8]);
+unsigned akvr_forearm_icon_quads(float (&corners)[12][4][3], unsigned (&kinds)[12], bool worldSpace, bool& fromSkin);
+void akvr_forearm_icons_skin_upload(uintptr_t mesh, const void* bones, int boneCount, const float* basis);
 float akvr_combat_units_per_meter();
 bool akvr_batarang_reticle();
+bool akvr_gadget_native_reticle_only();
 
 // GADGETAIMING 2026-11-20 ("why hold left trigger when we use the holsters?"): the gadget script reports every tick
 // whether a gadget is aimed (the game's own aim flags), however the aim was started - LT, the holster draw or the

@@ -50,6 +50,8 @@ internal sealed class HandFingerRig
     private readonly Joint[,] _joints = new Joint[2, Joints];
     private readonly Vector3[] _palmFacingLocal = new Vector3[2];
     private readonly Vector3[] _palmForwardLocal = new Vector3[2];
+    private readonly float[] _smokePoseBlend = new float[2];
+    private uint _smokePoseReported;
     private readonly AKVRRoomscale.FingerSurfaceSolver _surfaceSolver = new();
     private readonly int[] _fingerContactEpoch = new int[2];
     private readonly long[] _freeSince = new long[2];
@@ -287,14 +289,22 @@ internal sealed class HandFingerRig
                     (side == 0 ? HoldLeft : HoldRight))
                     contactSolver.ResetFingerProbes(side);
         }
+        uint smokePoseApplied = 0;
         for (int side = 0; side < 2; ++side)
         {
             uint bit = 1u << side;
-            if (!_calibrated || (candidates & bit) == 0) { Release(side); continue; }
+            if (!_calibrated || (candidates & bit) == 0) { _smokePoseBlend[side] = 0; Release(side); continue; }
             if (_freeSince[side] == 0) _freeSince[side] = now;
             long previous = _lastPose[side];
             _lastPose[side] = now;
-            var target = preview >= 0 ? Corner(preview) : (side == 1 && HoldRight) || (side == 0 && HoldLeft) ? Corner(7) : targets[side];
+            bool holdingSmoke = preview < 0 && AKVRRoomscale.GadgetHolsters.SmokeHeldIn(side);
+            int posePreset = preview;
+            float elapsed = previous == 0 ? 16 : Math.Clamp(now - previous, 0, 50);
+            var blend = _smokePoseBlend[side] = Math.Clamp(_smokePoseBlend[side] +
+                (holdingSmoke ? elapsed : -elapsed) / 180f, 0f, 1f);
+            if (holdingSmoke) smokePoseApplied |= bit;
+            bool nativeHold = side == 1 ? HoldRight : HoldLeft;
+            var target = posePreset >= 0 ? Corner(posePreset) : nativeHold && !holdingSmoke ? Corner(7) : targets[side];
             float t = previous == 0 ? 1 : 1 - MathF.Exp(-Math.Clamp(now - previous, 0, 100) / 45f);
             ref var pose = ref _poses[side];
             pose.Grip = Lerp(pose.Grip, target.Grip, t);
@@ -302,20 +312,23 @@ internal sealed class HandFingerRig
             pose.Thumb = Lerp(pose.Thumb, target.Thumb, t);
             float strength = Math.Clamp((now - _freeSince[side] + 16) / (float)BlendMs, 0, 1);
             _armed |= bit;
-            var hold = preview >= 0 ? null : side == 1 && HoldRight ? HoldRightPose : side == 0 && HoldLeft ? MirroredHold(HoldLeftSource) : null;
+            var hold = posePreset >= 0 || blend > 0 ? null : side == 1 && HoldRight ? HoldRightPose : side == 0 && HoldLeft ? MirroredHold(HoldLeftSource) : null;
             for (int joint = 0; joint < Joints; ++joint)
             {
                 var binding = _joints[side, joint];
                 baseRots[joint] = hold != null
                     ? Quaternion.Normalize(new Quaternion(hold[joint * 4], hold[joint * 4 + 1], hold[joint * 4 + 2], hold[joint * 4 + 3]))
-                    : preview >= 0
-                    ? PresetRotation(preview, side, joint)
+                    : posePreset >= 0
+                    ? PresetRotation(posePreset, side, joint)
                     : HandPoseTuning.HasPresets ? TunedRotation(pose, side, joint) : DefaultRotation(pose, binding, joint);
+                if (preview < 0 && blend > 0)
+                    baseRots[joint] = Quaternion.Slerp(baseRots[joint], PresetRotation(HandPoseLibrary.SmokeBomb, side, joint),
+                        blend * blend * (3f - 2f * blend));
             }
 
             contactBends.Clear();
             bool hasContactBends = false;
-            if (hold == null && preview < 0 && vehicle == null && contactSolver is { Enabled: true })
+            if (hold == null && posePreset < 0 && blend == 0 && vehicle == null && contactSolver is { Enabled: true })
             {
                 var hState = contactSolver.GetHandState(side);
                 if (hState.Active)
@@ -363,10 +376,18 @@ internal sealed class HandFingerRig
             fixed (AnimationSlot* slots = _workerSlots)
                 if (_publish(mesh.Ptr, _armed, rotations, in owners, slots, (uint)_workerSlots.Length) != 1)
                 {
+                    smokePoseApplied = 0;
                     Release(0);
                     Release(1);
                 }
         }
+        uint startedSmoke = smokePoseApplied & ~_smokePoseReported;
+        uint releasedSmoke = _smokePoseReported & ~smokePoseApplied;
+        _smokePoseReported = smokePoseApplied;
+        if (startedSmoke != 0)
+            BmSDK.Framework.Debug.Log($"AKVR smoke hold pose published: left={(startedSmoke & 1) != 0} right={(startedSmoke & 2) != 0}");
+        if (releasedSmoke != 0)
+            BmSDK.Framework.Debug.Log($"AKVR smoke hold pose released: left={(releasedSmoke & 1) != 0} right={(releasedSmoke & 2) != 0}");
         if ((samples != 0 || (_reportAgain == 0 && tracked != 0)) && now >= _reportAgain)
         {
             _reportAgain = now + 3000;
@@ -652,7 +673,9 @@ internal sealed class HandFingerRig
     }
 
     private static Quaternion Mirror(Quaternion q) => new(-q.X, -q.Y, q.Z, q.W);
-    private static Pose Corner(int mask) => new()
+    private static Pose Corner(int mask) => mask == HandPoseLibrary.SmokeBomb
+        ? new Pose { Index = .32f, Thumb = .55f, Grip = .64f }
+        : new Pose
     {
         Index = (mask & 1) != 0 ? 1 : 0,
         Thumb = (mask & 2) != 0 ? 1 : 0,

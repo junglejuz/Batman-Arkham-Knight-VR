@@ -81,6 +81,8 @@ namespace {
     // straight through — asked 3840x2160, got 3840x2160. So there are two halves and
     // we now hold both: the ini says what we want, this file removes the ceiling.
     bool g_enabled   = true;     // spoof on/off (persisted; restart to apply)
+    bool g_physxCpu  = true;     // PHYSXCPU: force CPU-only PhysX (persisted; restart to apply)
+    bool g_physxCpuLaunched = true;
     // ONE size. The two axes are never independently settable — a mismatched frame
     // shape is exactly the bug we are trying to fix, so width is always DERIVED:
     // square when projVR's square view is the target (the normal case), 16:9 only
@@ -3038,7 +3040,12 @@ namespace {
         char buf[4096]; DWORD got = 0;
         {
             static char all[65536]; DWORD n = 0;
-            if (ReadFile(h, all, sizeof(all) - 1, &n, nullptr) && n) { all[n] = 0; g_dxgi11 = read_int(all, "dxgi11", -1); g_dlssMode = read_int(all, "dlss", 0); }   // DLSS D1: the whole file (buf below is only 4 KB)
+            if (ReadFile(h, all, sizeof(all) - 1, &n, nullptr) && n) {
+                all[n] = 0;
+                g_dxgi11 = read_int(all, "dxgi11", -1);
+                g_dlssMode = read_int(all, "dlss", 0);
+                g_physxCpu = read_int(all, "physxcpu", 1) != 0;
+            }   // DLSS D1: the whole file (buf below is only 4 KB)
             SetFilePointer(h, 0, nullptr, FILE_BEGIN);
         }
         if (ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr) && got)
@@ -3335,7 +3342,11 @@ void akvr_early_init(HINSTANCE self)
     HMODULE exe = GetModuleHandleW(nullptr);        // BatmanAK.exe
     if (!exe) return;
 
-    install_physx_cpu_guard(exe);
+    g_physxCpuLaunched = g_physxCpu;
+    if (g_physxCpuLaunched)
+        install_physx_cpu_guard(exe);
+    else
+        log_add("physx cpu guard: disabled by physxcpu=0 in akvr_settings.ini");
 
     const char* U = "USER32.dll";
     akvr::desktop::install_cursor_hooks(exe, patch_import);
@@ -3426,6 +3437,9 @@ void        akvr_early_enable(bool on)   { g_enabled = on; }       // takes effe
 void        akvr_early_size_set(int h)   { if (h >= 720 && h <= kMaxEyeH) g_renderH = h; }
 int         akvr_early_max_height()      { return kMaxEyeH; }   // RESMAX
 void        akvr_early_square_set(bool s){ g_square = s; }
+bool        akvr_physx_cpu()             { return g_physxCpu; }
+bool        akvr_physx_cpu_active()      { return g_physxCpuLaunched; }
+void        akvr_physx_cpu_set(bool on)  { g_physxCpu = on; }
 
 // ---- HUD size — LIVE. Call akvr_hud_tick() once per frame from Present.
 // Shrink the one global UI viewport rectangle and re-centre it; see find_hud_scale().
@@ -4484,6 +4498,8 @@ namespace
         bool baseVisible;
     };
     HudModuleReg g_hudModules[256] = {};
+    uintptr_t g_segmentedGrappleRoot = 0; // guarded by g_hudModLock
+    constexpr char kSegmentedGrappleId[] = "mod/GrappleSegmentedBar";
     int          g_nHudModules = 0;
     SRWLOCK      g_hudModLock = SRWLOCK_INIT;
     void register_batmobile_reticle_module(uintptr_t node)
@@ -4576,6 +4592,36 @@ namespace
         return n;
     }
 
+    uintptr_t segmented_grapple_draw_node(uintptr_t root)
+    {
+        // Walk the raw Targets tree rather than the flattened world-marker rows.
+        uintptr_t wrapper[2]{};
+        if (!root || rt_node_children(root, wrapper, 2) != 1) return 0;
+        uintptr_t children[8]{};
+        if (rt_node_children(wrapper[0], children, 8) != 6) return 0;
+        const auto node = children[3];
+        uintptr_t bar_children[8]{};
+        if (rt_node_children(node, bar_children, 8) != 7) return 0;
+        float matrix[12]{};
+        int flags = 0;
+        if (node_matrix(node, matrix, &flags) && !(flags & 0x200) &&
+            std::abs(matrix[3]) < 1.0f && std::abs(matrix[7] + 5156.0f) < 2.0f)
+            return node;
+        return 0;
+    }
+
+    int health_child_nodes(uintptr_t root, uintptr_t (&pieces)[16])
+    {
+        for (int i = 0; i < 3; ++i) {
+            uintptr_t wrapper[2]{};
+            if (rt_node_children(root, wrapper, 2) != 1) return 0;
+            root = wrapper[0];
+        }
+        uintptr_t sections[16]{};
+        if (rt_node_children(root, sections, 16) != 12) return 0;
+        return rt_node_children(sections[1], pieces, 16);
+    }
+
     using R2dDrawFn = void (*)(void*, void*);
     using TcrFn = void (*)(void*);
     R2dDrawFn g_origR2dDraw = nullptr;
@@ -4600,6 +4646,58 @@ namespace
                 if (hc) hc((void*)tcn, (void*)d, 4u); // Change_Visible
             }
         }
+    }
+
+    void dump_widget_branch(FILE* output, uintptr_t node, const char* path, int depth, int& budget)
+    {
+        if (!node || !budget) return;
+        --budget;
+        uintptr_t kids[32]{};
+        const int count = rt_node_children(node, kids, ARRAYSIZE(kids));
+        float matrix[12]{};
+        int flags = 0;
+        if (node_matrix(node, matrix, &flags) && !(flags & 0x200)) {
+            fprintf(output, "%s node=%p children=%d visible=%d local=(%.2f,%.2f)\n",
+                path, (void*)node, count, flags & 1, matrix[3], matrix[7]);
+        } else {
+            fprintf(output, "%s node=%p children=%d\n", path, (void*)node, count);
+        }
+        if (depth == 0) return;
+        for (int i = 0; i < count && budget; ++i) {
+            char child[96];
+            sprintf_s(child, "%s/%d", path, i);
+            dump_widget_branch(output, kids[i], child, depth - 1, budget);
+        }
+    }
+
+    bool record_widget_trees()
+    {
+        const uint64_t session = hud_attachments::diagnostic_capture_deadline();
+        const uint64_t now = GetTickCount64();
+        if (now >= session) return false;
+        static uint64_t next_sample = 0;
+        if (now < next_sample) return false;
+        next_sample = now + 1000;
+        FILE* output = nullptr;
+        if (fopen_s(&output, "akn\\hud_widget_trees.log", "a") != 0) return false;
+        fprintf(output, "Capture %llu time %llu\n", static_cast<unsigned long long>(session),
+            static_cast<unsigned long long>(now));
+        AcquireSRWLockShared(&g_hudModLock);
+        const bool detective = hud_attachments::detective_diagnostic_capture();
+        for (int i = 0; i < g_nHudModules; ++i) {
+            const auto& module = g_hudModules[i];
+            if (detective) {
+                if (strcmp(module.id, "mod/DetectiveMode") && strcmp(module.id, "mod/CrimeSceneInfo") &&
+                    strcmp(module.id, "mod/Targets")) continue;
+            } else if (strcmp(module.id, "mod/HUD/1") && strcmp(module.id, "mod/HUD/2") &&
+                       strcmp(module.id, "mod/Targets")) continue;
+            const bool health = strcmp(module.id, "mod/HUD/1") == 0;
+            int budget = health ? 160 : 96;
+            dump_widget_branch(output, module.node, module.id, health ? 7 : 4, budget);
+        }
+        ReleaseSRWLockShared(&g_hudModLock);
+        fclose(output);
+        return true;
     }
 
     void hkRenderer2DDraw(void* r2d, void* root)
@@ -4786,6 +4884,8 @@ namespace
     {
         if (!g_origHalDraw) return;
         static thread_local bool tl_inHalDraw = false;
+        const bool detective_recording = hud_attachments::detective_diagnostic_capture();
+        if (detective_recording && !tl_inHalDraw && hal && rangePtr) record_widget_trees();
         float battleDepth = 0;
         const bool isolateBattle = !tl_inHalDraw && !hud_attachments::batmobile_raycast_claimed() &&
             akvr_batmobile_battle_reticle_depth(battleDepth);
@@ -4852,9 +4952,33 @@ namespace
             if (overheadReq <= 0) overheadSlot = -1;
         }
         AcquireSRWLockShared(&g_hudModLock);
+        int health_widget_slot = -1;
+        int segmented_grapple_slot = -1;
+        uintptr_t segmented_grapple_node = 0;
         for (int m = 0; m < g_nHudModules && mapN < 64; ++m)
         {
             const HudModuleReg& M = g_hudModules[m];
+            if (strcmp(M.id, kSegmentedGrappleId) == 0) {
+                for (int k = 0; k < routes; ++k) {
+                    if (strcmp(M.id, keys[k].key) != 0) continue;
+                    const int req = ::akvr_hud_attachment_request(keys[k].slot);
+                    const auto bar = req > 0 ? segmented_grapple_draw_node(g_segmentedGrappleRoot) : 0;
+                    if (bar) {
+                        map[mapN++] = { bar, keys[k].slot, req };
+                        segmented_grapple_slot = keys[k].slot;
+                        segmented_grapple_node = bar;
+                    }
+                    static int previous_route = -1;
+                    const int route_state = bar ? req : 0;
+                    if (route_state != previous_route) {
+                        log_add("segmented grapple: slot=%d request=%d matched=%d",
+                            keys[k].slot, req, bar ? 1 : 0);
+                        previous_route = route_state;
+                    }
+                    break;
+                }
+                continue;
+            }
             if (!M.node) continue;
             bool routedBattle = false;
             for (int i = 0; isolateBattle && i < mapN; ++i)
@@ -4888,6 +5012,59 @@ namespace
             const int req = ::akvr_hud_attachment_request(slot);
             if (req <= 0) continue;
             map[mapN++] = { M.node, slot, req };
+            if (strcmp(M.id, "mod/HUD/1") == 0) {
+                health_widget_slot = slot;
+                hud_attachments::Route health;
+                const int audit_index = hud_attachments::health_child_audit_index();
+                if (req == 2 && mapN < 64 && hud_attachments::route(slot, health) && !health.masked &&
+                    health.placement.anchor == hud_attachments::Anchor::Headset) {
+                    using namespace hud_attachments;
+                    const auto adjusted = [&](int reserved_slot) {
+                        return health.health_children[reserved_slot - kHealthFrameSlot].adjusted();
+                    };
+                    uintptr_t pieces[16]{};
+                    const bool adjust_frame = adjusted(kHealthFrameSlot);
+                    const bool adjust_fill = adjusted(kHealthFillSlot);
+                    const bool adjust_xp = adjusted(kHealthXpSlot);
+                    const int count = (audit_index >= 0 || adjust_frame || adjust_fill || adjust_xp)
+                        ? health_child_nodes(M.node, pieces) : 0;
+                    if (audit_index >= 0 && audit_index < count) {
+                        map[mapN++] = { pieces[audit_index], kHealthXpSlot, req };
+                    } else if (audit_index == -1) {
+                        // Audit images isolate: frame accents 2–4, health fill 5, and
+                        // the XP track/label and animated fill as two trailing siblings.
+                        uintptr_t wrap[2]{}, fill[3]{}, art[8]{};
+                        const bool known_fill = count >= 8 && rt_node_children(pieces[5], wrap, 2) == 1 &&
+                            rt_node_children(wrap[0], fill, 3) == 2 &&
+                            rt_node_children(fill[0], art, 8) == 1 &&
+                            rt_node_children(fill[1], art, 8) == 3;
+                        if (known_fill && adjust_frame && mapN + 3 <= 64 &&
+                            rt_node_children(pieces[2], art, 8) == 1 &&
+                            rt_node_children(pieces[3], art, 8) == 1 &&
+                            rt_node_children(pieces[4], art, 8) == 1) {
+                            for (int part = 2; part <= 4; ++part) map[mapN++] = { pieces[part], kHealthFrameSlot, req };
+                        }
+                        if (known_fill && adjust_fill && mapN < 64)
+                            map[mapN++] = { pieces[5], kHealthFillSlot, req };
+                        if (adjust_xp && (count == 9 || count == 10) && mapN + 2 <= 64 &&
+                            rt_node_children(pieces[count - 1], art, 8) == 7) {
+                            bool xp_shape = true;
+                            uintptr_t xp_leaf[2]{};
+                            for (int j = 0; j < 7; ++j)
+                                xp_shape &= rt_node_children(art[j], xp_leaf, 2) == 1;
+                            if (xp_shape) {
+                                map[mapN++] = { pieces[count - 1], kHealthXpSlot, req };
+                                float label_matrix[12]{};
+                                int label_flags = 0;
+                                if (rt_node_children(pieces[count - 2], art, 8) == 3 &&
+                                    node_matrix(pieces[count - 2], label_matrix, &label_flags) &&
+                                    !(label_flags & 0x200) && label_matrix[3] < -1000.0f)
+                                    map[mapN++] = { pieces[count - 2], kHealthXpSlot, req };
+                            }
+                        }
+                    }
+                }
+            }
         }
         ReleaseSRWLockShared(&g_hudModLock);
 
@@ -4921,6 +5098,28 @@ namespace
         ++s_halCalls;
         const bool doDump = (s_halCalls > 30 && s_halDumpFrames < 2);
         FILE* df = nullptr;
+        FILE* widget_draws = nullptr;
+        FILE* grapple_draws = nullptr;
+        static uint64_t next_grapple_trace = 0;
+        const auto trace_now = GetTickCount64();
+        const auto trace_session = hud_attachments::diagnostic_capture_deadline();
+        float grapple_matrix[12]{};
+        int grapple_flags = 0;
+        if (!detective_recording && segmented_grapple_slot >= 0 && trace_now < trace_session &&
+            trace_now >= next_grapple_trace && node_matrix(segmented_grapple_node, grapple_matrix, &grapple_flags) &&
+            (grapple_flags & 1)) {
+            next_grapple_trace = trace_now + 250;
+            if (fopen_s(&grapple_draws, "akn\\hud_grapple_draws.log", "a") == 0)
+                fprintf(grapple_draws, "Capture %llu time %llu pass=%u bar=%p slot=%d\n",
+                    static_cast<unsigned long long>(trace_session), static_cast<unsigned long long>(trace_now),
+                    halPass, (void*)segmented_grapple_node, segmented_grapple_slot);
+        }
+        if (!detective_recording && health_widget_slot >= 0 && record_widget_trees() &&
+            fopen_s(&widget_draws, "akn\\hud_widget_child_draws.log", "a") == 0) {
+            fprintf(widget_draws, "Capture %llu time %llu slot=%d\n",
+                static_cast<unsigned long long>(hud_attachments::diagnostic_capture_deadline()),
+                static_cast<unsigned long long>(GetTickCount64()), health_widget_slot);
+        }
         if (doDump) {
             fopen_s(&df, "akn\\hal_draw_diag.log", s_halDumpFrames == 0 ? "w" : "a");
             if (df) {
@@ -4982,11 +5181,13 @@ namespace
             int slot = -1, req = 0;
             bool nullNode = false;
             int chainLen = 0, chainMatchSlot = -1;
+            int grappleMembers = 0, grappleReq = 0, otherMembers = 0;
             uintptr_t headTcn = 0, headNode = 0;
             __try
             {
                 headTcn = *(const uintptr_t*)(e + 0x38);
                 slot = classify_tcn(headTcn, req, nullNode);
+                const bool rootlessHead = nullNode && slot < 0;
                 if (nullNode && activeSlot >= 0) { slot = activeSlot; req = activeReq; }
                 if (readable_ptr(headTcn) && !(headTcn & 7) && page_ok(headTcn, 0x30))
                     headNode = *(const uintptr_t*)(headTcn + 0x20);
@@ -4997,7 +5198,25 @@ namespace
                     bool cNull = false;
                     int cs = classify_tcn(*(const uintptr_t*)(ch + 0x38), cr, cNull);
                     if (cs >= 0 && chainMatchSlot < 0) chainMatchSlot = cs;
+                    // Keep a mixed health/XP bundle on the parent rather than
+                    // hiding health pixels with the child.
+                    if (slot >= hud_attachments::kHealthFrameSlot && slot <= hud_attachments::kHealthXpSlot &&
+                        !cNull && cs != slot)
+                        slot = health_widget_slot;
+                    if (segmented_grapple_slot >= 0 && cs == segmented_grapple_slot) {
+                        ++grappleMembers;
+                        grappleReq = cr;
+                    } else if (!cNull) {
+                        ++otherMembers;
+                    }
                     ch = *(const uintptr_t*)(ch + 0x08);
+                }
+                // Scaleform batches can have an ownerless head. Follow the bar's
+                // concrete members when the entire inspectable batch belongs to it.
+                if (!ch && rootlessHead && grappleMembers > 0 && !otherMembers &&
+                    (slot < 0 || slot == segmented_grapple_slot)) {
+                    slot = segmented_grapple_slot;
+                    req = grappleReq;
                 }
             }
             __except (EXCEPTION_EXECUTE_HANDLER) { slot = -1; }
@@ -5010,6 +5229,14 @@ namespace
                 fprintf(df, "  [%02d] e=%p tcn=%p node=%p slot=%d chLen=%d chSlot=%d pImpl=%p\n",
                     entryIdx, (void*)e, (void*)headTcn, (void*)headNode, slot, chainLen, chainMatchSlot,
                     readable_ptr(e + 0x18) ? *(void**)(e + 0x18) : nullptr);
+            }
+            if (widget_draws && (slot == health_widget_slot || chainMatchSlot == health_widget_slot)) {
+                fprintf(widget_draws, "  entry=%d node=%p batch=%d inherited=%d\n",
+                    entryIdx, (void*)headNode, chainLen, nullNode ? 1 : 0);
+            }
+            if (grapple_draws && (slot == segmented_grapple_slot || grappleMembers)) {
+                fprintf(grapple_draws, "  entry=%d head=%p route=%d batch=%d bar_members=%d other_members=%d inherited=%d\n",
+                    entryIdx, (void*)headNode, slot, chainLen, grappleMembers, otherMembers, nullNode ? 1 : 0);
             }
             ++entryIdx;
 
@@ -5066,6 +5293,8 @@ namespace
             }
         }
         if (df) { fprintf(df, "=== END entries=%d ===\n", entryIdx); fclose(df); }
+        if (widget_draws) fclose(widget_draws);
+        if (grapple_draws) fclose(grapple_draws);
         tl_inHalDraw = false;
     }
 
@@ -5916,6 +6145,19 @@ extern "C" __declspec(dllexport) int akvr_hud_module_probe_end()
             // (active only when RHudModuleTargets.ScreenGrappleString == "GrappleLedgesOffScreen").
             if (nk > 0)
             {
+                // The menu entry survives a dormant or unbuilt clip. Resolve its draw
+                // node from the current render tree when the assignment needs a capture.
+                g_segmentedGrappleRoot = node;
+                int index = -1;
+                for (int i = 0; i < g_nHudModules; ++i)
+                    if (strcmp(g_hudModules[i].id, kSegmentedGrappleId) == 0) { index = i; break; }
+                if (index < 0 && g_nHudModules < 256) {
+                    index = g_nHudModules++;
+                    g_hudModules[index] = {};
+                    strcpy_s(g_hudModules[index].id, kSegmentedGrappleId);
+                    strcpy_s(g_hudModules[index].label, "Grapple Segmented Bar");
+                }
+                if (index >= 0) g_hudModules[index].visible = true;
                 int oidx = -1;
                 for (int i = 0; i < g_nHudModules; ++i)
                     if (strcmp(g_hudModules[i].id, "mod/OverheadGrapple") == 0) { oidx = i; break; }
@@ -6075,6 +6317,11 @@ extern "C" __declspec(dllexport) int akvr_hud_module_is_attached(const char* id)
 extern "C" __declspec(dllexport) void akvr_radial_wheel_set(int open)
 {
     InterlockedExchange(&g_radialWheelOpen, open ? 1 : 0);
+    hud_attachments::set_native_gadget_wheel(open && akvr_fp() && akvr_xr_session_running() && !akvr_xr_screen_mode());
+}
+extern "C" __declspec(dllexport) int akvr_radial_wheel_vr_layout()
+{
+    return g_menuFit && akvr_xr_session_running() && !akvr_xr_screen_mode();
 }
 extern "C" __declspec(dllexport) void akvr_hud_set_overhead_grapple(int active)
 {
@@ -6098,6 +6345,7 @@ extern "C" __declspec(dllexport) void akvr_hud_module_clear()
 {
     AcquireSRWLockExclusive(&g_hudModLock);
     g_nHudModules = 0;
+    g_segmentedGrappleRoot = 0;
     ReleaseSRWLockExclusive(&g_hudModLock);
 }
 int akvr_hud_module_count() { return g_nHudModules; }

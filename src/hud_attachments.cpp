@@ -53,9 +53,16 @@ std::string label;
 Placement draft;
 Placement opened;
 bool preview = false;
+uint64_t tuning_preview = 0;
+uint64_t tuning_preview_generation = 0;
+int tuning_preview_slot = -1;
+bool tuning_preview_reopened = false;
 bool written_during_edit = false;
 bool name_dirty = false;
 bool solo = false;              // SOLO: diagnostic only, never saved
+HudChildAdjustment health_children[kHealthChildSlots];
+constexpr const char* health_child_labels[kHealthChildSlots] = {"Health frame accents", "Health fill", "XP strip"};
+constexpr const char* health_child_ini[kHealthChildSlots] = {"hudhealthframe=", "hudhealthfill=", "hudhealthxp="};
 int selected_parts = 0;         // PARTS: subtree size of the selection, for the coverage line
 BatmobileRaycastOffset raycast_offset{};
 VisorFrameSettings visor_settings{};
@@ -67,7 +74,7 @@ bool raycast_offset_is_default(const BatmobileRaycastOffset& o) {
 
 bool draw_raycast_offset_controls_locked() {
     int count = 0;
-    for (int i = 0; i < kGadgetReticleSlot; ++i) {
+    for (int i = 0; i < kHealthFrameSlot; ++i) {
         if (entries[i].key.empty()) continue;
         const Anchor a = (i == selected) ? draft.anchor : entries[i].saved.anchor;
         if (a == Anchor::BatmobileRaycast) ++count;
@@ -103,7 +110,7 @@ std::array<StampedRig, 32> rig_history{};
 
 int find(std::string_view key, bool create) {
     int free = -1;
-    for (int i = 0; i < kGadgetReticleSlot; ++i) {
+    for (int i = 0; i < kHealthFrameSlot; ++i) {
         if (entries[i].key == key) return i;
         if (free < 0 && entries[i].key.empty()) free = i;
     }
@@ -206,7 +213,7 @@ void update_bones_requested() {
         return a >= Anchor::LeftUpperArm && a != Anchor::BatmobileRaycast;
     };
     bool needed = selected >= 0 && preview && needs_rig(draft.anchor);
-    bool routes = selected >= 0 || hover_slot >= 0;
+    bool routes = selected >= 0 || hover_slot >= 0 || tuning_preview_slot >= 0;
     bool claimed = selected >= 0 || hover_slot >= 0;
     for (const auto& entry : entries) {
         needed |= needs_rig(entry.saved.anchor);
@@ -219,8 +226,17 @@ void update_bones_requested() {
 }
 
 void compact_unused(int slot) {
+    if (slot == tuning_preview_slot) return;
     const auto& entry = entries[slot];
     if (entry.saved.anchor == Anchor::Flat && !entry.saved.configured && !entry.name[0]) entries[slot].key.clear();
+}
+
+void clear_tuning_preview_locked() {
+    const int old_slot = tuning_preview_slot;
+    tuning_preview_slot = -1;
+    tuning_preview = 0;
+    tuning_preview_reopened = false;
+    if (old_slot >= 0 && old_slot != selected) compact_unused(old_slot);
 }
 
 void clear_hover_locked() {
@@ -357,10 +373,13 @@ bool any_routes() { return routes_requested.load(std::memory_order_relaxed); }
 void begin(const char* key, const char* name, int parts) {
     std::lock_guard lock(state_lock);
     clear_hover_locked();
+    if (tuning_preview_slot >= 0 && entries[tuning_preview_slot].key != key)
+        clear_tuning_preview_locked();
     if (selected >= 0) compact_unused(selected);
     selected = find(key, true);
     if (selected < 0) { update_bones_requested(); return; }
     label = name;
+    if (selected == tuning_preview_slot) tuning_preview_reopened = true;
     draft = entries[selected].saved;
     opened = draft;
     preview = false;
@@ -375,6 +394,7 @@ void begin(const char* key, const char* name, int parts) {
 void cancel() {
     std::lock_guard lock(state_lock);
     clear_hover_locked();
+    clear_tuning_preview_locked();
     if (selected < 0) { update_bones_requested(); return; }
     compact_unused(selected);
     selected = -1;
@@ -387,6 +407,7 @@ bool close() {
     std::lock_guard lock(state_lock);
     clear_hover_locked();
     if (selected < 0) { update_bones_requested(); return false; }
+    if (tuning_preview_reopened) clear_tuning_preview_locked();
     const bool save_now = preview && (draft.anchor == Anchor::Flat || !conflict(selected));
     if (save_now) entries[selected].saved = draft;
     compact_unused(selected);
@@ -397,6 +418,28 @@ bool close() {
     return save_now || name_dirty;
 }
 
+static std::atomic<uint64_t> diagnostic_deadline{};
+static std::atomic<bool> detective_capture{};
+static std::atomic<uint64_t> health_audit_deadline{};
+
+uint64_t diagnostic_capture_deadline() {
+    return diagnostic_deadline.load(std::memory_order_relaxed);
+}
+
+bool detective_diagnostic_capture() {
+    return detective_capture.load(std::memory_order_relaxed);
+}
+
+int health_child_audit_index() {
+    const auto deadline = health_audit_deadline.load(std::memory_order_relaxed);
+    const auto now = GetTickCount64();
+    if (!deadline || now >= deadline) return -1;
+    constexpr uint64_t duration = 20000;
+    constexpr uint64_t initial_delay = 4000;
+    const auto elapsed = now + duration - deadline;
+    return elapsed >= initial_delay ? static_cast<int>((elapsed - initial_delay) / 1600) : -2;
+}
+
 bool panel() {
     std::lock_guard lock(state_lock);
     if (selected < 0) return false;
@@ -404,6 +447,61 @@ bool panel() {
     ImGui::Separator();
     ImGui::Text("HUD attachment: %s", label.c_str());
     ImGui::TextDisabled("HUD part %s", entries[selected].key.c_str());
+    if (ImGui::Button(tuning_preview ? "Clear tuning preview" : "Show tuning preview")) {
+        if (tuning_preview) {
+            clear_tuning_preview_locked();
+        } else {
+            tuning_preview = ++tuning_preview_generation;
+            tuning_preview_slot = selected;
+        }
+        update_bones_requested();
+    }
+    if (tuning_preview)
+        ImGui::TextDisabled("Shows an outline until a live widget frame is available.");
+    if (tuning_preview)
+        ImGui::TextDisabled("To capture the widget, trigger it once and reopen this assignment.");
+    const bool standard_recording = entries[selected].key == "mod/HUD/1" || entries[selected].key == "mod/HUD/2";
+    if (standard_recording || entries[selected].key == "mod/DetectiveMode" ||
+        entries[selected].key == "mod/CrimeSceneInfo") {
+        using ArmCapture = uint64_t (*)();
+        using ExportCapture = void (*)();
+        const HMODULE native = GetModuleHandleW(L"XINPUT9_1_0.dll");
+        const auto arm = native ? reinterpret_cast<ArmCapture>(
+            GetProcAddress(native, "akn_hud_widget_capture_arm")) : nullptr;
+        const auto arm_detective = native ? reinterpret_cast<ArmCapture>(
+            GetProcAddress(native, "akn_hud_detective_capture_arm")) : nullptr;
+        const auto export_capture = native ? reinterpret_cast<ExportCapture>(
+            GetProcAddress(native, "akn_hud_widget_capture_export")) : nullptr;
+        const bool recording = GetTickCount64() < diagnostic_capture_deadline();
+        if (standard_recording) {
+            ImGui::BeginDisabled(!arm || recording);
+            if (ImGui::Button("Record HUD diagnostics (20 seconds)")) {
+                detective_capture.store(false, std::memory_order_relaxed);
+                health_audit_deadline.store(0, std::memory_order_relaxed);
+                diagnostic_deadline.store(arm(), std::memory_order_relaxed);
+            }
+            if (entries[selected].key == "mod/HUD/1" && ImGui::Button("Record health children (20 seconds)")) {
+                detective_capture.store(false, std::memory_order_relaxed);
+                const auto deadline = arm();
+                health_audit_deadline.store(deadline, std::memory_order_relaxed);
+                diagnostic_deadline.store(deadline, std::memory_order_relaxed);
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::BeginDisabled(!arm_detective || recording);
+        if (ImGui::Button("Record Detective Mode (20 seconds)")) {
+            detective_capture.store(true, std::memory_order_relaxed);
+            health_audit_deadline.store(0, std::memory_order_relaxed);
+            diagnostic_deadline.store(arm_detective(), std::memory_order_relaxed);
+        }
+        ImGui::EndDisabled();
+        if (recording) ImGui::TextDisabled("Recording HUD previews.");
+        if (export_capture && diagnostic_capture_deadline()) {
+            ImGui::BeginDisabled(recording);
+            if (ImGui::Button("Save recorded HUD previews")) export_capture();
+            ImGui::EndDisabled();
+        }
+    }
     name_dirty |= ImGui::InputTextWithHint("Widget name", "Optional label", entries[selected].name,
         sizeof(entries[selected].name));
     const bool save_name = name_dirty && ImGui::IsItemDeactivatedAfterEdit();
@@ -434,6 +532,19 @@ bool panel() {
         adjust("Roll", a.rotation[2], -180, 180, "%.0f deg");
         adjust("Scale", a.scale, 0.25f, 4.0f, "%.2fx");
         if (ImGui::Button("Reset Adjustments")) { draft.reset(); preview = true; save_now = true; }
+    }
+    if (entries[selected].key == "mod/HUD/1" && draft.anchor == Anchor::Headset) {
+        for (int i = 0; i < kHealthChildSlots; ++i) {
+            if (!ImGui::TreeNode(health_child_labels[i])) continue;
+            auto& child = health_children[i];
+            save_now |= ImGui::Checkbox("Hide", &child.hidden);
+            ImGui::SliderFloat3("Local position (cm)", child.position, -50.0f, 50.0f, "%.1f");
+            save_now |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SliderFloat3("Local rotation (degrees)", child.rotation, -180.0f, 180.0f, "%.0f");
+            save_now |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::Button("Reset")) { child = {}; save_now = true; }
+            ImGui::TreePop();
+        }
     }
     const bool blocked = draft.anchor != Anchor::Flat && conflict(selected);
     const bool incomplete = entries[selected].incomplete.load(std::memory_order_relaxed);
@@ -503,6 +614,22 @@ bool panel() {
 }
 
 void load_line(const char* line) {
+    for (int i = 0; i < kHealthChildSlots; ++i) {
+        const auto prefix_length = strlen(health_child_ini[i]);
+        if (strncmp(line, health_child_ini[i], prefix_length) != 0) continue;
+        HudChildAdjustment child;
+        int hidden = 0;
+        if (sscanf_s(line + prefix_length, "%d:%f:%f:%f:%f:%f:%f", &hidden,
+            &child.position[0], &child.position[1], &child.position[2],
+            &child.rotation[0], &child.rotation[1], &child.rotation[2]) != 7 ||
+            (hidden != 0 && hidden != 1)) return;
+        for (const float value : child.position) if (!std::isfinite(value) || std::abs(value) > 50) return;
+        for (const float value : child.rotation) if (!std::isfinite(value) || std::abs(value) > 180) return;
+        child.hidden = hidden != 0;
+        std::lock_guard lock(state_lock);
+        health_children[i] = child;
+        return;
+    }
     char key[96]{};
     char name[64]{};
     if (sscanf_s(line, "hudpartname=%95[^:]%*1[:]%63[^\r\n]", key, static_cast<unsigned>(sizeof(key)),
@@ -608,6 +735,13 @@ void load_line(const char* line) {
 
 void save(FILE* file) {
     std::lock_guard lock(state_lock);
+    for (int i = 0; i < kHealthChildSlots; ++i) {
+        const auto& child = health_children[i];
+        if (!child.adjusted()) continue;
+        fprintf(file, "%s%d:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g\n", health_child_ini[i], child.hidden,
+            child.position[0], child.position[1], child.position[2],
+            child.rotation[0], child.rotation[1], child.rotation[2]);
+    }
     for (const auto& e : entries) {
         if (e.key.empty()) continue;
         if (e.name[0]) fprintf(file, "hudpartname=%s:%s\n", e.key.c_str(), e.name);
@@ -645,7 +779,7 @@ int route_keys(RouteKey (&output)[slot_count]) {
     int count = 0;
     for (int slot = 0; slot < slot_count; ++slot) {
         const auto& entry = entries[slot];
-        const bool transient = (slot == selected || slot == hover_slot) && !conflict(slot);
+        const bool transient = (slot == selected || slot == hover_slot || slot == tuning_preview_slot) && !conflict(slot);
         if (entry.key.empty() || (entry.saved.anchor == Anchor::Flat && !transient)) continue;
         strcpy_s(output[count].key, entry.key.c_str());
         output[count++].slot = slot;
@@ -659,10 +793,18 @@ bool route(int slot, Route& output) {
     const auto& entry = entries[slot];
     const bool active_selection = slot == selected && !conflict(slot);
     const bool active_hover = slot == hover_slot && !active_selection && !conflict(slot);
-    if (entry.key.empty() || (!active_selection && !active_hover && entry.saved.anchor == Anchor::Flat)) return false;
+    const bool tuning = slot == tuning_preview_slot && !conflict(slot);
+    if (entry.key.empty() || (!active_selection && !active_hover && !tuning && entry.saved.anchor == Anchor::Flat)) return false;
     resolve_piece(entries[slot]);
     output = {};
     output.slot = slot;
+    output.tuning_preview = tuning ? tuning_preview : 0;
+    output.show_tuning_preview = tuning && active_selection;
+    output.grapple_segmented_bar = entry.key == "mod/GrappleSegmentedBar";
+    output.gadget_prompt = entry.key == "mod/HUD/2";
+    output.health_group = entry.key == "mod/HUD/1";
+    if (output.health_group) memcpy(output.health_children, health_children, sizeof(health_children));
+    output.diagnostic_widget = entry.key == "mod/HUD/1" || output.gadget_prompt;
     output.placement = active_selection && preview ? draft : entry.saved;
     output.highlight = (active_selection && !preview) || active_hover;
     output.solo = active_selection && solo;
@@ -749,15 +891,33 @@ void allow_detach(int slot, bool allowed) {
     if (slot >= 0 && slot < slot_count) entries[slot].detach.store(allowed, std::memory_order_relaxed);
 }
 
+static std::atomic<bool> native_wheel_open{false};
+static std::atomic<uint64_t> native_wheel_close_until{0};
+
+void set_native_gadget_wheel(bool open) {
+    const bool was_open = native_wheel_open.exchange(open);
+    if (open) native_wheel_close_until.store(0);
+    else if (was_open) native_wheel_close_until.store(GetTickCount64() + 250);
+}
+
+bool native_gadget_wheel() {
+    return native_wheel_open.load() || GetTickCount64() < native_wheel_close_until.load();
+}
+
 extern "C" __declspec(dllexport) int akvr_hud_attachment_request(int slot) {
     Route active;
     if (!frame_available() || !route(slot, active)) return 0;
+    if (active.gadget_wheel && native_gadget_wheel()) return 0;
     return capture_mode(true, active.placement.anchor, entries[slot].detach.load(std::memory_order_relaxed),
         active.solo);
 }
 
 extern "C" __declspec(dllexport) int akvr_hud_attachment_key(int slot, char* out, unsigned capacity) {
     if (!out || capacity < 96 || slot < 0 || slot >= slot_count) return 0;
+    if (slot == kHealthXpSlot) {
+        const int child = health_child_audit_index();
+        return child != -1 && sprintf_s(out, capacity, "mod/HUD/1/Child/%d", child) > 0;
+    }
     std::lock_guard lock(state_lock);
     if (entries[slot].key.empty()) return 0;
     return strcpy_s(out, capacity, entries[slot].key.c_str()) == 0;

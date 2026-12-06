@@ -221,4 +221,110 @@ static FingerSurfaceSolver.HandInput MakeTestHand(Vector3 wristPos, float initia
     Expect(bends[13] == 0f, "Contact reset should clear render bend and velocity");
 }
 
-Console.WriteLine("hand_physics tests passed (9/9)");
+// 10. One-sided contact correction: smoothing can never leave the hand shallower than the push-out.
+{
+    Vector3 n = Vector3.UnitX;
+    Vector3 raw = new(6f, 2f, 0f);
+    Vector3 lagging = new(1.5f, 0.5f, 0f);
+    var fixedOffset = HandPhysicsGeometry.ConstrainOffset(raw, lagging, n);
+    Expect(MathF.Abs(fixedOffset.X - 6f) < 1e-4f, $"Normal component must match the raw push-out, got {fixedOffset.X}");
+    Expect(MathF.Abs(fixedOffset.Y - 0.5f) < 1e-4f, "Tangential smoothing must be preserved");
+    var releasing = new Vector3(8f, 0f, 0f);
+    Expect(HandPhysicsGeometry.ConstrainOffset(raw, releasing, n) == releasing, "A deeper filtered offset is left alone");
+}
+
+// 11. Compound proxy: a fingertip touching a body capsule pushes the whole rigid hand, not only the wrist.
+{
+    Span<Vector3> offsets = [Vector3.Zero, new(4.5f, 0f, 0f), new(9f, 0f, 0f), new(16.5f, 0f, 0f)];
+    Span<float> radii = [3.2f, 3.0f, 2.6f, 1.6f];
+    // Chest capsule 10 cm in front of the fingertip axis origin; the wrist alone would be far from it.
+    var chest = new HandPhysicsGeometry.Capsule(new Vector3(28f, 0f, -20f), new Vector3(28f, 0f, 20f), 11.5f);
+    Vector3 push = HandPhysicsGeometry.PushProxyOutOfCapsule(Vector3.Zero, offsets, radii, chest, 0.05f, out var normal);
+    Expect(normal.X < -0.99f, $"Push-out should point away from the chest, got {normal}");
+    Expect(MathF.Abs(push.X + 1.6f) < 0.01f, $"Fingertip overlap of 1.6 cm should move the hand back 1.6 cm, got {push}");
+    var wristOnly = HandPhysicsGeometry.SphereVsCapsule(Vector3.Zero, 3.2f, chest);
+    Expect(!wristOnly.Hit, "The old wrist-only test misses this fingertip contact");
+    Vector3 after = HandPhysicsGeometry.PushProxyOutOfCapsule(push, offsets, radii, chest, 0.05f, out _);
+    Expect(after == Vector3.Zero, "After the push no proxy sphere may remain inside the capsule");
+}
+
+// 12. Other-hand finger capsules use half the skin margin, so touching pads stay closer than vs the world.
+{
+    var solver = new FingerSurfaceSolver();
+    var hand = MakeTestHand(Vector3.Zero, 0f, touching: true);
+    var empty = Array.Empty<HandPhysicsGeometry.SurfacePlane>();
+    var none = Array.Empty<HandPhysicsGeometry.Capsule>();
+    Span<float> bendsBody = stackalloc float[15];
+    Span<float> bendsHand = stackalloc float[15];
+    Span<HandPhysicsGeometry.Capsule> caps = stackalloc HandPhysicsGeometry.Capsule[14];
+    // A thin obstacle just below the index fingertip (palm faces -Z).
+    var bodyCap = new HandPhysicsGeometry.Capsule(new Vector3(15f, -6f, -1.5f), new Vector3(15f, 6f, -1.5f), 0.8f);
+    var handCap = bodyCap with { OwnerId = HandPhysicsGeometry.RightHandOwnerId };
+    for (int step = 0; step < 40; ++step)
+        solver.SolveHand(0, in hand, empty, none, new[] { bodyCap }, none, 1000 + step * 11, bendsBody, caps, out _);
+    solver.Reset(0);
+    for (int step = 0; step < 40; ++step)
+        solver.SolveHand(0, in hand, empty, none, none, new[] { handCap }, 1000 + step * 11, bendsHand, caps, out _);
+    Expect(MathF.Abs(bendsHand[3]) + MathF.Abs(bendsHand[4]) + MathF.Abs(bendsHand[5]) <=
+        MathF.Abs(bendsBody[3]) + MathF.Abs(bendsBody[4]) + MathF.Abs(bendsBody[5]) + 1e-4f,
+        "Other-hand contact should need no more finger yield than a body obstacle");
+}
+
+// 13. Contact skin: a hand resting exactly on a capsule still reports contact (no flicker), but needs no push;
+//     finger segments (not just tips) report penetration.
+{
+    var forearm = new HandPhysicsGeometry.Capsule(new Vector3(0f, -20f, -6f), new Vector3(0f, 20f, -6f), 4.6f);
+    ReadOnlySpan<Vector3> none = ReadOnlySpan<Vector3>.Empty;
+    ReadOnlySpan<float> noR = ReadOnlySpan<float>.Empty;
+    Span<Vector3> palm = [Vector3.Zero];
+    Span<float> palmR = [1.4f];                     // Sphere surface exactly on the capsule surface (6 = 4.6 + 1.4).
+    float resting = HandPhysicsGeometry.DeepestHandContact(Vector3.Zero, palm, palmR, none, none, noR, forearm, 0.4f, out _);
+    Expect(resting > 0f && resting <= 0.4f + 1e-4f, $"Resting contact must be inside the skin, got {resting}");
+
+    // A finger segment lying across the forearm 1 cm too low penetrates even though no proxy point does.
+    Span<Vector3> segA = [new(-6f, 0f, -1.4f)];
+    Span<Vector3> segB = [new(6f, 0f, -1.4f)];
+    Span<float> segR = [1.0f];
+    float depth = HandPhysicsGeometry.DeepestHandContact(Vector3.Zero, ReadOnlySpan<Vector3>.Empty, noR,
+        segA, segB, segR, forearm, 0.4f, out var normal);
+    Expect(MathF.Abs(depth - 1.4f) < 0.01f && normal.Z > 0.99f, $"Finger segment penetration 1.0 cm (+skin), got {depth} {normal}");
+}
+
+// 14. Finger compliance: a finger pressed 1 cm in stays "touching" without moving the hand (the fingers bend);
+//     past the allowance only the excess moves the hand.
+{
+    var other = new HandPhysicsGeometry.Capsule(new Vector3(0f, -20f, -6f), new Vector3(0f, 20f, -6f), 4.6f);
+    ReadOnlySpan<Vector3> none = ReadOnlySpan<Vector3>.Empty;
+    ReadOnlySpan<float> noR = ReadOnlySpan<float>.Empty;
+    Span<Vector3> segR1A = [new(-6f, 0f, -1.4f)];
+    Span<Vector3> segR1B = [new(6f, 0f, -1.4f)];
+    Span<float> segR = [1.0f];
+    float soft = HandPhysicsGeometry.DeepestHandContact(Vector3.Zero, none, noR, segR1A, segR1B, segR, other, 0.4f, out _, 0, 1.2f);
+    Expect(soft > 0f && soft <= 0.4f + 1e-4f, $"1 cm finger press within compliance must not push the hand, got {soft}");
+    Span<Vector3> deepA = [new(-6f, 0f, -3.4f)];
+    Span<Vector3> deepB = [new(6f, 0f, -3.4f)];
+    float hard = HandPhysicsGeometry.DeepestHandContact(Vector3.Zero, none, noR, deepA, deepB, segR, other, 0.4f, out _, 0, 1.2f);
+    Expect(MathF.Abs(hard - (3.4f - 1.2f)) < 0.01f, $"3 cm press should push only the 1.8 cm beyond compliance (+skin), got {hard}");
+}
+
+// 15. Restore spring: returning a 20 cm offset to the real hand never overshoots, never jumps in one frame,
+//     and changes speed gradually (no jerk at the start of the release).
+{
+    Vector3 shown = new(20f, 0f, 0f), vel = Vector3.Zero;
+    float prevStep = 0f, maxStep = 0f, maxAccelStep = 0f;
+    for (int frame = 0; frame < 90; ++frame)
+    {
+        Vector3 next = HandPhysicsGeometry.SmoothDamp(shown, Vector3.Zero, ref vel, 0.11f, 600f, 1f / 90f);
+        float step = shown.X - next.X;
+        Expect(next.X >= -1e-4f, $"Spring overshot: {next.X}");
+        maxStep = MathF.Max(maxStep, step);
+        maxAccelStep = MathF.Max(maxAccelStep, MathF.Abs(step - prevStep));
+        prevStep = step;
+        shown = next;
+    }
+    Expect(shown.Length() < 0.05f, $"Spring must settle within a second, left {shown}");
+    Expect(maxStep < 3f, $"No single frame may move more than 3 cm, got {maxStep}");
+    Expect(maxAccelStep < 1.5f, $"Per-frame speed change must stay small, got {maxAccelStep}");
+}
+
+Console.WriteLine("hand_physics tests passed (15/15)");

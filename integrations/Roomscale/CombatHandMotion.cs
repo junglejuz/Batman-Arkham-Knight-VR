@@ -29,9 +29,14 @@ internal struct CombatHandMotion
 {
     private Vector3 previous, guard, lastVelocity, directionalRun;
     private long previousTick, lastTriggerTick, fistHeldUntil, lastMoveTick;
+    private double previousSeconds; // high-resolution timestamp of the previous sample (0 = none)
     private uint origin;
     private bool armed, prevCounterWindow;
     private float peakSpeed, maxFwdX;
+    // Contact tracking: a committed strike lands when the fist decelerates (or after a short cap).
+    private bool contactPending;
+    private long contactCommitTick;
+    private float contactPeak;
 
     // Exact Arkham Shadow build 350961 constants (gesture-spec.md & counter-constants.json):
     internal const float CriticalSpeedThreshold = 3.20f;      // GetPunchLandData critical-speed literal
@@ -41,7 +46,8 @@ internal struct CombatHandMotion
     internal const float MinForwardOnscreen = 0.30f;          // MIN_FORWARD_ONSCREEN = 0.30m
     internal const float PunchLocationMaxError = 0.48f;       // Generous guide-cone tolerance (hit marks guide your punch, not pinpoint needles!)
     private const long FistReleaseGraceMs = 200;              // UpdateFistHeld 0.20s release grace
-    private const long NormalCooldownMs = 190;                // Prevents follow-through from double-triggering next mark
+    // Per-hand cooldown after a committed strike (Arkham Shadow PunchDetector 0.50 s, live-tunable).
+    private static long NormalCooldownMs => (long)(CombatTuning.Current.HandCooldownSeconds * 1000f);
 
     internal Vector3 StrokeTravel { get; private set; }
     internal float PeakSpeed { get; private set; }
@@ -53,8 +59,28 @@ internal struct CombatHandMotion
 
     internal void ResetCounterAccumulation() => CounterAccumulatedTravel = 0f;
 
+    internal bool ContactPending => contactPending;
+
+    // True once the committed stroke has reached its contact moment: speed has dropped below
+    // ContactDecelRatio of the stroke's peak, or ContactMaxDelaySeconds elapsed. Consumes the pending contact.
+    internal bool TryReachContact(long now)
+    {
+        if (!contactPending) return false;
+        var t = CombatTuning.Current;
+        bool decelerated = contactPeak > 0f && LastSpeed3D <= contactPeak * t.ContactDecelRatio;
+        bool timedOut = now - contactCommitTick >= (long)(t.ContactMaxDelaySeconds * 1000f);
+        if (!decelerated && !timedOut) return false;
+        contactPending = false;
+        return true;
+    }
+
+    internal void CancelContact() => contactPending = false;
+
     internal void CommitStrike(long now, Vector3 travel, float speed)
     {
+        contactPending = true;
+        contactCommitTick = now;
+        contactPeak = MathF.Max(speed, LastSpeed3D);
         armed = false;
         lastTriggerTick = now;
         maxFwdX = previous.X;
@@ -111,9 +137,10 @@ internal struct CombatHandMotion
         float runAlong = runRight * dirRight + runUp * dirUp;
         float screenSpeed = MathF.Sqrt(velRight * velRight + velUp * velUp);
 
-        // Deliberate swipe in the exact arrow direction (>= 0.85 m/s along arrow over >= 7.5cm, allows natural forward punch-through).
-        bool matched = velAlong >= 0.85f &&
-            runAlong >= 0.075f &&
+        // Deliberate swipe in the exact arrow direction (Shadow PunchDetector: >= 1.0 m/s along the arrow over >= 15 cm).
+        var tuning = CombatTuning.Current;
+        bool matched = velAlong >= tuning.SwingMinSpeed &&
+            runAlong >= tuning.SwingMinTravel &&
             velAlong >= screenSpeed * 0.50f &&
             velAlong >= MathF.Abs(velFwd) * 0.30f;
         if (!matched) return false;
@@ -139,7 +166,8 @@ internal struct CombatHandMotion
         float velFwd = lastVelocity.X * fwd.X + lastVelocity.Y * fwd.Y;
         float runFwd = directionalRun.X * fwd.X + directionalRun.Y * fwd.Y;
         float speed3D = lastVelocity.Length();
-        if (velFwd < 0.72f || runFwd < 0.055f || velFwd < speed3D * 0.45f) return false;
+        var tuning = CombatTuning.Current;
+        if (velFwd < tuning.PunchMinSpeed || runFwd < tuning.PunchMinTravel || velFwd < speed3D * 0.45f) return false;
 
         travel = directionalRun.LengthSquared() > 0.001f ? directionalRun : lastVelocity * 0.10f;
         speed = MathF.Max(speed3D, velFwd);
@@ -164,7 +192,8 @@ internal struct CombatHandMotion
 
         // Require an actual intentional forward punch stroke (>= 5.5cm from guard at >= 0.38 m/s) —
         // works at ANY punch speed (slow or fast), never requires pinpoint circle overlap, and immune to off-hand sway!
-        bool hit = fwdFromGuard >= 0.055f && velFwd >= 0.38f && velFwd >= speed3D * 0.45f;
+        var tuning = CombatTuning.Current;
+        bool hit = fwdFromGuard >= tuning.BeatdownMinTravel && velFwd >= tuning.BeatdownMinSpeed && velFwd >= speed3D * 0.45f;
         if (!hit) return false;
 
         travel = directionalRun.LengthSquared() > 0.001f ? directionalRun : (handLocal - guard);
@@ -192,25 +221,38 @@ internal struct CombatHandMotion
         return true;
     }
 
+    // `seconds` is an optional high-resolution timestamp (Stopwatch). Hand speed is computed from it when present,
+    // because Environment.TickCount64 only advances in ~15.6 ms steps and makes slow motions read as fast spikes.
     internal CombatStroke Sample(long now, uint generation, Vector3 hand, float grip, float index,
-        bool swing = false, bool counterWindowActive = false, bool rapidFlurry = false)
+        bool swing = false, bool counterWindowActive = false, bool rapidFlurry = false, double seconds = double.NaN)
     {
-        long elapsed = now - previousTick;
-        bool continuous = previousTick != 0 && elapsed > 0 && elapsed <= 85 &&
+        long elapsedMs = now - previousTick;
+        bool precise = !double.IsNaN(seconds) && previousSeconds > 0.0;
+        float dt = precise ? (float)(seconds - previousSeconds) : elapsedMs / 1000f;
+        // Frames that share a clock reading carry no new timing information: treat them as "no new sample"
+        // instead of a tracking break (which wiped velocity, swing travel and the pending contact).
+        if (previousTick != 0 && dt <= 0.0005f && origin == generation)
+        {
+            float heldGrip = CombatTuning.Current.FistGrip;
+            if (grip >= heldGrip) fistHeldUntil = now + FistReleaseGraceMs;
+            FistHeld = grip >= heldGrip || now <= fistHeldUntil;
+            return CombatStroke.None;
+        }
+        bool continuous = previousTick != 0 && dt > 0f && dt <= 0.085f &&
             origin == generation && Vector3.DistanceSquared(previous, hand) <= .36f * .36f;
 
         Vector3 stepVec = continuous ? hand - previous : default;
         float radius = new Vector2(hand.X, hand.Y).Length();
         float last = new Vector2(previous.X, previous.Y).Length();
-        float outwardSpeed = continuous ? (radius - last) * 1000f / elapsed : 0f;
+        float outwardSpeed = continuous ? (radius - last) / dt : 0f;
         float stepDist = continuous ? stepVec.Length() : 0f;
-        float speed3D = continuous ? stepDist * 1000f / elapsed : 0f;
+        float speed3D = continuous ? stepDist / dt : 0f;
         float planarSpeed = continuous ?
-            new Vector2(stepVec.X, stepVec.Y).Length() * 1000f / elapsed : 0f;
+            new Vector2(stepVec.X, stepVec.Y).Length() / dt : 0f;
 
         if (continuous)
         {
-            Vector3 instVel = stepVec * (1000f / elapsed);
+            Vector3 instVel = stepVec / dt;
             lastVelocity = Vector3.Lerp(lastVelocity, instVel, 0.65f);
             if (stepDist > 0.001f)
             {
@@ -223,6 +265,9 @@ internal struct CombatHandMotion
             {
                 directionalRun = default;
             }
+            // Swing travel only counts while the hand carries momentum: a slow drift followed by a
+            // quick flick must not add up to a full swing.
+            if (speed3D < CombatTuning.Current.SwingRunMinSpeed) directionalRun = default;
         }
         else
         {
@@ -232,19 +277,23 @@ internal struct CombatHandMotion
 
         LastSpeed3D = speed3D;
         LastPlanarSpeed = planarSpeed;
+        if (contactPending && speed3D > contactPeak) contactPeak = speed3D;
         LastRadius = radius;
 
         // Arkham Shadow UpdateFistHeld: grip closed with 0.20s release grace window (0.50 threshold so natural fists never drop mid-punch).
-        if (grip >= .50f) fistHeldUntil = now + FistReleaseGraceMs;
-        FistHeld = grip >= .50f || now <= fistHeldUntil;
+        float fistGrip = CombatTuning.Current.FistGrip;
+        if (grip >= fistGrip) fistHeldUntil = now + FistReleaseGraceMs;
+        FistHeld = grip >= fistGrip || now <= fistHeldUntil;
 
         previousTick = now;
+        previousSeconds = double.IsNaN(seconds) ? 0.0 : seconds;
         previous = hand;
         origin = generation;
 
         if (!continuous)
         {
             armed = false;
+            contactPending = false;
             prevCounterWindow = counterWindowActive;
             CounterAccumulatedTravel = 0f;
             peakSpeed = 0f;
@@ -343,9 +392,12 @@ internal struct CombatHandMotion
         // so a wind-up movement NEVER consumes `armed` or triggers a cooldown lockout!
         if (swing) return CombatStroke.None;
 
-        // Normal punch (regular circle & distant Punch-To opener): responsive >= 0.85 m/s over >= 0.11m
-        if (FistHeld && travelLenSq >= .11f * .11f &&
-            (planarSpeed >= .85f || outwardSpeed >= .85f || speed3D >= .95f))
+        // Normal punch (regular circle & distant Punch-To opener), Arkham Shadow PunchDetector:
+        // a full stroke of >= 15 cm whose peak reached >= 1.0 m/s and that is still moving with intent.
+        var punchTuning = CombatTuning.Current;
+        // Shadow checks speed when the swing completes: the hand must still be moving at >= PunchMinSpeed.
+        if (FistHeld && travelLenSq >= punchTuning.PunchMinTravel * punchTuning.PunchMinTravel &&
+            lastVelocity.Length() >= punchTuning.PunchMinSpeed && speed3D >= punchTuning.PunchMinSpeed * 0.7f)
         {
             armed = false;
             lastTriggerTick = now;
@@ -353,6 +405,9 @@ internal struct CombatHandMotion
             StrokeTravel = travel3D;
             PeakSpeed = MathF.Max(peakSpeed, speed3D);
             peakSpeed = 0f;
+            contactPending = true;
+            contactCommitTick = now;
+            contactPeak = PeakSpeed;
             return CombatStroke.Strike;
         }
 

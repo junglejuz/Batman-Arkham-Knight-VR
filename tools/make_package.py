@@ -41,10 +41,12 @@ FILES = {  # package path -> source path (relative to akvr/)
     'files/akvr_batmobile_handles.txt': 'install/files/akvr_batmobile_handles.txt',
     'files/akvr_cockpit_art.txt': 'install/files/akvr_cockpit_art.txt',
     'files/akvr_enemy_reactions.json': 'install/files/akvr_enemy_reactions.json',
+    'files/akvr_combat_tuning.json': 'install/files/akvr_combat_tuning.json',
     'files/akvr_motion_combat.enabled': 'install/files/akvr_motion_combat.enabled',
     'files/akvr_imported_pose_preview.enabled': 'install/files/akvr_imported_pose_preview.enabled',
     'files/akn/cape_shape.json': 'install/files/akn/cape_shape.json',
     'files/akn/cape_stun_preview.enable': 'install/files/akn/cape_stun_preview.enable',
+    'files/akn/forearm_offsets.json': 'install/files/akn/forearm_offsets.json',
     'files/akn/hand-poses/gadget_holds.json': 'install/files/akn/hand-poses/gadget_holds.json',
     'files/akn/hand-poses/gadget_aim_axis.json': 'install/files/akn/hand-poses/gadget_aim_axis.json',
     'files/akn/hand-poses/poses.json': 'install/files/akn/hand-poses/poses.json',
@@ -73,6 +75,13 @@ if os.path.isdir(_clips_dir):
     for _clip in sorted(glob.glob(os.path.join(_clips_dir, '*.json'))):
         _name = os.path.basename(_clip)
         FILES[f'files/akvr_imported_enemy_clips/{_name}'] = f'install/files/akvr_imported_enemy_clips/{_name}'
+
+# Bundle custom Batman gesture animation clips.
+_gesture_clips_dir = os.path.join(AKVR, 'install', 'files', 'akvr_batman_gesture_clips')
+if os.path.isdir(_gesture_clips_dir):
+    for _clip in sorted(glob.glob(os.path.join(_gesture_clips_dir, '*.json'))):
+        _name = os.path.basename(_clip)
+        FILES[f'files/akvr_batman_gesture_clips/{_name}'] = f'install/files/akvr_batman_gesture_clips/{_name}'
 
 # Bundle self-contained Ultimate ASI Loader + BmSDK runtime so players need zero extra downloads.
 _bmsdk_rt = os.path.normpath(os.path.join(AKVR, '..', 'references', 'bmsdk-runtime'))

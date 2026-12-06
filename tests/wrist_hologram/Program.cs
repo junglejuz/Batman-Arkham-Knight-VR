@@ -7,6 +7,23 @@ var assemblyPath = Path.GetFullPath(args.Single());
 Assembly.LoadFrom(Path.Combine(Path.GetDirectoryName(assemblyPath)!, "BmSDK.dll"));
 var script = Assembly.LoadFrom(assemblyPath).GetType("AKVRRoomscale.WristHologram", throwOnError: true)!;
 const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+var panel = script.Assembly.GetType("AKVRRoomscale.ForearmWheelPanel", throwOnError: true)!;
+var sector = panel.GetMethod("Sector", flags)!;
+for (int slots = 1; slots <= 12; slots++)
+{
+    for (int i = 0; i < slots; i++)
+    {
+        foreach (float fraction in new[] { -.45f, 0f, .45f })
+        {
+            float angle = (i + fraction) * MathF.Tau / slots;
+            var actual = sector.Invoke(null, new object[] { MathF.Sin(angle), MathF.Cos(angle), slots, 0f });
+            if (!Equals(actual, i)) throw new InvalidOperationException($"wheel sector {actual}, expected {i}/{slots}");
+        }
+    }
+}
+foreach (float x in new[] { 0f, .49f, float.NaN })
+    if (!Equals(sector.Invoke(null, new object[] { x, 0f, 4, 0f }), -1))
+        throw new InvalidOperationException("Neutral or invalid stick selected a gadget");
 var centerMethod = script.GetMethod("TryPanelCenter", flags)!;
 var poseMethod = script.GetMethod("TryPanelPose", flags)!;
 var screenLocalCenter = (Vector3)script.GetField("ScreenCenter", flags)!.GetValue(null)!;
@@ -37,7 +54,7 @@ for (int yaw = 0; yaw < 360; yaw += 5)
     Check(expected, origin + Vector3.Transform(screenLocalCenter * scale, facing));
     Check(Vector3.Normalize(eye - center), Vector3.Transform(Vector3.UnitZ, facing));
 }
-Console.WriteLine("PASS wrist placement: 72 headset headings, arm roll, and invalid pose.");
+Console.WriteLine("PASS wheel sectors for 1–12 gadgets, neutral and invalid input, and wrist placement across 72 headset headings.");
 
 Vector3 Center(Vector3 start, Vector3 end, Vector3 dorsal)
 {

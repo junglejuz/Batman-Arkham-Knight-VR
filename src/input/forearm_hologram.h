@@ -24,6 +24,22 @@ inline Settings sanitize(Settings value)
     return value;
 }
 
+struct Offsets {
+    float launcher[3]{};
+    float panel[3]{};
+};
+
+struct Angles {
+    float launcher[2]{};
+    float panel[2]{};
+};
+
+float launcher_scale();
+void set_launcher_scale(float value);
+Angles angles();
+void set_angles(Angles value);
+Offsets offsets();
+void set_offsets(Offsets value);
 Settings settings();
 void set_settings(Settings value);
 bool beam_enabled();

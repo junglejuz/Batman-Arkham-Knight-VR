@@ -31,13 +31,20 @@ internal sealed class HandPoseLibrary
 {
     public HandPoseLibrary() { }
     public const int Version = 1;
+    internal const int GestureCount = 9, SmokeBomb = 8;
     public int Format { get; set; } = Version;
-    public HandPosePreset?[] Presets { get; set; } = new HandPosePreset?[8];
+    public HandPosePreset?[] Presets { get; set; } = new HandPosePreset?[GestureCount];
 
     internal static HandPoseLibrary Load(string directory)
     {
         var library = HandPoseFiles.Read<HandPoseLibrary>(directory, "poses.json");
-        if (library?.Format != Version || library.Presets?.Length != 8) return new();
+        if (library?.Format != Version || library.Presets?.Length is not (8 or GestureCount)) return new();
+        if (library.Presets.Length == 8)
+        {
+            var upgraded = new HandPosePreset?[GestureCount];
+            library.Presets.CopyTo(upgraded, 0);
+            library.Presets = upgraded;
+        }
         for (int i = 0; i < library.Presets.Length; ++i)
             if (library.Presets[i] is { Valid: false }) library.Presets[i] = null;
         return library;
@@ -56,7 +63,7 @@ internal sealed class HandPosePreset
     internal bool Valid => SourceHand is 0 or 1 &&
         Degrees?.Length == HandPoseFiles.JointCount * 3 &&
         Degrees.All(value => float.IsFinite(value) && MathF.Abs(value) <= 180) &&
-        (BaseGestures == null || (BaseGestures.Length == 5 && BaseGestures.All(gesture => gesture is >= 0 and < 8))) &&
+        (BaseGestures == null || (BaseGestures.Length == 5 && BaseGestures.All(gesture => gesture is >= 0 and < HandPoseLibrary.GestureCount))) &&
         CaptureFingers is >= 1 and <= 31 && (Capture == null || ValidCapture(Capture, CaptureFingers));
 
     internal bool HasBase => Capture != null || BaseGestures != null;
@@ -111,8 +118,8 @@ public sealed unsafe class HandPoseTuning : Script
 {
     private const uint NativeMode = 1, PreviewMode = 2, Waiting = 1;
     private static readonly string Folder = HandPoseFiles.DirectoryFor(Path.GetDirectoryName(Environment.ProcessPath)!);
-    private static readonly uint[] Revisions = new uint[8];
-    private static readonly uint[] ClearRevisions = new uint[8];
+    private static readonly uint[] Revisions = new uint[HandPoseLibrary.GestureCount];
+    private static readonly uint[] ClearRevisions = new uint[HandPoseLibrary.GestureCount];
     private static HandPoseLibrary _library = new();
     private static Editor _editor;
     private static long _saveDue;
@@ -125,9 +132,9 @@ public sealed unsafe class HandPoseTuning : Script
     {
         public uint Mode, Gesture, Hand, Capture, CaptureGesture, CaptureHand, Status, Captured;
         public uint ClipboardRequest, ClipboardAction, ClipboardGesture, ClipboardFinger, ClipboardStatus;
-        public fixed uint Revisions[8];
-        public fixed uint ClearRevisions[8];
-        public fixed float Degrees[8 * 45];
+        public fixed uint Revisions[HandPoseLibrary.GestureCount];
+        public fixed uint ClearRevisions[HandPoseLibrary.GestureCount];
+        public fixed float Degrees[HandPoseLibrary.GestureCount * 45];
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -158,13 +165,13 @@ public sealed unsafe class HandPoseTuning : Script
 
     private void Resolve(long now)
     {
-        if (now < _nextResolve || sizeof(Editor) != 1556) return;
+        if (now < _nextResolve || sizeof(Editor) != 1744) return;
         _nextResolve = now + 1000;
         foreach (string name in new[] { "dinput8Hooked.dll", "dinput8.dll", "version.dll" })
         {
             var module = GetModuleHandleW(name);
             if (module == 0) continue;
-            var read = GetProcAddress(module, "akvr_hand_tuner_read_v3");
+            var read = GetProcAddress(module, "akvr_hand_tuner_read_v4");
             var load = GetProcAddress(module, "akvr_hand_tuner_load");
             var report = GetProcAddress(module, "akvr_hand_tuner_result");
             var captured = GetProcAddress(module, "akvr_hand_tuner_captured");
@@ -177,7 +184,7 @@ public sealed unsafe class HandPoseTuning : Script
             var loadPreset = Marshal.GetDelegateForFunctionPointer<LoadPreset>(load);
             _library = HandPoseLibrary.Load(Folder);
             var defaults = new float[45];
-            for (uint gesture = 0; gesture < 8; ++gesture)
+            for (uint gesture = 0; gesture < HandPoseLibrary.GestureCount; ++gesture)
             {
                 var pose = _library.Presets[gesture];
                 fixed (float* values = pose?.Degrees ?? defaults)
@@ -196,7 +203,7 @@ public sealed unsafe class HandPoseTuning : Script
         if (_read == null) return;
         _read(out var editor);
         _editor = editor;
-        for (int gesture = 0; gesture < 8; ++gesture)
+        for (int gesture = 0; gesture < HandPoseLibrary.GestureCount; ++gesture)
         {
             bool clear = editor.ClearRevisions[gesture] != ClearRevisions[gesture];
             if (!clear && editor.Revisions[gesture] == Revisions[gesture]) continue;

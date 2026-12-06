@@ -66,9 +66,11 @@ public sealed class HeadsetGaze : Script
         }
     }
 
-    private static bool Eligible(RPawnPlayerBm? pawn) =>
+    private static bool Eligible(RPawnPlayerBm? pawn, bool direct = false) =>
         _controller is { IsValid: true, bCinematicMode: false } &&
-        pawn is { IsValid: true, Physics: Actor.EPhysics.PHYS_Walking, CurrentSpecialMove: null } &&
+        pawn is { IsValid: true, CurrentSpecialMove: null } &&
+        (pawn.Physics == Actor.EPhysics.PHYS_Walking ||
+            direct && MotionCombat.IsAerialVaulting && pawn.Physics is Actor.EPhysics.PHYS_Flying or Actor.EPhysics.PHYS_Falling) &&
         _controller.Pawn == pawn && pawn.Health > 0;
 
     internal static bool TryReadView(out Vector3 eye, out float yaw) =>
@@ -112,7 +114,8 @@ public sealed class HeadsetGaze : Script
             catch (Exception) { ReleaseLook(); _direct.Release(); return; }
         }
         _pawn = _controller.Pawn as RPawnPlayerBm;
-        if (!Eligible(_pawn) || _pawn?.Mesh is not { IsValid: true } mesh)
+        bool direct = (options & DirectHead) != 0;
+        if (!Eligible(_pawn,direct) || _pawn?.Mesh is not { IsValid: true } mesh)
         {
             ReleaseLook();
             _direct.Release();
@@ -122,7 +125,6 @@ public sealed class HeadsetGaze : Script
         BindGrapple((options & (Grapple | Trace)) != 0 ? _pawn.GrappleGun : null);
 
         bool log = (options & Trace) != 0 && Environment.TickCount64 >= _nextPoseLog;
-        bool direct = (options & DirectHead) != 0;
         bool drive = !direct && (options & Head) != 0 && !_headFault;
         if (!drive) ReleaseLook();
         if (direct) _direct.Tick(_pawn!, mesh, _readDirect, log);

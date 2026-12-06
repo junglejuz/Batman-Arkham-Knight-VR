@@ -5,6 +5,7 @@
 #include <cstddef>
 #include "core/atomic_snapshot.h"
 #include "ik/limb_orientation.h"
+#include "input/gadget_aim.h"
 
 namespace {
 using namespace akvr::ik;
@@ -205,8 +206,15 @@ struct Array { Bone* data; int count, capacity; };
 #pragma pack(pop)
 void __fastcall upload(void* object, int lod, void* component, void* weights) {
     const auto mesh=reinterpret_cast<uintptr_t>(component);
-    if (active.load(std::memory_order_relaxed)!=mesh || !mesh ||
-        reinterpret_cast<uintptr_t>(_ReturnAddress())!=image+uploadCall+sizeof(uploadSignature)) {
+    if (!mesh || reinterpret_cast<uintptr_t>(_ReturnAddress())!=image+uploadCall+sizeof(uploadSignature)) {
+        original(object,lod,component,weights);
+        return;
+    }
+    const auto& array=*reinterpret_cast<const Array*>(mesh+1012);
+    const auto& basis=*reinterpret_cast<const Basis*>(mesh+0xb0);
+    if (array.data && array.count > 0 && array.count <= 512 && array.count <= array.capacity)
+        akvr_forearm_icons_skin_upload(mesh, array.data, array.count, &basis.m[0][0]);
+    if (active.load(std::memory_order_relaxed)!=mesh) {
         original(object,lod,component,weights);
         return;
     }
@@ -217,9 +225,7 @@ void __fastcall upload(void* object, int lod, void* component, void* weights) {
     }
     // The retail skin update copies its component pose before returning. Keep
     // the solver's SpaceBases unchanged outside that one renderer submission.
-    const auto& array=*reinterpret_cast<const Array*>(mesh+1012);
     Bone* bones=array.data;
-    const auto& basis=*reinterpret_cast<const Basis*>(mesh+0xb0);
     const float det=dot(row(basis,0),cross(row(basis,1),row(basis,2)));
     if (!bones || array.count<=0 || array.count>512 || array.count>array.capacity ||
         !std::isfinite(det) || std::fabs(det)<.01f) {
@@ -294,6 +300,10 @@ extern "C" __declspec(dllexport) int akvr_cape_skin_bind(void* mesh) {
         hooked=entry;
         return 1;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+extern "C" __declspec(dllexport) int akvr_forearm_skin_bind(void* mesh) {
+    return akvr_cape_skin_bind(mesh);
 }
 
 extern "C" __declspec(dllexport) void akvr_cape_skin_publish(void* mesh,const Pose* pose) {

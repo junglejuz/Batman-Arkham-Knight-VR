@@ -126,6 +126,13 @@ bool        akvr_early_enabled();
 int         akvr_early_width();     // derived â€” no setter, it can't drift from the size
 int         akvr_early_height();
 bool        akvr_early_geo11();   // geo-11 is installed next to us (d3dxdm.ini present)
+void        akvr_xr_pose_predict_set(int mode);   // POSEPREDICT (xr.cpp)
+int         akvr_xr_pose_predict();
+void        akvr_xr_sharpen_set(float s);   // SHARPEN (xr.cpp)
+float       akvr_xr_sharpen();
+const char* akvr_xr_sharpen_diag();
+void        akvr_xr_rt_prio_set(int v);   // RTPRIO (xr.cpp)
+int         akvr_xr_rt_prio();
 const wchar_t* akvr_gamepad_hook_diag();   // gamepad.cpp: which XInput the panel chord reads (AKN)
 const char* akvr_xr_share_probe();   // xr.cpp: SHAREPROBE
 bool        akvr_early_dxgi11();
@@ -139,6 +146,9 @@ void        akvr_early_enable(bool on);
 void        akvr_early_size_set(int h);
 int         akvr_early_max_height();                   // RESMAX: largest picture height allowed
 void        akvr_early_square_set(bool s);
+bool        akvr_physx_cpu();                          // PHYSXCPU: persisted setting (restart required)
+bool        akvr_physx_cpu_active();                   // PHYSXCPU: active state for this launch
+void        akvr_physx_cpu_set(bool on);
 void        akvr_early_note(const char* s);            // append to the startup transcript
 void        akvr_early_fake_screen(int& w, int& h);    // the desktop size we claim
 // Engine render size â€” patched into the game's own code in DllMain (RE 2026-08-05).
@@ -288,6 +298,7 @@ namespace
 
     bool      g_imguiReady = false;
     volatile LONG g_panelCmd = 0, g_chordFires = 0;   // PANELTEST: 1 open / 2 close from AKN; chord count
+    std::atomic<ULONGLONG> g_forearmPreviewFrame{0};
     bool      g_showOverlay = false;   // hidden by default; both stick clicks (menu) or F8 shows it
     int       g_traceRows   = 0;       // rows written by the last F1 camera-trace dump
     // Last frame's gameplay verdict. The verdict is computed near the END of Present but
@@ -1038,7 +1049,9 @@ namespace
     // BmSDK calls from the game thread. Present owns the setters and normal settings saves.
     enum NativeVrSetting : int {
         VrRendering, VrWorldScale, VrPictureSize, VrFov, VrWidth, VrHeight,
-        VrDlss, VrDlssModel, VrSharpness, VrPerspective, VrSettingCount
+        VrDlss, VrDlssModel, VrSharpness, VrPerspective, VrPhysxCpu,
+        VrPictureSharpen,   // SHARPEN: pause-menu row, 0-10 = 0-100 %, live
+        VrSettingCount
     };
     constexpr int PictureReferenceHeight = 2860;
     constexpr int DlssPresets[] = {0, 11, 10, 13, 12};
@@ -1156,6 +1169,8 @@ namespace
             case VrDlssModel: select_dlss_model(value); break;
             case VrSharpness: select_texture_sharpness(value); break;
             case VrPerspective: if (save_native_setting("first_person", value)) akvr_fp_set(value != 0); break;
+            case VrPhysxCpu: if (save_native_setting("physxcpu", value)) akvr_physx_cpu_set(value != 0); break;
+            case VrPictureSharpen: akvr_xr_sharpen_set(value / 10.0f); persist = true; break;   // SHARPEN: next frame; saved as sharpen=
             }
         }
         const ULONGLONG now = GetTickCount64();
@@ -1180,7 +1195,8 @@ namespace
             native_slider(float(currentHeight), PictureReferenceHeight * 0.5f, float(maxHeight)),
             native_slider(fov, 0.65f, 1.0f),
             LONG(width), LONG(height), LONG(akvr_dlss_mode()), LONG(g_dlssModelSetting),
-            LONG(g_textureSharpnessSetting), akvr_fp() ? 1L : 0L
+            LONG(g_textureSharpnessSetting), akvr_fp() ? 1L : 0L, akvr_physx_cpu() ? 1L : 0L,
+            lroundf(akvr_xr_sharpen() * 10.0f)   // SHARPEN
         };
         for (int i = 0; i < VrSettingCount; ++i) InterlockedExchange(&g_nativeSettingsValues[i], values[i]);
         InterlockedExchange(&g_nativeSettingsAvailable, 1);
@@ -1226,6 +1242,7 @@ namespace
             }
         }
         fprintf(f, "geoscale=%.4f\n", akvr_geo11conv_scale());
+        fprintf(f, "physxcpu=%d\n", akvr_physx_cpu() ? 1 : 0);
         fprintf(f, "eyeview=%d\n", g_eyeViewSaved ? 1 : 0);
         fprintf(f, "eyek=%.4f\n", akvr_xr_eye_k_setting());
         fprintf(f, "eyeflip=%d\n", akvr_xr_eye_flip() ? 1 : 0);
@@ -1311,6 +1328,9 @@ namespace
         fprintf(f, "vpfill=%d\n",   g_vpFill ? 1 : 0);
         fprintf(f, "windowed=%d\n", g_forceWindowed ? 1 : 0);
         fprintf(f, "desktop_mirror=%d\ndesktop_mirror_rate=%d\n", g_desktopMirror ? 1 : 0, g_desktopMirrorRate);
+        fprintf(f, "posepredict=%d\n", akvr_xr_pose_predict());   // POSEPREDICT
+        fprintf(f, "sharpen=%.2f\n", akvr_xr_sharpen());   // SHARPEN
+        fprintf(f, "rtprio=%d\n", akvr_xr_rt_prio());   // RTPRIO
         fprintf(f, "squareview=%d\n", akvr_xr_square_present() ? 1 : 0);
         // bigres â€” read by earlyres.cpp at DLL load, long before this file's loader
         // runs, so it has its own tiny parser. Written here so the panel's slider
@@ -1361,6 +1381,12 @@ namespace
                 emblem.width, emblem.height, emblem.thickness, emblem.pitch, emblem.yaw, emblem.roll,
                 emblem.forward, emblem.up, emblem.lateral);
         fprintf(f, "left_hand_adjust=%s\n", akvr_left_hand_adjust_text().c_str());   // GADGETHOLSTERS step 8
+        const auto smoke = akvr_smoke_holster_offset();
+        fprintf(f, "smoke_holster_offset=%.3f,%.2f,%.2f\n", smoke.along, smoke.outward, smoke.underside);
+        fprintf(f, "smoke_holster_glow=%.3f\n", akvr_smoke_holster_glow());
+        const auto heldSmoke = akvr_smoke_held_transform();
+        fprintf(f, "smoke_held_transform=%.2f,%.2f,%.2f,%.3f\n",
+                heldSmoke.forward, heldSmoke.across, heldSmoke.palm, heldSmoke.scale);
         fprintf(f, "fp_head_smooth=%.3f\n", akvr_fp_smooth());
         fprintf(f, "afwmode=%d\n",      g_afwModeSet);
         fprintf(f, "engineshape=%d\n",  akvr_engine_shape());
@@ -1403,6 +1429,14 @@ namespace
         const auto forearm = akvr::forearm::settings();
         fprintf(f, "forearm_hologram=%.4f,%.3f,%.3f,%d\n", forearm.along, forearm.lift, forearm.side, forearm.map);
         fprintf(f, "forearm_beam=%d\n", akvr::forearm::beam_enabled() ? 1 : 0);
+        const auto offsets = akvr::forearm::offsets();
+        fprintf(f, "forearm_offsets=%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+            offsets.launcher[0], offsets.launcher[1], offsets.launcher[2],
+            offsets.panel[0], offsets.panel[1], offsets.panel[2]);
+        const auto angles = akvr::forearm::angles();
+        fprintf(f, "forearm_angles=%.2f,%.2f,%.2f,%.2f\n",
+            angles.launcher[0], angles.launcher[1], angles.panel[0], angles.panel[1]);
+        fprintf(f, "forearm_launcher_scale=%.3f\n", akvr::forearm::launcher_scale());
         fclose(f);
     }
 
@@ -1421,8 +1455,19 @@ namespace
                 akvr::forearm::set_settings(forearm);
             if (sscanf(line, "forearm_beam=%d", &iv) == 1)
                 akvr::forearm::set_beam_enabled(iv != 0);
+            akvr::forearm::Offsets offsets;
+            if (sscanf(line, "forearm_offsets=%f,%f,%f,%f,%f,%f",
+                &offsets.launcher[0], &offsets.launcher[1], &offsets.launcher[2],
+                &offsets.panel[0], &offsets.panel[1], &offsets.panel[2]) == 6)
+                akvr::forearm::set_offsets(offsets);
+            akvr::forearm::Angles angles;
+            if (sscanf(line, "forearm_angles=%f,%f,%f,%f",
+                &angles.launcher[0], &angles.launcher[1], &angles.panel[0], &angles.panel[1]) == 4)
+                akvr::forearm::set_angles(angles);
+            if (sscanf(line, "forearm_launcher_scale=%f", &v) == 1)
+                akvr::forearm::set_launcher_scale(v);
             // 2026-10-06: newer keys as separate checks (the else-if chain below hit MSVC's nesting limit, C1061)
-            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0 || strncmp(line, "visorhud=", 9) == 0) hud_attachments::load_line(line);
+            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0 || strncmp(line, "visorhud=", 9) == 0 || strncmp(line, "hudhealth", 9) == 0) hud_attachments::load_line(line);
             if (sscanf_s(line, "headset_gaze=%d", &iv) == 1 && iv >= 0 &&
                 (iv & ~(AKVR_GAZE_HEAD | AKVR_GAZE_GRAPPLE | AKVR_GAZE_TRACE | AKVR_GAZE_DIRECT_HEAD)) == 0) {
                 akvr_gaze_set(AKVR_GAZE_HEAD, (iv & AKVR_GAZE_HEAD) != 0);
@@ -1432,6 +1477,9 @@ namespace
             }
             if (sscanf(line, "menufit=%d", &iv) == 1) akvr_menu_fit_set(iv != 0);   // MENUFIT
             if (sscanf(line, "desktop_mirror=%d", &iv) == 1) g_desktopMirror = (iv != 0);
+            if (sscanf(line, "posepredict=%d", &iv) == 1) akvr_xr_pose_predict_set(iv);   // POSEPREDICT
+            { float sv = 0.0f; if (sscanf(line, "sharpen=%f", &sv) == 1) akvr_xr_sharpen_set(sv); }   // SHARPEN
+            if (sscanf(line, "rtprio=%d", &iv) == 1) akvr_xr_rt_prio_set(iv);   // RTPRIO
             if (sscanf(line, "desktop_mirror_rate=%d", &iv) == 1)
                 g_desktopMirrorRate = (iv == 0 || iv == 60) ? iv : 30;
             if (sscanf(line, "afwmode=%d", &iv) == 1) g_afwModeSet = iv >= 1 && iv <= 3 ? iv : 3;   // AFW
@@ -1469,6 +1517,16 @@ namespace
             if (!strncmp(line, "gadget_throw_trigger=", 21)) akvr_gadget_throw_parse(line + 21);   // GADGETTHROW
             if (!strncmp(line, "gadget_reticle_parts=", 21)) akvr_gadget_reticle_keys_set(line + 21);   // GADGETRETICLE6
             if (sscanf(line, "holsters=%d", &iv) == 1) akvr_holsters_on_set(iv != 0);   // GADGETHOLSTERS
+            SmokeHolsterOffset smoke{};
+            if (sscanf(line, "smoke_holster_offset=%f,%f,%f", &smoke.along, &smoke.outward, &smoke.underside) == 3)
+                akvr_smoke_holster_offset_set(smoke);
+            float smokeGlow;
+            if (sscanf(line, "smoke_holster_glow=%f", &smokeGlow) == 1)
+                akvr_smoke_holster_glow_set(smokeGlow);
+            SmokeHeldTransform heldSmoke{};
+            if (sscanf(line, "smoke_held_transform=%f,%f,%f,%f", &heldSmoke.forward, &heldSmoke.across,
+                       &heldSmoke.palm, &heldSmoke.scale) == 4)
+                akvr_smoke_held_transform_set(heldSmoke);
             if (!strncmp(line, "holster_left=", 13)) akvr_holster_offset_parse(HolsterLeft, line + 13);
             if (!strncmp(line, "holster_right=", 14)) akvr_holster_offset_parse(HolsterRight, line + 14);
             BatarangEmblemTuning emblem;
@@ -1547,6 +1605,7 @@ namespace
             else if (sscanf(line, "motiondirection_deadzone=%f", &v) == 1) akvr_gameplay_movement_deadzone_set(v);
             else if (sscanf(line, "worldscale=%f", &v) == 1) akvr_head_stereo_set(v * kStereoAt1);
             else if (sscanf(line, "geoscale=%f",   &v) == 1) akvr_geo11conv_scale_set(v);
+            else if (sscanf(line, "physxcpu=%d",   &iv) == 1) akvr_physx_cpu_set(iv != 0);
             else if (sscanf(line, "eyeview=%d", &iv) == 1) { g_eyeViewSaved = iv != 0; akvr_xr_eye_view_set(g_eyeViewSaved); }
             else if (sscanf(line, "eyek=%f", &v) == 1) akvr_xr_eye_k_set(v);
             else if (sscanf(line, "eyeflip=%d", &iv) == 1) akvr_xr_eye_flip_set(iv != 0);
@@ -2846,6 +2905,21 @@ namespace
             }
         }
         ImGui::SetNextItemOpen(false, ImGuiCond_Once);
+        if (ImGui::CollapsingHeader("STABILITY / PHYSX"))
+        {
+            bool physxCpu = akvr_physx_cpu();
+            if (ImGui::Checkbox("Force CPU PhysX (prevents GPU PhysX freezes/crashes, restart required)", &physxCpu))
+            {
+                akvr_physx_cpu_set(physxCpu);
+                settings_save();
+            }
+            if (physxCpu != akvr_physx_cpu_active())
+                ImGui::TextColored(kAmber, "   Restart the game to %s CPU PhysX.", physxCpu ? "enable" : "disable");
+            else
+                ImGui::TextDisabled("   Active this session: %s PhysX (restart required to change).",
+                    akvr_physx_cpu_active() ? "CPU" : "GPU / driver default");
+        }
+        ImGui::SetNextItemOpen(false, ImGuiCond_Once);
         if (ImGui::CollapsingHeader("COMBAT TESTING"))
         {
             bool noEnemyAtk = InterlockedCompareExchange(&g_combatNoEnemyAttacks, 0, 0) != 0;
@@ -3011,6 +3085,30 @@ namespace
                                 if (moved) { akvr_holster_offset_set(side, o); s_holsterDirty = true; }
                                 if (ImGui::Button("reset this holster")) { akvr_holster_offset_reset(side); settings_save(); }
                                 ImGui::PopID();
+                            }
+                            if (ImGui::TreeNode("Forearm smoke holsters"))
+                            {
+                                akvr_smoke_holster_preview_set(true);
+                                auto smoke = akvr_smoke_holster_offset();
+                                bool moved = SliderStep("Elbow to wrist", &smoke.along, 0.f, 1.f, "%.2f");
+                                moved |= SliderStep("Outward (cm)", &smoke.outward, -15.f, 15.f, "%.1f");
+                                moved |= SliderStep("Below forearm (cm)", &smoke.underside, -15.f, 20.f, "%.1f");
+                                if (moved) { akvr_smoke_holster_offset_set(smoke); s_holsterDirty = true; }
+                                if (ImGui::Button("Reset forearm offsets")) { akvr_smoke_holster_offset_set({}); settings_save(); }
+                                float glow = akvr_smoke_holster_glow();
+                                if (SliderStep("Holster glow", &glow, 0.f, 1.f, "%.2f"))
+                                {
+                                    akvr_smoke_holster_glow_set(glow);
+                                    s_holsterDirty = true;
+                                }
+                                auto heldSmoke = akvr_smoke_held_transform();
+                                bool heldMoved = SliderStep("Held pellet toward fingers (cm)", &heldSmoke.forward, -10.f, 18.f, "%.1f");
+                                heldMoved |= SliderStep("Held pellet across palm (cm)", &heldSmoke.across, -10.f, 10.f, "%.1f");
+                                heldMoved |= SliderStep("Held pellet palm depth (cm)", &heldSmoke.palm, -10.f, 10.f, "%.1f");
+                                heldMoved |= SliderStep("Pellet scale (hand and forearm)", &heldSmoke.scale, .25f, 2.5f, "%.2f");
+                                if (heldMoved) { akvr_smoke_held_transform_set(heldSmoke); s_holsterDirty = true; }
+                                if (ImGui::Button("Reset held pellet")) { akvr_smoke_held_transform_set({}); settings_save(); }
+                                ImGui::TreePop();
                             }
                             if (ImGui::TreeNode("left-hand gadget fine-tune"))
                             {   // step 8: on top of the mirrored right-hand offset, live while a gadget is held
@@ -3541,7 +3639,7 @@ namespace
                 const DWORD attributes = marker.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(marker.c_str());
                 bool enabled = attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
                 ImGui::BeginDisabled(marker.empty());
-                if (ImGui::Checkbox("Wrist hologram test card", &enabled))
+                if (ImGui::Checkbox("Preview native forearm gadget wheel", &enabled))
                 {
                     markerError = ERROR_SUCCESS;
                     if (enabled)
@@ -3562,29 +3660,50 @@ namespace
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Close the VR menu and raise Batman's right wrist on foot.");
                 if (markerError != ERROR_SUCCESS)
                     ImGui::TextDisabled("Could not change the wrist test (Windows error %lu).", markerError);
-                auto forearm = akvr::forearm::settings();
-                bool beam = akvr::forearm::beam_enabled();
-                if (ImGui::Checkbox("Projection beam", &beam)) {
-                    akvr::forearm::set_beam_enabled(beam);
+
+                bool rays = akvr::forearm::beam_enabled();
+                if (ImGui::Checkbox("Native projector rays", &rays))
+                {
+                    akvr::forearm::set_beam_enabled(rays);
                     settings_save();
                 }
-                if (ImGui::TreeNode("Forearm hologram placement")) {
-                    const bool along = ImGui::SliderFloat("Along forearm", &forearm.along, 0.f, 1.f, "%.2f");
-                    bool save = ImGui::IsItemDeactivatedAfterEdit();
-                    const bool lift = ImGui::SliderFloat("Lift", &forearm.lift, 4.f, 28.f, "%.1f");
-                    save |= ImGui::IsItemDeactivatedAfterEdit();
-                    const bool side = ImGui::SliderFloat("Side offset", &forearm.side, -18.f, 18.f, "%.1f");
-                    save |= ImGui::IsItemDeactivatedAfterEdit();
-                    if (along || lift || side) akvr::forearm::set_settings(forearm);
-                    if (ImGui::Button("Save placement")) save = true;
-                    ImGui::SameLine();
-                    if (ImGui::Button("Reset placement")) {
-                        akvr::forearm::Settings defaults;
-                        defaults.map = forearm.map;
-                        akvr::forearm::set_settings(defaults);
-                        save = true;
+                if (ImGui::TreeNode("Forearm positions"))
+                {
+                    auto offsets = akvr::forearm::offsets();
+                    auto angles = akvr::forearm::angles();
+                    bool edited = false;
+                    bool finished = false;
+                    const auto slider = [&](const char* label, float& value, float limit, const char* format) {
+                        edited |= SliderStep(label, &value, -limit, limit, format);
+                        finished |= ImGui::IsItemDeactivatedAfterEdit();
+                    };
+                    const auto axis = [&](const char* label, float& value) { slider(label, value, 20.f, "%.1f cm"); };
+                    const auto angle = [&](const char* label, float& value) { slider(label, value, 60.f, "%.1f deg"); };
+                    static bool preview = false;
+                    ImGui::Checkbox("Preview launcher and icons", &preview);
+                    g_forearmPreviewFrame.store(preview ? GetTickCount64() : 0, std::memory_order_relaxed);
+                    ImGui::TextUnformatted("Launcher and icons");
+                    axis("Along arm##launcher", offsets.launcher[0]);
+                    axis("Sideways##launcher", offsets.launcher[1]);
+                    axis("Height##launcher", offsets.launcher[2]);
+                    angle("Tilt##launcher", angles.launcher[0]);
+                    angle("Roll##launcher", angles.launcher[1]);
+                    float scalePercent = akvr::forearm::launcher_scale() * 100.f;
+                    const bool scaleEdited = SliderStep("Scale##launcher", &scalePercent, 60.f, 140.f, "%.0f%%");
+                    if (scaleEdited) akvr::forearm::set_launcher_scale(scalePercent / 100.f);
+                    finished |= ImGui::IsItemDeactivatedAfterEdit();
+                    ImGui::TextUnformatted("Hologram screen");
+                    axis("Along arm##forearm-screen", offsets.panel[0]);
+                    axis("Sideways##forearm-screen", offsets.panel[1]);
+                    axis("Height##forearm-screen", offsets.panel[2]);
+                    angle("Tilt##forearm-screen", angles.panel[0]);
+                    angle("Roll##forearm-screen", angles.panel[1]);
+                    if (edited)
+                    {
+                        akvr::forearm::set_offsets(offsets);
+                        akvr::forearm::set_angles(angles);
                     }
-                    if (save) settings_save();
+                    if (finished || ((edited || scaleEdited) && !ImGui::IsAnyItemActive())) settings_save();
                     ImGui::TreePop();
                 }
             }
@@ -3892,7 +4011,7 @@ namespace
                 {
                     const std::lock_guard lock(mutex);
                     static constexpr const char* names[] = {"Relaxed", "Index curled", "Thumb resting",
-                        "Index and thumb curled", "Point (thumb out)", "Thumbs up", "Point (thumb in)", "Fist"};
+                        "Index and thumb curled", "Point (thumb out)", "Thumbs up", "Point (thumb in)", "Fist", "Smoke bomb hold"};
                     static constexpr const char* hands[] = {"Left", "Right"};
                     static constexpr const char* fingers[] = {"Thumb", "Index", "Middle", "Ring", "Little"};
                     static constexpr const char* joints[] = {"Base", "Middle", "Tip"};
@@ -4381,6 +4500,7 @@ namespace
             fprintf(f, "   %s\n", akvr_far_rain_diag());    // FARRAIN
             // PANELTIDY5 2026-10-11: the rain probe, near rain, rain writer and draw-kind lines removed.
             fprintf(f, "   native capture timing: %s Present (comparison test)\n", g_nativeAfterPresent ? "AFTER" : "BEFORE");
+            fprintf(f, "   head pose predicted ahead: posepredict %d | %s\n", akvr_xr_pose_predict(), akvr_xr_sharpen_diag());   // POSEPREDICT, SHARPEN
             {
                 int div = 1; double hz = 0.0; long late = 0, frames = 0;
                 akvr_xr_fps_lock_info(div, hz, late, frames);
@@ -5003,6 +5123,7 @@ namespace
             ID3D11RenderTargetView* ovRtv = nullptr;
             if (closePanel)
             {
+                akvr_smoke_holster_preview_set(false);
                 hud_attachments::close();
                 settings_save();
                 g_showOverlay = false;
@@ -6098,7 +6219,7 @@ extern "C" __declspec(dllexport) int akvr_native_settings_slider_readout(int set
 
 extern "C" __declspec(dllexport) int akvr_native_settings_request(int setting, int value)
 {
-    constexpr int maximums[VrSettingCount] = {2, 100, 100, 100, -1, -1, 5, 4, 2, 1};
+    constexpr int maximums[VrSettingCount] = {2, 100, 100, 100, -1, -1, 5, 4, 2, 1, 1, 10};   // last: SHARPEN 0-10
     if (setting < 0 || setting >= VrSettingCount || value < 0 || value > maximums[setting] ||
         !InterlockedCompareExchange(&g_nativeSettingsAvailable, 0, 0)) return 0;
     InterlockedExchange(&g_nativeSettingsRequests[setting], value + 1);
@@ -6116,3 +6237,10 @@ extern "C" __declspec(dllexport) unsigned long long akvr_panel_state()
     return v | ((unsigned long long)d.buttons << 16) | ((unsigned long long)(unsigned)g_chordFires << 32);
 }
 
+
+
+extern "C" __declspec(dllexport) int akvr_forearm_preview_active()
+{
+    const ULONGLONG updated = g_forearmPreviewFrame.load(std::memory_order_relaxed);
+    return updated != 0 && GetTickCount64() - updated < 350;
+}

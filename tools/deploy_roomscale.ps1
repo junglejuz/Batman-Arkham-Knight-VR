@@ -19,13 +19,10 @@ $sdk = Join-Path $bin 'sdk\BmSDK.dll'
 if ($LASTEXITCODE -ne 0) { throw 'Roomscale helper compilation failed.' }
 $dll = if ($RuntimePayload) { $RuntimePayload } else { Join-Path $repo '..\builds\current\runtime\Release\dinput8.dll' }
 $wristScript = Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\WristHologram.cs'
-$hasWristHologram = Test-Path -LiteralPath $wristScript -PathType Leaf
-if ($hasWristHologram) {
-    foreach ($export in 'akvr_forearm_settings','akvr_forearm_beam_enabled') {
-        if (-not (Test-ModExport $dll $export)) { throw "Installed wrist hologram requires $export. Rebuild the combined runtime." }
-    }
-    if (Test-ModExport $dll 'akvr_forearm_map_active') { throw 'The combined runtime still contains the paused forearm map. Rebuild it before deployment.' }
+foreach ($export in 'akvr_forearm_settings','akvr_forearm_beam_enabled','akvr_forearm_select_stick') {
+    if (-not (Test-ModExport $dll $export)) { throw "The forearm wheel requires $export. Rebuild the combined runtime." }
 }
+if (Test-ModExport $dll 'akvr_forearm_map_active') { throw 'The combined runtime still contains the paused forearm map. Rebuild it before deployment.' }
 foreach ($export in 'akvr_script_camera_finalize','akvr_roomscale_api_version','akvr_roomscale_prepare','akvr_roomscale_complete','akvr_roomscale_helper_report','akvr_body_follow_query','akvr_body_follow_observe','akvr_arm_ik_evaluate','akvr_direct_head_pose_read_v1','akvr_batmobile_battle_camera','akvr_batmobile_battle_ray','akvr_batmobile_battle_depth','akvr_batmobile_battle_hit','akvr_arm_ik_read_battle_switch_grip','akvr_batmobile_cockpit_driver') {
     if (-not (Test-ModExport $dll $export)) { throw "Built payload lacks $export; run tools/validate_input.ps1 first." }
 }
@@ -42,6 +39,7 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HandPoseTuning.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandPoseTuning.cs'); Name='HandPoseTuning.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HandPhysicsGeometry.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandPhysicsGeometry.cs'); Name='HandPhysicsGeometry.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HandContactSolver.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandContactSolver.cs'); Name='HandContactSolver.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\BatmanBodyCollisionData.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatmanBodyCollisionData.cs'); Name='BatmanBodyCollisionData.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\FingerSurfaceSolver.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\FingerSurfaceSolver.cs'); Name='FingerSurfaceSolver.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\WorldPropGrab.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\WorldPropGrab.cs'); Name='WorldPropGrab.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CharacterContactGrab.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CharacterContactGrab.cs'); Name='CharacterContactGrab.cs' },
@@ -64,16 +62,19 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CounterIndicators.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CounterIndicators.cs'); Name='CounterIndicators.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\FreeflowContact.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\FreeflowContact.cs'); Name='FreeflowContact.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\MotionCombat.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\MotionCombat.cs'); Name='MotionCombat.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\CombatTuning.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CombatTuning.cs'); Name='CombatTuning.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\ImpactFeedback.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ImpactFeedback.cs'); Name='ImpactFeedback.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyAnimPlayer.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyAnimPlayer.cs'); Name='EnemyAnimPlayer.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyAnimProbe.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyAnimProbe.cs'); Name='EnemyAnimProbe.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\ExternalAnimationTracks.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ExternalAnimationTracks.cs'); Name='ExternalAnimationTracks.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\ImportedPosePreview.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ImportedPosePreview.cs'); Name='ImportedPosePreview.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyReactionConfig.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyReactionConfig.cs'); Name='EnemyReactionConfig.cs' },
-    @{ Source=(Join-Path $repo 'integrations\Roomscale\akvr_enemy_reactions.json'); Target=(Join-Path $bin 'akvr_enemy_reactions.json'); Name='akvr_enemy_reactions.json' }
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\akvr_enemy_reactions.json'); Target=(Join-Path $bin 'akvr_enemy_reactions.json'); Name='akvr_enemy_reactions.json' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\akvr_combat_tuning.json'); Target=(Join-Path $bin 'akvr_combat_tuning.json'); Name='akvr_combat_tuning.json' }
 )
-if ($hasWristHologram) {
-    $updates += @{ Source=(Join-Path $repo 'integrations\Roomscale\WristHologram.cs'); Target=$wristScript; Name='WristHologram.cs' }
-}
+$updates += @{ Source=(Join-Path $repo 'integrations\Roomscale\WristHologram.cs'); Target=$wristScript; Name='WristHologram.cs' }
+$updates += @{ Source=(Join-Path $repo 'integrations\Roomscale\ForearmMapIndicator.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ForearmMapIndicator.cs'); Name='ForearmMapIndicator.cs' }
+$updates += @{ Source=(Join-Path $repo 'integrations\Roomscale\ForearmMissionWheel.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ForearmMissionWheel.cs'); Name='ForearmMissionWheel.cs' }
 $combatAssetsDir = Join-Path $repo 'assets\combat'
 if (Test-Path -LiteralPath $combatAssetsDir -PathType Container) {
     foreach ($asset in Get-ChildItem -LiteralPath $combatAssetsDir -Filter '*.png' -File) {

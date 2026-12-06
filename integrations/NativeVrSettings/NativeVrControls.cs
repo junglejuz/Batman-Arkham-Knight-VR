@@ -12,7 +12,7 @@ public sealed class NativeVrControls : ScriptComponent<RGFxMovieUI_PauseOptionsG
 {
     private const int Ready = 32000;
     private const int FirstSetting = 32001;
-    private const int SettingCount = 10;
+    private const int SettingCount = 12;   // 12th (32012): picture sharpening, 0-10 = 0-100%
     private const int FirstSliderReadout = 32020;
     private const int FirstSlider = 1;
     private readonly int[] _initial = new int[SettingCount];

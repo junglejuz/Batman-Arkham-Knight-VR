@@ -18,12 +18,14 @@ struct CaptureView {
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<ID3D11Buffer> staging;
     LayoutReference layout;
+    GadgetPromptLayout gadget_prompt;
     CellRow cells[grid]{};
     UINT width = 0, height = 0;
     int clusters = 0;
     bool waiting = false;
     long restored_sequence = -1;
     uint64_t identity = 0;
+    uint64_t next_diagnostic_measure = 0;
 };
 struct Card {
     ID3D11ShaderResourceView* view = nullptr;
@@ -35,6 +37,9 @@ struct Card {
 };
 
 CaptureView capture_views[slot_count];
+CaptureView tuning_capture;
+CaptureView tuning_outline;
+uint64_t tuning_capture_id = 0;
 Card cards[slot_count];
 ComPtr<ID3D11Device> device;
 ComPtr<ID3D11ComputeShader> bounds_shader;
@@ -341,6 +346,7 @@ bool use_image(CaptureView& view, ID3D11Texture2D* image) {
     const bool same_size = view.width == desc.Width && view.height == desc.Height && view.layout.ready();
     const uint64_t identity = view.identity;
     const LayoutReference saved_layout = view.layout;
+    const GadgetPromptLayout saved_prompt = view.gadget_prompt;
     CellRow saved_cells[grid]{};
     const int saved_clusters = view.clusters;
     if (same_size) memcpy(saved_cells, view.cells, sizeof(saved_cells));
@@ -360,17 +366,56 @@ bool use_image(CaptureView& view, ID3D11Texture2D* image) {
     view.height = desc.Height;
     if (same_size) {
         view.layout = saved_layout;
+        view.gadget_prompt = saved_prompt;
         memcpy(view.cells, saved_cells, sizeof(saved_cells));
         view.clusters = saved_clusters;
     }
     return true;
 }
 
-void measure(CaptureView& view, int slot = -1) {
+bool build_tuning_outline() {
+    if (tuning_outline.view) return true;
+    constexpr unsigned width = 256, height = 128;
+    constexpr Bounds bounds{80, 57, 176, 71};
+    uint32_t pixels[height][width]{};
+    for (unsigned y = bounds.top; y < bounds.bottom; ++y)
+        for (unsigned x = bounds.left; x < bounds.right; ++x) {
+            const bool edge = x < bounds.left + 2 || x >= bounds.right - 2 ||
+                y < bounds.top + 2 || y >= bounds.bottom - 2;
+            if (edge || (x >= 127 && x <= 128)) pixels[y][x] = 0xfff3d26c;
+        }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA initial{pixels, sizeof(pixels[0]), 0};
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&desc, &initial, texture.GetAddressOf())) ||
+        !use_image(tuning_outline, texture.Get())) return false;
+    tuning_outline.layout = {bounds, 3};
+    return true;
+}
+
+void measure(CaptureView& view, int slot = -1, bool record_bounds = false, bool track_prompt = false,
+    bool transient_bar = false, bool closed_gadget_widget = false) {
     if (view.waiting) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(g_ctx->Map(view.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) return;
         const auto& stats = *static_cast<const LayoutStats*>(mapped.pData);
+        if (track_prompt) view.gadget_prompt.sample(stats.bounds, view.width, view.height);
+        if (record_bounds)
+            diag_log("widget recording capture=%llu time=%llu slot=%d bounds=%u,%u-%u,%u",
+                static_cast<unsigned long long>(diagnostic_capture_deadline()),
+                static_cast<unsigned long long>(GetTickCount64()), slot,
+                stats.bounds.left, stats.bounds.top, stats.bounds.right, stats.bounds.bottom);
+        if (view.layout.ready()) {
+            g_ctx->Unmap(view.staging.Get(), 0);
+            view.waiting = false;
+            return;
+        }
         if (slot == 2) {
             static unsigned s_hbSamples = 0;
             if (++s_hbSamples <= 5 || (s_hbSamples % 120) == 0)
@@ -378,7 +423,10 @@ void measure(CaptureView& view, int slot = -1) {
                     s_hbSamples, stats.bounds.left, stats.bounds.top, stats.bounds.right, stats.bounds.bottom,
                     view.layout.ready() ? 1 : 0, view.layout.samples);
         }
-        view.layout.sample(stats.bounds);
+        const bool valid = !closed_gadget_widget || radial_gadget_widget_bounds(stats.bounds, view.width, view.height);
+        view.layout.sample(valid ? stats.bounds : Bounds{});
+        // The segmented bar can disappear before repeated samples settle.
+        if (transient_bar && view.layout.samples) view.layout.samples = 3;
         for (int y = 0; y < grid; ++y)
             view.cells[y] = (CellRow(stats.cells[y * 2 + 1]) << 32) | stats.cells[y * 2];
         view.clusters = cluster_count(view.cells);
@@ -444,7 +492,9 @@ struct RaycastPose {
 };
 
 bool project(Card& card, const CaptureView& image, const Bounds& bounds, const Placement& placement,
-    const XrPosef& head, const RigPose& rig, const RaycastPose& raycast, const float* pair_vp) {
+    const XrPosef& head, const RigPose& rig, const RaycastPose& raycast, const float* pair_vp,
+    const GadgetPromptLayout* prompt = nullptr, const Bounds* child_crop = nullptr,
+    const HudChildAdjustment* child = nullptr) {
     if (!image.layout.ready()) return false;
     const float x0 = static_cast<float>(bounds.left > 4 ? bounds.left - 4 : 0) / image.width;
     const float y0 = static_cast<float>(bounds.top > 4 ? bounds.top - 4 : 0) / image.height;
@@ -522,7 +572,8 @@ bool project(Card& card, const CaptureView& image, const Bounds& bounds, const P
     const BonePose* source_pose = hmd ? nullptr : &rig.bones[bone];
     const XrVector3f origin = hmd ? head.position : XrVector3f{source_pose->position[0], source_pose->position[1], source_pose->position[2]};
     const XrQuaternionf base = hmd ? head.orientation : XrQuaternionf{source_pose->rotation[0], source_pose->rotation[1], source_pose->rotation[2], source_pose->rotation[3]};
-    const float center_u = 0.5f * (x0 + x1), center_v = 0.5f * (y0 + y1);
+    const float center_u = prompt && prompt->remote ? prompt->normal_u : 0.5f * (x0 + x1);
+    const float center_v = prompt && prompt->remote ? prompt->normal_v : 0.5f * (y0 + y1);
     const float hmd_ratio = a.position[2] * 0.01f / (std::max)(akvr_geo11_hud_dist(), 0.3f);
     // Bip01_L_Hand and Bip01_R_Hand are mirror images across their local XY plane, so mirroring
     // from right hand to left hand flips local Z and reflects the rotation quaternion (-x, -y, z, w).
@@ -532,13 +583,32 @@ bool project(Card& card, const CaptureView& image, const Bounds& bounds, const P
         units * a.position[1] * 0.01f + (hmd ? (0.5f - center_v) * g_hudLastQ.size.height * hmd_ratio : 0.0f),
         units * pos_z * (hmd ? -0.01f : 0.01f)
     });
-    const XrVector3f center{origin.x + moved.x, origin.y + moved.y, origin.z + moved.z};
+    XrVector3f center{origin.x + moved.x, origin.y + moved.y, origin.z + moved.z};
     XrQuaternionf adj_q = adjust_rotation(a);
     if (mirror_left) adj_q = {-adj_q.x, -adj_q.y, adj_q.z, adj_q.w};
-    const XrQuaternionf orientation = hud_qmul(base, adj_q);
-    const float w = (hmd ? (x1 - x0) * g_hudLastQ.size.width * 0.65f / (std::max)(akvr_geo11_hud_dist(), 0.3f)
+    XrQuaternionf orientation = hud_qmul(base, adj_q);
+    float w = (hmd ? (x1 - x0) * g_hudLastQ.size.width * 0.65f / (std::max)(akvr_geo11_hud_dist(), 0.3f)
                          : units * (dash ? 0.45f : 0.22f)) * a.scale;
-    const float h = w / aspect;
+    float h = w / aspect;
+    float draw_x0 = x0, draw_y0 = y0, draw_x1 = x1, draw_y1 = y1;
+    if (child && child_crop) {
+        draw_x0 = static_cast<float>(child_crop->left) / image.width;
+        draw_y0 = static_cast<float>(child_crop->top) / image.height;
+        draw_x1 = static_cast<float>(child_crop->right) / image.width;
+        draw_y1 = static_cast<float>(child_crop->bottom) / image.height;
+        if (draw_x1 <= draw_x0 || draw_y1 <= draw_y0) return false;
+        const auto offset = quat_rotate(orientation, {
+            (0.5f * (draw_x0 + draw_x1) - 0.5f * (x0 + x1)) * w / (x1 - x0) + child->position[0] * 0.01f,
+            (0.5f * (y0 + y1) - 0.5f * (draw_y0 + draw_y1)) * h / (y1 - y0) + child->position[1] * 0.01f,
+            -child->position[2] * 0.01f
+        });
+        center = {center.x + offset.x, center.y + offset.y, center.z + offset.z};
+        Adjustment rotation;
+        memcpy(rotation.rotation, child->rotation, sizeof(rotation.rotation));
+        orientation = hud_qmul(orientation, adjust_rotation(rotation));
+        w *= (draw_x1 - draw_x0) / (x1 - x0);
+        h *= (draw_y1 - draw_y0) / (y1 - y0);
+    }
     for (int e = 0; e < 2; ++e) {
         XrPosef eye{};
         XrFovf fov{};
@@ -560,7 +630,10 @@ bool project(Card& card, const CaptureView& image, const Bounds& bounds, const P
             if (!(clip[3] > 0.001f) || !std::isfinite(clip[0]) || !std::isfinite(clip[1]) || !std::isfinite(clip[3])) return false;
             clip[2] = 0.5f * clip[3];
         }
-        expand_clip_to_sheet(card.data[e], x0, y0, x1, y1);
+    }
+    if (mirror_left) orient_left_gadget_card(card.data);
+    for (int e = 0; e < 2; ++e) {
+        expand_clip_to_sheet(card.data[e], draw_x0, draw_y0, draw_x1, draw_y1);
         card.data[e][16] = card.data[e][17] = 0.0f;
         card.data[e][18] = card.data[e][19] = 1.0f;
     }
@@ -730,7 +803,7 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
     visor_draw.active = false;
     if (build()) project_visor(stereo_gameplay, head);
     const bool requested_routes = any_routes();
-    if (!requested_routes && !had_routes) { set_frame_available(false); return; }
+    if (!requested_routes && !had_routes) { tuning_capture = {}; tuning_capture_id = 0; set_frame_available(false); return; }
     had_routes = requested_routes;
     using ReadImage = int (*)(int, long, Image*);
     using ReadPairVp = int (*)(float*);
@@ -754,6 +827,8 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
     if (!sheet) return;
     if (sheet != last_hud) {
         for (auto& view : capture_views) view = {};
+        tuning_capture = {};
+        tuning_capture_id = 0;
         last_hud = sheet;
     }
     ComPtr<ID3D11DeviceContext1> context;
@@ -776,7 +851,7 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
     if (raycast.valid) {
         float gx0 = 1.0f, gy0 = 1.0f, gx1 = 0.0f, gy1 = 0.0f;
         bool any_ray = false;
-        for (int s = 0; s < kGadgetReticleSlot; ++s) {
+        for (int s = 0; s < kHealthFrameSlot; ++s) {
             Route r;
             const auto& v = capture_views[s];
             if (!route(s, r) || r.placement.anchor != Anchor::BatmobileRaycast ||
@@ -795,12 +870,37 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
             raycast.group_v = 0.5f * (gy0 + gy1);
         }
     }
-    for (int slot = 0; slot < kGadgetReticleSlot; ++slot) {
+    bool tuning_requested = false;
+    Image child_images[kHealthChildSlots]{};
+    bool child_captured[kHealthChildSlots]{};
+    bool child_drawn[kHealthChildSlots]{};
+    auto& xp_view = capture_views[kHealthXpSlot];
+    const int health_audit_index = health_child_audit_index();
+    const auto xp_identity = static_cast<uint64_t>(health_audit_index + 1);
+    if (xp_view.identity != xp_identity) {
+        xp_view = {};
+        xp_view.identity = xp_identity;
+    }
+    for (int i = 0; i < kHealthChildSlots; ++i) {
+        const int child_slot = kHealthFrameSlot + i;
+        auto& image = child_images[i];
+        child_captured[i] = read(child_slot, sequence, &image) && image.texture &&
+            image.draws && use_image(capture_views[child_slot], image.texture);
+    }
+    for (int slot = 0; slot < kHealthFrameSlot; ++slot) {
         static int prev_state[slot_count]{}; // 0=none, 1=card, 2=offscreen, 3=restored, 4=uncaptured, 5=not_detached
         Route active;
         Image image;
         const bool requested = route(slot, active);
-        const bool attach_slot = can_attach && requested && !(keep_wheel_on_sheet && active.gadget_wheel);
+        if (active.tuning_preview) {
+            tuning_requested = true;
+            if (tuning_capture_id != active.tuning_preview) {
+                tuning_capture = {};
+                tuning_capture_id = active.tuning_preview;
+            }
+        }
+        const bool wheel_on_sheet = active.gadget_wheel && (keep_wheel_on_sheet || native_gadget_wheel());
+        const bool attach_slot = can_attach && requested && !wheel_on_sheet;
         const bool captured = read(slot, sequence, &image) != 0;
         report(slot, captured ? image.draws : 0, captured && image.incomplete);
         if (!attach_slot) {
@@ -812,6 +912,24 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
             }
         }
         if (!captured || !image.texture || !image.draws) {
+            if (attach_slot && active.show_tuning_preview) {
+                auto& card = cards[slot];
+                const bool real = tuning_capture.view && tuning_capture.layout.ready();
+                const CaptureView& source = real ? tuning_capture : tuning_outline;
+                const bool masked = real && active.masked;
+                const Bounds& bounds = masked ? active.piece : source.layout.bounds;
+                const auto* prompt = real && active.gadget_prompt ? &source.gadget_prompt : nullptr;
+                auto placement = active.placement;
+                if (placement.anchor == Anchor::Flat) placement.select(Anchor::Headset);
+                if ((real || build_tuning_outline()) && project(card, source, bounds, placement,
+                        head, rig, raycast, vp_ok ? vp : nullptr, prompt)) {
+                    card.view = source.view.Get();
+                    card.highlight = false;
+                    card.flat = false;
+                    card.masked = masked;
+                    if (masked) memcpy(card.mask, active.mask, sizeof(card.mask));
+                }
+            }
             if (can_attach && requested && active.placement.anchor != Anchor::Flat && prev_state[slot] != 4) {
                 diag_log("slot=%d UNCAPTURED seq=%ld cap=%d draws=%u inc=%d anchor=%d prev=%d",
                     slot, sequence, captured ? 1 : 0, captured ? image.draws : 0,
@@ -829,11 +947,37 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
             view.identity = active.identity;
         }
         if (!use_image(view, image.texture)) { allow_detach(slot, false); report_layout(slot, no_cells, 0, 0, false); continue; }
-        if (can_attach && requested && !image.incomplete && !view.layout.ready()) measure(view, slot);
+        const auto now = GetTickCount64();
+        const bool record_bounds = active.diagnostic_widget && now < diagnostic_capture_deadline();
+        const bool track_prompt = active.gadget_prompt && !active.masked &&
+            active.placement.anchor == Anchor::Headset;
+        if (can_attach && requested && !wheel_on_sheet && !image.incomplete &&
+            (!view.layout.ready() || ((record_bounds || track_prompt) &&
+                (view.waiting || now >= view.next_diagnostic_measure)))) {
+            if (!view.waiting) view.next_diagnostic_measure = now + (track_prompt ? 80 : 250);
+            measure(view, slot, record_bounds, track_prompt, active.grapple_segmented_bar, active.gadget_wheel);
+        }
         report_layout(slot, view.cells, view.width, view.height, view.layout.ready());
         auto& card = cards[slot];
         // PIECES: a masked card is sized and placed by its piece, not by the whole capture.
-        const Bounds& card_bounds = active.masked ? active.piece : view.layout.bounds;
+        const auto* prompt = track_prompt && view.gadget_prompt.crop.right ? &view.gadget_prompt : nullptr;
+        const Bounds& card_bounds = active.masked ? active.piece : prompt ? prompt->crop : view.layout.bounds;
+        if (attach_slot && active.tuning_preview && !tuning_capture.view && !image.incomplete &&
+            view.layout.ready()) {
+            D3D11_TEXTURE2D_DESC desc{};
+            image.texture->GetDesc(&desc);
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Texture2D> copy;
+            if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, copy.GetAddressOf())) &&
+                use_image(tuning_capture, copy.Get())) {
+                g_ctx->CopyResource(copy.Get(), image.texture);
+                tuning_capture.layout = view.layout;
+                if (prompt) {
+                    tuning_capture.gadget_prompt = *prompt;
+                    tuning_capture.layout.bounds = prompt->crop;
+                }
+            }
+        }
         const bool is_hmd = active.placement.anchor == Anchor::Headset;
         const bool is_raycast = active.placement.anchor == Anchor::BatmobileRaycast;
         const int bone_idx = active.placement.anchor == Anchor::EquippedGadgetHand
@@ -844,7 +988,30 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
             (is_hmd || (is_raycast ? (raycast.valid && vp_ok)
                 : (bones && bone_idx >= 0 && bone_idx < rig_bone_count && (rig.mask & (1u << bone_idx)))));
         const bool positioned = anchor_ready &&
-            project(card, view, card_bounds, active.placement, head, rig, raycast, vp_ok ? vp : nullptr);
+            project(card, view, card_bounds, active.placement, head, rig, raycast, vp_ok ? vp : nullptr, prompt);
+        if (active.health_group && !active.masked && is_hmd && anchor_ready && image.detached) {
+            for (int i = 0; i < kHealthChildSlots; ++i) {
+                const int child_slot = kHealthFrameSlot + i;
+                const auto& child_image = child_images[i];
+                auto& child_view = capture_views[child_slot];
+                if (!child_captured[i] || !child_image.detached || child_image.incomplete ||
+                    view.width != child_view.width || view.height != child_view.height) continue;
+                if (!child_view.layout.ready()) measure(child_view, child_slot, false, false, true);
+                if (!child_view.layout.ready()) continue;
+                auto& child_card = cards[child_slot];
+                const HudChildAdjustment child = health_audit_index >= 0
+                    ? HudChildAdjustment{} : active.health_children[i];
+                if (child.hidden) {
+                    child_drawn[i] = true;
+                } else if (project(child_card, view, card_bounds, active.placement, head, rig,
+                        raycast, vp_ok ? vp : nullptr, nullptr, &child_view.layout.bounds, &child)) {
+                    child_card.view = child_view.view.Get();
+                    child_card.highlight = active.highlight;
+                    child_card.flat = false;
+                    child_drawn[i] = true;
+                }
+            }
+        }
         if (can_attach && requested && active.placement.anchor >= Anchor::LeftUpperArm && !anchor_ready) {
             static ULONGLONG last_bone_diag = 0;
             const auto now = GetTickCount64();
@@ -924,6 +1091,13 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
             card.flat = true;
         }
     }
+    for (int i = 0; i < kHealthChildSlots; ++i) {
+        auto& view = capture_views[kHealthFrameSlot + i];
+        if (child_captured[i] && !child_drawn[i] && view.restored_sequence != sequence &&
+            restore_sheet(sheet, view, fallback, false, no_cells))
+            view.restored_sequence = sequence;
+    }
+    if (!tuning_requested) { tuning_capture = {}; tuning_capture_id = 0; }
     g_ctx->PSSetShaderResources(0, 1, &no_srv);
     g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
     context->SwapDeviceContextState(previous.Get(), nullptr);

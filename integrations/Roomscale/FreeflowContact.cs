@@ -212,43 +212,60 @@ internal static class FreeflowContact
         return 1f + 0.22f * MathF.Sin(t * MathF.PI);
     }
 
-    // Arkham Shadow 1-to-1 Aerial Redirect Vault:
-    //  Stage 1 [0.00..0.16]: fast ground dash INTO the enemy (horizT 0->0.5 = start->rampPos, Z = 0).
-    //  Stage 2 [0.16..0.44]: springboard launch HIGH off the enemy's shoulders (Z 0->peakHeight 2.60m, 180-deg turn).
-    //  Stage 3 [0.44..0.84]: near-paused slow-mo apex hang (0.15x world time, Z drifts 2.60m->1.85m, mid-air punch window).
-    //  Stage 4 [0.84..1.00]: clean landing behind the enemy if no mid-air punch happened (Z 1.85m->0).
-    internal static (float HorizT, float LiftZ, float TurnT) SampleAerialVault(float u, float peakHeight = 260f)
+    internal const float StickDodgeSeconds = 0.65f;
+
+    internal static float StickDodgeDistance(float seconds)
     {
-        u = Math.Clamp(u, 0f, 1f);
-        float horizT, liftZ;
-        if (u < 0.16f)
-        {
-            float t = u / 0.16f;
-            horizT = 0.50f * (t * t * (3f - 2f * t));
-            liftZ = 0f;
-        }
-        else if (u < 0.44f)
-        {
-            float t = (u - 0.16f) / 0.28f;
-            float s = t * t * (3f - 2f * t);
-            horizT = 0.50f + 0.38f * s;
-            liftZ = peakHeight * MathF.Sin(t * (MathF.PI * 0.5f));
-        }
-        else if (u < 0.84f)
-        {
-            float t = (u - 0.44f) / 0.40f;
-            horizT = 0.88f + 0.08f * t;
-            liftZ = peakHeight * (1f - 0.28f * t * t);
-        }
-        else
-        {
-            float t = (u - 0.84f) / 0.16f;
-            float s = t * t * (3f - 2f * t);
-            horizT = 0.96f + 0.04f * s;
-            liftZ = peakHeight * 0.72f * (1f - s);
-        }
-        float turnU = Math.Clamp((u - 0.22f) / 0.24f, 0f, 1f);
-        float turnT = turnU * turnU * (3f - 2f * turnU);
-        return (horizT, liftZ, turnT);
+        const float speed = 720f;
+        const float deceleration = 1300f;
+        float movingTime = Math.Clamp(seconds,0f,speed/deceleration);
+        return speed*movingTime - 0.5f*deceleration*movingTime*movingTime;
     }
+
+    internal static bool ReachedVaultContact(Vector3 player, Vector3 enemy, Vector3 ramp, Vector3 direction)
+    {
+        Vector3 gap = enemy-player;
+        if (MathF.Abs(gap.Z) > 85f) return false;
+        gap.Z = 0f;
+        Vector3 remaining = ramp-player;
+        remaining.Z = 0f;
+        return gap.LengthSquared() <= 68f*68f && Vector3.Dot(gap,direction) >= -4f &&
+            remaining.LengthSquared() <= 10f*10f;
+    }
+
+    internal const long RedirectApproachMs = 440;
+    internal const long RedirectAirMs = 2260;
+    internal const long RedirectLandingMs = 390;
+    internal const float RedirectDescentStart = 0.72f;
+
+    internal static float RedirectApproach(float t) => Ease(Math.Clamp(t, 0f, 1f));
+
+    internal static (float Travel, float Lift, float Turn, float Descent) SampleRedirectAir(float t)
+    {
+        t = Math.Clamp(t, 0f, 1f);
+        const float ramp = 0.16f;
+        float tail = 1f - t;
+        float travel = t < ramp ? t * t / (2f * ramp) :
+            tail < ramp ? 1f - ramp - tail * tail / (2f * ramp) : t - ramp * 0.5f;
+        const float riseEnd = 0.17f;
+        float descent = Ease(Math.Clamp((t - RedirectDescentStart) / (1f - RedirectDescentStart), 0f, 1f));
+        float lift = 158f * (Ease(Math.Clamp(t / riseEnd, 0f, 1f)) - descent);
+        float turn = Ease(Math.Clamp((t - 0.14f) / 0.28f, 0f, 1f));
+        return (travel / (1f - ramp), lift, turn, descent);
+    }
+
+    internal static float RedirectFarSideDepth(Vector3 landing, Vector3 enemy, Vector3 across) =>
+        Vector2.Dot(new Vector2(landing.X - enemy.X, landing.Y - enemy.Y), new Vector2(across.X, across.Y));
+
+    internal static bool NeedsRedirectLandingUpdate(Vector3 landing, Vector3 enemy, Vector3 across)
+    {
+        Vector3 delta = landing - enemy;
+        float lateral = delta.Y * across.X - delta.X * across.Y;
+        return RedirectFarSideDepth(landing, enemy, across) < 135f || MathF.Abs(lateral) > 125f;
+    }
+    internal static float RedirectHeadingDelta(float from, float to) =>
+        MathF.IEEERemainder(to - from, 360f);
+
+    private static float Ease(float t) => t * t * (3f - 2f * t);
+
 }

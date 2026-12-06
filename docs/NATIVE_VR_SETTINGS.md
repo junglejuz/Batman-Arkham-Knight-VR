@@ -19,4 +19,19 @@ The memory override loaded its bytes before the pause screen opened, but the liv
 - World Scale spans 0.50–2.00×. Picture Per Eye spans 0.50× to the same height cap as F8, with changes applied after restart. FOV Scale spans 0.65–1.00×. Current Resolution reads the live per-eye backbuffer dimensions when the page opens.
 - The sliders show their current multiplier to two decimal places and update it during adjustment. Focus changes use the stock Game Options navigation sound through the Invert Look focus callback.
 - DLSS quality is saved for the next start. DLSS Model and Texture Sharpness apply live. Perspective toggles the existing first-person setting.
+- Picture Sharpening (live, under DLSS Model) steps from Off to 100% in 10% steps. It is setting 11 / page id 32012 and sets
+  the runtime's `sharpen=` (contrast-adaptive sharpening of the eye picture, before the HUD). The change shows on the
+  next frame, and it is saved to `akvr_settings.ini` shortly after.
+
+## Editing the page
+
+- `page/VrSettings.gfx` is the installed page (`Binaries/Win64/akn/br-options/VrSettings.gfx`). `page/Menu.as` is its
+  edited `rs.ui.Menu` class, where the rows are added in `OnEnterFrame`.
+- To change rows, edit `page/Menu.as`, then run
+  `ffdec-cli -replace <stock VrSettings.gfx> <new.gfx> rs.ui.Menu page/Menu.as` (FFDec, in
+  `builds/native-options-static/ffdec`).
+- `PackagedPauseMenu.cs` pins the page's byte size and SHA-256. Update `SettingsMovieBytes` / `SettingsMovieHash` for a
+  new page, or it refuses to load.
+- A row's place on the page is the order of the `Add…` calls. Its id (32001 + setting index) must match
+  `NativeVrSetting` in `src/hooks.cpp` and `SettingCount` in `NativeVrControls.cs`.
 - Movement Vignette and Snap Turn are disabled template rows. F8 remains available.

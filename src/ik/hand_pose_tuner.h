@@ -5,7 +5,7 @@
 #include <mutex>
 
 namespace akvr::hand_tuner {
-inline constexpr unsigned gestures = 8, adjustments = 45;
+inline constexpr unsigned gestures = 9, adjustments = 45;
 enum Mode : unsigned { NativeAnimation = 1, Preview = 2 };
 enum CaptureStatus : unsigned { Idle, Waiting, Captured, NoPose, SaveFailed };
 
@@ -16,7 +16,7 @@ struct Editor {
     std::array<uint32_t, gestures> clearRevisions;
     std::array<std::array<float, adjustments>, gestures> degrees;
 };
-static_assert(sizeof(Editor) == 1556);
+static_assert(sizeof(Editor) == 1744);
 inline std::mutex mutex;
 inline Editor state{};
 inline std::atomic<bool> ready{false};

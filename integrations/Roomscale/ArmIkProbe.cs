@@ -1440,6 +1440,12 @@ public sealed class ArmIkProbe : Script
         }
         lean.Z = hips.Z;
         float footWeight = _footPlantWeight * (_backwardHipShift!=Vector3.Zero && _crouchDrop<=.1f ? 1f : SmoothCrouchWeight(_crouchDrop / 7f));
+        if (BatmanGestureAnimation.ClaimsLegs(pawn))
+        {
+            hips = Vector3.Zero;
+            footWeight = 0f;
+            lean.Z = 0f;
+        }
         Vector3 pelvisShift = Vector3.Transform(hips, inverse) / component.Scale;
         Vector3 predictedChest = poses[_torsoSpineIndex].Translation - _pelvisShift + pelvisShift +
             Vector3.Transform(chestFromSpine, applied);
@@ -2154,7 +2160,8 @@ public sealed class ArmIkProbe : Script
         {
             Quaternion worldWrist = Quaternion.Normalize(rotation * desiredWrist);
             if (_handContact.ResolveHand(side, contactPawn, shoulder, elbow, ref desired, ref worldWrist,
-                _fingerRig.PalmFacingLocal(side), _fingerRig.PalmForwardLocal(side), allowSelfBody: true, now))
+                _fingerRig.PalmFacingLocal(side), _fingerRig.PalmForwardLocal(side), allowSelfBody: true, now,
+                _fingerRig.LastGrip(side), wrist))
             {
                 desiredWrist = Quaternion.Normalize(inverse * worldWrist);
             }
@@ -2636,6 +2643,7 @@ public sealed class ArmIkProbe : Script
             BmSDK.Framework.Debug.Log("AKVR first-person torso control: " + error.Message);
         }
         _hudRigPublishedThisTick = false;
+        BatmanGestureAnimation.ApplyBeforeArmIk();
         try { TickArmTracking(); }
         catch (InvalidOperationException) { _battleMonitor.Reset(); _batmobileHandles.Reset(); ReleaseArms("world unavailable"); }
         catch (Exception error) {

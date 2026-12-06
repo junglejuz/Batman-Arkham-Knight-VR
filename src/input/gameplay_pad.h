@@ -30,6 +30,17 @@ public:
     CapeGlide::Phase cape_phase() const { return cape_.phase(); } // Present thread
     unsigned cape_grab_hands() const { return capeGrab_.active(); } // Present thread
     uint64_t interruption() const { return interruption_.load(); }
+    bool poll_batmobile_hold(uint64_t tick) {
+        batmobileListener_.store(tick);
+        const auto event = batmobileHold_.exchange(0);
+        return event && tick >= event && tick - event <= 250;
+    }
+
+    bool take_gadget_cycle_trigger(unsigned hand, uint64_t tick) {
+        if (hand >= 2) return false;
+        gadgetCycleTick_[hand].store(tick);
+        return (physicalTriggers_.load() & (1u << hand)) != 0;
+    }
     void suspend() { interruption_.fetch_add(1); usable_.store(false); }
     // GADGETWHEEL (docs/GADGET_HOLSTERS.md step 6): the gadget wheel held from a holster. The game pauses while the
     // wheel is open and scripts stop with it, so the hold lives here, on the Present thread: while the requesting
@@ -42,7 +53,12 @@ public:
     // GADGETFIRE (2026-11-20: holster gadgets were held but did not fire): a gadget only fires from the game's aim
     // (LT held, then RT). While the holster script reports a gadget in a hand (refreshed every tick, 200 ms), that
     // hand's trigger drives both: finger on the trigger (touch or a light press) holds LT, a full pull presses RT.
-    void set_gadget_hand(int hand, uint64_t now) { gadgetHand_.store(hand); gadgetHandTick_.store(hand >= 0 ? now : 0); }
+    void set_gadget_hand(int hand, uint64_t now, bool gestureOnly = false, bool aimOnHold = false) {
+        gadgetGestureOnly_.store(gestureOnly);
+        gadgetAimOnHold_.store(aimOnHold);
+        gadgetHand_.store(hand);
+        gadgetHandTick_.store(hand >= 0 ? now : 0);
+    }
     // GADGETTHROW: one-shot aim+fire pulse triggered when releasing a throwable holster gadget during a swing.
     void request_throw_fire(uint64_t now) { throwFireSince_.store(now ? now : 1); }
     // GADGETSTOWQUIET (2026-11-21: a stowed gadget stayed the game's current gadget and the next LT aimed it again -
@@ -61,7 +77,7 @@ public:
         unsigned dashGrips=0, bool reserveRightClick=false, const CapeFrame& capeFrame={},
         unsigned grabEligible=0, unsigned grabNear=0, unsigned trackedGrips=0,
         bool menuMode=false, bool holdLeftTrigger=false, bool blockStockGadgetTrigger=false,
-        bool batmobileBattle=false, bool cockpitBattle=false) {
+        bool batmobileBattle=false, bool cockpitBattle=false, bool gameplayOnFoot=false) {
         XINPUT_GAMEPAD pad{};
         unsigned promptButtons = 0;
         const bool usable = snapshot.ready && snapshot.focused;
@@ -77,6 +93,7 @@ public:
             runIdleSince_ = 0;
             runActionReleaseUntil_=runActionPressUntil_=0;
             rightAWas_=false;
+            gadgetAutoAimHand_ = -1;
             publishedInterruption_ = interruption;
         }
         if(usable) {
@@ -155,7 +172,34 @@ public:
                 if (buttons[callBatmobile_.physical]->active) promptButtons |= faceMasks_[callBatmobile_.physical];
             }
             const WORD callButton = faceMasks_[callBatmobile_.physical];
-            if (onFoot && (pad.wButtons & callButton)) {
+            const auto listener = batmobileListener_.load();
+            const auto currentInterruption = interruption;
+            const bool batmobileOnFoot = gameplayOnFoot || onFoot;
+            if (batmobileInterruption_ != currentInterruption || !batmobileOnFoot || menuMode || calibrating || !callInput.active) {
+                batmobileInterruption_ = currentInterruption;
+                reset_batmobile_hold();
+            }
+            const bool splitBatmobile = batmobileOnFoot && !menuMode && !calibrating && callInput.active &&
+                listener && tick >= listener && tick - listener <= 250;
+            if (splitBatmobile) {
+                pad.wButtons &= ~callButton;
+                if (!callInput.value) {
+                    batmobileNeedsRelease_ = false;
+                    if (batmobilePressedAt_ && !batmobileFired_) {
+                        if (tick < batmobilePressedAt_ + 500) batmobilePulseUntil_ = tick + 100;
+                        else batmobileHold_.store(tick);
+                    }
+                    batmobilePressedAt_ = 0;
+                    batmobileFired_ = false;
+                } else if (!batmobileNeedsRelease_) {
+                    if (!batmobilePressedAt_) batmobilePressedAt_ = tick ? tick : 1;
+                    if (!batmobileFired_ && tick >= batmobilePressedAt_ + 500) {
+                        batmobileHold_.store(tick);
+                        batmobileFired_ = true;
+                    }
+                }
+                if (tick < batmobilePulseUntil_) pad.wButtons |= callBatmobile_.gameButton;
+            } else if (onFoot && (pad.wButtons & callButton)) {
                 pad.wButtons |= callBatmobile_.gameButton;
                 xWasBatmobile_ = true;
             }
@@ -175,8 +219,20 @@ public:
                     gripBlocked_[h] = false;
             }
             const unsigned heldMask = (held_[0] ? 1u : 0u) | (held_[1] ? 2u : 0u);
+            for (unsigned hand = 0; hand < 2; ++hand) {
+                const auto cycleTick = gadgetCycleTick_[hand].load();
+                const auto& trigger = snapshot.hands[hand].trigger;
+                const bool moving = trigger.active && std::isfinite(trigger.value) && trigger.value > .05f;
+                if (!onFoot || menuMode || !moving) gadgetCycleReserved_[hand] = false;
+                else if (cycleTick && tick >= cycleTick && tick - cycleTick < 125) gadgetCycleReserved_[hand] = true;
+                if (gadgetCycleReserved_[hand]) {
+                    if (hand == 0) pad.bLeftTrigger = 0;
+                    else pad.bRightTrigger = 0;
+                }
+            }
             capeGrab_.sample(trackedGrips, heldMask, grabEligible, grabNear);
             const unsigned freeGrips = heldMask & ~capeGrab_.reserved();
+            physicalTriggers_.store(!menuMode ? (unsigned(triggerHeld_[0]) | (unsigned(triggerHeld_[1]) << 1)) : 0);
             const bool activeOnFoot = onFoot && !menuMode;
             const int gh = gadgetHand_.load();
             const auto since = gadgetHandTick_.load();
@@ -185,7 +241,8 @@ public:
             if (throwSince && !throwActive) throwFireSince_.store(0);
             const bool gadgetActive = throwActive ||
                 (gh >= 0 && gh <= 1 && since && tick >= since && tick - since < 200 && !menuMode);
-            const bool capeAllowed = activeOnFoot && !gadgetActive && !holdLeftTrigger;
+            const bool capeAllowed = activeOnFoot && !gadgetActive && !holdLeftTrigger &&
+                !gadgetCycleReserved_[0] && !gadgetCycleReserved_[1];
             const auto cape = cape_.sample(snapshot, capeAllowed ? capeFrame : CapeFrame{},
                 capeAllowed && triggerHeld_[0], capeAllowed && triggerHeld_[1], tick);
             if (cape.consumeTriggers) {
@@ -259,21 +316,36 @@ public:
                     pad.bRightTrigger = (dt >= 140 && dt < 290) ? 255 : 0;
                     gadgetAimSince_ = gadgetAimUntil_ = gadgetFireUntil_ = 0;
                     gadgetFireLatch_ = 0;
+                    gadgetAutoAimHand_ = -1;
                 } else if (gh >= 0 && gh <= 1 && since && tick >= since && tick - since < 200 && !menuMode) {
                     const auto& hand = snapshot.hands[gh];
                     const float t = hand.trigger.active && std::isfinite(hand.trigger.value) ? hand.trigger.value : 0.f;
                     const bool touch = hand.triggerTouch.active && hand.triggerTouch.value;
+                    const bool gestureOnly = gadgetGestureOnly_.load();
+                    const bool aimOnHold = gadgetAimOnHold_.load();
+                    const bool autoAim = aimOnHold && !gestureOnly;
+                    if (autoAim && gadgetAutoAimHand_ != gh) {
+                        gadgetNeedsTriggerRelease_ = t > .55f;
+                        gadgetFireLatch_ = 0;
+                        gadgetFireUntil_ = 0;
+                    }
+                    if (autoAim && hand.trigger.active && t <= .45f) gadgetNeedsTriggerRelease_ = false;
+                    gadgetAutoAimHand_ = autoAim ? gh : -1;
                     // GADGETFIRE2 (log 2026-11-20: a short LT press became the game's quick-fire Batarang, and a fast pull
                     // sent aim and fire in the same frame): once aim starts, LT stays held at least 400 ms, and RT only
                     // goes out after aim has been held 150 ms.
-                    if (touch || t > .05f) {
+                    if (touch || t > .05f || aimOnHold) {
                         if (!gadgetAimSince_) gadgetAimSince_ = tick ? tick : 1;
                         gadgetAimUntil_ = tick + 400;
                     }
                     // GADGETFIRE3 (pad log 2026-11-20: the first pull after an equip aimed but never fired - it ended
                     // before aim had settled): a pull is latched and fired as soon as aim has been held 150 ms, for at
                     // least 120 ms, even if the trigger is already released; aim is kept until it has gone out.
-                    const bool pull = t > .55f;
+                    if (gestureOnly) {
+                        gadgetFireLatch_ = 0;
+                        gadgetFireUntil_ = 0;
+                    }
+                    const bool pull = !gestureOnly && (!autoAim || !gadgetNeedsTriggerRelease_) && t > .55f;
                     if (pull && gadgetFireLatch_ == 0) gadgetFireLatch_ = 1;
                     if (gadgetFireLatch_ && gadgetAimSince_ && gadgetAimUntil_ < tick + 200) gadgetAimUntil_ = tick + 200;
                     const bool aimNow = gadgetAimSince_ && tick < gadgetAimUntil_;
@@ -290,6 +362,7 @@ public:
                 } else {
                     gadgetAimSince_ = gadgetAimUntil_ = gadgetFireUntil_ = 0;
                     gadgetFireLatch_ = 0;
+                    gadgetAutoAimHand_ = -1;
                     if (const auto quiet = stowQuietSince_.load()) {   // GADGETSTOWQUIET
                         const bool early = tick < quiet + 350, held = pad.bLeftTrigger > 10 || pad.bRightTrigger > 10;
                         if (tick >= quiet && tick - quiet < 3000 && (early || held)) pad.bLeftTrigger = pad.bRightTrigger = 0;
@@ -307,8 +380,13 @@ public:
                 // not gated on menuMode: the open wheel pauses the game, which the runtime reports as a menu
                 // (log 2026-11-20: D-pad Down was dropped in the first paused frame and the wheel stayed open)
                 if (held_[h] && !tooLong) {
-                    const auto& stick = snapshot.hands[h].stick;
-                    const float sx = stick.active ? stick.value.x : 0.f, sy = stick.active ? stick.value.y : 0.f;
+                    const auto& openingStick = snapshot.hands[h].stick;
+                    const auto& otherStick = snapshot.hands[1 - h].stick;
+                    const auto opening = openingStick.active ? openingStick.value : XrVector2f{};
+                    const auto other = otherStick.active ? otherStick.value : XrVector2f{};
+                    const auto& direction = other.x * other.x + other.y * other.y >
+                        opening.x * opening.x + opening.y * opening.y ? other : opening;
+                    const float sx = direction.x, sy = direction.y;
                     if (sx * sx + sy * sy > .25f) { wheelStickX_ = sx; wheelStickY_ = sy; }   // the last real pick
                     pad.wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
                     pad.sThumbLX = pad.sThumbRX = axis(sx);
@@ -334,6 +412,9 @@ public:
         } else {
             held_[0] = held_[1] = false;
             triggerHeld_[0] = triggerHeld_[1] = false;
+            physicalTriggers_.store(0);
+            gadgetCycleReserved_[0] = gadgetCycleReserved_[1] = false;
+            reset_batmobile_hold();
             runToggle_ = false;
             leftClickWas_ = false;
             runIdleSince_ = 0;
@@ -403,6 +484,10 @@ private:
     static_assert(sizeof(XINPUT_GAMEPAD)==12 && std::atomic<uint64_t>::is_always_lock_free);
     std::atomic<bool> enabled_{false},usable_{false},combatBlockGrapple_{false};
     std::atomic<int> wheelState_{0}, wheelHand_{1}, gadgetHand_{-1};
+    std::atomic<bool> gadgetGestureOnly_{false};
+    std::atomic<bool> gadgetAimOnHold_{false};
+    int gadgetAutoAimHand_ = -1;
+    bool gadgetNeedsTriggerRelease_ = false;
     std::atomic<uint64_t> gadgetHandTick_{0}, stowQuietSince_{0}, throwFireSince_{0};
     uint64_t gadgetAimSince_ = 0, gadgetAimUntil_ = 0, gadgetFireUntil_ = 0;   // Present thread only
     int gadgetFireLatch_ = 0;   // 0 none, 1 pull waiting for aim to settle, 2 fired (until released)
@@ -418,6 +503,18 @@ private:
     CapeGrabInput capeGrab_;
     OnFootControls onFootControls_;
     bool xWasBatmobile_ = false;
+    std::atomic<uint64_t> batmobileListener_{0}, batmobileHold_{0};
+    std::atomic<unsigned> physicalTriggers_{0};
+    std::atomic<uint64_t> gadgetCycleTick_[2]{};
+    bool gadgetCycleReserved_[2]{};
+    uint64_t batmobileInterruption_ = 0, batmobilePressedAt_ = 0, batmobilePulseUntil_ = 0;
+    bool batmobileFired_ = false, batmobileNeedsRelease_ = true;
+    void reset_batmobile_hold() {
+        batmobilePressedAt_ = batmobilePulseUntil_ = 0;
+        batmobileFired_ = false;
+        batmobileNeedsRelease_ = true;
+        batmobileHold_.store(0);
+    }
     bool runToggle_ = false, leftClickWas_ = false;
     bool rightAWas_=false;
     uint64_t runActionReleaseUntil_=0,runActionPressUntil_=0;

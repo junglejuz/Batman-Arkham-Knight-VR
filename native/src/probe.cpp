@@ -678,10 +678,13 @@ void log_vs(const char* n, void* vsp)
 }
 // command file <game>kn\command.txt, read every 100 ms and deleted: "stereo 0|1", "vs 0|1|2", "ipd <units>"
 extern volatile LONG g_capDetBusy; DWORD WINAPI capdet_seq(LPVOID);   // CAPDET (below)
+extern volatile LONG g_drawFast;   // DRAWFAST (below)
 void do_command(char* line)
 {
         int v = 0; float x = 0;
         if (akn_afw_cmd(line)) return;   // AFW: afw / afwmode / afwwin / afwlum / afwdbg / afwlog (afw.cpp)
+        // (outside the else-if chain below: it is at MSVC's nesting limit)
+        if (sscanf_s(line, "drawfast %d", &v) == 1) { g_drawFast = v ? 1 : 0; logf("command: one shader lookup per draw %ld (DRAWFAST)", g_drawFast); return; }
         if (strncmp(line, "headprimitives", 14) == 0 && line[14 + strspn(line + 14, " \t\r\n")] == '\0') {
             InterlockedExchange(&g_headPrimitivePending, 1);
             logf("command: head triangle ID capture armed");
@@ -1704,6 +1707,7 @@ bool save_bmp(ID3D11DeviceContext* ctx, ID3D11Resource* res, int eye, int idx = 
     tex->Release();
     return saved;
 }
+
 IDXGISwapChain* g_sc = nullptr;
 void res_desc(ID3D11Resource* r, char* b, size_t n);
 using OMSetRTFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
@@ -2510,6 +2514,33 @@ unsigned sh_crc(const void* o)
     if (e.o == o && e.gen == g) return (unsigned)e.h;
     e.o = o; e.h = p_crc(o); e.gen = g; return (unsigned)e.h;
 }
+// DRAWFAST 2026-12-04 (CPU: the eye-render draw hooks asked Direct3D for the bound pixel shader 3 times and the vertex shader
+// twice per draw - dlss_draw_skip, ps_note_skip, gloss_pre, skip_vs_any, sprite_pre - each Get AddRefs and each Release
+// drops it again inside d3d11, ~130K draws/s): with "drawfast 1" (akvr_settings.ini drawfast=1 at start) each draw fetches
+// them once into a per-thread snapshot that the helpers share. The snapshot starts in dlss_draw_skip / skip_vs_any and ends
+// when skip_vs_any returns (or the draw is skipped), so it never outlives the draw it belongs to. Same shaders, same results;
+// 0 (default) = the old calls.
+volatile LONG g_drawFast = 0, c_drawFastSnaps = 0;
+struct DrawShaders { ID3D11DeviceContext* c = nullptr; ID3D11PixelShader* ps = nullptr; ID3D11VertexShader* vs = nullptr; bool psOk = false, vsOk = false; };
+thread_local DrawShaders tl_ds;
+inline void ds_begin(ID3D11DeviceContext* c) { tl_ds = DrawShaders{}; tl_ds.c = c; ++c_drawFastSnaps; }
+inline void ds_end() { tl_ds.c = nullptr; }
+// the shader bound right now (no reference kept: the context holds one while it stays bound, and nothing in the snapshot's
+// span binds a different pixel / vertex shader)
+inline ID3D11PixelShader* ds_ps(ID3D11DeviceContext* c)
+{
+    if (tl_ds.c == c && tl_ds.psOk) return tl_ds.ps;
+    ID3D11PixelShader* p = nullptr; c->PSGetShader(&p, nullptr, nullptr); if (p) p->Release();
+    if (tl_ds.c == c) { tl_ds.ps = p; tl_ds.psOk = true; }
+    return p;
+}
+inline ID3D11VertexShader* ds_vs(ID3D11DeviceContext* c)
+{
+    if (tl_ds.c == c && tl_ds.vsOk) return tl_ds.vs;
+    ID3D11VertexShader* v = nullptr; c->VSGetShader(&v, nullptr, nullptr); if (v) v->Release();
+    if (tl_ds.c == c) { tl_ds.vs = v; tl_ds.vsOk = true; }
+    return v;
+}
 int d0_where(bool deferred) { if (deferred) { const LONG e = g_eyeNow; return e == 0 || e == 1 ? (int)e : 2; } return tl_inEyeRender && tl_eye_render >= 0 && tl_eye_render < 2 ? tl_eye_render : 2; }
 void res_desc(ID3D11Resource* r, char* b, size_t n);
 void d0_srv(const char* what, ID3D11ShaderResourceView* v, char* out, size_t n)
@@ -2562,16 +2593,20 @@ bool dlss_draw_skip(ID3D11DeviceContext* c, bool deferred)
 {
     const bool dlssOn = akn_dlss_mode() > 0;
     const int w = d0_where(deferred);
-    if (w > 1) return false;
-    ID3D11PixelShader* ps = nullptr; c->PSGetShader(&ps, nullptr, nullptr);
-    const unsigned crc = sh_crc(ps); if (ps) ps->Release();
+    if (w > 1) { ds_end(); return false; }
+    unsigned crc;
+    if (g_drawFast) { ds_begin(c); crc = sh_crc(ds_ps(c)); }   // DRAWFAST
+    else { ID3D11PixelShader* ps = nullptr; c->PSGetShader(&ps, nullptr, nullptr); crc = sh_crc(ps); if (ps) ps->Release(); }
     if (crc == 0x067FF80Fu)
     {
         ID3D11ShaderResourceView* sv = nullptr; c->PSGetShaderResources(1, 1, &sv);
         if (sv) { ID3D11Resource* r = nullptr; sv->GetResource(&r); if (r) { copy_eye_depth(c, deferred, w, r); if (dlssOn) akn_dlss_note_depth(w, r); if (w == 0) { scan_copy_depth(c, deferred, r); if (g_depthProbe > 0) probe_copy_smaa(c, deferred, r); } r->Release(); } sv->Release(); }   // DETCALLOUT: the depth is only whole here
+        if (dlssOn) ds_end();   // the draw is skipped: no skip_vs_any follows
         return dlssOn;
     }
-    return dlssOn && crc == 0x2F55F98Eu;
+    const bool skip = dlssOn && crc == 0x2F55F98Eu;
+    if (skip) ds_end();
+    return skip;
 }
 bool dlss_dispatch_replace(ID3D11DeviceContext* c, bool deferred)
 {
@@ -2970,12 +3005,18 @@ void xe_srvs(ID3D11ShaderResourceView* const* v, UINT n, bool deferred)
 SRWLOCK g_scanDsLock = SRWLOCK_INIT;
 struct ScanDs { ID3D11Resource* r; LONG n; UINT w, h; DXGI_FORMAT f; UINT bind; };
 ScanDs g_scanDs[8] = {}; int g_scanDsN = 0;
+volatile LONG g_scanDsGen = 0;   // DRAWFAST: bumped when the table starts again (scan_take_dsv)
 void scan_note_dsv(ID3D11DepthStencilView* d, bool deferred)
 {
     if (!d || !g_scanOn || xe_eye(deferred) != 0) return;
+    // DRAWFAST: the same depth view bound again on this thread in this round = count it without GetResource or the lock
+    struct ScC { ID3D11DepthStencilView* d; int k; LONG gen; };
+    static thread_local ScC tl_sc{ nullptr, -1, -1 };
+    if (g_drawFast && tl_sc.d == d && tl_sc.gen == g_scanDsGen && tl_sc.k >= 0) { InterlockedIncrement(&g_scanDs[tl_sc.k].n); return; }
     ID3D11Resource* r = nullptr; d->GetResource(&r); if (!r) return;
     AcquireSRWLockExclusive(&g_scanDsLock);
     int k = 0; for (; k < g_scanDsN; ++k) if (g_scanDs[k].r == r) { ++g_scanDs[k].n; break; }
+    if (g_drawFast) tl_sc = ScC{ d, k < 8 ? k : -1, g_scanDsGen };   // k == g_scanDsN: the new entry made just below
     if (k == g_scanDsN && g_scanDsN < 8)
     {
         ScanDs& e = g_scanDs[g_scanDsN++]; e = ScanDs{ r, 1, 0, 0, DXGI_FORMAT_UNKNOWN, 0 };
@@ -2994,6 +3035,7 @@ ID3D11Resource* scan_take_dsv(UINT& w, UINT& h, int& fmt, LONG& binds)
     static int s_log = 0;
     if (s_log < 3 && g_scanDsN) { ++s_log; for (int k = 0; k < g_scanDsN; ++k) logf("DETCALLOUT: left-eye depth buffer %p %ux%u format %d bind 0x%x, bound %ld x%s", (void*)g_scanDs[k].r, g_scanDs[k].w, g_scanDs[k].h, (int)g_scanDs[k].f, g_scanDs[k].bind, g_scanDs[k].n, g_scanDs[k].r == best ? " <- used" : ""); }
     g_scanDsN = 0;
+    InterlockedIncrement(&g_scanDsGen);   // DRAWFAST: per-thread shortcuts belong to the old round
     ReleaseSRWLockExclusive(&g_scanDsLock);
     return best;
 }
@@ -4413,8 +4455,9 @@ void gloss_pre(ID3D11DeviceContext* c, int eye)
     if ((!g_gloss && g_smokeLight < 1) || eye < 0 || eye > 1 || !g_mkBaseOk) return;
     if (!p_camDirTried) { HMODULE m = akvr_module(); p_camDir = m ? (CamDirFn)GetProcAddress(m, "akvr_shader_camdir") : nullptr; p_lightDir = m ? (CamDirFn)GetProcAddress(m, "akvr_shader_lightdir") : nullptr; p_camDirTried = m != nullptr; }
     if (!p_camDir) return;
-    ID3D11PixelShader* ps = nullptr; c->PSGetShader(&ps, nullptr, nullptr);
-    const bool dir = g_gloss && ps && p_camDir(ps); const bool ld = g_smokeLight >= 1 && ps && p_lightDir && p_lightDir(ps); if (ps) ps->Release();   // LIGHTDIR
+    ID3D11PixelShader* ps = nullptr; const bool fast = g_drawFast != 0;   // DRAWFAST (read once: a live switch must not mismatch Get / Release)
+    if (fast) ps = ds_ps(c); else c->PSGetShader(&ps, nullptr, nullptr);
+    const bool dir = g_gloss && ps && p_camDir(ps); const bool ld = g_smokeLight >= 1 && ps && p_lightDir && p_lightDir(ps); if (ps && !fast) ps->Release();   // LIGHTDIR
     if (!dir && !ld) return;
     ID3D11Buffer* cb = nullptr; c->PSGetConstantBuffers(1, 1, &cb);
     if (!cb) return;
@@ -4565,8 +4608,9 @@ void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred)
     if (!g_spriteAxes || eye < 0 || eye > 1 || !g_mkBaseOk || !g_rendVPok) return;
     if (!p_spRowsTried) { HMODULE m = akvr_module(); p_spRows = m ? (SpRowsFn)GetProcAddress(m, "akvr_vs_sprite_rows") : nullptr; p_spRowsTried = m != nullptr; }
     if (!p_spRows) return;
-    ID3D11VertexShader* vs = nullptr; c->VSGetShader(&vs, nullptr, nullptr);
-    int rows[3] = { -1, -1, -1 }; const bool sp = vs && p_spRows(vs, rows); if (vs) vs->Release();
+    ID3D11VertexShader* vs = nullptr; const bool fast = g_drawFast != 0;   // DRAWFAST (read once)
+    if (fast) vs = ds_vs(c); else c->VSGetShader(&vs, nullptr, nullptr);
+    int rows[3] = { -1, -1, -1 }; const bool sp = vs && p_spRows(vs, rows); if (vs && !fast) vs->Release();
     if (!sp || rows[0] < 0 || rows[1] < 0 || rows[0] > 63 || rows[1] > 63) return;
     vw_note_reader(c, eye);   // VOLWATCH
     ID3D11Buffer* cb = nullptr; c->VSGetConstantBuffers(0, 1, &cb);
@@ -4724,13 +4768,17 @@ void fxcb_end(int eye)
 bool ps_note_skip(ID3D11DeviceContext* c, bool deferred)   // DETECTIVE: PS inventory / skip in the eye renders
 {
     if (!p_shHash || (deferred ? g_eyeNow < 0 : !tl_inEyeRender)) return false;   // DETHOLD: detection always runs (was only with detvig / psinv / skipps)
-    ID3D11PixelShader* ps = nullptr; c->PSGetShader(&ps, nullptr, nullptr);
     unsigned long long h = 0;
+    if (g_drawFast) { ID3D11PixelShader* ps = ds_ps(c); h = ps ? sh_hash_c(ps) : 0; }   // DRAWFAST: snapshot + the per-thread name cache
+    else
+    {
+    ID3D11PixelShader* ps = nullptr; c->PSGetShader(&ps, nullptr, nullptr);
     if (ps)
     {   // DETVIG: per-object name cache
         PsName& e = g_psCache[((uintptr_t)ps >> 4) & 511];
         if (e.obj == ps) h = e.h; else { h = sh_hash_c(ps); e.h = h; e.obj = ps; }
         ps->Release();
+    }
     }
     if (h == 0xce8b103bb56ebabeull)
     {   // DETVIG; DETHOLD: gaps between sightings while in detective mode
@@ -4764,11 +4812,15 @@ void ps_inv_end(int eye)
 
 bool skip_vs_any(ID3D11DeviceContext* c, bool deferred)
 {
+    if (g_drawFast && tl_ds.c != c) ds_begin(c);   // DRAWFAST: draws that come here without dlss_draw_skip
+    struct DsEnd { ~DsEnd() { ds_end(); } } dsEnd;   // the snapshot ends with this function, whatever it returns
     vs_inv_note(c, deferred);
     if (ps_note_skip(c, deferred)) return true;   // (also DETVIG: detective mode's per-eye vignette)
     if ((!g_skipVs && !g_skipHi && !g_rainView && g_rainDrawDump <= 0 && !g_rainDepth && !g_gloss && !g_spriteAxes) || !p_shHash || (deferred ? g_eyeNow < 0 : !tl_inEyeRender)) return false;
-    ID3D11VertexShader* vs = nullptr; c->VSGetShader(&vs, nullptr, nullptr);
-    unsigned long long h = vs ? sh_hash_c(vs) : 0; if (!h) h = (unsigned long long)(uintptr_t)vs; if (vs) vs->Release();
+    unsigned long long h;
+    if (g_drawFast) { ID3D11VertexShader* vs = ds_vs(c); h = vs ? sh_hash_c(vs) : 0; if (!h) h = (unsigned long long)(uintptr_t)vs; }   // DRAWFAST
+    else { ID3D11VertexShader* vs = nullptr; c->VSGetShader(&vs, nullptr, nullptr);
+    h = vs ? sh_hash_c(vs) : 0; if (!h) h = (unsigned long long)(uintptr_t)vs; if (vs) vs->Release(); }
     if (g_rainDrawDump > 0 && h == kRainVs) rain_draw_snap(c, deferred ? (int)g_eyeNow : tl_eye_render);   // RAINVP
     if (g_rainView == 1 && h == kRainVs) return true;
     if (h == kRainVs) rain_depth_pre(c, deferred ? (int)g_eyeNow : tl_eye_render);   // RAINDEPTH (undone after the draw)
@@ -6090,8 +6142,14 @@ SRWLOCK g_flLock = SRWLOCK_INIT; std::unordered_map<const void*, int> g_flKind; 
 using ShCrcFn = unsigned (*)(const void*); ShCrcFn p_shCrc = nullptr; bool p_shCrcTried = false;
 int flare_kind(const void* sh)
 {
+    // DRAWFAST: every pixel / compute shader bind on every context came through a shared lock + map lookup. A shader object's
+    // kind never changes, so each thread keeps the answers in a small table in front of it.
+    struct FlC { const void* sh; int k; };
+    static thread_local FlC tl_fl[256];
+    FlC* fe = g_drawFast ? &tl_fl[((uintptr_t)sh >> 4) & 255] : nullptr;
+    if (fe && fe->sh == sh && sh) return fe->k;
     AcquireSRWLockShared(&g_flLock); auto it = g_flKind.find(sh); const int k = it != g_flKind.end() ? it->second : -1; ReleaseSRWLockShared(&g_flLock);
-    if (k >= 0) return k;
+    if (k >= 0) { if (fe) { fe->sh = sh; fe->k = k; } return k; }
     if (!p_shCrcTried) { HMODULE m = akvr_module(); p_shCrc = m ? (ShCrcFn)GetProcAddress(m, "akvr_shader_crc") : nullptr; p_shCrcTried = m != nullptr; }
     const unsigned crc = p_shCrc ? p_shCrc(sh) : 0;
     const int kind = crc == 0x2CCEAEA7u ? 1 : crc == 0xB42A7F40u ? 2 : 0;
@@ -7197,7 +7255,7 @@ DWORD WINAPI worker(LPVOID)
                     logf("  markers: HUD shaders known one-piece %ld batched %ld | draws to the marker sheet/s %ld (split %ld), not routable/s %ld | MKTAG mode %ld: marked draws/s %ld, marked but not routable/s %ld, marks set %ld | off-sheet draws skipped %ld", p_cnt ? p_cnt() : -1L, p_bcnt ? p_bcnt() : -1L, dR, dS, dF, g_mkByTag, dT, dL, p_sets ? p_sets() : -1L, c_mkOffSheet);
                 }
                 logf("  dice shared: game thread %ld, render thread %ld (mode %ld) | once-time: left renders with zero elapsed time %ld (mode %ld, offset %ld) | render wait %ld (timeouts %ld) | recorded draws %ld dispatches %ld, playbacks %ld | far rain patched %ld (no axes %ld, near %ld) | rain depth draws %ld", c_randGame, c_randRender, g_randSync, c_deltaZeroed, g_deltaZero, g_deltaOff, c_rtWaits, c_rtWaitTimeouts, c_defDraw, c_defDisp, c_execCL, c_farPatched, c_farNoAxes, c_nearPatched, c_rainDepth);
-                { static LONG lr = 0; const LONG dr = c_rainLight - lr; lr = c_rainLight; static LONG lrr = 0, lrs = 0; const LONG drr = c_rainRelit - lrr, drs = c_rainRelightSkip - lrs; lrr = c_rainRelit; lrs = c_rainRelightSkip; static LONG lsl = 0; const LONG dsl = c_smokeLight - lsl; lsl = c_smokeLight; static LONG lld = 0; const LONG dld = c_lightDir - lld; lld = c_lightDir; logf("  LIGHTDIR: sprite / lit draws given the head-free light rows/s %ld (smokelight %ld; grid forward/s %ld)", dld, (long)g_smokeLight, dsl); static LONG lsp = 0; const LONG dsp = c_spriteAxes - lsp; lsp = c_spriteAxes; static LONG lcf = 0; const LONG dcf = c_charFace - lcf; lcf = c_charFace; logf("  SPRITEAXES: particle sprite draws turned to the head-free camera/s %ld (spriteaxes %ld), facing Batman/s %ld", dsp, (long)g_spriteAxes, dcf); static LONG lm = 0; const LONG dm2 = c_rainMask - lm; lm = c_rainMask; logf("  RAINMASK: rain draws marked for DLSS/s %ld (rainmask %ld)", dm2, (long)g_rainMask); static LONG l2 = 0; const LONG d2 = c_rainLight2 - l2; l2 = c_rainLight2; logf("  RAINLIGHT2: rain lit from the left eye's view/s %ld (rainlight2 %ld)", d2, (long)g_rainLight2); logf("  RAINLIGHT: rain lighting spots corrected/s %ld (rainlight %ld) | RAINRELIGHT: second-eye relights/s %ld, skipped %ld", dr, (long)g_rainLight, drr, drs); }
+                { static LONG lr = 0; const LONG dr = c_rainLight - lr; lr = c_rainLight; static LONG lrr = 0, lrs = 0; const LONG drr = c_rainRelit - lrr, drs = c_rainRelightSkip - lrs; lrr = c_rainRelit; lrs = c_rainRelightSkip; static LONG lsl = 0; const LONG dsl = c_smokeLight - lsl; lsl = c_smokeLight; static LONG lld = 0; const LONG dld = c_lightDir - lld; lld = c_lightDir; logf("  LIGHTDIR: sprite / lit draws given the head-free light rows/s %ld (smokelight %ld; grid forward/s %ld)", dld, (long)g_smokeLight, dsl); static LONG lsp = 0; const LONG dsp = c_spriteAxes - lsp; lsp = c_spriteAxes; static LONG lcf = 0; const LONG dcf = c_charFace - lcf; lcf = c_charFace; logf("  SPRITEAXES: particle sprite draws turned to the head-free camera/s %ld (spriteaxes %ld), facing Batman/s %ld", dsp, (long)g_spriteAxes, dcf); { static LONG lds = 0; const LONG dds = c_drawFastSnaps - lds; lds = c_drawFastSnaps; logf("  DRAWFAST %ld: draws sharing one shader lookup/s %ld", (long)g_drawFast, dds); }   /* DRAWFAST */ static LONG lm = 0; const LONG dm2 = c_rainMask - lm; lm = c_rainMask; logf("  RAINMASK: rain draws marked for DLSS/s %ld (rainmask %ld)", dm2, (long)g_rainMask); static LONG l2 = 0; const LONG d2 = c_rainLight2 - l2; l2 = c_rainLight2; logf("  RAINLIGHT2: rain lit from the left eye's view/s %ld (rainlight2 %ld)", d2, (long)g_rainLight2); logf("  RAINLIGHT: rain lighting spots corrected/s %ld (rainlight %ld) | RAINRELIGHT: second-eye relights/s %ld, skipped %ld", dr, (long)g_rainLight, drr, drs); }
                 logf("  rain steps/s: simulation left %ld right %ld outside %ld, splashes left %ld right %ld outside %ld (once %ld, skipped %ld) | VR panel state %llx (shown %d, ImGui %d, drew %d, to headset %d, pad %d, chord down %d, buttons %04llx, chord fires %llu)",
                      d[0][0], d[0][1], d[0][2], d[1][0], d[1][1], d[1][2], g_rainOnce, c_rainSkip, ps & 0xff, (int)(ps & 1), (int)((ps >> 2) & 1), (int)((ps >> 3) & 1), (int)((ps >> 4) & 1), (int)((ps >> 5) & 1), (int)((ps >> 6) & 1), (ps >> 16) & 0xffff, ps >> 32);
             }
@@ -7433,6 +7491,7 @@ void akn_start(HMODULE self)
             int hideHead = 0;
             if (sscanf_s(line, "fp_hide_head=%d", &hideHead) == 1)
                 g_cowlTestEnabled = hideHead != 0;
+            int dfast = 0; if (sscanf_s(line, "drawfast=%d", &dfast) == 1) g_drawFast = dfast ? 1 : 0;   // DRAWFAST
         }
         fclose(settings);
     }

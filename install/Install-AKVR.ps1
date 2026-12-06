@@ -436,9 +436,9 @@ Say '   Uninstall-AKVR.bat put in the game folder' 'Green'
 # Tuned presets, custom emblem/cape art, gadget holds, hand poses, and Batmobile handle offsets.
 # Copied only if absent so a player's own tweaks are preserved on re-install.
 $presetCopied = 0; $presetKept = 0
-foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_cockpit_art.txt', 'akvr_enemy_reactions.json',
+foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_cockpit_art.txt', 'akvr_enemy_reactions.json', 'akvr_combat_tuning.json',
                  'akvr_motion_combat.enabled', 'akvr_imported_pose_preview.enabled', 'akn\cape_shape.json', 'akn\cape_stun_preview.enable',
-                 'akn\hand-poses\gadget_holds.json', 'akn\hand-poses\gadget_aim_axis.json', 'akn\hand-poses\poses.json') {
+                 'akn\forearm_offsets.json', 'akn\hand-poses\gadget_holds.json', 'akn\hand-poses\gadget_aim_axis.json', 'akn\hand-poses\poses.json') {
     $srcPreset = Join-Path $files $rel
     if (-not (Test-Path -LiteralPath $srcPreset)) { continue }
     $dstPreset = Join-Path $GameDir $rel
@@ -462,6 +462,19 @@ if (Test-Path -LiteralPath $clipsSrcDir -PathType Container) {
         $clipCount++
     }
     if ($clipCount) { Say "   enemy animation clips installed ($clipCount clip(s) in akvr_imported_enemy_clips)" 'Green' }
+}
+
+# Custom Batman gesture animation clips: always updated to match this release.
+$gestureClipsSrcDir = Join-Path $files 'akvr_batman_gesture_clips'
+if (Test-Path -LiteralPath $gestureClipsSrcDir -PathType Container) {
+    $gestureClipsDstDir = Join-Path $GameDir 'akvr_batman_gesture_clips'
+    New-Item -ItemType Directory -Force -Path $gestureClipsDstDir | Out-Null
+    $gestureClipCount = 0
+    foreach ($clipFile in Get-ChildItem -LiteralPath $gestureClipsSrcDir -Filter '*.json' -File) {
+        Copy-Item -LiteralPath $clipFile.FullName -Destination (Join-Path $gestureClipsDstDir $clipFile.Name) -Force
+        $gestureClipCount++
+    }
+    if ($gestureClipCount) { Say "   Batman gesture clips installed ($gestureClipCount clip(s) in akvr_batman_gesture_clips)" 'Green' }
 }
 
 # Mod visual assets (combat indicator textures, etc.): always updated to match this release.

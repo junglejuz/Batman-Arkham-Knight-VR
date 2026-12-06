@@ -41,7 +41,7 @@ void akvr_arm_ik_enable(bool value) {
 bool akvr_arm_ik_drive_enabled() { return drive.load(); }
 bool akvr_hand_gestures_enabled() { return handGestures.load(); }
 
-extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v3(akvr::hand_tuner::Editor* editor) {
+extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v4(akvr::hand_tuner::Editor* editor) {
     if (editor) *editor = akvr::hand_tuner::read();
 }
 extern "C" __declspec(dllexport) void akvr_hand_tuner_clipboard(

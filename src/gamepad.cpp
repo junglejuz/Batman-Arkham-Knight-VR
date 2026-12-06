@@ -14,6 +14,7 @@
 #include "akn_link.h"
 int  akvr_xr_menu_phase();   // xr.cpp (HUDRING)
 bool akvr_xr_pause_live();   // xr.cpp (HUDRING)
+bool akvr_radial_wheel_open();
 void akvr_ring_layers_request(int ms);   // hooks.cpp (HUDRING2)
 
 namespace
@@ -171,7 +172,9 @@ namespace
             }
             else
             {
-                if (akvr_fp_level_view() && st->Gamepad.sThumbRY) {
+                // The native radial selector uses right-stick pitch for vertical sectors.
+                if (st->Gamepad.sThumbRY && !akvr_radial_wheel_open() &&
+                    !(st->Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) && akvr_fp_level_view()) {
                     st->Gamepad.sThumbRY = 0;
                     st->dwPacketNumber ^= 0x10000000u;
                 }

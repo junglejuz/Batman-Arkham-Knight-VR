@@ -53,6 +53,27 @@ int main() {
     reference.sample({0, 0, 900, 900});
     check(reference.ready() && reference.bounds.left == 100 && reference.bounds.right == 225,
         "an accepted layout remains fixed as captured content changes");
+    check(!radial_gadget_widget_bounds({0, 639, 3296, 2957}, 3296, 3596),
+        "full wheel and vignette cannot establish the equipped widget scale");
+    check(!radial_gadget_widget_bounds({0, 2609, 91, 2684}, 3296, 3596),
+        "a left-edge widget fragment cannot establish the equipped widget scale");
+    check(radial_gadget_widget_bounds({155, 2780, 510, 2920}, 3296, 3596),
+        "the small equipped gadget widget can establish its own scale");
+    GadgetPromptLayout prompt;
+    const float default_u = prompt.normal_u, default_v = prompt.normal_v;
+    prompt.sample({2717, 2773, 3150, 2846}, 3296, 3596);
+    check(prompt.remote && prompt.crop.left == 2717 &&
+        prompt.normal_u == default_u && prompt.normal_v == default_v,
+        "a cold remote prompt uses the calibrated on-foot center and its own crop");
+    prompt.sample({1300, 2200, 2030, 2270}, 3296, 3596);
+    const float tracked_u = prompt.normal_u, tracked_v = prompt.normal_v;
+    check(!prompt.remote && tracked_u != default_u && tracked_v != default_v,
+        "on-foot prompt supplies the current layout reference");
+    prompt.sample({2717, 2773, 3150, 2846}, 3296, 3596);
+    prompt.sample({UINT32_MAX, UINT32_MAX, 0, 0}, 3296, 3596);
+    check(prompt.remote && prompt.crop.left == 2717 &&
+        prompt.normal_u == tracked_u && prompt.normal_v == tracked_v,
+        "remote and empty frames preserve the observed normal prompt reference");
     check(!any_routes(), "legacy settings start with the HUD on its normal path");
 
     Placement placement;
@@ -224,11 +245,58 @@ int main() {
     check(clip_point(matrix, 2, 1, 4, clip) && clip[0] == 3 && clip[1] == 1 && clip[2] == 2 && clip[3] == 4,
         "character anchor uses the supplied world-to-eye matrix");
     check(!clip_point(matrix, 2, 1, -4, clip), "a card behind the eye falls back to the sheet");
+    float mirrored_gadget[2][20]{
+        { .5f, .4f, .5f, 1.f, -.5f, .4f, .5f, 1.f, .5f, -.4f, .5f, 1.f, -.5f, -.4f, .5f, 1.f },
+        { .8f, .8f, 1.f, 2.f, -1.2f, .8f, 1.f, 2.f, .8f, -.8f, 1.f, 2.f, -1.2f, -.8f, 1.f, 2.f },
+    };
+    orient_left_gadget_card(mirrored_gadget);
+    check(mirrored_gadget[0][0] == -.5f && mirrored_gadget[0][4] == .5f &&
+        mirrored_gadget[1][0] == -1.2f && mirrored_gadget[1][4] == .8f && mirrored_gadget[1][1] == .8f,
+        "rear-facing gadget widget reads left to right in both eyes and preserves vertical orientation");
+    orient_left_gadget_card(mirrored_gadget);
+    check(mirrored_gadget[0][0] == -.5f && mirrored_gadget[1][0] == -1.2f,
+        "already readable gadget widget keeps its orientation");
     float card[16] = {-1, 1, 1, 2, 1, 1, 1, 2, -1, -1, 1, 2, 1, -1, 1, 2};
     expand_clip_to_sheet(card, 0.25f, 0.25f, 0.75f, 0.75f);
     check(card[0] == -2 && card[1] == 2 && card[12] == 2 && card[13] == -2 && card[15] == 2,
         "new pixels outside the previous bounds retain their original UV placement");
 
+    load_line("hudattach=mod/HUD/1:1:1:21:1:30:0:0:4:0.29");
+    load_line("hudhealthxp=1:3:-2:1:10:20:30");
+    load_line("hudhealthxp=0:51:0:0:0:0:0");
+    load_line("hudhealthfill=0:-4:0:0:0:0:0");
+    load_line("hudhealthframe=1:0:0:0:0:0:0");
+    RouteKey health_keys[slot_count]{};
+    const int health_count = route_keys(health_keys);
+    bool found_health = false;
+    for (int i = 0; i < health_count; ++i) {
+        if (std::strcmp(health_keys[i].key, "mod/HUD/1") != 0) continue;
+        Route health;
+        found_health = route(health_keys[i].slot, health) && health.health_group;
+        const auto& xp = health.health_children[kHealthXpSlot - kHealthFrameSlot];
+        check(xp.hidden && xp.position[0] == 3 &&
+            xp.rotation[2] == 30 && health.placement.current().scale == 0.29f,
+            "XP settings apply independently of parent placement and reject out-of-range values");
+        check(health.health_children[kHealthFillSlot - kHealthFrameSlot].position[0] == -4 &&
+            health.health_children[kHealthFrameSlot - kHealthFrameSlot].hidden,
+            "health fill and frame retain independent settings");
+    }
+    check(found_health, "HUD Extra 1 has a health child route");
+    FILE* health_file = nullptr;
+    if (tmpfile_s(&health_file) == 0 && health_file) {
+        save(health_file);
+        std::rewind(health_file);
+        bool found_xp_record = false;
+        char line[256];
+        while (std::fgets(line, sizeof(line), health_file))
+            found_xp_record |= std::strcmp(line, "hudhealthxp=1:3:-2:1:10:20:30\n") == 0;
+        check(found_xp_record, "XP child settings round-trip as a separate INI record");
+        std::fclose(health_file);
+    } else check(false, "XP child settings test can open a temporary file");
+    load_line("hudhealthxp=0:0:0:0:0:0:0");
+    load_line("hudhealthfill=0:0:0:0:0:0:0");
+    load_line("hudhealthframe=0:0:0:0:0:0:0");
+    load_line("hudattach=mod/HUD/1:0:1:21:1:30:0:0:4:0.29");
     load_line("hudraycast=1.5:-2.25:-0.5:1.2");
     const auto ro = batmobile_raycast_offset();
     check(ro.right_deg == 1.5f && ro.up_deg == -2.25f && ro.depth_m == -0.5f && ro.scale == 1.2f,

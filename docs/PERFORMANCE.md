@@ -32,6 +32,31 @@ The CPU trace of BatmanAK.exe (Batmobile exit and glide) split the time as follo
 - **Cursor clip** (`src/desktop_mirror.cpp`, CLIPONCE): the game re-clipped the cursor every frame. The same rectangle is
   now applied at most every 250 ms.
 
+## Switches to test (2026-12-04, all off by default)
+
+| Key | Where | What it does | Look |
+|---|---|---|---|
+| `drawfast=1` | native (also live: `drawfast 0/1` in `akn\command.txt`) | Each eye-render draw asks Direct3D for its pixel / vertex shader once instead of 3 + 2 times. Shader-bind and depth-bind lookups get per-thread caches (no shared lock per bind). CPU only | Identical |
+| `posepredict=1` | runtime (next launch) | The head and hand poses that drive the next frame are predicted for when that frame is actually shown (+1 display period), not for the current frame. Less reprojection, smaller gap on head turns. `2` = + the measured frame interval (follows dips, at most 4 periods) | Same picture, steadier on head turns (check hands / HUD / markers stay locked) |
+| `sharpen=0.0..1.0` | runtime (next launch) | Contrast-adaptive sharpening of the finished eye pair before the HUD is drawn; both eyes separately. Works with and without DLSS | Sharper; check for halos on bright edges |
+| `rtprio=1` | runtime (next launch) | The game's render thread one step above normal priority | Identical |
+
+**Turning them on:** change the mod's own lines in `akvr_settings.ini` (it writes `posepredict=`, `sharpen=`, `rtprio=` near
+the end). A copy added higher up is overridden by the later line, because the last value wins. `drawfast=` is read by the
+native module, and the first line wins there. Each switch reports itself: `DRAWFAST 1: draws sharing one shader lookup/s`
+in `akn\akn_log.txt`, and `head pose predicted ahead: posepredict N | sharpen ...` in `akvr_startup_log.txt`.
+
+**First run with all four on (2026-12-04 14:01, 5.5 min, `run-reports\20261204-140106_closed`):**
+- On foot: 66.2 fps mean, p5 53, 37% of seconds below 66, GPU busy median 86%.
+- Vehicle: 58.5 fps mean (p5 6 = load hitches).
+- Of the 121 slow seconds, only 34 were CPU-bound (GPU under 75%). The rest had the GPU at its limit.
+- DLSS costs 1.61 ms per eye (3.2 ms of the 13.9 ms frame at 72 Hz).
+- For comparison, 12-01 (20 min, before these switches and before other features were added since): on foot 70.3 fps,
+  10% slow, GPU 80%. The GPU load is higher now, so the remaining drops are mostly GPU-bound, which `drawfast` (CPU)
+  cannot help. Not yet separated: how much of the extra GPU load is `sharpen` versus newer features or the route.
+
+Not applicable here (checked): no lock is held across the headset frame wait (`akvr_xr_frame_begin`), so the game threads never wait on it.
+
 ## Measured: where the smoke cost is (2026-12-02)
 
 Firing the Batmobile cannon indoors drops the frame rate from 72 to about 56. GameWorks smoke is off, so this is the

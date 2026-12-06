@@ -578,6 +578,184 @@ bool owns_exclusive(ID3D11DeviceContext* context, float mk_tag, float scan_tag, 
     return true;
 }
 
+volatile LONGLONG widget_capture_until = 0;
+volatile LONG widget_export_requested = 0;
+volatile LONG widget_detective_mode = 0;
+
+struct WidgetPreview {
+    ComPtr<ID3D11Texture2D> image;
+    wchar_t name[48]{};
+    long sequence = 0;
+};
+
+WidgetPreview widget_previews[24];
+unsigned widget_preview_count = 0;
+ComPtr<ID3D11Texture2D> widget_preview_source;
+
+bool queue_widget_preview(ID3D11Texture2D* texture, const wchar_t* name) {
+    if (!texture || widget_preview_count >= ARRAYSIZE(widget_previews)) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (desc.Width < 2 || desc.Height < 2) return false;
+    UINT support = 0;
+    if (FAILED(g_dev->CheckFormatSupport(desc.Format, &support)) ||
+        !(support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)) return false;
+    D3D11_TEXTURE2D_DESC source_desc{};
+    if (widget_preview_source) widget_preview_source->GetDesc(&source_desc);
+    if (!widget_preview_source || source_desc.Width != desc.Width ||
+        source_desc.Height != desc.Height || source_desc.Format != desc.Format) {
+        source_desc = desc;
+        source_desc.MipLevels = 2;
+        source_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        source_desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        if (FAILED(g_dev->CreateTexture2D(&source_desc, nullptr,
+            widget_preview_source.ReleaseAndGetAddressOf()))) return false;
+    }
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(g_dev->CreateShaderResourceView(widget_preview_source.Get(), nullptr, srv.GetAddressOf())))
+        return false;
+    desc.Width /= 2;
+    desc.Height /= 2;
+    desc.BindFlags = 0;
+    auto& preview = widget_previews[widget_preview_count];
+    if (FAILED(g_dev->CreateTexture2D(&desc, nullptr, preview.image.GetAddressOf()))) return false;
+    g_gameCtx->CopySubresourceRegion(widget_preview_source.Get(), 0, 0, 0, 0, texture, 0, nullptr);
+    g_gameCtx->GenerateMips(srv.Get());
+    g_gameCtx->CopySubresourceRegion(preview.image.Get(), 0, 0, 0, 0, widget_preview_source.Get(), 1, nullptr);
+    wcscpy_s(preview.name, name);
+    preview.sequence = g_hudSeq;
+    ++widget_preview_count;
+    return true;
+}
+
+void record_widget_previews() {
+    const auto deadline = static_cast<uint64_t>(InterlockedCompareExchange64(&widget_capture_until, 0, 0));
+    const auto now = GetTickCount64();
+    if (!deadline || !g_hudTex || !g_gameCtx || !part_key) return;
+    static uint64_t session = 0, next_sample = 0;
+    static long last_sequence = -1;
+    static int last_detective_state = -1;
+    static bool recorded_visible[slot_count]{};
+    static uint64_t next_bar_pair = 0;
+    static unsigned bar_pairs = 0;
+    static unsigned health_children_recorded = 0;
+    static int last_health_child = -1;
+    static long health_child_first_sequence = 0;
+    if (deadline != session) {
+        for (auto& preview : widget_previews) preview = {};
+        widget_preview_count = 0;
+        session = deadline;
+        next_sample = 0;
+        last_sequence = -1;
+        last_detective_state = -1;
+        next_bar_pair = 0;
+        bar_pairs = 0;
+        health_children_recorded = 0;
+        last_health_child = -1;
+        memset(recorded_visible, 0, sizeof(recorded_visible));
+    }
+    if (now >= deadline) {
+        widget_preview_source.Reset();
+        if (!InterlockedExchange(&widget_export_requested, 0)) return;
+        for (unsigned i = 0; i < widget_preview_count; ++i) {
+            auto& preview = widget_previews[i];
+            char tag[64];
+            sprintf_s(tag, "%llu_%ld", static_cast<unsigned long long>(session), preview.sequence);
+            save_bmp(g_gameCtx, preview.image.Get(), 0, -1, preview.name, false, tag);
+            preview = {};
+        }
+        logf("HUD widget capture exported %u previews", widget_preview_count);
+        widget_preview_count = 0;
+        return;
+    }
+    if (last_sequence == g_hudSeq || !f_hudFrameDraws) return;
+    last_sequence = g_hudSeq;
+    if (widget_preview_count >= ARRAYSIZE(widget_previews)) return;
+    const bool sample = now >= next_sample;
+    char tag[64];
+    sprintf_s(tag, "%llu_%ld", static_cast<unsigned long long>(session), g_hudSeq);
+    if (InterlockedCompareExchange(&widget_detective_mode, 0, 0)) {
+        const int active = akn_detective_active();
+        const bool has_point = g_scanWok != 0;
+        const int state = active | (has_point ? 2 : 0);
+        if (!sample && (last_detective_state == state || now + 3000 < next_sample)) return;
+        last_detective_state = state;
+        next_sample = now + 4000;
+        const unsigned before = widget_preview_count;
+        queue_widget_preview(g_hudTex, L"detective_headset");
+        if (g_mkEye && g_mkEyeTex[0] && g_mkEyeTex[1] && g_markSheet) {
+            queue_widget_preview(g_mkEyeTex[0], L"detective_markers_left");
+            queue_widget_preview(g_mkEyeTex[1], L"detective_markers_right");
+        } else if (g_markSheet) {
+            queue_widget_preview(g_mkTex, L"detective_markers");
+        }
+        queue_widget_preview(g_pair, L"detective_world_pair");
+        logf("Detective HUD preview: capture=%s detective=%d pair=%ld images=%u scan=%d world=(%.3f,%.3f,%.3f) sheet=(%.5f,%.5f)",
+            tag, active, g_pairSeq, widget_preview_count - before, has_point,
+            g_scanWpub[0], g_scanWpub[1], g_scanWpub[2], g_scanSheet[0], g_scanSheet[1]);
+        return;
+    }
+    char child_key[96]{};
+    int child_index = -1;
+    if (part_key(hud_attachments::kHealthXpSlot, child_key, sizeof(child_key)) &&
+        sscanf_s(child_key, "mod/HUD/1/Child/%d", &child_index) == 1) {
+        if (child_index < 0 || child_index >= 10) return;
+        if (last_health_child != child_index) {
+            last_health_child = child_index;
+            health_child_first_sequence = g_hudSeq;
+        }
+        const auto& child = captures[hud_attachments::kHealthXpSlot];
+        if (g_hudSeq - health_child_first_sequence >= 3 &&
+            !(health_children_recorded & (1u << child_index)) && child.sequence == g_hudSeq &&
+            child.draws && child.detached && !child.incomplete && child.texture) {
+            wchar_t name[48];
+            swprintf_s(name, L"widget_health_child_%02d", child_index);
+            if (queue_widget_preview(child.texture.Get(), name)) {
+                health_children_recorded |= 1u << child_index;
+                logf("Health child preview: capture=%s child=%d draws=%u", tag, child_index, child.draws);
+            }
+        }
+        return;
+    }
+    if (bar_pairs < 3 && now >= next_bar_pair) {
+        for (int slot = 0; slot < slot_count; ++slot) {
+            const auto& cap = captures[slot];
+            if (cap.sequence != g_hudSeq || !cap.draws || cap.incomplete || !cap.texture) continue;
+            char key[96]{};
+            if (!part_key(slot, key, sizeof(key)) || strcmp(key, "mod/GrappleSegmentedBar")) continue;
+            const bool bar = queue_widget_preview(cap.texture.Get(), L"widget_grapple_attached");
+            const bool flat = queue_widget_preview(g_hudTex, L"widget_grapple_flat");
+            logf("Segmented grapple pair: capture=%s slot=%d draws=%u detached=%d bar=%d flat=%d",
+                tag, slot, cap.draws, cap.detached, bar, flat);
+            ++bar_pairs;
+            next_bar_pair = now + 250;
+            break;
+        }
+    }
+    // Leave room for a matched bar/flat pair even if other widgets flash repeatedly.
+    const unsigned regular_limit = static_cast<unsigned>(ARRAYSIZE(widget_previews)) - 2 * (3 - bar_pairs);
+    if (sample && widget_preview_count < regular_limit) {
+        next_sample = now + 4000;
+        queue_widget_preview(g_hudTex, L"widget_sheet");
+    }
+    for (int slot = 0; slot < slot_count && widget_preview_count < regular_limit; ++slot) {
+        char key[96]{};
+        if (!part_key(slot, key, sizeof(key))) continue;
+        if (strcmp(key, "mod/HUD/1") && strcmp(key, "mod/HUD/2") &&
+            strncmp(key, "mod/Targets/", 12) && strcmp(key, "mod/OverheadGrapple")) continue;
+        const auto& cap = captures[slot];
+        const bool visible = cap.sequence == g_hudSeq && cap.draws && !cap.incomplete && cap.texture;
+        const bool new_appearance = visible && !recorded_visible[slot];
+        recorded_visible[slot] = visible;
+        if (!visible || (!sample && !new_appearance)) continue;
+        wchar_t name[48];
+        swprintf_s(name, L"widget_slot%d", slot);
+        if (!queue_widget_preview(cap.texture.Get(), name)) continue;
+        logf("HUD widget preview: capture=%s slot=%d key=%s draws=%u detached=%d",
+             tag, slot, key, cap.draws, cap.detached);
+    }
+}
+
 void retire() {
     static unsigned prev_draws[slot_count]{};
     static bool prev_det[slot_count]{};
@@ -604,12 +782,33 @@ void retire() {
         prev_draws[slot] = cur_ok ? cap.draws : 0;
         prev_det[slot] = cur_det;
     }
+    record_widget_previews();
     for (auto& capture : captures) {
         if (capture.texture && static_cast<unsigned>(g_hudSeq) - static_cast<unsigned>(capture.sequence) > 600)
             capture = {};
     }
 }
 } // namespace attachment_capture
+
+static uint64_t arm_widget_capture(bool detective) {
+    InterlockedExchange(&attachment_capture::widget_export_requested, 0);
+    InterlockedExchange(&attachment_capture::widget_detective_mode, detective ? 1 : 0);
+    const auto deadline = GetTickCount64() + 20000;
+    InterlockedExchange64(&attachment_capture::widget_capture_until, static_cast<LONGLONG>(deadline));
+    return deadline;
+}
+
+extern "C" __declspec(dllexport) uint64_t akn_hud_widget_capture_arm() {
+    return arm_widget_capture(false);
+}
+
+extern "C" __declspec(dllexport) uint64_t akn_hud_detective_capture_arm() {
+    return arm_widget_capture(true);
+}
+
+extern "C" __declspec(dllexport) void akn_hud_widget_capture_export() {
+    InterlockedExchange(&attachment_capture::widget_export_requested, 1);
+}
 
 extern "C" __declspec(dllexport) int akn_hud_attachment_image(int slot, long sequence, hud_attachments::Image* result) {
     if (!result || slot < 0 || slot >= hud_attachments::slot_count || attachment_capture::source != g_hudTex) return 0;
