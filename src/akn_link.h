@@ -18,4 +18,5 @@ unsigned long long akn_get_pair_stamp();          // POSESTAMP: camera-finalize 
 void akn_send_pose_report(long matched, long total, long delay);   // the device behind the game's swap chain: AKN hooks only its table     // telemetry: frames shown from the pair vs the flat fallback
 const char* akn_link_diag();
 void akn_command(const char* text);   // PANELRAIN: the same words as akn\command.txt ("rainview 2", "rainpause 1", ...)
+bool akn_recon_selected();          // RECON: AKN's stereo method is "one eye drawn, the other rebuilt" (akn_afw_state bit 1)
 int akn_query(const char* name);      // PANELRAIN: "akn_rain_view" / "akn_far_rain" / "akn_rain_pause" (-1 = not available)

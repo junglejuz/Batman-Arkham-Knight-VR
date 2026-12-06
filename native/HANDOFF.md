@@ -3,6 +3,22 @@
 Last updated 2026-10-09 22:50 (SteamVR route + suit gloss). Read this first, then the last sections of `NOTES.md` (full run log) and `DLSS_PLAN.md`.
 Workspace rules: `VR_ESSENTIALS.md`, `VR_HUD_GUIDE.md`, `VR_WORLD_MARKERS_GUIDE.md`.
 
+**2026-12-06 late: RECON built + runs on the fake headset (NOT installed for JJ, not committed)** - `src/recon.cpp` (one eye drawn per
+frame, the other rebuilt from depth + its own last real frame + gap/edge fill, before each eye's DLSS), AKVR union lens + panel radio
+"Fast (one eye drawn per frame, the other rebuilt)" + ini `stereo=recon`. Sim: 89 vs 78 pairs/s, rebuilt eye 97.4 % moved pixels / 2.5 %
+own last frame / 0.06 % invented, flicker within native's range, detective + map fall back to native. NOTES "RECON BUILD 1",
+"RECON1 RESULTS" (open acceptance items listed there). Also: RECON0b `depthinv 0` ~12 % less flicker = default-change candidate, JJ A/B.
+INSTALLED for JJ 2026-12-06 at his request: AKN a3fa3d41 + dinput8 234ae1f6 (backup of the previous 412c229162ab + 75a98e7b:
+akvr/diagnostics/before-RECON1-20261206). Native stays his setting until he picks "Fast". Headset look pending.
+
+**2026-11-30: CTXTWIN2 - markers off their objects since CTXTWIN, fixed (built + installed 04fe2eb6, headset check pending)** - the swapped-in d3d11 functions are used all the time by OTHER contexts in the process; CTXTWIN ran their draws through the marker code. Now only the game's context goes through it (`ctxtwin 0|1|2`, default 2). HEADSTEER was never on in JJ's session. TEST PLAN MK1130 in NOTES.
+
+**2026-11-27 later: HEADSTEER test switch** (panel VIEW > On foot, default off; fake headset: no drift / spin) - grapple points from the head like Arkham City; JJ to try. Installed AKN 1a6a0fc7 + AKVR 82f52ea2 (NOTES "HS1 RESULTS").
+
+**2026-11-27: CTXTWIN - marker flat-duplicate cause found + fixed (fake headset), INSTALLED e9c965b6** - d3d11 swaps 19 context functions for one frame every 2-10 s; our draw hooks missed those frames, so marker pieces fell flat onto the HUD sheet. Now hooked too (NOTES "TW1 / TW2 RESULTS"). Headset check by JJ pending. vr_cpu.ini Pin=0 (CPUPIN in this build, off).
+
+**2026-10-27: LEANBACK** - first person: leaning back no longer takes the camera into Batman's head (stops `fp_lean_min_cm`, default 15 cm, in front of his face along the look; panel slider "closest to his face when you lean back (cm)"). AKVR dinput8 only, installed (sha256 f9cf150d1473...), backup `akvr/backups/pre-LEANBACK-2026-10-27/`, not committed, HEADSET pending. NOTES "LEANBACK".
+
 **2026-10-19: RELEASED v0.3.1** - https://github.com/junglejuz/Batman-Arkham-Knight-VR/releases/tag/v0.3.1, commits 93ab2fe + acc92e3, zip sha256 747dbcfc122e45c8... (downloaded back, matches; public download 200). AIMHUD (JJ "better"), decouple pitch on the panel + HEIGHTLIMIT, TPOFFSET, TPPITCH2 (look-down limit, JJ set 58), VIEWTIDY; package settings = JJ live ini; code defaults tppitchmax 58 / stickheight2 1.0.
 
 **2026-10-18 21:21: AIMHUD** - Batmobile turret reticle hangs on the head while head-aiming (left trigger); NOTES "AIMHUD", command `aimhud 0|1`.

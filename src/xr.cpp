@@ -2555,6 +2555,18 @@ void mirror_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, UINT w, UIN
 }
 // TURNEDEYE (lens mode 2): the centred lens AKN drew for this eye and the turn of its camera from the head (toward the
 // centre of the eye's field). (Mode 3 "same way" removed in CLEANTESTS 2026-10-09: the suit gloss is fixed by SUITGLOSS3.)
+// RECON (akvr_native/NOTES.md "RECON", Stereo_Recon_v2 Part 6): one eye is drawn per frame and the other rebuilt from it, so the
+// drawn view must cover BOTH eyes' windows. Each eye gets the SAME lens: the union of the two runtime lenses, 3 % wider (whole picture
+// strip for the rebuilt eye's outer side), straight ahead with the union's centre pitch - centred, as AK's light culling needs
+// (TURNEDEYE's reason). Declared = drawn: the views loop, HUD and straightening all take the lens from here.
+XrFovf akn_lens_src(int e) {
+  if (!akn_recon_selected()) return g_rawFov[e];
+  const XrFovf &a = g_rawFov[0], &b = g_rawFov[1];
+  float l = tanf(a.angleLeft < b.angleLeft ? a.angleLeft : b.angleLeft), r = tanf(a.angleRight > b.angleRight ? a.angleRight : b.angleRight);
+  const float u = a.angleUp > b.angleUp ? a.angleUp : b.angleUp, d = a.angleDown < b.angleDown ? a.angleDown : b.angleDown;
+  const float grow = 0.015f * (r - l); l -= grow; r += grow;
+  return XrFovf{atanf(l), atanf(r), u, d};
+}
 bool akn_eye_lens(const XrFovf &rf, XrFovf &fov, XrQuaternionf &turn) {
   if (g_aknLensMode != 2) return false;
   const float yc = 0.5f * (rf.angleLeft + rf.angleRight), pc = 0.5f * (rf.angleUp + rf.angleDown);
@@ -2569,7 +2581,7 @@ bool akn_eye_lens(const XrFovf &rf, XrFovf &fov, XrQuaternionf &turn) {
 void hie_eye_view(int e, const XrPosef &headPose, XrPosef &pose, XrFovf &fov) {
   fov = g_rawFov[e];
   XrQuaternionf turn{0.0f, 0.0f, 0.0f, 1.0f};
-  akn_eye_lens(g_rawFov[e], fov, turn);
+  akn_eye_lens(akn_lens_src(e), fov, turn);   // RECON: the union lens
   const float hx = menu_one_spot() ? 0.0f : (e == 0 ? -0.5f : 0.5f) * akn_ipd_m();
   const XrVector3f r = quat_rotate(headPose.orientation, XrVector3f{hx, 0.0f, 0.0f});
   pose = headPose;
@@ -2647,7 +2659,7 @@ bool straighten() {
   for (int e = 0; e < 2; ++e) {
     const XrFovf &rf = g_rawFov[e];
     XrFovf tf = rf; XrQuaternionf turn{0.0f, 0.0f, 0.0f, 1.0f};
-    akn_eye_lens(rf, tf, turn);   // the lens + turn this eye was drawn with (same call as the views loop)
+    akn_eye_lens(akn_lens_src(e), tf, turn);   // the lens + turn this eye was drawn with (same call as the views loop; RECON: union)
     const XrQuaternionf inv{-turn.x, -turn.y, -turn.z, turn.w};
     const XrVector3f a = quat_rotate(inv, XrVector3f{1, 0, 0}), b = quat_rotate(inv, XrVector3f{0, 1, 0}), c = quat_rotate(inv, XrVector3f{0, 0, 1});
     const float cb[20] = { tanf(rf.angleLeft), tanf(rf.angleRight), tanf(rf.angleUp), tanf(rf.angleDown),
@@ -4171,10 +4183,11 @@ void akvr_xr_frame_begin() {
       if (akvr_engine_stereo()) {
         float tan8[8];
         for (int e = 0; e < 2; ++e) {
-          tan8[e * 4 + 0] = tanf(vv[e].fov.angleLeft);
-          tan8[e * 4 + 1] = tanf(vv[e].fov.angleRight);
-          tan8[e * 4 + 2] = tanf(vv[e].fov.angleUp);
-          tan8[e * 4 + 3] = tanf(vv[e].fov.angleDown);
+          const XrFovf lf = akn_lens_src(e);   // RECON: both eyes the union lens (g_rawFov was just set from vv)
+          tan8[e * 4 + 0] = tanf(lf.angleLeft);
+          tan8[e * 4 + 1] = tanf(lf.angleRight);
+          tan8[e * 4 + 2] = tanf(lf.angleUp);
+          tan8[e * 4 + 3] = tanf(lf.angleDown);
         }
         // MENUCLOSE (JJ's Quest test 2026-10-07: "Batman is completely out of focus" in the main menu): the main menu's
         // camera sits centimetres from Batman - true eye separation there cannot be fused. In the main menu both eyes
@@ -4939,7 +4952,7 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
     if (akvr_engine_stereo() && g_aknFresh && g_rawFovOk && (effGameplay || akvr_xr_main_menu_detected() || g_pauseLive)) {
       views[e].fov = g_rawFov[e];
       XrQuaternionf turn{0.0f, 0.0f, 0.0f, 1.0f};
-      akn_eye_lens(g_rawFov[e], views[e].fov, turn);   // TURNEDEYE / SAMEDIR: the centred lens AKN drew, its camera's turn
+      akn_eye_lens(akn_lens_src(e), views[e].fov, turn);   // RECON: union lens; TURNEDEYE / SAMEDIR: the centred lens AKN drew, its camera's turn
       if (g_straightNow) { views[e].fov = g_rawFov[e]; turn = XrQuaternionf{0.0f, 0.0f, 0.0f, 1.0f}; }   // SVRSTRAIGHT: picture turned back
       const float hx = menu_one_spot() ? 0.0f : (e == 0 ? -0.5f : 0.5f) * akn_ipd_m();   // MENU3D
       const XrVector3f r = quat_rotate(eyePose.orientation, XrVector3f{hx, 0.0f, 0.0f});
@@ -5543,7 +5556,7 @@ int akvr_xr_lens_mode() { return g_aknLensMode; }
 int akvr_xr_engine_shape() {
   if (!g_rawFovOk) return 0;
   XrFovf f = g_rawFov[0]; XrQuaternionf t{0.0f, 0.0f, 0.0f, 1.0f};
-  akn_eye_lens(g_rawFov[0], f, t);
+  akn_eye_lens(akn_lens_src(0), f, t);   // RECON: the union lens's shape
   const float w = tanf(f.angleRight) - tanf(f.angleLeft), h = tanf(f.angleUp) - tanf(f.angleDown);
   return h > 0.01f ? (int)(w / h * 1000.0f + 0.5f) : 0;
 }
@@ -5637,3 +5650,4 @@ const char *akvr_xr_vig_diag() {
 float akvr_xr_startup_bright() { return startup_bright_impl(); }   // STARTBRIGHT
 
 const char *akvr_xr_share_probe() { return g_shareProbe; }   // SHAREPROBE
+float akvr_xr_ipd_m() { return akn_ipd_m(); }   // LEANBACK (camera.cpp): the headset's eye distance, metres

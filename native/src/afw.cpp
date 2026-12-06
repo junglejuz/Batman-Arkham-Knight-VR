@@ -18,6 +18,7 @@
 #include "dlss.h"
 
 void akn_log(const char* fmt, ...);   // probe.cpp
+void akn_recon_load(const char* buf);   // recon.cpp
 #define logf akn_log
 
 namespace {
@@ -61,6 +62,7 @@ void load_settings()
     if (wchar_t* sl = wcsrchr(ini, L'\\')) { sl[1] = 0; wcscat_s(ini, L"akvr_settings.ini");
         FILE* f = nullptr; _wfopen_s(&f, ini, L"rb");
         if (f) { static char buf[1 << 16]; const size_t n = fread(buf, 1, sizeof(buf) - 1, f); fclose(f); buf[n] = 0;
+            akn_recon_load(buf);   // RECON: stereo=recon + recon_<key>= (recon.cpp)
             on = read_int(buf, "afw", 0) ? 1 : 0; const int m = read_int(buf, "afwmode", 3); g_mode = m >= 1 && m <= 3 ? m : 3; } }
     g_on = on;
     logf("AFW: %s at start, warp mode %ld (akvr_settings.ini afw= / afwmode=)", on ? "ON" : "off", g_mode);

@@ -75,6 +75,13 @@ void akn_command(const char* text)
     static CmdFn f = (CmdFn)GetProcAddress(GetModuleHandleW(L"XINPUT9_1_0.dll"), "akn_cmd");
     if (f) f(text);
 }
+bool akn_recon_selected()
+{   // RECON: cached export, called every frame by the lens code
+    if (!akn_link()) return false;
+    using QFn = int(*)();
+    static QFn f = (QFn)GetProcAddress(GetModuleHandleW(L"XINPUT9_1_0.dll"), "akn_afw_state");
+    return f && (f() & 2) != 0;
+}
 int akn_query(const char* name)
 {
     if (!akn_link()) return -1;

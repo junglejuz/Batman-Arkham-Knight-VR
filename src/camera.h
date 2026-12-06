@@ -166,4 +166,6 @@ void        akvr_fp_head_set(bool on); // camera follows his head (off = steady 
 bool        akvr_fp_head();
 void        akvr_fp_smooth_set(float s);
 float       akvr_fp_smooth();
+void        akvr_fp_lean_min_set(float cm); // LEANBACK: closest to his face when you lean back (cm, 0-40)
+float       akvr_fp_lean_min();
 const char* akvr_fp_status();

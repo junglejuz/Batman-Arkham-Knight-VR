@@ -25,6 +25,7 @@
 #include <MinHook.h>      // projVR: whole-function hook on BuildProjectionMatrix
 
 extern volatile LONG g_charWanted, g_charOk; extern volatile float g_charPos[3], g_charHead[3];   // CHARPOS (defined near akvr_camera_game_fov)
+float akvr_xr_ipd_m();   // xr.cpp: the headset's eye distance, metres (LEANBACK)
 namespace
 {
     // ---- signatures (verified unique vs the 2023 exe) ----
@@ -491,6 +492,12 @@ namespace
     // one-frame jump comes off (not the head offset), and a new copy adds to what is still easing out. Replayed on seven
     // F2 traces (driving, stick turns, menus): the 15 known copies + the 53.71 s one, nothing else.
     bool  g_aimHead = true;
+    // HEADSTEER (2026-11-27, JJ: grapple reticle should glide along a surface with the head like Arkham City, whose LOOKSTEER feeds the
+    // head look into the game's aim so the GAME's own pick follows it). Test switch: keep the head in the rotation the game reads back
+    // on foot too (as AIMHEAD does while the left trigger is held). First question (fake headset): does the game's own rotation stay
+    // put with a held head turn, or feed back (drift / spin, City's FEEDS bug)? AKN command `headsteer 0|1`; AKN logs the game's own
+    // yaw / pitch each second (akvr_game_rot).
+    volatile LONG g_headSteer = 0;
     float g_cfPrevBase[2] = {}, g_cfPrevHead[2] = {}, g_cfPrevStep[2] = { 9.0f, 9.0f }, g_cfC0[2] = {};
     bool  g_cfHave = false;
     float sgnf(float a) { return a > 0.0f ? 1.0f : -1.0f; }
@@ -601,6 +608,14 @@ namespace
     uintptr_t g_fpActor = 0;   // FPFIX: the actor holding the skeleton (the view target or the controller's pawn)
     uintptr_t g_fpMeshVt = 0;  // FPFIX2: the found skeleton's vtable (per-frame check without naming it again)
     float g_fpOff[3] = {}; bool g_fpOffOk = false; LARGE_INTEGER g_fpLast{};
+    // LEANBACK 2026-10-27 (JJ, reported in Origins for every Arkham mod: "When in first person mode and I move my physical head back my
+    // virtual camera is moving through Batman's head"): the stub adds the headset's lean (g_dPos, akvr_head_update) on top of the eye point
+    // g_fpFwdCm in front of his face, so leaning back that far put the lens inside his head. The final camera may come no nearer than
+    // this (at most the forward push) to his head point along the level look; sideways / up / down stay free (batman_origins
+    // first_person.cpp clamp_eye, same rule).
+    float g_fpLeanMinCm = 15.0f;
+    LONG  g_fpLeanClamps = 0;
+    void  fp_lean_clamp(float* P);   // below g_curEye
 
     bool fp_rd(uintptr_t a, uintptr_t& v)
     {
@@ -865,6 +880,7 @@ namespace
                 if (fp)
                 {
                     for (int i = 0; i < 3; ++i) { P[i] = e[i]; g_smoothApplied[i] = e[i] - p[i]; }
+                    fp_lean_clamp(P);   // LEANBACK
                     g_smHave = false;
                     return;
                 }
@@ -918,6 +934,24 @@ namespace
     // Default 2.5 = the value that felt right on first test (2026-07-24).
     int   g_curEye       = 0;
     float g_stereoHalfUU = 2.5f;
+
+    // LEANBACK (above): P = the first-person eye point just set by smooth_cb; the stub adds g_dPos to it next. Head point = P without the
+    // forward push, look = the push's own direction (the game camera's level heading), so with no lean the distance is the push itself.
+    // AER: g_dPos carries this eye's offset already. Engine stereo / geo-11 (g_curEye < 0): each eye sits half the eye distance along the
+    // drawn camera's right, so the nearer eye (head turned from the heading) is held too - both eyes move alike.
+    void fp_lean_clamp(float* P)
+    {
+        if (!g_dPosX || !g_bYaw || !g_dYaw) return;
+        const float yaw = (float)(*g_bYaw) * ROT2DEG * DEG2RAD, lx = cosf(yaw), ly = sinf(yaw), k = g_posScale / 100.0f;
+        const float minF = fminf(g_fpLeanMinCm, g_fpFwdCm) * k;
+        const float eyeBack = g_curEye < 0 ? fabsf(sinf((float)(*g_dYaw) * ROT2DEG * DEG2RAD)) * 0.5f * akvr_xr_ipd_m() * g_posScale : 0.0f;
+        const float s = g_fpFwdCm * k + *g_dPosX * lx + *g_dPosY * ly - eyeBack;
+        if (!(s < minF)) return;
+        const float c = minF - s;
+        P[0] += c * lx; P[1] += c * ly;
+        g_smoothApplied[0] += c * lx; g_smoothApplied[1] += c * ly;   // CAMRESTORE takes it off again for the game
+        ++g_fpLeanClamps;
+    }
 
     // Shoulder cancel: constant sideways slide of the viewpoint along the camera's
     // right vector, in world units. Cancels Arkham's over-the-shoulder framing so you
@@ -2400,7 +2434,7 @@ void akvr_head_update()
             // camera moves, so a copied head can never be taken off exactly. Root fix: the game gets its own rotation
             // back (full CAMRESTORE, JJ: "it was fine before") except while the left trigger is held (Batmobile battle
             // mode / gadget aim), when the head stays in for aiming. Transitions start from the game's own camera.
-            const bool aimNow = g_aimHead && akvr_gamepad_left_trigger_ms() < 300;
+            const bool aimNow = (g_aimHead && akvr_gamepad_left_trigger_ms() < 300) || g_headSteer != 0;   // HEADSTEER test: head in the read-back always
             g_rbHead = aimNow;
             if (aimNow) ++g_aimFrames;
             if (aimNow)
@@ -2713,11 +2747,26 @@ void  akvr_fp_head_set(bool on) { g_fpHeadOn = on; }
 bool  akvr_fp_head() { return g_fpHeadOn; }
 void  akvr_fp_smooth_set(float s) { g_fpSmoothS = s < 0.0f ? 0.0f : (s > 0.5f ? 0.5f : s); }
 float akvr_fp_smooth() { return g_fpSmoothS; }
+void  akvr_fp_lean_min_set(float cm) { g_fpLeanMinCm = cm < 0.0f ? 0.0f : (cm > 40.0f ? 40.0f : cm); }   // LEANBACK
+float akvr_fp_lean_min() { return g_fpLeanMinCm; }
 const char* akvr_fp_status() { return g_fpOn ? g_fpWhy : "off"; }
 extern "C" __declspec(dllexport) const char* akvr_fp_diag_c()   // AKN logs it every second
 {
     static char s[384];
-    snprintf(s, sizeof(s), "first person %s, active %d | %s | head frames %ld, not on foot %ld, skeleton searches %ld | smoothed head %.0f %.0f %.0f",
-             g_fpOn ? "on" : "off", g_fpActive ? 1 : 0, akvr_fp_status(), g_fpFrames, g_fpMisses, g_fpScans, g_fpOff[0], g_fpOff[1], g_fpOff[2]);
+    snprintf(s, sizeof(s), "first person %s, active %d | %s | head frames %ld, not on foot %ld, skeleton searches %ld | smoothed head %.0f %.0f %.0f | lean-back holds %ld",
+             g_fpOn ? "on" : "off", g_fpActive ? 1 : 0, akvr_fp_status(), g_fpFrames, g_fpMisses, g_fpScans, g_fpOff[0], g_fpOff[1], g_fpOff[2], g_fpLeanClamps);
     return s;
+}
+
+// HEADSTEER: panel switch (saved as headsteer=) + test exports (AKN command `headsteer N`, per-second "HEADSTEER" log line)
+bool akvr_cam_head_steer() { return g_headSteer != 0; }
+void akvr_cam_head_steer_set(bool on) { InterlockedExchange(&g_headSteer, on ? 1 : 0); }
+extern "C" __declspec(dllexport) void akvr_set_headsteer(int on) { InterlockedExchange(&g_headSteer, on); }
+extern "C" __declspec(dllexport) int akvr_game_rot(float* yawPitch)
+{
+    if (!g_bYaw || !g_bPitch || !yawPitch) return 0;
+    __try { yawPitch[0] = (float)(*g_bYaw) * ROT2DEG; yawPitch[1] = (float)(*g_bPitch) * ROT2DEG;
+            yawPitch[2] = g_dYaw ? (float)(*g_dYaw) * ROT2DEG : 0.0f; yawPitch[3] = g_dPitch ? (float)(*g_dPitch) * ROT2DEG : 0.0f; }   // + the head offset added
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    return g_headSteer != 0 ? 2 : 1;
 }
