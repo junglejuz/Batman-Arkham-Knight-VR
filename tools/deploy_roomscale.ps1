@@ -35,6 +35,8 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HeadPoseMath.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HeadPoseMath.cs'); Name='HeadPoseMath.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HeadsetGaze.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HeadsetGaze.cs'); Name='HeadsetGaze.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\ArmIkProbe.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ArmIkProbe.cs'); Name='ArmIkProbe.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\LadderGripMotion.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\LadderGripMotion.cs'); Name='LadderGripMotion.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\ManualLadder.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ManualLadder.cs'); Name='ManualLadder.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HandFingerRig.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandFingerRig.cs'); Name='HandFingerRig.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HandPoseTuning.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandPoseTuning.cs'); Name='HandPoseTuning.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\HandPhysicsGeometry.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\HandPhysicsGeometry.cs'); Name='HandPhysicsGeometry.cs' },

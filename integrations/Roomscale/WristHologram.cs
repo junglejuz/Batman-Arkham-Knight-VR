@@ -95,6 +95,20 @@ public sealed unsafe class WristHologram : Script
         catch (Exception error) { self.Fail(error); }
     }
 
+    internal static RPawnPlayerBm? ResolveWearer(RPlayerController controller, out bool seated)
+    {
+        seated = false;
+        if (controller.Pawn is RVehicleBatmobileBase { IsValid: true, bRemoteDrive: false,
+            Driver: RPawnPlayerBm { IsValid: true, Health: > 0, bDeleteMe: false } driver } &&
+            BatmobileHandles.Active is { CockpitViewActive: true })
+        {
+            seated = true;
+            return driver;
+        }
+        return controller.Pawn as RPawnPlayerBm is
+            { IsValid: true, Health: > 0, DrivenVehicle: null, bDeleteMe: false } pawn ? pawn : null;
+    }
+
     internal static void CloseMission()
     {
         if (_instance is { _mission: not null } self) self.Close();
@@ -119,7 +133,7 @@ public sealed unsafe class WristHologram : Script
             }
             Observe(controller);
             if (controller.bCinematicMode ||
-                controller.Pawn is not RPawnPlayerBm { IsValid: true, Health: > 0, DrivenVehicle: null, bDeleteMe: false } pawn ||
+                ResolveWearer(controller, out _) is not { } pawn ||
                 pawn.Mesh is not { IsValid: true } || IsMenuOpen(controller) ||
                 controller.IsLoadingScreenVisible())
             {
@@ -137,6 +151,21 @@ public sealed unsafe class WristHologram : Script
             _panel ??= ForearmWheelPanel.Open(controller, pawn, 1);
             if (!_panel.CanSelect(pawn)) { Close(); return; }
             _panel.Tick(pawn.WorldInfo.TimeSeconds);
+            if (_mission is { } mission)
+            {
+                var choice = _panel.ReadMissionInput(mission.Hand);
+                if (choice.Wheel is { } wheel)
+                {
+                    Close();
+                    _panel = ForearmWheelPanel.Open(controller, pawn, mission.Hand, mission.Mode, wheel);
+                    _mission = mission;
+                }
+                else if (choice.Mission is { } selected)
+                {
+                    _panel.SelectMission(selected, choice.Extra);
+                    Close();
+                }
+            }
         }
         catch (Exception error)
         {
@@ -287,6 +316,7 @@ internal sealed class ForearmWheelPanel : IDisposable
 {
     private readonly RPlayerController _controller;
     private readonly RPawnPlayerBm _pawn;
+    private readonly nint _possession;
     private readonly RInventoryGadget?[] _slots = new RInventoryGadget?[12];
     private RGauntletProjector? _projector;
     private RGFxMovie? _movie;
@@ -317,17 +347,18 @@ internal sealed class ForearmWheelPanel : IDisposable
     {
         _controller = controller;
         _pawn = pawn;
+        _possession = controller.Pawn?.Ptr ?? 0;
     }
 
     internal static ForearmWheelPanel Open(RPlayerController controller, RPawnPlayerBm pawn, int hand,
-        ForearmMissionMode? mission = null)
+        ForearmMissionMode? mission = null, string? wheel = null)
     {
         var panel = new ForearmWheelPanel(controller, pawn);
-        try { panel.Initialize(hand, mission); return panel; }
+        try { panel.Initialize(hand, mission, wheel); return panel; }
         catch { panel.Dispose(); throw; }
     }
 
-    private void Initialize(int hand, ForearmMissionMode? mission)
+    private void Initialize(int hand, ForearmMissionMode? mission, string? wheel)
     {
         var template = _controller.GauntletProjectorArchetype;
         var hud = _controller.RadialGadgetSelect;
@@ -400,7 +431,7 @@ internal sealed class ForearmWheelPanel : IDisposable
         }
         else if (movie is RGFxMovieMissionWheel preview)
         {
-            ForearmMissionWheel.Open(preview, mission!.Value);
+            ForearmMissionWheel.Open(preview, mission!.Value, wheel);
         }
         p.ScreenLight.SetEnabled(true);
         p.ScreenOn = true;
@@ -545,6 +576,16 @@ internal sealed class ForearmWheelPanel : IDisposable
         }
     }
 
+    internal ForearmMissionWheel.Selection ReadMissionInput(int hand) =>
+        _movie is RGFxMovieMissionWheel mission ? ForearmMissionWheel.Sample(mission, hand) : default;
+
+    internal void SelectMission(string name, int extra)
+    {
+        if (_movie is not RGFxMovieMissionWheel { IsValid: true } mission) return;
+        using var key = new FString(name);
+        ForearmMissionWheel.Commit(mission, key, extra);
+    }
+
     private void Populate(RGFxMovieRadialGadgetSelect movie)
     {
         movie.SendGadgetsToFlash();
@@ -561,6 +602,7 @@ internal sealed class ForearmWheelPanel : IDisposable
     }
 
     internal bool CanSelect(RPawnPlayerBm pawn) => pawn.Ptr == _pawn.Ptr && _controller.IsValid &&
+        _controller.Pawn?.Ptr == _possession &&
         !_controller.bCinematicMode && !_controller.IsPaused() && !_controller.IsLoadingScreenVisible() &&
         _controller.BackScreenMovie is not { IsValid: true, bMovieIsOpen: true } &&
         _controller.PauseMenuMovie is not { IsValid: true, bMovieIsOpen: true } &&
@@ -646,7 +688,11 @@ internal sealed class ForearmWheelPanel : IDisposable
         }
         finally
         {
-            try { if (_movie is { IsValid: true, bMovieIsOpen: true }) _movie.Close(true); }
+            try
+            {
+                if (_movie is RGFxMovieMissionWheel mission) ForearmMissionWheel.Close(mission);
+                if (_movie is { IsValid: true, bMovieIsOpen: true }) _movie.Close(true);
+            }
             finally
             {
                 if (_movie is { IsValid: true }) _movie.RemoveFromRoot();

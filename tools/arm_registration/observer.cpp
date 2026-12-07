@@ -285,13 +285,15 @@ bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
             (read<uint32_t>(controller, 1328) & 65536)) return false;
         // Batarang / gadget aim and gadget-button flags: the game's hand belongs to the gadget, unless the gadget script
         // is holding the gadget with its own finger pose (GADGETHOLD).
-        if (!hold &&
+        if (!owners.vehicle && !hold &&
             ((read<uint32_t>(controller, 3448) & (8 | 128 | 512)) || (read<uint32_t>(controller, 3452) & 16777216))) return false;
         if (owners.vehicle) {
             const auto* car = reinterpret_cast<const void*>(owners.vehicle);
-            if (read<uintptr_t>(car, 1480) != owners.pawn || (read<uint32_t>(car, 4568) & (2 | 16777216)) ||
-                (read<uint32_t>(car, 4576) & 8) || (read<uint32_t>(controller, 3472) & (2048 | 4096)) ||
-                (owners.move && (read<uint32_t>(reinterpret_cast<const void*>(owners.move), 992) & 17) != 17)) return false;
+            // Managed publication already identifies a locally seated cockpit driver.
+            // Pursuit throttle/brake and cockpit Battle Mode do not change finger ownership.
+            return read<uintptr_t>(car, 1480) == owners.pawn &&
+                !(read<uint32_t>(car, 4568) & 16777216) &&
+                (!owners.move || (read<uint32_t>(reinterpret_cast<const void*>(owners.move), 992) & 17) == 17);
         } else {
             const auto physics = read<uint8_t>(pawn, 283);
             const bool stationaryCrouch = physics == 0 && !owners.move && !read<uintptr_t>(controller, 2340) &&

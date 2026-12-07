@@ -9,7 +9,8 @@
 namespace {
 struct CameraAnchor { akvr::ik::Vec3 position; uint32_t valid; };
 struct Frame { akvr::ik::Target hands[2]; uint32_t generation; CameraAnchor camera; float units, baseYaw;
-    akvr::ik::FingerPose fingers[2]; unsigned fingerMask; uint32_t fingerEpoch; };
+    akvr::ik::FingerPose fingers[2]; unsigned fingerMask; uint32_t fingerEpoch;
+    float ladderHeight[2], ladderSqueeze[2]; unsigned ladderMask; };
 struct ViewSample { akvr::ik::ArmView view; uint64_t tick; uint32_t generation; };
 struct CockpitSample { akvr::ik::CockpitArmView view; uint64_t tick; uint32_t generation; };
 akvr::AtomicSnapshot<CockpitSample> cockpitView;
@@ -202,10 +203,28 @@ void akvr_arm_ik_publish(const akvr::input::InputSnapshot& in,const XrSpaceLocat
     if(allowed&&in.ready&&in.focused) for(unsigned side=0;side<2;++side) {
         auto& target=f.hands[side]; target.sequence=in.sequence; target.sampleTime=in.time; target.tick=GetTickCount64();
         akvr::ik::make_target(head,in.hands[side].grip,ref,base,units,target);
+        const auto& hand = in.hands[side];
+        if (target.flags && hand.squeeze.active && std::isfinite(hand.squeeze.value)) {
+            f.ladderHeight[side] = hand.grip.value.position.y * units;
+            f.ladderSqueeze[side] = hand.squeeze.value;
+            if (std::isfinite(f.ladderHeight[side])) f.ladderMask |= 1u << side;
+        }
         if (gesturesAllowed && gestures[side].sample(in.hands[side], f.fingers[side]) && target.flags)
             f.fingerMask |= 1u << side;
     }
     frame.publish(f);
+}
+extern "C" __declspec(dllexport) int akvr_read_ladder_grip(unsigned side, float* height, float* squeeze,
+    uint32_t* epoch) {
+    Frame f{};
+    if (!height || !squeeze || !epoch || side > 1 || !drive.load() || !frame.read(f) ||
+        f.generation != generation.load() || !(f.ladderMask & (1u << side))) return 0;
+    const auto now = GetTickCount64(), tick = f.hands[side].tick;
+    if (now < tick || now - tick > 100) return 0;
+    *height = f.ladderHeight[side];
+    *squeeze = f.ladderSqueeze[side];
+    *epoch = f.generation;
+    return 1;
 }
 extern "C" __declspec(dllexport) int akvr_read_hand_gesture(unsigned side, akvr::ik::FingerPose* pose) {
     Frame f{};

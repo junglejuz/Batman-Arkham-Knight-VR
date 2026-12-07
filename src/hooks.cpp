@@ -56,6 +56,7 @@ extern "C" __declspec(dllexport) int akvr_batmobile_hide_roof()
 #include <d3d11.h>
 #include <d3d11_4.h>   // ID3D11Multithread (thread-safety on the shared immediate context)
 #include <dxgi1_2.h>   // IDXGIFactory2 / DXGI_SWAP_CHAIN_DESC1 (forced-size creation hook)
+#include "world_view_trace.h"
 #include <MinHook.h>   // creation hooks (kiero uses MinHook too; MH_Initialize is idempotent)
 #include <xinput.h>    // gamepad (settings-menu chord)
 #include <cstdio>
@@ -1053,10 +1054,12 @@ namespace
         VrRendering, VrWorldScale, VrPictureSize, VrFov, VrWidth, VrHeight,
         VrDlss, VrDlssModel, VrSharpness, VrPerspective, VrPhysxCpu,
         VrPictureSharpen,   // SHARPEN: pause-menu row, 0-10 = 0-100 %, live
+        VrHandSmoothing,
         VrSettingCount
     };
     constexpr int PictureReferenceHeight = 2860;
     constexpr int DlssPresets[] = {0, 11, 10, 13, 12};
+    LONG g_handSmoothing = 25;
     volatile LONG g_nativeSettingsRequests[VrSettingCount]{};
     volatile LONG g_nativeSettingsValues[VrSettingCount]{};
     volatile LONG g_nativeSliderReadouts[3]{};
@@ -1084,7 +1087,7 @@ namespace
     void select_rendering(int value)
     {
         g_monoRendering = value == 2;
-        g_afwSet = value == 1 ? 1 : (value == 3 ? 2 : 0);   // RECON: 3 = Fast (panel only; the pause menu lists 0-2)
+        g_afwSet = value == 1 ? 1 : (value == 3 ? 2 : 0);   // RECON: 3 = Fast (RECON)
         akn_command(g_afwSet == 1 ? "afw 1" : "afw 0");
         akn_command(g_afwSet == 2 ? "recon 1" : "recon 0");
         akn_command(g_monoRendering ? "stereo 0" : "stereo 1");
@@ -1173,6 +1176,7 @@ namespace
             case VrSharpness: select_texture_sharpness(value); break;
             case VrPerspective: if (save_native_setting("first_person", value)) akvr_fp_set(value != 0); break;
             case VrPhysxCpu: if (save_native_setting("physxcpu", value)) akvr_physx_cpu_set(value != 0); break;
+            case VrHandSmoothing: g_handSmoothing = value; persist = true; break;
             case VrPictureSharpen: akvr_xr_sharpen_set(value / 10.0f); persist = true; break;   // SHARPEN: next frame; saved as sharpen=
             }
         }
@@ -1193,13 +1197,13 @@ namespace
         InterlockedExchange(&g_nativeSliderReadouts[2], lroundf(fov * 100.0f));
         const int afw = akn_query("akn_afw_state");
         const LONG values[VrSettingCount] = {
-            g_monoRendering ? 2 : (afw >= 0 ? afw & 1 : g_afwSet),
+            g_monoRendering ? 2 : ((afw >= 0 ? (afw & 2) : (g_afwSet == 2)) ? 3 : (afw >= 0 ? (afw & 1) : g_afwSet)),
             native_slider(world, 0.5f, 2.0f),
             native_slider(float(currentHeight), PictureReferenceHeight * 0.5f, float(maxHeight)),
             native_slider(fov, 0.65f, 1.0f),
             LONG(width), LONG(height), LONG(akvr_dlss_mode()), LONG(g_dlssModelSetting),
             LONG(g_textureSharpnessSetting), akvr_fp() ? 1L : 0L, akvr_physx_cpu() ? 1L : 0L,
-            lroundf(akvr_xr_sharpen() * 10.0f)   // SHARPEN
+            lroundf(akvr_xr_sharpen() * 10.0f), g_handSmoothing
         };
         for (int i = 0; i < VrSettingCount; ++i) InterlockedExchange(&g_nativeSettingsValues[i], values[i]);
         InterlockedExchange(&g_nativeSettingsAvailable, 1);
@@ -1333,6 +1337,7 @@ namespace
         fprintf(f, "windowed=%d\n", g_forceWindowed ? 1 : 0);
         fprintf(f, "desktop_mirror=%d\ndesktop_mirror_rate=%d\n", g_desktopMirror ? 1 : 0, g_desktopMirrorRate);
         fprintf(f, "posepredict=%d\n", akvr_xr_pose_predict());   // POSEPREDICT
+        fprintf(f, "hand_smoothing=%ld\n", g_handSmoothing);
         fprintf(f, "sharpen=%.2f\n", akvr_xr_sharpen());   // SHARPEN
         fprintf(f, "rtprio=%d\n", akvr_xr_rt_prio());   // RTPRIO
         fprintf(f, "squareview=%d\n", akvr_xr_square_present() ? 1 : 0);
@@ -1472,7 +1477,7 @@ namespace
             if (sscanf(line, "forearm_launcher_scale=%f", &v) == 1)
                 akvr::forearm::set_launcher_scale(v);
             // 2026-10-06: newer keys as separate checks (the else-if chain below hit MSVC's nesting limit, C1061)
-            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0 || strncmp(line, "visorhud=", 9) == 0 || strncmp(line, "hudhealth", 9) == 0) hud_attachments::load_line(line);
+            if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0 || strncmp(line, "visorhud=", 9) == 0 || strncmp(line, "hudhealth", 9) == 0 || strncmp(line, "huddetective=", 13) == 0) hud_attachments::load_line(line);
             if (sscanf_s(line, "headset_gaze=%d", &iv) == 1 && iv >= 0 &&
                 (iv & ~(AKVR_GAZE_HEAD | AKVR_GAZE_GRAPPLE | AKVR_GAZE_TRACE | AKVR_GAZE_DIRECT_HEAD)) == 0) {
                 akvr_gaze_set(AKVR_GAZE_HEAD, (iv & AKVR_GAZE_HEAD) != 0);
@@ -1483,6 +1488,7 @@ namespace
             if (sscanf(line, "menufit=%d", &iv) == 1) akvr_menu_fit_set(iv != 0);   // MENUFIT
             if (sscanf(line, "desktop_mirror=%d", &iv) == 1) g_desktopMirror = (iv != 0);
             if (sscanf(line, "posepredict=%d", &iv) == 1) akvr_xr_pose_predict_set(iv);   // POSEPREDICT
+            { int percent; if (sscanf(line, "hand_smoothing=%d", &percent) == 1) g_handSmoothing = std::clamp(percent, 0, 100); }
             { float sv = 0.0f; if (sscanf(line, "sharpen=%f", &sv) == 1) akvr_xr_sharpen_set(sv); }   // SHARPEN
             if (sscanf(line, "rtprio=%d", &iv) == 1) akvr_xr_rt_prio_set(iv);   // RTPRIO
             if (sscanf(line, "desktop_mirror_rate=%d", &iv) == 1)
@@ -2118,6 +2124,7 @@ namespace
             // (BLACKHUNT on menu captures removed 2026-10-14 - release tidy; command "blackhunt" stays)
         }
         const std::wstring capture = base + g_capDir;
+        world_view_trace_dump((capture + L"world_view.csv").c_str());
         akvr_present_probe_dump((capture + L"present.csv").c_str());
         akvr_present_probe_dump_frames((capture + L"frames.csv").c_str());
         akvr_hud_dump_viewports((capture + L"viewports.csv").c_str());
@@ -6236,7 +6243,7 @@ extern "C" __declspec(dllexport) int akvr_native_settings_slider_readout(int set
 
 extern "C" __declspec(dllexport) int akvr_native_settings_request(int setting, int value)
 {
-    constexpr int maximums[VrSettingCount] = {2, 100, 100, 100, -1, -1, 5, 4, 2, 1, 1, 10};   // last: SHARPEN 0-10
+    constexpr int maximums[VrSettingCount] = {3, 100, 100, 100, -1, -1, 5, 4, 2, 1, 1, 10, 100};
     if (setting < 0 || setting >= VrSettingCount || value < 0 || value > maximums[setting] ||
         !InterlockedCompareExchange(&g_nativeSettingsAvailable, 0, 0)) return 0;
     InterlockedExchange(&g_nativeSettingsRequests[setting], value + 1);

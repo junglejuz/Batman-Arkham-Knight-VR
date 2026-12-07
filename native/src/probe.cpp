@@ -21,6 +21,7 @@ volatile LONG g_twMode = 2, g_twGameN = 0, g_twOtherN = 0; void* volatile g_twOt
 #include <intrin.h>
 #include <cstdio>
 #include <cstdint>
+#include <atomic>
 #include <cstring>
 #include <cmath>
 #include <vector>
@@ -1435,17 +1436,71 @@ PosDeltaFn p_posDelta = nullptr;
 // The axes used to build this frame's views travel with the pair (renderer tag -> publish with akn_pair_vp).
 float g_mkAx[9] = {}; volatile LONG g_mkAxOk = 0;   // game thread: this frame's head-free axes (fwd, right, up)
 M44 g_rendBVP; volatile LONG g_rendBVPok = 0;   // MKEYE: render thread, the eye render in progress
+bool g_mkGazeFacing = false;
+bool g_rendGazeFacing = false;
+bool g_mcPubGazeFacing = false;
 float g_rendAx[9] = {}; volatile LONG g_rendAxOk = 0;   // render thread: the eye render in progress
 float g_mcPubAx[9] = {}; volatile LONG g_mcPubAxOk = 0;   // published with the pair (g_mcLock)
+// Capture the same published headset direction used by the local Grapnel
+// query. Latch the facing with the view family so both eyes use one basis.
+bool mk_headset_facing(const float* fallbackRight, float (&axes)[9])
+{
+    struct Gaze {
+        uint64_t tick, generation;
+        float position[3], direction[3];
+        int32_t gamePitch, gameYaw;
+    };
+    static_assert(sizeof(Gaze) == 48);
+    using ReadGaze = unsigned (*)(Gaze*);
+    static ReadGaze read = nullptr;
+    if (!read) {
+        if (HMODULE m = akvr_module())
+            read = reinterpret_cast<ReadGaze>(GetProcAddress(m, "akvr_gaze_read_v1"));
+    }
+    Gaze gaze{};
+    if (!read || !read(&gaze) || !gaze.generation) return false;
+    auto normalize = [](float* a) {
+        const float length = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        if (!std::isfinite(length) || length < 1e-4f) return false;
+        for (int i = 0; i < 3; ++i) a[i] /= length;
+        return true;
+    };
+    float* f = axes, *r = axes + 3, *u = axes + 6;
+    for (int i = 0; i < 3; ++i) f[i] = gaze.direction[i];
+    if (!normalize(f)) return false;
+    r[0] = -f[1]; r[1] = f[0]; r[2] = 0.0f;
+    if (r[0] * r[0] + r[1] * r[1] < 0.0001f) {
+        const float d = f[0] * fallbackRight[0] + f[1] * fallbackRight[1] + f[2] * fallbackRight[2];
+        for (int i = 0; i < 3; ++i) r[i] = fallbackRight[i] - d * f[i];
+    }
+    if (!normalize(r)) return false;
+    u[0] = f[1] * r[2] - f[2] * r[1];
+    u[1] = f[2] * r[0] - f[0] * r[2];
+    u[2] = f[0] * r[1] - f[1] * r[0];
+    return normalize(u);
+}
+
 void mk_build(const float* loc)
 {
+    g_mkGazeFacing = false;
     if (!p_mkAxes) { HMODULE m = akvr_module(); if (m) p_mkAxes = (MkAxesFn)GetProcAddress(m, "akvr_marker_axes"); }
     float bf[3], br[3], bu[3], ff[3], fr[3], fu[3];
     if (!p_mkAxes || !loc || !g_calcBaseOk || !p_mkAxes(bf, br, bu, ff, fr, fu)) { g_mkBaseOk = 0; g_mkAxOk = 0; return; }
     using TrackedPromptsFn = int (*)();
-    static TrackedPromptsFn trackedPrompts = nullptr;
-    if (!trackedPrompts) { HMODULE m = akvr_module(); if (m) trackedPrompts = (TrackedPromptsFn)GetProcAddress(m, "akvr_fp_tracked_prompts"); }
-    g_mkTrackedLayout = trackedPrompts && trackedPrompts();
+    static TrackedPromptsFn trackedPrompts = nullptr, trackedHead = nullptr;
+    if (!trackedPrompts) {
+        if (HMODULE m = akvr_module()) {
+            trackedPrompts = reinterpret_cast<TrackedPromptsFn>(GetProcAddress(m, "akvr_fp_tracked_prompts"));
+            trackedHead = reinterpret_cast<TrackedPromptsFn>(GetProcAddress(m, "akvr_fp_head_hide_active"));
+        }
+    }
+    const bool trackedLevel = trackedPrompts && trackedPrompts() == 1;
+    float headsetAxes[9];
+    // The level-view export falls false in a tracked glide. The fresh
+    // gaze sample still has to be valid before adopting the tracked layout.
+    g_mkGazeFacing = (trackedLevel || (trackedHead && trackedHead() == 1)) &&
+        mk_headset_facing(fr, headsetAxes);
+    g_mkTrackedLayout = trackedLevel || g_mkGazeFacing;
     if (g_mkGameOk && g_mkChecks < 3)
     {   // which signs of right / up rebuild the game's own matrix
         float best = 1e9f; int bs = 1, bu2 = 1;
@@ -1463,6 +1518,7 @@ void mk_build(const float* loc)
         g_mkAx[3 + k] = g_mkTrackedLayout ? g_mkSignR * g_mkGameV.m[k][0] : br[k];
         g_mkAx[6 + k] = g_mkTrackedLayout ? g_mkSignU * g_mkGameV.m[k][1] : bu[k];
     }
+    if (g_mkGazeFacing) memcpy(g_mkAx, headsetAxes, sizeof(g_mkAx));
     g_mkAxOk = 1;
     { const LONG h = (g_mkHistHead + 1) & 3; g_mkVbaseHist[h] = g_mkVbase; g_mkHistHead = h; }   // LIGHTLAG
     g_mkBaseOk = 1;
@@ -1601,7 +1657,7 @@ void* stereo_calc(void* p, void* fam, void* loc, void* rot, void* vp, void* draw
 using RCtorFn = void*(__fastcall*)(void*, void*, void*, void*, U);
 using RenderVFFn = void(__fastcall*)(void*);
 RCtorFn o_RCtor = nullptr; RenderVFFn o_RenderVF = nullptr;
-struct RTag { void* r; int eye; unsigned long long stamp; float basePos[3], baseFwd[3]; bool baseOk; M44 v, p; bool vpOk; float jit[2]; bool afw; bool recon; M44 dv, dp; bool dOk; float ax[9]; bool axOk; M44 bvp; bool bvpOk; };   // PAIRAXES: ax   // MKEYE: bvp   // AFW: one eye this frame + the other eye's view (warp target)
+struct RTag { void* r; int eye; unsigned long long stamp; float basePos[3], baseFwd[3]; bool baseOk; M44 v, p; bool vpOk; float jit[2]; bool afw; bool recon; M44 dv, dp; bool dOk; float ax[9]; bool axOk; bool gazeFacing; M44 bvp; bool bvpOk; };   // PAIRAXES: ax   // MKEYE: bvp   // AFW: one eye this frame + the other eye's view (warp target)
 float g_rendJit[2] = {};   // DLSS D1: the jitter of the eye render in progress
 M44 g_rendDV = {}, g_rendDP = {}; volatile LONG g_rendDOk = 0;   // AFW: the other eye's view + lens for the render in progress
 thread_local bool tl_recon = false;   // RECON: the eye render in progress rebuilds the other eye
@@ -1650,6 +1706,7 @@ void* __fastcall hk_RCtor(void* self, void* fam, void* hp, void* xf, U a5)
         g_rtag[i].vpOk = g_eyeVPok[eye] != 0; g_rtag[i].v = g_eyeVP[eye][0]; g_rtag[i].p = g_eyeVP[eye][1];   // RAINDEPTH
         g_rtag[i].jit[0] = g_eyeJit[eye][0]; g_rtag[i].jit[1] = g_eyeJit[eye][1];   // DLSS D1
         g_rtag[i].axOk = g_mkAxOk != 0; for (int k = 0; k < 9; ++k) g_rtag[i].ax[k] = g_mkAx[k];   // PAIRAXES
+        g_rtag[i].gazeFacing = g_mkGazeFacing;
         g_rtag[i].bvpOk = g_mkBaseOk && g_mkGameOk;
         if (g_rtag[i].bvpOk) g_rtag[i].bvp = mul44(g_mkTrackedLayout ? g_mkGameV : g_mkVbase, g_mkGameP);
         g_rtag[i].afw = afw; g_rtag[i].recon = afw && g_fam1Recon; g_rtag[i].dOk = afw && g_afwDstOk; if (afw) { g_rtag[i].dv = g_afwDstV; g_rtag[i].dp = g_afwDstP; }   // AFW
@@ -2083,6 +2140,7 @@ bool mk_eye_frame()
     float ax[9] = {}; bool axOk = false;   // MKFACE: the game camera's right picks "right" only
     AcquireSRWLockShared(&g_mcLock);
     axOk = g_mcPubAxOk != 0; if (axOk) memcpy(ax, g_mcPubAx, sizeof(ax));
+    const bool trackedFacing = axOk && g_mcPubGazeFacing;
     ok = g_mcPubOk && g_mcPubBvpOk;
     if (ok) { bvp = g_mcPubBVP; ev[0] = g_mcPubVP[0]; ev[1] = g_mcPubVP[1]; }
     const int sb = g_mcStampBuf[g_mcCur] == g_pairStamp ? g_mcCur : g_mcStampBuf[g_mcCur ^ 1] == g_pairStamp ? (g_mcCur ^ 1) : g_mcCur;
@@ -2216,7 +2274,14 @@ bool mk_eye_frame()
         // layout point R stays put while the head turns = the game camera's AIM is head-free, only its roll leaks): the card
         // faces the GAME CAMERA's direction (turns only when the camera turns), not the viewer's eyes (which move with the head);
         // up stays the world's.
-        if (axOk && g_mkFaceCam)
+        if (trackedFacing)
+        {
+            for (int k = 0; k < 3; ++k) cn[k] = -ax[k];
+            static volatile LONG reported = 0;
+            if (!reported && InterlockedCompareExchange(&reported, 1, 0) == 0)
+                logf("MKEYE: world markers using latched headset axes");
+        }
+        else if (axOk && g_mkFaceCam)
         {   // MKUPRIGHT 2026-10-11 (JJ after MKFACE2: "It's subtle but they are rotating"; MKREC 131221: marker up 0.2-0.9 deg off
             // the world's up): facing the camera's FULL direction leaned the card back (AK's camera looks down at Batman), and a
             // leaning card seen from the side does not keep the world's verticals. The card stands upright: it faces the camera's
@@ -2226,7 +2291,8 @@ bool mk_eye_frame()
             else { cn[0] = -ax[0]; cn[1] = -ax[1]; cn[2] = -ax[2]; const float l = sqrtf(cn[0] * cn[0] + cn[1] * cn[1] + cn[2] * cn[2]); if (l < 1e-4f) continue; for (int k = 0; k < 3; ++k) cn[k] /= l; }
         }
         float cup[3] = { 0.0f, 0.0f, 1.0f };   // UE3 world up (z)
-        { const float d = cup[0] * cn[0] + cup[1] * cn[1] + cup[2] * cn[2]; for (int k = 0; k < 3; ++k) cup[k] -= d * cn[k];
+        if (trackedFacing) memcpy(cup, ax + 6, sizeof(cup));
+        else { const float d = cup[0] * cn[0] + cup[1] * cn[1] + cup[2] * cn[2]; for (int k = 0; k < 3; ++k) cup[k] -= d * cn[k];
           float l = sqrtf(cup[0] * cup[0] + cup[1] * cup[1] + cup[2] * cup[2]);
           if (l < 0.2f && axOk) { for (int k = 0; k < 3; ++k) cup[k] = ax[6 + k]; const float d2 = cup[0] * cn[0] + cup[1] * cn[1] + cup[2] * cn[2]; for (int k = 0; k < 3; ++k) cup[k] -= d2 * cn[k]; l = sqrtf(cup[0] * cup[0] + cup[1] * cup[1] + cup[2] * cup[2]); }
           if (l < 1e-4f) continue; for (int k = 0; k < 3; ++k) cup[k] /= l; }
@@ -2251,7 +2317,7 @@ bool mk_eye_frame()
         // roll), up = normal x right. Size: fitted so the game camera sees exactly the game's layout at W (first order). The
         // fit uses a roll-free frame (forward = the camera's aim, right = level): AKN's head-free camera still carries the head
         // ROLL (MKREC 045423), and fitting from its matrix would make the size follow head tilts.
-        if (g_mkFacePos && axOk)
+        if (!trackedFacing && g_mkFacePos && axOk)
         {
             float C[3];
             const float fl = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]), fh = sqrtf(ax[0] * ax[0] + ax[1] * ax[1]);
@@ -4598,12 +4664,31 @@ void rain_depth_pre(ID3D11DeviceContext* c, int eye)
 // view^T, 3x3, on the graphics card from the game's own values) in a copy of cb0: both eyes get the same card, no head roll. "spriteaxes 0|1".
 volatile LONG c_charFace = 0; volatile LONG g_spriteAxes = 2, c_spriteAxes = 0; thread_local CbRing g_sp1Ring[2]; thread_local ID3D11Buffer* tl_sp1Orig = nullptr;   // SPRITEFACE: 5 (default) = each card upright, facing the head-free camera POSITION   // SPRITESTEEP: 4 (default) = upright, tilting in past 40 deg of camera pitch   // SPRITEPITCH: 3 (default) = tilt to where the eye looks, no roll   // SPRITEUP 2026-10-14 (JJ: "still tilting ... when you look up at it. It should just be completely facing outwards, perfectly vertical"): 2 = upright cards (world vertical + the camera's heading), 1 = the head-free camera's own axes   // JJ 2026-10-14: "I want always upright" (default 2)
 thread_local CbRing g_spRing[2]; thread_local ID3D11Buffer* tl_spOrig = nullptr;
-ID3D11ComputeShader* g_spCs = nullptr; ID3D11Buffer* g_spCb = nullptr; ID3D11Buffer* g_spOut = nullptr; ID3D11UnorderedAccessView* g_spUav = nullptr; bool g_spFailed = false;
-using SpRowsFn = int(*)(const void*, int*); SpRowsFn p_spRows = nullptr; bool p_spRowsTried = false;
+ID3D11ComputeShader* g_spCs = nullptr; ID3D11Buffer* g_spCb = nullptr; ID3D11Buffer* g_spOut = nullptr; ID3D11UnorderedAccessView* g_spUav = nullptr;
+enum class SpriteSetupState { cold, initializing, ready, failed };
+std::atomic<SpriteSetupState> g_spriteSetupState{SpriteSetupState::cold};
+using SpRowsFn = int(*)(const void*, int*);
+thread_local SpRowsFn p_spRows = nullptr;
+thread_local bool p_spRowsTried = false;
+
 bool sprite_setup(ID3D11DeviceContext* c)
 {
-    if (g_spCs) return true; if (g_spFailed) return false;
-    ID3D11Device* dev = nullptr; c->GetDevice(&dev); if (!dev) return false;
+    auto state = g_spriteSetupState.load(std::memory_order_acquire);
+    if (state == SpriteSetupState::ready) return true;
+    if (state != SpriteSetupState::cold ||
+        !g_spriteSetupState.compare_exchange_strong(state, SpriteSetupState::initializing,
+            std::memory_order_acq_rel))
+        return state == SpriteSetupState::ready;
+
+    // A deferred draw can enter while another thread creates these resources.
+    // Publish readiness only after the shader, buffers and UAV are all valid.
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> dev;
+    c->GetDevice(dev.GetAddressOf());
+    if (!dev) {
+        g_spriteSetupState.store(SpriteSetupState::cold, std::memory_order_release);
+        return false;
+    }
     static const char cs[] =
         "cbuffer O : register(b0) { float4 r[64]; };\n"
         "cbuffer Q : register(b1) { float4 q0; float4 q1; float4 q2; uint4 rows; };\n"
@@ -4617,17 +4702,35 @@ bool sprite_setup(ID3D11DeviceContext* c)
         "}\n";
     using CompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
     HMODULE m = LoadLibraryW(L"d3dcompiler_47.dll"); CompileFn compile = m ? (CompileFn)GetProcAddress(m, "D3DCompile") : nullptr;
-    ID3DBlob* bl = nullptr; ID3DBlob* err = nullptr;
-    bool ok = compile && SUCCEEDED(compile(cs, sizeof(cs) - 1, "akn_spriteaxes", nullptr, nullptr, "main", "cs_5_0", 0, 0, &bl, &err)) && bl &&
-              SUCCEEDED(dev->CreateComputeShader(bl->GetBufferPointer(), bl->GetBufferSize(), nullptr, &g_spCs));
-    if (bl) bl->Release();
-    if (err) { logf("SPRITEAXES: shader: %s", (const char*)err->GetBufferPointer()); err->Release(); }
-    D3D11_BUFFER_DESC cd{ 64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-    D3D11_BUFFER_DESC od{ 32, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0 };
-    ok = ok && SUCCEEDED(dev->CreateBuffer(&cd, nullptr, &g_spCb)) && SUCCEEDED(dev->CreateBuffer(&od, nullptr, &g_spOut));
-    if (ok) { D3D11_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.Format = DXGI_FORMAT_R32_UINT; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = 8; ok = SUCCEEDED(dev->CreateUnorderedAccessView(g_spOut, &ud, &g_spUav)); }
-    dev->Release();
-    if (!ok) { g_spFailed = true; if (g_spCs) { g_spCs->Release(); g_spCs = nullptr; } logf("SPRITEAXES: setup FAILED - off"); return false; }
+    ComPtr<ID3DBlob> bl, err;
+    ComPtr<ID3D11ComputeShader> shader;
+    ComPtr<ID3D11Buffer> constants, output;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    bool ok = compile && SUCCEEDED(compile(cs, sizeof(cs) - 1, "akn_spriteaxes", nullptr, nullptr, "main", "cs_5_0",
+        0, 0, bl.GetAddressOf(), err.GetAddressOf())) && bl &&
+        SUCCEEDED(dev->CreateComputeShader(bl->GetBufferPointer(), bl->GetBufferSize(), nullptr, shader.GetAddressOf()));
+    if (err) logf("SPRITEAXES: shader: %s", static_cast<const char*>(err->GetBufferPointer()));
+    D3D11_BUFFER_DESC cd{64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC od{32, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+    ok = ok && SUCCEEDED(dev->CreateBuffer(&cd, nullptr, constants.GetAddressOf())) &&
+        SUCCEEDED(dev->CreateBuffer(&od, nullptr, output.GetAddressOf()));
+    if (ok) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_UINT;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = 8;
+        ok = SUCCEEDED(dev->CreateUnorderedAccessView(output.Get(), &ud, uav.GetAddressOf()));
+    }
+    if (!ok || !shader || !constants || !output || !uav) {
+        g_spriteSetupState.store(SpriteSetupState::failed, std::memory_order_release);
+        logf("SPRITEAXES: setup FAILED - off");
+        return false;
+    }
+    g_spCs = shader.Detach();
+    g_spCb = constants.Detach();
+    g_spOut = output.Detach();
+    g_spUav = uav.Detach();
+    g_spriteSetupState.store(SpriteSetupState::ready, std::memory_order_release);
     logf("SPRITEAXES: ready");
     return true;
 }
@@ -4678,27 +4781,131 @@ void vw_note_reader(ID3D11DeviceContext* c, int eye)
     r->Release();
     if (g_vwRes && GetTickCount64() > g_vwUntil + 1000) { g_vwRes->Release(); g_vwRes = nullptr; }   // done
 }
-void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred)
+// Use shader IDs the draw path already resolved. The trace does not query or
+// change graphics state. Sample one in four view families.
+volatile LONG64 g_worldTraceSpriteStamp = 0;
+void trace_sprite_view(uint64_t vertexHash, uint64_t pixelHash, int eye, const float (&basis)[3][3])
+{
+    using Enabled = int (*)();
+    using Event = void (*)(int, uint64_t, int, uint64_t, uint64_t, uint64_t, const float*);
+    const auto stamp = tl_renderStamp ? tl_renderStamp :
+        static_cast<uint64_t>(InterlockedCompareExchange64(&g_worldTraceSpriteStamp, 0, 0));
+    if (!stamp || (stamp & 3)) return;
+    struct Api { Enabled enabled; Event event; };
+    static thread_local Api api{};
+    if (!api.enabled || !api.event) {
+        const auto module = akvr_module();
+        if (!module) return;
+        api.enabled = reinterpret_cast<Enabled>(GetProcAddress(module, "akvr_world_trace_enabled_v1"));
+        api.event = reinterpret_cast<Event>(GetProcAddress(module, "akvr_world_trace_event_v1"));
+    }
+    if (!api.enabled || !api.event || !api.enabled()) return;
+    struct Key { uint64_t vs, ps; };
+    struct EyeTrace { uint64_t stamp; unsigned count; Key keys[16]; };
+    static thread_local EyeTrace eyes[2]{};
+    auto& seen = eyes[eye];
+    if (seen.stamp != stamp) { seen.stamp = stamp; seen.count = 0; }
+    if (seen.count >= _countof(seen.keys)) return;
+
+    const Key key{vertexHash, pixelHash};
+    for (unsigned i = 0; i < seen.count; ++i) {
+        const auto& prior = seen.keys[i];
+        if (prior.vs == key.vs && prior.ps == key.ps) return;
+    }
+    seen.keys[seen.count++] = key;
+    float values[12]{};
+    std::memcpy(values, basis, 9 * sizeof(float));
+    values[9] = static_cast<float>(g_spriteAxes);
+    values[10] = static_cast<float>(g_rendV.m[2][2]);
+    api.event(8, stamp, eye, key.vs, key.ps, 0, values);
+}
+
+// HeadPSC's stock icon materials, resolved by shader-map keys in BmGame.upk.
+// Match both shaders so ordinary smoke, weather and mesh emitters keep their view.
+const char* tracked_head_cue_material(uint64_t vertexHash, uint64_t pixelHash)
+{
+    if (!g_rendGazeFacing || !g_rendAxOk) return nullptr;
+    switch (vertexHash)
+    {
+    case 0xf15a97ac83a77e5dull:
+        if (pixelHash == 0x77111aa7f0fb8f5aull) return "Glidekick_Notifier";
+        break;
+    case 0xf667824a8f71388cull:
+        if (pixelHash == 0x9f702459949cea45ull) return "CombatRing";
+        if (pixelHash == 0x80a2b0a4e4f18ca1ull || pixelHash == 0x3f891f143508a481ull)
+            return "CombatIcon";
+        break;
+    case 0x8ed4bc400c286bdcull:
+        if (pixelHash == 0xae57d925ad0244dbull || pixelHash == 0x66adf633dc74a276ull)
+            return "CounterIcon";
+        break;
+    case 0x49f771dddce44711ull:
+        if (pixelHash == 0x157341eb2ee82478ull || pixelHash == 0xd0d5523cdc73ef45ull)
+            return "CounterIconSubUV";
+        break;
+    }
+    return nullptr;
+}
+
+void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred, uint64_t vertexHash, uint64_t pixelHash)
 {
     if (!g_spriteAxes || eye < 0 || eye > 1 || !g_mkBaseOk || !g_rendVPok) return;
     if (!p_spRowsTried) { HMODULE m = akvr_module(); p_spRows = m ? (SpRowsFn)GetProcAddress(m, "akvr_vs_sprite_rows") : nullptr; p_spRowsTried = m != nullptr; }
     if (!p_spRows) return;
     ID3D11VertexShader* vs = nullptr; const bool fast = g_drawFast != 0;   // DRAWFAST (read once)
     if (fast) vs = ds_vs(c); else c->VSGetShader(&vs, nullptr, nullptr);
-    int rows[3] = { -1, -1, -1 }; const bool sp = vs && p_spRows(vs, rows); if (vs && !fast) vs->Release();
+    int rows[3] = { -1, -1, -1 };
+    const bool sp = vs && p_spRows(vs, rows);
+    if (vs && !fast) vs->Release();
     if (!sp || rows[0] < 0 || rows[1] < 0 || rows[0] > 63 || rows[1] > 63) return;
     vw_note_reader(c, eye);   // VOLWATCH
     ID3D11Buffer* cb = nullptr; c->VSGetConstantBuffers(0, 1, &cb);
     if (!cb) return;
     D3D11_BUFFER_DESC d{}; cb->GetDesc(&d);
     const UINT need = (UINT)((rows[0] > rows[1] ? rows[0] : rows[1]) + 1) * 16;
-    if (d.ByteWidth < need || !sprite_setup(c)) { cb->Release(); return; }
+    if (d.ByteWidth < need) { cb->Release(); return; }
+    const char* cue = tracked_head_cue_material(vertexHash, pixelHash);
+    if (cue && rows[0] == 23 && rows[1] == 24 && rows[2] == 32 && d.ByteWidth >= 33 * 16)
+    {
+        // At zero particle rotation these shaders expand X along row 23
+        // and Y along minus row 24. Replace both axes and select that mode.
+        static thread_local CbRing warningRing[2];
+        ID3D11Buffer* copy = nullptr; ID3D11Buffer* facing = nullptr;
+        if (ring_next(c, warningRing[eye], d.ByteWidth, 48, copy, facing))
+        {
+            const float data[3][4] = {
+                { g_rendAx[3], g_rendAx[4], g_rendAx[5], 0.0f },
+                { g_rendAx[6], g_rendAx[7], g_rendAx[8], 0.0f },
+                { 1.0f, 0.0f, 0.0f, 0.0f }
+            };
+            const D3D11_BOX axisRows{ 0, 0, 0, 32, 1, 1 }, weights{ 32, 0, 0, 48, 1, 1 };
+            c->UpdateSubresource(facing, 0, nullptr, data, 0, 0);
+            c->CopyResource(copy, cb);
+            c->CopySubresourceRegion(copy, 0, 23 * 16, 0, 0, facing, 0, &axisRows);
+            c->CopySubresourceRegion(copy, 0, 32 * 16, 0, 0, facing, 0, &weights);
+            c->VSSetConstantBuffers(0, 1, &copy);
+            tl_spOrig = cb;
+            // Report the first draw of each material on this thread.
+            static thread_local uint64_t lastReported[8] = {};
+            for (auto& hash : lastReported) {
+                if (hash == pixelHash) break;
+                if (!hash) {
+                    hash = pixelHash;
+                    logf("COMBATVIEW: %s using latched headset axes (PS %016llx)", cue, pixelHash);
+                    break;
+                }
+            }
+            return;
+        }
+    }
+    if (!sprite_setup(c)) { cb->Release(); return; }
     const UINT csWidth = d.ByteWidth < 1024 ? d.ByteWidth : 1024;   // the pass reads rows 0..63 at most
     (void)csWidth;
     ID3D11Buffer* copy = nullptr; ID3D11Buffer* rbuf = nullptr;
     if (!ring_next(c, g_spRing[eye], d.ByteWidth, 16, copy, rbuf)) { cb->Release(); return; }
     // Q (row-vector): world vector a -> a . Meye . Mhf^T (into the eye's view frame, back out through the head-free camera's)
     float T[3][3]; sprite_frame(T);   // SPRITEUP / SPRITEAXES: the card frame
+    trace_sprite_view(vertexHash, pixelHash, eye, T);
     float Q[3][3];
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { double v = 0; for (int k = 0; k < 3; ++k) v += (double)g_rendV.m[i][k] * (double)T[j][k]; Q[i][j] = (float)v; }
     struct { float q[3][4]; UINT rows[4]; } qc = {};
@@ -4840,7 +5047,7 @@ void fxcb_end(int eye)
     for (int b = 1; b <= 3; ++b) { char w[48]; _snprintf_s(w, sizeof(w), _TRUNCATE, "head-free camera %d back", b); dumpM(w, g_mkVbaseHist[(g_mkHistHead - b) & 3]); }
     if (g_fxcbHave[0] == 2 && g_fxcbHave[1] == 2) { g_fxcbArm = 0; g_fxcbHave[0] = g_fxcbHave[1] = 0; logf("FXCB: done"); }
 }
-bool ps_note_skip(ID3D11DeviceContext* c, bool deferred)   // DETECTIVE: PS inventory / skip in the eye renders
+bool ps_note_skip(ID3D11DeviceContext* c, bool deferred, uint64_t& pixelHash)   // DETECTIVE: PS inventory / skip in the eye renders
 {
     if (!p_shHash || (deferred ? g_eyeNow < 0 : !tl_inEyeRender)) return false;   // DETHOLD: detection always runs (was only with detvig / psinv / skipps)
     unsigned long long h = 0;
@@ -4855,6 +5062,7 @@ bool ps_note_skip(ID3D11DeviceContext* c, bool deferred)   // DETECTIVE: PS inve
         ps->Release();
     }
     }
+    pixelHash = h;
     if (h == 0xce8b103bb56ebabeull)
     {   // DETVIG; DETHOLD: gaps between sightings while in detective mode
         const ULONGLONG now = GetTickCount64(), last = g_detSeenMs;
@@ -4890,7 +5098,8 @@ bool skip_vs_any(ID3D11DeviceContext* c, bool deferred)
     if (g_drawFast && tl_ds.c != c) ds_begin(c);   // DRAWFAST: draws that come here without dlss_draw_skip
     struct DsEnd { ~DsEnd() { ds_end(); } } dsEnd;   // the snapshot ends with this function, whatever it returns
     vs_inv_note(c, deferred);
-    if (ps_note_skip(c, deferred)) return true;   // (also DETVIG: detective mode's per-eye vignette)
+    uint64_t pixelHash = 0;
+    if (ps_note_skip(c, deferred, pixelHash)) return true;   // (also DETVIG: detective mode's per-eye vignette)
     if ((!g_skipVs && !g_skipHi && !g_rainView && g_rainDrawDump <= 0 && !g_rainDepth && !g_gloss && !g_spriteAxes) || !p_shHash || (deferred ? g_eyeNow < 0 : !tl_inEyeRender)) return false;
     unsigned long long h;
     if (g_drawFast) { ID3D11VertexShader* vs = ds_vs(c); h = vs ? sh_hash_c(vs) : 0; if (!h) h = (unsigned long long)(uintptr_t)vs; }   // DRAWFAST
@@ -4901,7 +5110,7 @@ bool skip_vs_any(ID3D11DeviceContext* c, bool deferred)
     if (h == kRainVs) rain_depth_pre(c, deferred ? (int)g_eyeNow : tl_eye_render);   // RAINDEPTH (undone after the draw)
     if (h == kRainVs && g_rainView != 1) { tl_rainMaskNow = true; tl_rainMaskEye = deferred ? (int)g_eyeNow : tl_eye_render; }   // RAINMASK
     gloss_pre(c, deferred ? (int)g_eyeNow : tl_eye_render);   // SUITGLOSS (undone after the draw)
-    if (h != kRainVs) sprite_pre(c, deferred ? (int)g_eyeNow : tl_eye_render, deferred);   // SPRITEAXES (undone after the draw)
+    if (h != kRainVs) sprite_pre(c, deferred ? (int)g_eyeNow : tl_eye_render, deferred, h, pixelHash);   // SPRITEAXES (undone after the draw)
     if (g_rainView == 2 && h != kRainVs) return true;
     return h && (h == g_skipVs || (g_skipHi && h >= g_skipLo && h <= g_skipHi));
 }
@@ -6651,7 +6860,7 @@ void after_eye_render(int eye, unsigned long long headCaptureId, bool sectionSwe
                 {   // MARKERCUT: both eyes' view x lens without the jitter
                     M44 pp = g_rendP; pp.m[2][0] = 0.0f; pp.m[2][1] = 0.0f;
                     AcquireSRWLockExclusive(&g_mcLock); g_mcPubVP[eye] = mul44(g_rendV, pp); g_mcPubVP[o] = mul44(g_rendDV, g_rendDP); rain_vp_publish(ctx, g_mcPubVP[0]);   /* RAINLIGHT3 */ g_mcPubOk = 1;
-                    for (int k = 0; k < 9; ++k) g_mcPubAx[k] = g_rendAx[k]; g_mcPubAxOk = g_rendAxOk; g_mcPubBVP = g_rendBVP; g_mcPubBvpOk = g_rendBVPok; ReleaseSRWLockExclusive(&g_mcLock);   // PAIRAXES / MKEYE
+                    for (int k = 0; k < 9; ++k) g_mcPubAx[k] = g_rendAx[k]; g_mcPubAxOk = g_rendAxOk; g_mcPubGazeFacing = g_rendGazeFacing; g_mcPubBVP = g_rendBVP; g_mcPubBvpOk = g_rendBVPok; ReleaseSRWLockExclusive(&g_mcLock);   // PAIRAXES / MKEYE
                 }
                 g_erP[eye] = g_rendP; g_erP[o] = g_rendDP; eye_ring_note(ctx);   // EYERING
                 g_pairStamp = tl_renderStamp; InterlockedIncrement(&g_pairSeq); g_pairHalves = 0; g_mcEyeOk = 0;
@@ -6673,7 +6882,7 @@ void after_eye_render(int eye, unsigned long long headCaptureId, bool sectionSwe
                 if (g_rendVPok) { M44 pp = g_rendP; pp.m[2][0] = 0.0f; pp.m[2][1] = 0.0f; g_mcEyeVP[eye] = mul44(g_rendV, pp); g_mcEyeOk |= 1 << eye; }   // MARKERCUT: unjittered
                 if (eye == 0) { if (g_pairHalves == 3) { eye_ring_note(ctx); g_pairStamp = tl_renderStamp; InterlockedIncrement(&g_pairSeq);   // EYERING
                     if (g_mcEyeOk == 3) { AcquireSRWLockExclusive(&g_mcLock); g_mcPubVP[0] = g_mcEyeVP[0]; rain_vp_publish(ctx, g_mcEyeVP[0]);   /* RAINLIGHT3 */ g_mcPubVP[1] = g_mcEyeVP[1]; g_mcPubOk = 1;
-                        for (int k = 0; k < 9; ++k) g_mcPubAx[k] = g_rendAx[k]; g_mcPubAxOk = g_rendAxOk; g_mcPubBVP = g_rendBVP; g_mcPubBvpOk = g_rendBVPok; ReleaseSRWLockExclusive(&g_mcLock); } }   // PAIRAXES / MKEYE
+                        for (int k = 0; k < 9; ++k) g_mcPubAx[k] = g_rendAx[k]; g_mcPubAxOk = g_rendAxOk; g_mcPubGazeFacing = g_rendGazeFacing; g_mcPubBVP = g_rendBVP; g_mcPubBvpOk = g_rendBVPok; ReleaseSRWLockExclusive(&g_mcLock); } }   // PAIRAXES / MKEYE
                     g_pairHalves = 0; g_mcEyeOk = 0; }
                 if (eye == 0 && (g_capWant & 4)) { InterlockedAnd(&g_capWant, ~4); save_bmp(ctx, g_pair, 0, -1, L"pair"); }
                 if (eye == 0)
@@ -6751,8 +6960,10 @@ void __fastcall hk_RenderVF(void* r)
     for (auto& t : g_rtag) if (t.r == r)
     {
         eye = t.eye; stamp = t.stamp; t.r = nullptr; afw = t.afw; tl_recon = t.recon;
+        InterlockedExchange64(&g_worldTraceSpriteStamp, static_cast<LONG64>(stamp));
         g_rendDOk = t.dOk ? 1 : 0; if (t.dOk) { g_rendDV = t.dv; g_rendDP = t.dp; }   // AFW: the warp's target view
         g_rendAxOk = t.axOk ? 1 : 0; for (int k = 0; k < 9; ++k) g_rendAx[k] = t.ax[k];   // PAIRAXES
+        g_rendGazeFacing = t.gazeFacing;
         g_rendBVPok = t.bvpOk ? 1 : 0; if (t.bvpOk) g_rendBVP = t.bvp;   // MKEYE
         if (t.baseOk) { for (int k = 0; k < 3; ++k) { g_rendBase[k] = t.basePos[k]; g_rendBase[3 + k] = t.baseFwd[k]; } g_rendBaseOk = 1; } else g_rendBaseOk = 0;   // NEARRAIN2
         g_rendV = t.v; g_rendP = t.p; g_rendVPok = t.vpOk ? 1 : 0;   // RAINDEPTH

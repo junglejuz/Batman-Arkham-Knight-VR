@@ -508,12 +508,12 @@ public sealed unsafe class GadgetPoseOverride : Script
         float near = MinAimMeters * units, far = AimRange;
         try
         {
-            if (!pawn.FastTrace(start + dir * far, start + dir * near, Vector3.Zero, false))
+            if (!SolidAimPathClear(pawn, start + dir * near, start + dir * far))
             {
                 for (int step = 0; step < 14; step++)
                 {
                     float mid = .5f * (near + far);
-                    if (pawn.FastTrace(start + dir * mid, start + dir * near, Vector3.Zero, false)) near = mid;
+                    if (SolidAimPathClear(pawn, start + dir * near, start + dir * mid)) near = mid;
                     else far = mid;
                 }
                 point = start + dir * far;
@@ -536,6 +536,9 @@ public sealed unsafe class GadgetPoseOverride : Script
                 $"headInGameAim={headInAim} handAimedReadbacks={handReadbacks} reticleDraws={(_reticleDraws != null ? _reticleDraws() : -1)}");
         }
     }
+
+    internal static bool SolidAimPathClear(Actor source, Vector3 start, Vector3 end) =>
+        source.FastTrace(end, start, Vector3.Zero, false);
 
     private static bool Finite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
@@ -1498,7 +1501,7 @@ public sealed unsafe class GadgetPoseOverride : Script
 
     [Redirect(typeof(RInventoryGadget), nameof(RInventoryGadget.AttachToHand))]
     private static void AttachToHandSeen(RInventoryGadget self, FName customBone) =>
-        HandleAttachToHand(self, customBone, b => self.AttachToHand(b));
+        HandleAttachToHand(self, HeadsetGaze.GrapnelAttachBone(self, customBone), b => self.AttachToHand(b));
 
     // GADGETSTATE: log the game's own gadget state whenever it changes, so a test shows which pose and stance names
     // the native equip uses and what takes the camera out of first person.

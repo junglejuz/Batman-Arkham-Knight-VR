@@ -27,7 +27,7 @@ internal sealed class BatmobileHandles
         public long ReleasedAt;
         public bool Pulled;
     }
-    private const int HandBlendMs = 120;
+    internal const int HandBlendMs = 120;
     private const int WheelSlot = 2;
     private const float PullThreshold = .10f;
     private const float HandleTravel = 6f;
@@ -39,6 +39,7 @@ internal sealed class BatmobileHandles
     private enum Stage { None, Right, ConfirmRight, Left, ConfirmLeft, Switch, ConfirmSwitch, Roof, ConfirmRoof }
     internal bool ExitPending => _ejectUntil != 0 && Environment.TickCount64 < _ejectUntil;
     internal uint FreeGestureHands { get; private set; }
+    internal bool IsHoldingSideHandle(int hand) => _stage == Stage.None && _hands[hand].Slot is >= 0 and < WheelSlot;
     private readonly long[] _gestureResumeAt = new long[2];
     private static readonly string ProfilePath = Path.Combine(
         Path.GetDirectoryName(Environment.ProcessPath)!, "akvr_batmobile_handles.txt");
@@ -88,6 +89,8 @@ internal sealed class BatmobileHandles
     private BattleView _battleView, _requestedView;
     internal bool ExteriorBattle => _battleMode && _battleView == BattleView.Exterior;
     internal bool CockpitBattle => _battleMode && _battleView == BattleView.Cockpit;
+    internal bool CockpitViewActive => !ExitPending && !ExteriorBattle &&
+        (CockpitBattle || _cockpitCurrent?.Invoke() == 1);
     internal bool UsesCockpitBattle(nint vehicle, nint driver) =>
         _battleVehicle == vehicle && _battleDriver == driver && (CockpitBattle ||
             (!_battleMode && _battleRequest != 0 && _requestedView == BattleView.Cockpit));
@@ -256,7 +259,9 @@ internal sealed class BatmobileHandles
         {
             if (_battleRequest != 0)
                 Debug.Log($"AKVR Batmobile Battle Mode confirmed: active={mode}, source={_battleSource}");
-            _battleView = mode && firstPerson && _battleRequest != 0 ? _requestedView : BattleView.Exterior;
+            _battleView = mode && firstPerson
+                ? (_battleRequest != 0 ? _requestedView : _cockpitCurrent() == 1 ? BattleView.Cockpit : BattleView.Exterior)
+                : BattleView.Exterior;
             _battleRequest = 0;
             ResetBattleSwitch();
             _battleMode = mode;

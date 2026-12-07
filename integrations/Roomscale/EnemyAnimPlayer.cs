@@ -783,18 +783,22 @@ internal static class EnemyAnimPlayer
     }
 
     // Vault contact is visual only. Damage and the optional dive impact are separate.
-    internal static bool PlayRedirectStumble(RPawnVillain enemy, Actor player)
+    // Stage 1 (startStage=true) plays StartAnimation (e.g. ReDirect_Forward_Aerial) during boot plant;
+    // Stage 2 (startStage=false) chains into Animation (e.g. ReDirect_Forward_JumpOff) as Batman impulses off.
+    internal static bool PlayRedirectStumble(RPawnVillain enemy, Actor player, bool startStage = false)
     {
         try
         {
             if (enemy is not { IsValid: true } || enemy.Health <= 0) return false;
             var profile = EnemyReactionConfig.Get(ReactionGesture.VaultContact);
-            var choice = profile.Animation;
+            var choice = startStage && profile.StartAnimation.IsSet ? profile.StartAnimation : profile.Animation;
             AnimSequence? seq = null;
             if (choice.IsSet)
             {
                 if (ImportedPosePreview.IsImportedName(choice.Clip))
                 {
+                    if (startStage && profile.StartAnimation.IsSet)
+                        return ImportedPosePreview.PlayReaction(enemy, choice, null, player, 0, vaultContact: true);
                     Arm(enemy,profile,0,faceTarget:player);
                     if (Commit(enemy, vaultContact: true)) return true;
                 }

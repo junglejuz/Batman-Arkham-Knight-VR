@@ -109,6 +109,7 @@ public sealed unsafe class BatarangHandThrow : Script
     private nint _focusPawn, _focusGadget;
     private Actor? _focusTarget;
     private Vector3 _focusPoint;
+    private float _reticleDepth;
     internal static bool OwnsCombatReticle => _instance is { } active && active._focusPawn != 0;
     private static BatarangHandThrow? _instance;
     private static bool _selfSpawn;
@@ -122,6 +123,28 @@ public sealed unsafe class BatarangHandThrow : Script
     private RBatarang? _swapTo;
     private const long SwapHalfMs = 100;
     private const float SwapDipDegrees = 34f;
+    private const float SwapWristShare = .6f;
+    private nint _swapMesh;
+    private uint _swapSide;
+    private long _swapWristAppliedAt;
+
+    internal static bool TryCycleWristTwist(nint mesh, uint side, long now, out Quaternion twist)
+    {
+        twist = Quaternion.Identity;
+        if (_instance is not { _swapStarted: > 0 } owner ||
+            owner._swapMesh != mesh || owner._swapSide != side) return false;
+        long elapsed = now - owner._swapStarted;
+        if (elapsed < 0 || elapsed >= SwapHalfMs * 2) return false;
+        twist = SwapDipRotation(side, SwapDipAmount(elapsed) * SwapWristShare);
+        return true;
+    }
+
+    internal static int ConfirmCycleWristTwist(nint mesh, uint side, long now, int result)
+    {
+        if (result != 0 && _instance is { } owner && owner._swapMesh == mesh && owner._swapSide == side)
+            owner._swapWristAppliedAt = now;
+        return result;
+    }
     private readonly record struct SwapPart(nint Component, Vector3 Position, Rotator Rotation);
     private readonly SwapPart[] _swapParts = new SwapPart[4];
     private int _swapPartCount;
@@ -377,6 +400,9 @@ public sealed unsafe class BatarangHandThrow : Script
         {
             _focusPoint = ResolveAim(pawn, batarang, hand.Units, eye, gaze, out _focusTarget, "", out _);
             if (!IsLiveAimTarget(_focusTarget)) _focusTarget = null;
+            float aimDistance = Vector3.Distance(eye, _focusPoint);
+            _reticleDepth = _focusTarget == null && !stockLocked
+                ? ReticleSurfaceDepth(pawn, eye, gaze, aimDistance, hand.Units) : aimDistance;
             _focusTick = now;
         }
 
@@ -387,8 +413,24 @@ public sealed unsafe class BatarangHandThrow : Script
 
         _focusPawn = pawn.Ptr;
         _focusGadget = batarang.Ptr;
-        Vector3 free = eye + gaze * Vector3.Distance(eye, point);
+        Vector3 free = eye + gaze * (target != null ? Vector3.Distance(eye, point) : _reticleDepth);
         _publishReticle(pawn.Ptr, target?.Ptr ?? 0, point.X, point.Y, point.Z, free.X, free.Y, free.Z);
+    }
+
+    private static float ReticleSurfaceDepth(RPawnPlayer pawn, Vector3 eye, Vector3 gaze, float far, float units)
+    {
+        // Use the native gadget's solid-world test, including surfaces inside the throw's minimum range.
+        const float NearMetres = .10f;
+        float near = NearMetres * units;
+        Vector3 start = eye + gaze * near;
+        if (far <= near || GadgetPoseOverride.SolidAimPathClear(pawn, start, eye + gaze * far)) return far;
+        for (int i = 0; i < 14; i++)
+        {
+            float mid = (near + far) * .5f;
+            if (GadgetPoseOverride.SolidAimPathClear(pawn, start, eye + gaze * mid)) near = mid;
+            else far = mid;
+        }
+        return far;
     }
 
     private static bool IsLiveAimTarget(Actor? target) => target is { IsValid: true, bDeleteMe: false } &&
@@ -538,9 +580,11 @@ public sealed unsafe class BatarangHandThrow : Script
             _swapTo = NextVariant(pawn, regular, held);
             if (_swapTo != null)
             {
+                ClearSwapPose();
+                _swapMesh = pawn.Mesh?.Ptr ?? 0;
+                _swapSide = side;
                 _swapStarted = now;
                 _swapChanged = false;
-                ClearSwapPose();
             }
         }
         if (!down) _triggerPressed = 0;
@@ -566,10 +610,11 @@ public sealed unsafe class BatarangHandThrow : Script
             _swapChanged = true;
             held = next;
         }
-        float fraction = Math.Clamp(elapsed / (float)SwapHalfMs, 0, 2);
-        float dip = 1f - MathF.Abs(fraction - 1f);
-        ApplySwapDip(pawn, held, side, dip * dip * (3f - 2f * dip));
-        if (fraction >= 2)
+        float dip = SwapDipAmount(elapsed);
+        bool wristDriving = _swapWristAppliedAt >= _swapStarted &&
+            now - _swapWristAppliedAt is >= 0 and <= 50;
+        ApplySwapDip(pawn, held, side, dip * (wristDriving ? 1f - SwapWristShare : 1f));
+        if (elapsed >= SwapHalfMs * 2)
         {
             _swapStarted = 0;
             _swapTo = null;
@@ -719,6 +764,8 @@ public sealed unsafe class BatarangHandThrow : Script
         _swapPartCount = 0;
         _swapPoseGadget = 0;
         _swapGripPivot = null;
+        _swapMesh = 0;
+        _swapWristAppliedAt = 0;
     }
 
     private void ApplySwapDip(RPawnPlayer pawn, RBatarang held, uint side, float amount)
@@ -772,6 +819,12 @@ public sealed unsafe class BatarangHandThrow : Script
         var grip = (mesh.GetBoneLocation(thumb) + mesh.GetBoneLocation(index)) * .5f;
         mesh.TransformToBoneSpace(handBone, grip, default, out var local, out _);
         return float.IsFinite(local.LengthSquared()) && local.LengthSquared() < 400f ? local : fallback;
+    }
+
+    private static float SwapDipAmount(long elapsed)
+    {
+        float dip = 1f - MathF.Abs(Math.Clamp(elapsed / (float)SwapHalfMs, 0f, 2f) - 1f);
+        return dip * dip * (3f - 2f * dip);
     }
 
     private static Quaternion SwapDipRotation(uint side, float amount)

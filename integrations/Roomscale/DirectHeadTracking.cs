@@ -76,10 +76,10 @@ internal sealed class DirectHeadTracking
         else tail.NextControl = control;
     }
 
-    internal void Tick(RPawnPlayerBm pawn, SkeletalMeshComponent mesh, ReadPose? read, bool log)
+    internal void Tick(RPawnPlayerBm pawn, SkeletalMeshComponent mesh, ReadPose? read, bool log, bool grapple, bool railExit)
     {
         if (_fault || read == null) return;
-        try { Apply(pawn, mesh, read, log); }
+        try { Apply(pawn, mesh, read, log, grapple, railExit); }
         catch (Exception ex)
         {
             _fault = true;
@@ -88,12 +88,12 @@ internal sealed class DirectHeadTracking
         }
     }
 
-    private void Apply(RPawnPlayerBm pawn, SkeletalMeshComponent mesh, ReadPose read, bool log)
+    private void Apply(RPawnPlayerBm pawn, SkeletalMeshComponent mesh, ReadPose read, bool log, bool grapple, bool railExit)
     {
         if (read(out Pose sample) == 0 || !mesh.bEnableSkeletalMeshSkelControls ||
             mesh.Animations is not AnimTree tree ||
             pawn.Anim is not { IsValid: true } anim ||
-            (!MotionCombat.OwnsGestureView(pawn) && !BatmanGestureAnimation.OwnsPose(pawn) &&
+            (!grapple && !railExit && !MotionCombat.OwnsGestureView(pawn) && !BatmanGestureAnimation.OwnsPose(pawn) &&
              anim.IsInAnyNonAutomaticTransition(RAnimUtil.EFuzziness.FUZZ_Exact)))
         {
             Release();
@@ -130,7 +130,7 @@ internal sealed class DirectHeadTracking
             Release();
             return;
         }
-        float bodyYaw = pawn.Rotation.Yaw;
+        float bodyYaw = (grapple || railExit) && _neutral != null ? sample.Heading : pawn.Rotation.Yaw;
         if (!float.IsFinite(bodyYaw)) { Release(); return; }
         var body = HeadPoseMath.Rotation(0f, bodyYaw, 0f);
         if (_neutral is not Quaternion neutral)
@@ -146,6 +146,7 @@ internal sealed class DirectHeadTracking
 
         float yaw = HeadPoseMath.Wrap(sample.Heading + sample.Yaw - bodyYaw);
         Vector3 target = HeadPoseMath.Target(sample.Pitch, yaw, sample.Roll);
+        if (railExit) target.Y = yaw;
         Quaternion world = body * HeadPoseMath.Rotation(target.X, target.Y, target.Z) * neutral;
         Vector3 rotation = HeadPoseMath.Angles(Quaternion.Normalize(Quaternion.Conjugate(component) * world));
         // Start on the first eligible tick and only blend when taking control back.
@@ -153,7 +154,7 @@ internal sealed class DirectHeadTracking
         float elapsed = _lastTick == 0 ? 16f : Math.Clamp(now - _lastTick, 0, 40);
         _strength = MathF.Min(1f, _strength + elapsed / EngageBlendMs);
         _lastTick = now;
-        float strength = _strength * HeadPoseMath.RearInfluence(yaw);
+        float strength = _strength * (railExit ? 1f : HeadPoseMath.RearInfluence(yaw));
         _control.BoneRotation = new Rotator(rotation.X, rotation.Y, rotation.Z);
         _control.ControlStrength = strength;
         _control.StrengthTarget = strength;

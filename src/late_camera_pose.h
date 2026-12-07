@@ -11,6 +11,52 @@ struct Vec { float x, y, z; };
 struct Rot { int32_t pitch, yaw, roll; };
 struct Pose { Vec position; Rot rotation; };
 struct Head { float yaw, pitch, roll; Vec lean; }; // lean: forward/right/up in world units
+struct GrappleTraversal {
+    uint64_t lastPull = 0, stableSince = 0;
+    bool sawAscent = false, landing = false;
+
+    // 0 is ordinary camera ownership, 1 is the pull, 2 is landing.
+    int update(uint64_t now, bool pulling, bool crossing, bool airborne, float verticalSpeed) {
+        if (pulling) {
+            lastPull = now;
+            if (verticalSpeed > 150.f) sawAscent = true;
+        }
+        if (!lastPull || now - lastPull > 5000) { *this = {}; return 0; }
+        if (crossing || !pulling || (sawAscent && verticalSpeed < 100.f))
+            landing = true;
+        if (pulling || crossing || airborne) stableSince = 0;
+        else {
+            if (!stableSince) stableSince = now;
+            if (now - stableSince >= 220) { *this = {}; return 0; }
+        }
+        return landing ? 2 : 1;
+    }
+};
+struct GrappleHeading {
+    uint64_t lastViewAt = 0, lastPress = 0, windupUntil = 0, holdUntil = 0;
+    int32_t yaw = 0;
+
+    bool update(uint64_t now, uint64_t press, bool grappling) {
+        const bool recentView = lastViewAt && now - lastViewAt < 100;
+        if (press != lastPress) {
+            lastPress = press;
+            // Camera steering can start before the pawn moves or reports a pull.
+            if (recentView && press && now - press < 100)
+                windupUntil = now + 1600;
+        }
+        if (grappling && (recentView || now < windupUntil || now < holdUntil)) {
+            // Consume the wind-up without sampling the animation's new yaw.
+            windupUntil = 0;
+            holdUntil = now + 180;
+        }
+        return now < windupUntil || now < holdUntil;
+    }
+
+    void observe(uint64_t now, int32_t heading) {
+        lastViewAt = now;
+        yaw = heading;
+    }
+};
 struct ViewYaw {
     uint16_t heading = 0, previous = 0;
     int32_t update(int32_t nativeYaw, int32_t controllerYaw, bool reset, bool stick) {
@@ -41,6 +87,12 @@ inline Basis basis(float yaw, float pitch, float roll) {
 }
 inline Vec transform(const Basis& b, Vec v) {
     return add(add(scale(b.forward,v.x),scale(b.right,v.y)),scale(b.up,v.z));
+}
+inline Pose grapple_pose(Vec pawn, Vec eyeOffset, int32_t heading, const Head& head, float eyeSeparation) {
+    const Rot rotation = on_foot_rotation(heading, head);
+    const auto trackedLean = transform(basis(heading*to_rad, 0, 0), head.lean);
+    const auto trackedRight = basis(rotation.yaw*to_rad, rotation.pitch*to_rad, -rotation.roll*to_rad).right;
+    return {add(add(add(pawn, eyeOffset), trackedLean), scale(trackedRight, eyeSeparation)), rotation};
 }
 inline float wrap(float a) { while(a>pi) a-=2*pi; while(a < -pi) a+=2*pi; return a; }
 inline bool finite(const Pose& p, const Head& h) {

@@ -61,8 +61,13 @@ bool written_during_edit = false;
 bool name_dirty = false;
 bool solo = false;              // SOLO: diagnostic only, never saved
 HudChildAdjustment health_children[kHealthChildSlots];
-constexpr const char* health_child_labels[kHealthChildSlots] = {"Health frame accents", "Health fill", "XP strip"};
-constexpr const char* health_child_ini[kHealthChildSlots] = {"hudhealthframe=", "hudhealthfill=", "hudhealthxp="};
+DetectiveCalloutSettings detective_callout;
+constexpr const char* health_child_labels[kHealthChildSlots] = {
+    "Vertical meter", "Combo counter", "Health frame accents", "Health fill and backing", "XP strip"
+};
+constexpr const char* health_child_ini[kHealthChildSlots] = {
+    "hudhealthmeter=", "hudhealthcombo=", "hudhealthframe=", "hudhealthfill=", "hudhealthxp="
+};
 int selected_parts = 0;         // PARTS: subtree size of the selection, for the coverage line
 BatmobileRaycastOffset raycast_offset{};
 VisorFrameSettings visor_settings{};
@@ -74,7 +79,7 @@ bool raycast_offset_is_default(const BatmobileRaycastOffset& o) {
 
 bool draw_raycast_offset_controls_locked() {
     int count = 0;
-    for (int i = 0; i < kHealthFrameSlot; ++i) {
+    for (int i = 0; i < kHealthChildFirstSlot; ++i) {
         if (entries[i].key.empty()) continue;
         const Anchor a = (i == selected) ? draft.anchor : entries[i].saved.anchor;
         if (a == Anchor::BatmobileRaycast) ++count;
@@ -110,7 +115,7 @@ std::array<StampedRig, 32> rig_history{};
 
 int find(std::string_view key, bool create) {
     int free = -1;
-    for (int i = 0; i < kHealthFrameSlot; ++i) {
+    for (int i = 0; i < kHealthChildFirstSlot; ++i) {
         if (entries[i].key == key) return i;
         if (free < 0 && entries[i].key.empty()) free = i;
     }
@@ -430,6 +435,11 @@ bool detective_diagnostic_capture() {
     return detective_capture.load(std::memory_order_relaxed);
 }
 
+DetectiveCalloutSettings detective_callout_settings() {
+    std::lock_guard lock(state_lock);
+    return detective_callout;
+}
+
 int health_child_audit_index() {
     const auto deadline = health_audit_deadline.load(std::memory_order_relaxed);
     const auto now = GetTickCount64();
@@ -437,7 +447,13 @@ int health_child_audit_index() {
     constexpr uint64_t duration = 20000;
     constexpr uint64_t initial_delay = 4000;
     const auto elapsed = now + duration - deadline;
-    return elapsed >= initial_delay ? static_cast<int>((elapsed - initial_delay) / 1600) : -2;
+    if (elapsed < initial_delay) return -2;
+    // Start with the unresolved siblings and repeat the sweep to give transient art two chances.
+    constexpr int scan_order[kHealthAuditCount] = {
+        15, 12, 0, 6, 1, 7, 10, 13, 14, 16, 17, 18, 19, 20, 21, 11, 2, 3, 4, 5, 8, 9
+    };
+    const auto sample = (elapsed - initial_delay) / 350;
+    return scan_order[sample % kHealthAuditCount];
 }
 
 bool panel() {
@@ -480,7 +496,7 @@ bool panel() {
                 health_audit_deadline.store(0, std::memory_order_relaxed);
                 diagnostic_deadline.store(arm(), std::memory_order_relaxed);
             }
-            if (entries[selected].key == "mod/HUD/1" && ImGui::Button("Record health children (20 seconds)")) {
+            if (entries[selected].key == "mod/HUD/1" && ImGui::Button("Record HUD Extra 1 branches (20 seconds)")) {
                 detective_capture.store(false, std::memory_order_relaxed);
                 const auto deadline = arm();
                 health_audit_deadline.store(deadline, std::memory_order_relaxed);
@@ -508,6 +524,11 @@ bool panel() {
     if (save_name) name_dirty = false;
     int anchor = static_cast<int>(draft.anchor);
     bool save_now = false;
+    if (entries[selected].key == kDetectiveLabelId) {
+        save_now |= ImGui::Checkbox("Show target bracket", &detective_callout.target_bracket);
+        save_now |= ImGui::Checkbox("Show 3D connector", &detective_callout.connector);
+        ImGui::TextDisabled("Attach the label to Headset to separate the callout.");
+    }
     if (ImGui::Combo("Attach to", &anchor, anchor_names, IM_ARRAYSIZE(anchor_names))) {
         draft.select(static_cast<Anchor>(anchor));
         preview = true;
@@ -614,6 +635,15 @@ bool panel() {
 }
 
 void load_line(const char* line) {
+    if (strncmp(line, "huddetective=", 13) == 0) {
+        int bracket = 0, connector = 0;
+        if (sscanf_s(line + 13, "%d:%d", &bracket, &connector) == 2 &&
+            (bracket == 0 || bracket == 1) && (connector == 0 || connector == 1)) {
+            std::lock_guard lock(state_lock);
+            detective_callout = {bracket != 0, connector != 0};
+        }
+        return;
+    }
     for (int i = 0; i < kHealthChildSlots; ++i) {
         const auto prefix_length = strlen(health_child_ini[i]);
         if (strncmp(line, health_child_ini[i], prefix_length) != 0) continue;
@@ -735,6 +765,8 @@ void load_line(const char* line) {
 
 void save(FILE* file) {
     std::lock_guard lock(state_lock);
+    if (!detective_callout.target_bracket || !detective_callout.connector)
+        fprintf(file, "huddetective=%d:%d\n", detective_callout.target_bracket, detective_callout.connector);
     for (int i = 0; i < kHealthChildSlots; ++i) {
         const auto& child = health_children[i];
         if (!child.adjusted()) continue;
@@ -801,6 +833,7 @@ bool route(int slot, Route& output) {
     output.tuning_preview = tuning ? tuning_preview : 0;
     output.show_tuning_preview = tuning && active_selection;
     output.grapple_segmented_bar = entry.key == "mod/GrappleSegmentedBar";
+    output.detective_label = entry.key == kDetectiveLabelId;
     output.gadget_prompt = entry.key == "mod/HUD/2";
     output.health_group = entry.key == "mod/HUD/1";
     if (output.health_group) memcpy(output.health_children, health_children, sizeof(health_children));

@@ -48,6 +48,7 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
     [ComponentRedirect(nameof(R3rdPersonCamera.UpdateCamera))]
     private void UpdateCamera(float dt)
     {
+        HeadsetGaze.BeforeCameraUpdate(Owner.Ptr);
         Owner.UpdateCamera(dt);
         if (_restoreHistory)
         {

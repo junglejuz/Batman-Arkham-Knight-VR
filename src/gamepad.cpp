@@ -29,6 +29,8 @@ namespace
     volatile ULONGLONG g_rsAt = 0;   // SWINGEASE: the last game read with the right stick off centre
     std::atomic<ULONGLONG> g_turnStickAt{0};
     std::atomic<ULONGLONG> g_turnStickSample{0};
+    std::atomic<ULONGLONG> g_grapplePressAt{0};
+    std::atomic<bool> g_grappleButtonDown{false};
     volatile ULONGLONG g_r3At = 0;   // ZOOMPRESS: the last right-stick click (press edge) the game read
     volatile bool g_r3Was = false;
     volatile ULONGLONG g_ltAt = 0;   // AIMTRIGGER: the last game read with the left trigger (aim / battle mode) held
@@ -154,6 +156,9 @@ namespace
         {
             g_turnStickSample.store((GetTickCount64() << 1) |
                 (!g_menu && abs(st->Gamepad.sThumbRX) > 2600 ? 1ull : 0ull), std::memory_order_relaxed);
+            const bool grappleDown = !g_menu && (st->Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER);
+            const bool grappleWasDown = g_grappleButtonDown.exchange(grappleDown);
+            if (grappleDown && !grappleWasDown) g_grapplePressAt.store(GetTickCount64());
             if (!g_menu && abs(st->Gamepad.sThumbRX) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE)
                 g_turnStickAt.store(GetTickCount64(), std::memory_order_relaxed);
             if (abs(st->Gamepad.sThumbRX) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE ||
@@ -396,6 +401,11 @@ unsigned long long akvr_gamepad_right_stick_ms() { return g_rsAt ? GetTickCount6
 bool akvr_gamepad_recent_turn() {
     const auto tick = g_turnStickAt.load(std::memory_order_relaxed);
     return tick && GetTickCount64() - tick < 100;
+}
+unsigned long long akvr_gamepad_grapple_press_tick() { return g_grapplePressAt.load(); }
+extern "C" __declspec(dllexport) unsigned long long akvr_fp_grapple_press_tick()
+{
+    return akvr_fp_active() && !g_menu && !akvr_xr_pause_live() ? akvr_gamepad_grapple_press_tick() : 0;
 }
 bool akvr_gamepad_turn_active() {
     const auto sample = g_turnStickSample.load(std::memory_order_relaxed);

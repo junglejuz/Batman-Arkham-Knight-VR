@@ -179,6 +179,7 @@ internal sealed unsafe class HandContactSolver
         public readonly Vector3[] PreviousFingerTips = new Vector3[5];
         public readonly HandPhysicsGeometry.SurfacePlane[] StaticProbeHits = new HandPhysicsGeometry.SurfacePlane[MaxPlanesPerHand];
         public Vector3 OffsetVelocity;
+        public Vector3 LastDesiredVel;   // Real-hand velocity last frame, to convert OffsetVelocity to world velocity.
         public bool SelfReleased;
         public bool HandOnlyContact;
         public string LastSelfBone = "-";
@@ -249,6 +250,7 @@ internal sealed unsafe class HandContactSolver
         ++h.FingerContactEpoch;
         h.HandCapsules.Clear();
         h.OffsetVelocity = Vector3.Zero;
+        h.LastDesiredVel = Vector3.Zero;
         h.SelfReleased = false;
     }
 
@@ -358,6 +360,7 @@ internal sealed unsafe class HandContactSolver
             ResetFingerProbes(side);
             ++h.FingerContactEpoch;
             h.OffsetVelocity = Vector3.Zero;
+            h.LastDesiredVel = Vector3.Zero;
             UpdateHandCapsules(side, h, palmForwardLocal);
             if (h.Offset.LengthSquared() <= 0.0025f) return false;
             desiredPos = seed;
@@ -596,30 +599,45 @@ internal sealed unsafe class HandContactSolver
         // Every frame goes through one critically damped spring from the shown offset to the solved one, so the
         // hand never changes speed abruptly: not at the skin boundary, and not when the real hand is pulled back
         // out of a wall and the arm restores onto it (release uses the slower smoothing from its first frame).
-        float smoothTime = hitAny ? ContactSmoothTime : ReleaseSmoothTime;
         Vector3 shownOffset;
-        if (rawOffset.LengthSquared() < 0.01f && h.Offset.LengthSquared() < 0.01f && h.OffsetVelocity.LengthSquared() < 1f)
+        Vector3 desiredVel = controllerStep / dt;
+        if (hitAny || wasTouching)
+        {
+            // In contact the spring runs in world space toward the solved position. Smoothing the offset instead
+            // let every movement of the real hand behind the surface (pulling back, tracking noise) leak into the
+            // shown hand, which crept off the surface, lost contact and caught it again: the pull-back jitter.
+            // This holds for the whole touch window, not only frames with a fresh hit: a hand resting within the
+            // skin (fingertip compliance) misses every other frame, and switching springs on those frames shook it.
+            // The velocity is carried as world velocity, so switching to the release spring stays continuous.
+            Vector3 worldVel = h.OffsetVelocity + h.LastDesiredVel;
+            Vector3 shownPos = HandPhysicsGeometry.SmoothDamp(h.ConstrainedPos, candidate, ref worldVel,
+                hitAny ? ContactSmoothTime : ReleaseSmoothTime, MaxRestoreSpeed, dt);
+            shownOffset = shownPos - desiredPos;
+            // One-sided: along each contact normal the shown hand is never deeper than the solved push-out, and it
+            // loses any world speed into that surface so it cannot bounce off it.
+            if (hitAny)
+            {
+                for (int iter = 0; iter < 2; ++iter)
+                    for (int i = 0; i < normalCount; ++i)
+                        ConstrainShown(rawOffset, ref shownOffset, ref worldVel, normals[i]);
+            }
+            else if (h.ContactNormal.LengthSquared() > 0.5f)
+            {
+                ConstrainShown(rawOffset, ref shownOffset, ref worldVel, h.ContactNormal);
+            }
+            h.OffsetVelocity = worldVel - desiredVel;
+        }
+        else if (rawOffset.LengthSquared() < 0.01f && h.Offset.LengthSquared() < 0.01f && h.OffsetVelocity.LengthSquared() < 1f)
         {
             shownOffset = Vector3.Zero;
             h.OffsetVelocity = Vector3.Zero;
         }
         else
         {
-            shownOffset = HandPhysicsGeometry.SmoothDamp(h.Offset, rawOffset, ref h.OffsetVelocity, smoothTime,
+            shownOffset = HandPhysicsGeometry.SmoothDamp(h.Offset, rawOffset, ref h.OffsetVelocity, ReleaseSmoothTime,
                 MaxRestoreSpeed, dt);
         }
-        // One-sided: along each contact normal the shown hand is never deeper than the solved push-out, and the
-        // spring loses any speed into that surface so it cannot bounce off it.
-        if (hitAny)
-        {
-            for (int iter = 0; iter < 2; ++iter)
-                for (int i = 0; i < normalCount; ++i)
-                    ConstrainShown(rawOffset, ref shownOffset, ref h.OffsetVelocity, normals[i]);
-        }
-        else if (wasTouching && h.ContactNormal.LengthSquared() > 0.5f)
-        {
-            ConstrainShown(rawOffset, ref shownOffset, ref h.OffsetVelocity, h.ContactNormal);
-        }
+        h.LastDesiredVel = desiredVel;
 
         Vector3 finalPos = desiredPos + shownOffset;
         h.Velocity = (finalPos - h.ConstrainedPos) / dt;

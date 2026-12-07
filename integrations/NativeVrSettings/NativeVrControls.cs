@@ -12,11 +12,12 @@ public sealed class NativeVrControls : ScriptComponent<RGFxMovieUI_PauseOptionsG
 {
     private const int Ready = 32000;
     private const int FirstSetting = 32001;
-    private const int SettingCount = 12;   // 12th (32012): picture sharpening, 0-10 = 0-100%
+    private const int HandSmoothing = 12;
+    private const int SettingCount = HandSmoothing + 1;
     private const int FirstSliderReadout = 32020;
     private const int FirstSlider = 1;
     private readonly int[] _initial = new int[SettingCount];
-    private readonly int[] _sliderEdits = { -1, -1, -1 };
+    private readonly int[] _sliderEdits = { -1, -1, -1, -1 };
     private bool _acceptEdits;
     private GetSetting? _get;
     private RequestSetting? _request;
@@ -71,14 +72,14 @@ public sealed class NativeVrControls : ScriptComponent<RGFxMovieUI_PauseOptionsG
     {
         if (id == Ready)
         {
-            if (_get == null || _get(0) < 0) return 0;
+            if (_get == null || _get(HandSmoothing) < 0) return 0;
             _acceptEdits = false;
             Array.Fill(_sliderEdits, -1);
             for (int i = 0; i < SettingCount; ++i) _initial[i] = _get(i);
             return 1;
         }
         int slider = id - FirstSliderReadout;
-        if (slider >= 0 && slider < _sliderEdits.Length)
+        if (slider >= 0 && slider < 3)
             return _readSlider?.Invoke(slider + FirstSlider, _sliderEdits[slider]) ?? -1;
         int setting = id - FirstSetting;
         return setting >= 0 && setting < SettingCount
@@ -109,8 +110,8 @@ public sealed class NativeVrControls : ScriptComponent<RGFxMovieUI_PauseOptionsG
         // The native slider sends its opening value once while constructing its handle.
         if (!_acceptEdits) return;
 
-        int slider = setting - FirstSlider;
-        if (slider >= 0 && slider < _sliderEdits.Length)
+        int slider = setting == HandSmoothing ? 3 : setting - FirstSlider;
+        if (setting == HandSmoothing || slider is >= 0 and < 3)
         {
             int previous = _sliderEdits[slider];
             if (value == (previous < 0 ? _initial[setting] : previous)) return;

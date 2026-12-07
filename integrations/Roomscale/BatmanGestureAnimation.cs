@@ -129,22 +129,22 @@ public sealed class BatmanGestureAnimation : Script
 
     private static Track CreateLandingTrack()
     {
-        // Forward thigh, back-folded knee, and counter-rotated ankle.
+        // Deep Arkham Shadow landing crouch: forward thigh, bent knee, and counter-rotated ankle.
         // The pose is additive around Batman's lateral axis.
         Dictionary<string, float[][]> bones = new();
         foreach (string side in new[] { "L", "R" })
-            foreach (var (joint, pitch) in new[] { ("Thigh", -15f), ("Calf", 31f), ("Foot", -16f) })
+            foreach (var (joint, pitch) in new[] { ("Thigh", -34f), ("Calf", 66f), ("Foot", -30f) })
             {
-                float[][] frames = new float[13][];
+                float[][] frames = new float[14][];
                 for (int i = 0; i < frames.Length; ++i)
                 {
-                    float weight = i <= 3 ? Smooth(i / 3f) : 1f - Smooth((i - 3) / 9f);
+                    float weight = i <= 3 ? Smooth(i / 3f) : 1f - Smooth((i - 3) / 10f);
                     var q = Quaternion.CreateFromAxisAngle(Vector3.UnitY, pitch * weight * MathF.PI / 180f);
                     frames[i] = [q.X, q.Y, q.Z, q.W];
                 }
                 bones[$"Bip01_{side}_{joint}"] = frames;
             }
-        return new("Redirect landing", 30, 0.4f, Space, bones);
+        return new("Redirect landing", 30, 13f / 30f, Space, bones);
     }
 
     private void StartTrack(RPawnPlayerBm player, SkeletalMeshComponent target, AnimTree graph, ReactionGesture requestedGesture,
@@ -274,12 +274,24 @@ public sealed class BatmanGestureAnimation : Script
                 var q = Quaternion.Slerp(Rotation(channel.Frames[i]),Rotation(channel.Frames[Math.Min(i+1,channel.Frames.Length-1)]),frame-i);
                 if (mirror) q = new(-q.X,q.Y,-q.Z,q.W);
                 string bone = channel.Name.ToString();
-                if (bone == "Bip01_L_Thigh" && (stockRedirectRunUp || stockRedirectPushOff))
+                if (stockRedirectRunUp || stockRedirectPushOff)
                 {
-                    float reach = stockRedirectRunUp ? Smooth(Math.Clamp((elapsed - 0.10f) / 0.15f, 0f, 1f))
-                        : 1f - Smooth(Math.Clamp((elapsed - 0.15f) / 0.30f, 0f, 1f));
-                    // Lift the planted boot through the sightline in Batman's body frame.
-                    q = Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.37f * reach) * q;
+                    float reach = stockRedirectRunUp
+                        ? Smooth(Math.Clamp((elapsed - 0.11f) / 0.14f, 0f, 1f))
+                        : 1f - Smooth(Math.Clamp((elapsed - 0.20f) / 0.24f, 0f, 1f));
+                    // Lower the thigh (+0.58rad) with a natural bent knee (-1.18rad) so the boot sole plants
+                    // physically onto the enemy's chest/mid-torso in the lower-left FOV rather than kicking eye-high.
+                    if (bone == "Bip01_L_Thigh")
+                        q = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.58f * reach) * q;
+                    else if (bone == "Bip01_L_Calf")
+                        q = Quaternion.CreateFromAxisAngle(Vector3.UnitY, -1.18f * reach) * q;
+                    else if (bone == "Bip01_L_Foot")
+                        q = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.25f * reach) * q;
+                    else if (bone == "Bip01_R_Thigh" && stockRedirectRunUp)
+                    {
+                        float stride = Smooth(Math.Clamp((elapsed - 0.04f) / 0.14f, 0f, 1f)) * (1f - 0.6f * reach);
+                        q = Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.18f * stride) * q;
+                    }
                 }
                 if (bone.Contains("Clavicle",StringComparison.Ordinal))
                 {

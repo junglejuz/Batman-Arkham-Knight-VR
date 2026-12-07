@@ -183,17 +183,26 @@ bool akvr_batarang_focus_point(const float head[3], const float forward[3], floa
 {
     // Target selection ticks on the game thread. Use the compositor pose for free-aim direction
     // and use the sampled hit for depth, so slow raycasts never step the reticle across the view.
-    static uintptr_t pawn = 0, actor = 0;
+    static uintptr_t pawn = 0, actor = 0, depthPawn = 0;
     static uint64_t start = 0, lastFrame = 0;
     static float shown[3]{}, offset[3]{};
     static float depth = 0.f;
     BatarangFocus focus{};
     XrAim aim{};
     akvr::ik::ArmView view{};
-    if (!batarangFocus.read(focus) || !focus.pawn || !recent(focus.tick) ||
-        !fresh_aim(aim) || !akvr_arm_ik_latest_view(view) || focus.pawn != view.pawn) {
-        pawn = 0;
+    if (!batarangFocus.read(focus) || !focus.pawn || !recent(focus.tick)) {
+        pawn = depthPawn = 0;
         return false;
+    }
+    const bool haveView = akvr_arm_ik_latest_view(view);
+    if (haveView && focus.pawn != view.pawn) { pawn = depthPawn = 0; return false; }
+    if (!haveView || !fresh_aim(aim)) {
+        // A missed view sample should move the existing reticle onto the head ray at its last depth.
+        const float fallbackDepth = depthPawn == focus.pawn ? depth : 2.f;
+        for (int i = 0; i < 3; ++i) out[i] = head[i] + forward[i] * fallbackDepth;
+        pawn = 0;
+        locked = false;
+        return true;
     }
 
     const uint64_t now = GetTickCount64();
@@ -201,10 +210,11 @@ bool akvr_batarang_focus_point(const float head[3], const float forward[3], floa
     const float hitDepth = std::hypot(focus.free[0] - view.eye.x, focus.free[1] - view.eye.y,
         focus.free[2] - view.eye.z) / aim.units;
     if (!std::isfinite(hitDepth)) { pawn = 0; return false; }
-    const float goalDepth = std::clamp(hitDepth, .5f, 80.f);
+    const float goalDepth = std::clamp(hitDepth, .15f, 80.f);
     const float dt = reset ? 0.f : float(now - lastFrame);
-    const float response = goalDepth < depth ? 25.f : 65.f;
-    depth = reset ? goalDepth : depth + (goalDepth - depth) * -std::expm1(-dt / response);
+    // Pull forward immediately when a floor or wall is closer; smoothing outward stays on its near side.
+    depth = reset || goalDepth < depth ? goalDepth : depth + (goalDepth - depth) * -std::expm1(-dt / 65.f);
+    depthPawn = focus.pawn;
 
     // Invert world_to_tracking for the live free-aim point so lock transitions can still
     // interpolate in world space across both eyes, even as the player turns.

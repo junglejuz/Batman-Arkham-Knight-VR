@@ -1,0 +1,225 @@
+using System;
+using System.Numerics;
+
+namespace AKVRRoomscale;
+
+// Inputs are in ladder-local world units, except TrackingPosition, which uses
+// the fixed tracking frame. Only verified rung geometry should be passed in.
+internal sealed class LadderGripMotion
+{
+    internal readonly record struct Rung(Vector3 Start, Vector3 End, float Radius, float DepthRadius = 0);
+    internal readonly record struct Hand(bool Tracked, bool Squeezed, Vector3 Palm, Vector3 TrackingPosition);
+    internal readonly record struct Frame(float Travel, bool ReleasedLastGrip, float MountBlend);
+
+    internal const float MountBlendSeconds = 0.14f;
+    internal const float PullGain = 1.5f;
+
+    internal static bool BottomExit(ref float descent, float pull, bool atBottom)
+    {
+        if (!atBottom || pull > 0)
+            descent = 0;
+        else
+            descent -= pull;
+        return descent >= 6;
+    }
+
+    // The target belongs to the hold. Native movement between updates can
+    // change the pawn's position without changing the player's requested height.
+    internal struct ClimbHeight
+    {
+        public float Target { get; private set; }
+        public float Start { get; private set; }
+
+        public void Begin(float height)
+        {
+            Start = height;
+            Target = height;
+        }
+
+        public float Request(float current, float pull, float bottom, float top)
+        {
+            Target = Math.Clamp(Target + pull * PullGain, Math.Min(bottom, Start), Math.Max(top, Start));
+            return Math.Clamp(Target - current, -12, 12);
+        }
+
+        public void Accept(float current, float requested, float actual)
+        {
+            if (MathF.Abs(requested - actual) > .05f)
+                Target = current + actual;
+        }
+    }
+
+    // Measured from the cross-rail triangles of the Startup.upk LOD0 meshes.
+    // ActorX mirrors Y on export. These coordinates use Unreal's local axes.
+    private static readonly Rung[] Ladder384 = BuildRungs(
+        [21.36f, 64.18f, 106.91f, 149.44f, 192, 234.88f, 277.38f, 320, 362.75f]);
+    private static readonly Rung[] Ladder512 = BuildRungs(
+        [21.36f, 64.18f, 106.91f, 149.44f, 192, 234.88f, 277.38f, 320, 362.75f, 405, 447.63f, 490.25f]);
+
+    public static ReadOnlySpan<Rung> GetStockRungs(string meshName) => meshName switch
+    {
+        "GAMEPLAY_Ladder_384_Mesh_Ref" => Ladder384,
+        "GAMEPLAY_Ladder_512_Mesh_Ref" => Ladder512,
+        _ => [],
+    };
+
+    private static Rung[] BuildRungs(ReadOnlySpan<float> heights)
+    {
+        var rungs = new Rung[heights.Length];
+        for (int i = 0; i < heights.Length; i++)
+        {
+            // Keep the palm's center inside the rail junctions. The rung
+            // itself is about 7.5 cm deep and 4 cm tall.
+            rungs[i] = new Rung(new(-25, -.04f, heights[i]), new(25, -.04f, heights[i]), 2.1f, 3.75f);
+        }
+        return rungs;
+    }
+
+    private struct Grip
+    {
+        public bool Held;
+        public bool WasSqueezed;
+        public Vector3 Anchor;
+        public bool TrackingInterrupted;
+        public float MissingSeconds;
+        public float ReachSeconds;
+    }
+
+    private readonly Grip[] _hands = new Grip[2];
+    private int _driver = -1;
+    private Vector3 _previousTrackingPosition;
+    private float _mountElapsed;
+
+    public bool TryGetAnchor(int side, out Vector3 anchor)
+    {
+        anchor = _hands[side].Anchor;
+        return _hands[side].Held;
+    }
+
+    public void BeginGrip(int side, Vector3 anchor, Vector3 trackingPosition)
+    {
+        Reset();
+        _hands[side] = new Grip { Held = true, WasSqueezed = true, Anchor = anchor };
+        _driver = side;
+        _previousTrackingPosition = trackingPosition;
+    }
+
+    public void Reset()
+    {
+        Array.Clear(_hands);
+        _driver = -1;
+        _mountElapsed = 0;
+    }
+
+    // canReach may test the world segment for occlusion and native eligibility.
+    public Frame Update(in Hand left, in Hand right, ReadOnlySpan<Rung> rungs,
+        Vector3 upInTrackingSpace, float unitsPerTrackingUnit, float contactSlop, float deltaSeconds,
+        Func<int, Vector3, Vector3, bool> canReach, float extraDepth = 0)
+    {
+        int previousDriver = _driver;
+        float elapsed = float.IsFinite(deltaSeconds) ? Math.Max(deltaSeconds, 0) : 0;
+        UpdateHand(0, left, rungs, contactSlop, extraDepth, elapsed, previousDriver >= 0, canReach);
+        UpdateHand(1, right, rungs, contactSlop, extraDepth, elapsed, previousDriver >= 0, canReach);
+
+        if (_driver < 0)
+        {
+            _mountElapsed = 0;
+            return new Frame(0, previousDriver >= 0, 0);
+        }
+
+        var sample = _driver == 0 ? left : right;
+        ref var active = ref _hands[_driver];
+        float t = _mountElapsed / MountBlendSeconds;
+        if (active.MissingSeconds > 0 || !sample.Tracked || !IsFinite(sample.TrackingPosition))
+            return new Frame(0, false, t * t * (3 - 2 * t));
+
+        var delta = sample.TrackingPosition - _previousTrackingPosition;
+        _previousTrackingPosition = sample.TrackingPosition;
+        if (previousDriver >= 0 && float.IsFinite(deltaSeconds))
+            _mountElapsed = Math.Clamp(_mountElapsed + deltaSeconds, 0, MountBlendSeconds);
+
+        // The caller blends the pawn from its captured start to the native
+        // ladder stance using swept movement. Apply pull travel independently
+        // so slowing the mount animation cannot swallow the first pull.
+        t = _mountElapsed / MountBlendSeconds;
+        float mountBlend = t * t * (3 - 2 * t);
+        float travel = _driver == previousDriver && !active.TrackingInterrupted
+            ? -Vector3.Dot(delta, upInTrackingSpace) * unitsPerTrackingUnit
+            : 0;
+        active.TrackingInterrupted = false;
+        return new Frame(travel, false, mountBlend);
+    }
+
+    private void UpdateHand(int side, in Hand hand, ReadOnlySpan<Rung> rungs, float contactSlop, float extraDepth,
+        float elapsed, bool otherHoldAvailable,
+        Func<int, Vector3, Vector3, bool> canReach)
+    {
+        ref var grip = ref _hands[side];
+        bool tracked = hand.Tracked && IsFinite(hand.TrackingPosition) && IsFinite(hand.Palm);
+        bool pressed = tracked && hand.Squeezed && !grip.WasSqueezed;
+        // An invalid sample cannot establish that the user let go.
+        grip.WasSqueezed = !tracked || hand.Squeezed;
+        if (grip.Held && !tracked)
+        {
+            grip.TrackingInterrupted = true;
+            grip.MissingSeconds += elapsed;
+            if (grip.MissingSeconds < .10f)
+                return;
+        }
+        grip.MissingSeconds = 0;
+        if (grip.Held && (!tracked || !hand.Squeezed))
+        {
+            grip.Held = false;
+            if (_driver == side)
+                _driver = _hands[1 - side].Held ? 1 - side : -1;
+        }
+
+        // A hand reaching for the next rung can close slightly before contact.
+        // Only allow this during an existing hold and require a fresh squeeze.
+        if (pressed)
+            grip.ReachSeconds = otherHoldAvailable ? .18f : 0;
+        else
+            grip.ReachSeconds = tracked && hand.Squeezed ? Math.Max(grip.ReachSeconds - elapsed, 0) : 0;
+        if (grip.Held || (!pressed && grip.ReachSeconds <= 0))
+            return;
+
+        float nearest = float.PositiveInfinity;
+        foreach (var rung in rungs)
+        {
+            if (!TryContact(rung, hand.Palm, contactSlop, out var anchor, extraDepth))
+                continue;
+            float distance = Vector3.DistanceSquared(hand.Palm, anchor);
+            if (distance >= nearest || !canReach(side, hand.Palm, anchor))
+                continue;
+
+            nearest = distance;
+            grip.Anchor = anchor;
+            grip.Held = true;
+            grip.TrackingInterrupted = false;
+            grip.ReachSeconds = 0;
+        }
+
+        if (grip.Held)
+            _driver = side;
+    }
+
+    public static bool TryContact(in Rung rung, Vector3 palm, float slop, out Vector3 anchor, float extraDepth = 0)
+    {
+        anchor = default;
+        Vector3 along = rung.End - rung.Start;
+        float lengthSquared = along.LengthSquared();
+        if (!(rung.Radius > 0) || !(lengthSquared > 0))
+            return false;
+        float fraction = Vector3.Dot(palm - rung.Start, along) / lengthSquared;
+        if (!(fraction >= 0 && fraction <= 1))
+            return false;
+        anchor = rung.Start + along * fraction;
+        Vector3 offset = palm - anchor;
+        return MathF.Abs(offset.Z) <= rung.Radius + slop &&
+            new Vector2(offset.X, offset.Y).Length() <=
+                (rung.DepthRadius > 0 ? rung.DepthRadius : rung.Radius) + slop + extraDepth;
+    }
+
+    private static bool IsFinite(Vector3 vector) =>
+        float.IsFinite(vector.X) && float.IsFinite(vector.Y) && float.IsFinite(vector.Z);
+}

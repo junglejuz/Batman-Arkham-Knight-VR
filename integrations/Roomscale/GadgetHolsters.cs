@@ -476,6 +476,8 @@ public sealed unsafe class GadgetHolsters : Script
     }
 
     private static readonly FName SmokeGlowAlpha = new("Alpha");
+    private static readonly FName SmokeGlowColor = new("metalColour");
+    private const float SmokeGlowMaxAlpha = .5f;
     private readonly SkeletalMeshComponent?[] _forearmGlowShell = new SkeletalMeshComponent?[2];
     private readonly Vector3[] _forearmPelletLocal = new Vector3[2];
     private MaterialInstanceConstant? _forearmPelletMaterial;
@@ -494,22 +496,24 @@ public sealed unsafe class GadgetHolsters : Script
         if (!_searchedForearmPelletMaterial)
         {
             _searchedForearmPelletMaterial = true;
-            using var path = new FString("VFX_Forensics.Xray.xrayMetal_MINES");
+            using var path = new FString("VFX_Forensics.CatVision.CatVision_InfoHighlight_Master");
             var stock = GameObject.DynamicLoadObject(path, Material.StaticClass(), true) as Material;
             if (stock is { IsValid: true, bUsedWithSkeletalMesh: true,
                     BlendMode: EngineTypes.EBlendMode.BLEND_Additive,
                     LightingModel: EngineTypes.EMaterialLightingModel.MLM_Unlit } &&
-                stock.GetScalarParameterValue(SmokeGlowAlpha, out _))
+                stock.GetScalarParameterValue(SmokeGlowAlpha, out _) &&
+                stock.GetVectorParameterValue(SmokeGlowColor, out var color) && color.B > 4f)
             {
                 _forearmPelletMaterial = new MaterialInstanceConstant(pawn);
                 _forearmPelletMaterial.SetParent(stock);
+                Write($"forearm smoke additive blue shader ready (blue={color.B:F1}, max alpha={SmokeGlowMaxAlpha:F2})");
             }
             else Write("forearm smoke additive material unavailable; using stock pellet");
         }
         if (_forearmPelletMaterial is not { IsValid: true } material) return;
         if (_appliedSmokeGlow != _smokeGlow)
         {
-            material.SetScalarParameterValue(SmokeGlowAlpha, _smokeGlow);
+            material.SetScalarParameterValue(SmokeGlowAlpha, _smokeGlow * SmokeGlowMaxAlpha);
             _appliedSmokeGlow = _smokeGlow;
         }
         if (shell is not { IsValid: true })
@@ -527,7 +531,7 @@ public sealed unsafe class GadgetHolsters : Script
             // keeps its depth stable while the stock shaded mesh supplies the texture below it.
             if (parent.IsComponentAttached(shell)) parent.DetachComponent(shell);
             parent.AttachComponent(shell, ForearmBones[arm], _forearmPelletLocal[arm], default,
-                new Vector3(_smokeTransform.W * 1.015f));
+                new Vector3(_smokeTransform.W * 1.025f));
         }
         if (shell.HiddenGame) shell.SetHidden(false);
     }

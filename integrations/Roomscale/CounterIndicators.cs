@@ -72,6 +72,12 @@ public sealed unsafe class CounterIndicators : Script
     private static Vector3 batclawCableStart;
     private static Vector3 batclawCableEnd;
 
+    // Tunable Arkham Shadow 1-to-1 Hammer-Down (Batclaw Slam) indicator placement & scale
+    private const float HammerDownSizeMult = 1.10f;
+    private const float HammerDownBoneOffsetZ = 4f;
+    private const float HammerDownTowardEyeOffset = 14f;
+    private const float HammerDownMaxReach = 74f;
+
     internal static void SetBatclawVisual(bool cableActive, bool showPullOnHand, Vector3 startWorld, Vector3 endWorld,
         bool drawFallbackCable = true)
     {
@@ -180,6 +186,10 @@ public sealed unsafe class CounterIndicators : Script
                 var enemy = combatants[i].Pawn;
                 if (enemy is not { IsValid: true } || enemy.Health <= 0) continue;
                 int cueKind = ClassifyThreatCue(enemy, player);
+                if (WorldIndicatorCapture.Sampling && (cueKind >= 0 || enemy.bAttackingPSActive))
+                    WorldIndicatorCapture.Record("attack", enemy.Ptr,
+                        (uint)(cueKind + 1) | (enemy.bAttackingPSActive ? 0x100u : 0u), enemy.Location,
+                        enemy.Location + Vector3.UnitZ * (enemy.BaseEyeHeight + 28f));
                 if (cueKind < 0) continue;
 
                 Vector3 aboveHead = enemy.Location + Vector3.UnitZ * (enemy.BaseEyeHeight + 28f);
@@ -323,7 +333,9 @@ public sealed unsafe class CounterIndicators : Script
                 if (sweepPhase < 0f) sweepPhase += 1f;
                 float sweep = sweepPhase - 0.5f;
                 float arrowPulse = 1.0f + 0.06f * MathF.Sin(sweepPhase * MathF.PI);
-                Vector3 promptPos = PromptWorldPosition(_stableAnchor, eye, targetRight, activeStep, sweep);
+                Vector3 promptPos = activeStep.Prompt == StrikePrompt.HammerDown
+                    ? HammerDownWorldPosition(target, _stableAnchor, eye, sweep)
+                    : PromptWorldPosition(_stableAnchor, eye, targetRight, activeStep, sweep);
                 MotionCombat.ActivePromptWorldPos = promptPos;
                 MotionCombat.HasActivePromptPos = true;
 
@@ -350,7 +362,7 @@ public sealed unsafe class CounterIndicators : Script
                         break;
                     case StrikePrompt.HammerDown:
                         promptKind = CueSwingDown;
-                        sizeMult = 1.44f * scale * arrowPulse;
+                        sizeMult = HammerDownSizeMult * scale * arrowPulse;
                         break;
                     case StrikePrompt.DiagUpRight:
                         // Diagonal ↗ (up-right 45 deg, matching Arkham Shadow diagonal swipe!)
@@ -480,6 +492,33 @@ public sealed unsafe class CounterIndicators : Script
         Vector3 d = eye - targetLoc;
         d.Z = 0f;
         return d.LengthSquared() > 1f ? Vector3.Normalize(d) : Vector3.UnitX;
+    }
+
+    private static Vector3 HammerDownWorldPosition(RPawnVillain target, Vector3 fallbackAnchor, Vector3 eye, float wave)
+    {
+        // Anchor tightly over the tilted enemy's upper chest / collarbone / neck (1-to-1 Arkham Shadow).
+        Vector3 bonePos = fallbackAnchor + Vector3.UnitZ * 50f;
+        if (target.Mesh is { IsValid: true } mesh)
+        {
+            try
+            {
+                Vector3 neck = mesh.GetBoneLocation(new FName("Bip01_Neck"), 0);
+                if (float.IsFinite(neck.X) && neck.LengthSquared() > 1f)
+                {
+                    bonePos = neck + Vector3.UnitZ * HammerDownBoneOffsetZ;
+                }
+                else
+                {
+                    Vector3 spine = mesh.GetBoneLocation(new FName("Bip01_Spine2"), 0);
+                    if (float.IsFinite(spine.X) && spine.LengthSquared() > 1f)
+                        bonePos = spine + Vector3.UnitZ * (HammerDownBoneOffsetZ + 10f);
+                }
+            }
+            catch (Exception) { }
+        }
+        Vector3 towardEye = TowardEyeHorizontal(eye, bonePos);
+        Vector3 rawAnchor = bonePos + towardEye * HammerDownTowardEyeOffset - Vector3.UnitZ * (wave * 3.5f);
+        return FreeflowContact.ProjectWidgetToReach(eye, rawAnchor, HammerDownMaxReach);
     }
 
     private static Vector3 PromptWorldPosition(Vector3 anchor, Vector3 eye, Vector3 targetRight,

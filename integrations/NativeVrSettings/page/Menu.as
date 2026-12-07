@@ -709,7 +709,7 @@ package rs.ui
             {
                return;
             }
-            this.AddListItem(32001,"RENDERING",">Native<,>AFW (Experimental)<,>Mono<",false,"");
+            this.AddListItem(32001,"RENDERING",">Native<,>AFW (Experimental)<,>Mono<,>Fast (RECON)<",false,"");
             this.AddSlider(32002,"WORLD SCALE",1,true,false,"");
             this.AddSlider(32003,"PICTURE PER EYE (RESTART)",1,true,false,"");
             this.AddSlider(32004,"FOV SCALE",1,true,false,"");
@@ -720,10 +720,11 @@ package rs.ui
             this.AddListItem(32012,"PICTURE SHARPENING (LIVE)",">Off<,>10%<,>20%<,>30%<,>40%<,>50%<,>60%<,>70%<,>80%<,>90%<,>100%<",false,"");
             this.AddListItem(32009,"TEXTURE SHARPNESS (LIVE)",">Off<,>Full<,>Mild<",false,"");
             this.AddListItem(32010,"PERSPECTIVE",">3rd Person<,>1st Person<",false,"");
+            this.AddSlider(32013,"HAND SMOOTHING",1,true,false,"");
             this.AddListItem(32011,"CPU PHYSX (RESTART)",">Off<,>On<",false,"");
-            this.AddButton(32013,"MOVEMENT VIGNETTE",false,false,true,"");
+            this.AddButton(32014,"MOVEMENT VIGNETTE",false,false,true,"");
             this.SetButtonExponent("MOVEMENT VIGNETTE","Coming Later","");
-            this.AddButton(32014,"SNAP TURN",false,false,true,"");
+            this.AddButton(32015,"SNAP TURN",false,false,true,"");
             this.SetButtonExponent("SNAP TURN","Coming Later","");
             this.SetupIntro();
             this.SetInitialFocus();

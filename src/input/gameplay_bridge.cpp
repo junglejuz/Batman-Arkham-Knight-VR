@@ -1,3 +1,4 @@
+#include "../world_view_trace.h"
 #include "gameplay_bridge.h"
 #include "batarang_aim.h"
 #include "cape_stun_swipe.h"
@@ -189,6 +190,15 @@ extern "C" __declspec(dllexport) int akvr_combat_right_stick_read(float* x, floa
 void akvr_gameplay_enable(bool value) { pad.enable(value); }
 void akvr_gameplay_suspend() { pad.suspend(); ejectRequest.store(0); }
 void akvr_gameplay_recenter() { pad.suspend(); }
+extern "C" __declspec(dllexport) int akvr_forearm_call_batmobile() {
+    if (!pad.enabled()) return 0;
+    pad.request_batmobile(GetTickCount64());
+    return 1;
+}
+extern "C" __declspec(dllexport) int akvr_forearm_mission_input(int hand, float* x, float* y, unsigned* confirm) {
+    if (!pad.enabled()) return 0;
+    return forearmWheel.read_mission(hand, GetTickCount64(), x, y, confirm);
+}
 extern "C" __declspec(dllexport) int akvr_forearm_select_stick(int side, float* x, float* y) {
     return forearmWheel.read(side, GetTickCount64(), x, y);
 }
@@ -196,10 +206,21 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& rawSnapshot,
     const XrSpaceLocation& head,float referenceYaw,bool onFoot,bool gameplayView) {
     auto snapshot = rawSnapshot;
     forearmWheel.route(snapshot, GetTickCount64(), onFoot && gameplayView);
-    const bool orient=direction.load()==1 && onFoot;
+    bool orient=direction.load()==1 && onFoot;
     float heading=0;
-    const bool valid=(head.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+    bool valid=(head.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
         akvr::input::horizontal_heading(head.pose.orientation,referenceYaw,heading);
+    float exitHeading = 0, exitControl = 0;
+    uint64_t exitTicket = 0;
+    static akvr::input::RailExitStick railExitStick;
+    if (onFoot && gameplayView && akvr_grapple_rail_exit_heading(exitHeading, exitControl, exitTicket)) {
+        const auto& stick = snapshot.hands[0].stick;
+        const bool moving = stick.active && std::hypot(stick.value.x, stick.value.y) > deadzone.load();
+        if (railExitStick.update(exitTicket, moving, exitHeading)) {
+            orient = valid = true;
+            heading = railExitStick.worldYaw - exitControl;
+        }
+    }
     const auto now = GetTickCount64();
     movementIntent.publish(snapshot,now,pad.interruption(),onFoot && gameplayView,orient,valid,heading,deadzone.load());
     const auto owner = gripOwner.load(), eject = ejectRequest.load();
@@ -324,8 +345,31 @@ void akvr_gameplay_publish(const akvr::input::InputSnapshot& rawSnapshot,
         }
     }
     capeDiagnostic.publish(diagnostic);
+    if (world_view_trace_enabled() && gameplayView) {
+        const auto& left = snapshot.hands[0].stick;
+        const float values[12] = {left.value.x, left.value.y, rightStick.value.x, rightStick.value.y,
+            heading, turn};
+        world_view_trace(WorldTraceKind::sticks, akvr_camera_finalize_count(), -1,
+            (left.active ? 1u : 0u) | (rightStick.active ? 2u : 0u), onFoot, orient, values);
+    }
 }
-DWORD akvr_gameplay_read(DWORD slot,XINPUT_STATE* state) { return pad.read(slot,state,GetTickCount64()); }
+DWORD akvr_gameplay_read(DWORD slot,XINPUT_STATE* state)
+{
+    const auto result = pad.read(slot, state, GetTickCount64());
+    if (result == ERROR_SUCCESS && state && slot == 0 && world_view_trace_enabled()) {
+        static thread_local uint64_t lastFrame = 0;
+        const auto frame = akvr_camera_finalize_count();
+        if (frame && frame != lastFrame) {
+            lastFrame = frame;
+            const auto& input = state->Gamepad;
+            const float values[12] = {input.sThumbLX / 32768.f, input.sThumbLY / 32768.f,
+                input.sThumbRX / 32768.f, input.sThumbRY / 32768.f};
+            world_view_trace(WorldTraceKind::delivered_sticks, frame, -1, slot,
+                state->dwPacketNumber, 0, values);
+        }
+    }
+    return result;
+}
 bool akvr_gameplay_gadget_wheel_input() {
     if (!pad.enabled()) return false;
     XINPUT_STATE state{};

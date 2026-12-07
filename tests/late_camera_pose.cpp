@@ -10,6 +10,47 @@ void near(float actual,float wanted,const char* why,float tolerance=0.025f) {
     if(std::fabs(actual-wanted)>tolerance) { std::printf("FAIL %s: %f != %f\n",why,actual,wanted); std::exit(1); }
 }
 int main() {
+    GrappleTraversal traversal;
+    if (traversal.update(900, false, true, true, 0) != 0 ||
+        traversal.update(1000, true, false, true, 260) != 1 ||
+        traversal.update(1900, true, true, true, 220) != 2 ||
+        traversal.update(2700, false, false, true, -40) != 2 ||
+        traversal.update(2800, false, false, false, 0) != 2 ||
+        traversal.update(3020, false, false, false, 0) != 0) return 1;
+    GrappleHeading grapple;
+    grapple.observe(1000, units(-153.34f));
+    // In the captured launch the native camera wrapped toward +169.72 degrees.
+    if (!grapple.update(1016, 1010, false)) return 1;
+    near(degrees(on_foot_rotation(grapple.yaw, {}).yaw), -153.34f, "grapple press holds the prior view");
+    if (!grapple.update(1400, 1010, true) || !grapple.update(1480, 1010, true)) return 1;
+    near(degrees(on_foot_rotation(grapple.yaw, {pi/12,0,0,{}}).yaw), -138.34f,
+         "head rotation remains live during the grapple");
+    if (grapple.update(1670, 1010, false)) return 1;
+    GrappleHeading delayedPull;
+    delayedPull.observe(1000, units(-10.f));
+    // Replay the clip's roughly 1.1-second gap between wind-up and movement.
+    if (!delayedPull.update(1016, 1010, false) ||
+        !delayedPull.update(1550, 1010, false) ||
+        !delayedPull.update(2080, 1010, false) ||
+        !delayedPull.update(2120, 1010, true)) return 1;
+    near(degrees(on_foot_rotation(delayedPull.yaw, {}).yaw), -10.f,
+         "delayed pull retains the heading from before the native wind-up");
+    if (delayedPull.update(2310, 1010, false)) return 1;
+    GrappleHeading noTarget;
+    noTarget.observe(1000, units(10));
+    if (!noTarget.update(1016, 1010, false) || noTarget.update(2616, 1010, false)) return 1;
+    GrappleHeading stale;
+    stale.observe(500, units(10));
+    if (stale.update(1100, 1090, false)) return 1;
+
+    const auto pull = grapple_pose({100,200,300}, {0,0,56}, units(90), {0,-pi/12,0,{12,0,3}}, 0);
+    near(pull.position.x, 100, "pull position ignores animation heading");
+    near(pull.position.y, 212, "physical lean follows the locked heading");
+    near(pull.position.z, 359, "eye follows the pawn plus fixed height and tracked lift");
+    near(degrees(pull.rotation.pitch), 15, "pull pitch comes from the headset");
+    const auto raised = grapple_pose({100,200,400}, {0,0,56}, units(90), {0,-pi/12,0,{12,0,3}}, 0);
+    near(raised.position.z - pull.position.z, 100, "grapple carries gameplay ascent");
+
     ViewYaw heading;
     near(degrees(heading.update(units(90),units(88),true,false)),90,"seed from rendered heading");
     for (int nativeYaw : {95,120,175,235,270}) {

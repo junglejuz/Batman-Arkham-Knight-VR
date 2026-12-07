@@ -41,7 +41,8 @@ public:
         gadgetCycleTick_[hand].store(tick);
         return (physicalTriggers_.load() & (1u << hand)) != 0;
     }
-    void suspend() { interruption_.fetch_add(1); usable_.store(false); }
+    void request_batmobile(uint64_t tick) { forearmBatmobile_.store(tick); }
+    void suspend() { interruption_.fetch_add(1); usable_.store(false); forearmBatmobile_.store(0); }
     // GADGETWHEEL (docs/GADGET_HOLSTERS.md step 6): the gadget wheel held from a holster. The game pauses while the
     // wheel is open and scripts stop with it, so the hold lives here, on the Present thread: while the requesting
     // hand's grip stays squeezed, D-pad Down (BmInput.ini: bGadgetSelectWheel) is held and that hand's stick drives
@@ -205,6 +206,10 @@ public:
             }
             if (xWasBatmobile_)
                 pad.wButtons &= ~callButton;
+            const auto forearmBatmobile = forearmBatmobile_.load();
+            if (forearmBatmobile && batmobileOnFoot && !menuMode && !calibrating &&
+                tick >= forearmBatmobile && tick - forearmBatmobile < 115)
+                pad.wButtons |= callBatmobile_.gameButton;
 
             for(unsigned h=0;h<2;++h) {
                 const auto& grip=snapshot.hands[h].squeeze;
@@ -290,21 +295,7 @@ public:
                 const float rx = r.stick.active && std::isfinite(r.stick.value.x) ? r.stick.value.x : 0.f;
                 const float lx = l.stick.active && std::isfinite(l.stick.value.x) ? l.stick.value.x : 0.f;
                 const float ly = l.stick.active && std::isfinite(l.stick.value.y) ? l.stick.value.y : 0.f;
-                float steer = lx;
-                if (std::fabs(rx) >= 0.08f) {
-                    const float mag = std::clamp((std::fabs(rx) - 0.08f) / 0.92f, 0.f, 1.f);
-                    steer = std::copysign(0.42f + 0.58f * std::sqrt(mag), rx);
-                } else if (headingValid && std::isfinite(rightRadians)) {
-                    // +-35 deg HMD deadzone while gliding: looking past 35 deg smoothly
-                    // banks Batman toward your gaze so his body never faces the camera.
-                    constexpr float deadzoneRad = 0.61086524f; // 35 deg
-                    const float headYaw = std::remainder(rightRadians, 6.28318530718f);
-                    if (std::fabs(headYaw) > deadzoneRad) {
-                        const float excess = std::clamp((std::fabs(headYaw) - deadzoneRad) / 0.85f, 0.f, 1.f);
-                        steer = std::copysign(0.38f + 0.62f * excess, headYaw);
-                    }
-                }
-                pad.sThumbLX = axis(steer);
+                pad.sThumbLX = axis(std::fabs(rx) >= 0.08f ? rx : (std::fabs(lx) >= 0.12f ? lx : 0.f));
                 pad.sThumbLY = axis(std::fabs(ly) >= 0.12f ? ly : cape.glidePitch);
                 pad.sThumbRX = 0;
                 pad.sThumbRY = 0;
@@ -413,6 +404,7 @@ public:
             held_[0] = held_[1] = false;
             triggerHeld_[0] = triggerHeld_[1] = false;
             physicalTriggers_.store(0);
+            forearmBatmobile_.store(0);
             gadgetCycleReserved_[0] = gadgetCycleReserved_[1] = false;
             reset_batmobile_hold();
             runToggle_ = false;
@@ -503,7 +495,7 @@ private:
     CapeGrabInput capeGrab_;
     OnFootControls onFootControls_;
     bool xWasBatmobile_ = false;
-    std::atomic<uint64_t> batmobileListener_{0}, batmobileHold_{0};
+    std::atomic<uint64_t> batmobileListener_{0}, batmobileHold_{0}, forearmBatmobile_{0};
     std::atomic<unsigned> physicalTriggers_{0};
     std::atomic<uint64_t> gadgetCycleTick_[2]{};
     bool gadgetCycleReserved_[2]{};

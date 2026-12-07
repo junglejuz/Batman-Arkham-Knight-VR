@@ -122,6 +122,18 @@ void test_on_foot_controls() {
     CHECK(replay.step(10, true).bRightTrigger == 255);
 }
 
+void test_forearm_batmobile_button() {
+    CapeReplay replay;
+    replay.pad.request_batmobile(replay.tick);
+    CHECK(replay.step().wButtons == XINPUT_GAMEPAD_LEFT_SHOULDER);
+    CHECK(replay.step(114).wButtons == XINPUT_GAMEPAD_LEFT_SHOULDER);
+    CHECK(replay.step(1).wButtons == 0);
+    replay.pad.request_batmobile(replay.tick);
+    CHECK(replay.step(1, false, true).wButtons == 0);
+    replay.pad.suspend();
+    CHECK(replay.step(1).wButtons == 0);
+}
+
 void test_prompt_bindings() {
     CapeReplay replay;
     replay.input.hands[1].primary.active = true;
@@ -400,15 +412,16 @@ void test_cape_glide() {
         auto state = flight.step(10);
         CHECK(state.wButtons == glide && state.bLeftTrigger == 0 && state.bRightTrigger == 0);
         flight.frame.mode = CapePawnMode::Gliding;
-        // Turning head 90 degrees keeps the pose valid; right stick X boosts sThumbLX past deadzone and keeps sThumbRX/RY zeroed.
+        // Turning head 90 degrees keeps the pose valid; right stick X steers glide yaw on sThumbLX
+        // while keeping sThumbRX/sThumbRY zeroed so the camera does not orbit.
         flight.frame.head.pose.orientation = {0, .7071068f, 0, .7071068f};
         state = flight.step(15);
         CHECK(state.wButtons == glide && state.bLeftTrigger == 0 && state.bRightTrigger == 0);
-        CHECK(state.sThumbLX > 25000 && state.sThumbLY == -19661);
+        CHECK(state.sThumbLX == 16384 && state.sThumbLY == -19661);
         CHECK(state.sThumbRX == 0 && state.sThumbRY == 0);
         flight.input.hands[1].stick = {{-.75f, 0.f}, true};
         state = flight.step(15);
-        CHECK(state.wButtons == glide && state.sThumbLX < -28000 && state.sThumbRX == 0);
+        CHECK(state.wButtons == glide && state.sThumbLX == -24576 && state.sThumbRX == 0);
         // Extended arms angled slightly downward smoothly pitch glide downward (without Dive Bomb).
         flight.input.hands[0].stick = {{0.f, 0.f}, true};
         flight.input.hands[0].grip.value.position.y = -.04f;
@@ -494,7 +507,11 @@ void test_cape_glide() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--forearm-batmobile") == 0) {
+        test_forearm_batmobile_button();
+        return 0;
+    }
     using namespace akvr::input;
     {
         CapeReplay replay;
@@ -866,6 +883,7 @@ int main() {
     test_holster_aim_on_draw();
     test_on_foot_controls();
     test_prompt_bindings();
+    test_forearm_batmobile_button();
     test_cape_glide();
     puts("Xbox mapping, grip hysteresis, neutral/stale safety, concurrent publication and cape gesture replays passed.");
 }

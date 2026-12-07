@@ -545,10 +545,21 @@ public sealed unsafe class RoomscaleScript : Script
     {
         if(_traversalObserve==null) return false;
         string? pose=null;
+        int actionFlags = 0;
         try {
             if(_controller is { IsValid: true, bCinematicMode: false } &&
                 pawn is { IsValid: true, Health: > 0 } && pawn.Physics!=Actor.EPhysics.PHYS_Driving) {
-                if(_controller.IsRailingMode()) pose="railing balance";
+                if (pawn.IsGrappling) actionFlags |= 4;
+                if (pawn.IsLineLaunching) actionFlags |= 8;
+                if (pawn.bGliding) actionFlags |= 16;
+                if (pawn.CurrentSpecialMove is RSpecialMoveInstance_Slide) actionFlags |= 32;
+                if (pawn.CurrentSpecialMove is RSpecialMoveInstance_DiveOverRailing)
+                    actionFlags |= 64 | 128;
+                else if (pawn.CurrentSpecialMove is RSpecialMoveInstance_CatchLedge or
+                    RSpecialMoveInstance_JumpToPerchLedge or RSpecialMoveInstance_SwingToLedge)
+                    actionFlags |= 64;
+                if(ManualLadder.ControlsPawn(pawn)) pose="ladder or ledge";
+                else if(_controller.IsRailingMode()) pose="railing balance";
                 else if(pawn.GoingToHangFromVantagePoint || pawn.ClimbingBackToVantagePoint ||
                     ((pawn.Physics!=Actor.EPhysics.PHYS_Walking || _controller.CurrentHidePoint!=null) &&
                      pawn.IsHangingFromGarg())) pose="gargoyle hang";
@@ -562,7 +573,8 @@ public sealed unsafe class RoomscaleScript : Script
             return false;
         }
         int traversalFlags=pose=="railing balance" ? 1 : (pose=="gargoyle hang" ? 2 : 0);
-        bool firstPerson=_traversalObserve(pose!=null ? pawn!.Ptr : IntPtr.Zero,traversalFlags)==1;
+        bool firstPerson=_traversalObserve(pose!=null || actionFlags!=0 ? pawn!.Ptr : IntPtr.Zero,
+            traversalFlags | actionFlags)==1;
         if(pose!=_traversalPose) {
             _traversalPose=pose;
             BmSDK.Framework.Debug.Log($"AKVR traversal pose: {pose ?? "released"}");
@@ -1062,6 +1074,7 @@ public sealed unsafe class RoomscaleScript : Script
                 pawn.CurrentSpecialMove!=null || pawn.CombatMove!=null || pawn.RemovingCombatMove!=null ? 8 :
                 pawn.CollisionComponent==null ? 9 : !pawn.bCollideActors ? 10 :
                 !pawn.bBlockActors ? 11 : !pawn.bCollideWorld ? 12 : 0;
+            if(gate==0 && ManualLadder.ControlsPawn(pawn)) gate=6;
             if(gate==0 && pawn!.Base is Actor platform && platform.IsValid && platform.Physics!=Actor.EPhysics.PHYS_None) gate=13;
             if(ObserveTraversal(pawn) && gate==0) gate=14;
             State(gate,pawn!=null && pawn.IsValid?(int)pawn.Physics:-1);

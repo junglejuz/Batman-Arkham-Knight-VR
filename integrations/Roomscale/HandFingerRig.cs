@@ -55,6 +55,8 @@ internal sealed class HandFingerRig
     private readonly AKVRRoomscale.FingerSurfaceSolver _surfaceSolver = new();
     private readonly int[] _fingerContactEpoch = new int[2];
     private readonly long[] _freeSince = new long[2];
+    private readonly float[] _sideHandleWeights = [1f, 1f];
+    private long _sideHandleBlendAt;
     private readonly long[] _lastPose = new long[2];
     private readonly Pose[] _poses = new Pose[2];
     internal float LastGrip(int side) => side is 0 or 1 ? _poses[side].Grip : 0f;
@@ -222,6 +224,7 @@ internal sealed class HandFingerRig
         _gadget = null;
         _vehicle = null;
         _cockpit = null;
+        ResetSideHandleBlend();
         _animationSlots.Clear();
         _workerSlots = [];
         _meshNodeCount = _treeNodeCount = _pawnSlotCount = -1;
@@ -233,7 +236,7 @@ internal sealed class HandFingerRig
 
     internal unsafe void Update(RPlayerController controller, RPawnPlayerBm pawn, SkeletalMeshComponent mesh,
         RVehicleBatmobileBase? vehicle, BatmobileHandles cockpit, uint tracked, uint free, long now,
-        AKVRRoomscale.HandContactSolver? contactSolver = null)
+        AKVRRoomscale.HandContactSolver? contactSolver = null, uint ladderHands = 0)
     {
         if (_mesh != mesh || _read == null || _publish == null)
         {
@@ -249,32 +252,42 @@ internal sealed class HandFingerRig
             contactSolver?.ResetFingerProbes(1);
             Release(0);
             Release(1);
+            ResetSideHandleBlend();
             return;
         }
         if (controller != _controller || pawn != _pawn || vehicle != _vehicle)
         {
             Release(0);
             Release(1);
+            ResetSideHandleBlend();
         }
         _controller = controller;
         _pawn = pawn;
         _vehicle = vehicle;
         _cockpit = cockpit;
+        if (vehicle != null)
+        {
+            long elapsed = _sideHandleBlendAt == 0 ? 0 : now - _sideHandleBlendAt;
+            _sideHandleBlendAt = now;
+            for (int side = 0; side < 2; side++)
+                _sideHandleWeights[side] = AdvanceSideHandleWeight(
+                    _sideHandleWeights[side], cockpit.IsHoldingSideHandle(side), elapsed);
+        }
         uint candidates = tracked & free;
         uint samples = 0;
         Span<Pose> targets = stackalloc Pose[2];
         targets.Clear();
         for (uint side = 0; side < 2; ++side)
             if (_read(side, out targets[(int)side]) == 1) samples |= 1u << (int)side;
-        candidates &= samples;
+        candidates &= samples | ladderHands;
         string? owner = null;
         if (candidates != 0)
         {
             _gadget = controller.GetCurrentGadget();
             RefreshAnimationSlots(mesh, pawn);
             owner = NativeHandOwner();
-            if (owner != null) candidates = 0;
-            else if (!_calibrated) _calibrated = Calibrate(mesh.SpaceBases);
+            if (owner != null) candidates &= ladderHands;
+            if (candidates != 0 && !_calibrated) _calibrated = Calibrate(mesh.SpaceBases);
         }
         Rotator* rotations = stackalloc Rotator[2 * Joints];
         new Span<Rotator>(rotations, 2 * Joints).Clear();
@@ -293,7 +306,13 @@ internal sealed class HandFingerRig
         for (int side = 0; side < 2; ++side)
         {
             uint bit = 1u << side;
-            if (!_calibrated || (candidates & bit) == 0) { _smokePoseBlend[side] = 0; Release(side); continue; }
+            float weight = _sideHandleWeights[side];
+            if (!_calibrated || (candidates & bit) == 0 || weight <= 0f)
+            {
+                _smokePoseBlend[side] = 0;
+                Release(side);
+                continue;
+            }
             if (_freeSince[side] == 0) _freeSince[side] = now;
             long previous = _lastPose[side];
             _lastPose[side] = now;
@@ -305,12 +324,14 @@ internal sealed class HandFingerRig
             if (holdingSmoke) smokePoseApplied |= bit;
             bool nativeHold = side == 1 ? HoldRight : HoldLeft;
             var target = posePreset >= 0 ? Corner(posePreset) : nativeHold && !holdingSmoke ? Corner(7) : targets[side];
+            if ((ladderHands & bit) != 0 && preview < 0) target = new Pose { Grip = .85f, Index = .82f, Thumb = .68f };
             float t = previous == 0 ? 1 : 1 - MathF.Exp(-Math.Clamp(now - previous, 0, 100) / 45f);
             ref var pose = ref _poses[side];
             pose.Grip = Lerp(pose.Grip, target.Grip, t);
             pose.Index = Lerp(pose.Index, target.Index, t);
             pose.Thumb = Lerp(pose.Thumb, target.Thumb, t);
             float strength = Math.Clamp((now - _freeSince[side] + 16) / (float)BlendMs, 0, 1);
+            strength *= weight * weight * (3f - 2f * weight);
             _armed |= bit;
             var hold = posePreset >= 0 || blend > 0 ? null : side == 1 && HoldRight ? HoldRightPose : side == 0 && HoldLeft ? MirroredHold(HoldLeftSource) : null;
             for (int joint = 0; joint < Joints; ++joint)
@@ -421,6 +442,18 @@ internal sealed class HandFingerRig
         pawn.Physics is Actor.EPhysics.PHYS_Walking or Actor.EPhysics.PHYS_None &&
         (pawn.bIsCrouched || controller.bForceCrouch);
 
+    private void ResetSideHandleBlend()
+    {
+        _sideHandleWeights[0] = _sideHandleWeights[1] = 1f;
+        _sideHandleBlendAt = 0;
+    }
+
+    private static float AdvanceSideHandleWeight(float weight, bool latched, long elapsed)
+    {
+        float step = Math.Clamp(elapsed, 0, BatmobileHandles.HandBlendMs) / (float)BatmobileHandles.HandBlendMs;
+        return Math.Clamp(weight + (latched ? -step : step), 0f, 1f);
+    }
+
     private string? NativeHandOwner()
     {
         if (_controller is not { IsValid: true, bCinematicMode: false } controller ||
@@ -434,7 +467,7 @@ internal sealed class HandFingerRig
         // GADGETFP: gadgets no longer hand the fingers back to the game. Their aim pose plays in an animation slot, so the
         // custom-animation checks below are skipped while one is in use.
         bool gadgetInUse = _vehicle == null && IsUsingGadget(controller, _gadget);
-        if (controller.AttackButtonHeld) return "attack input";
+        if (_vehicle == null && controller.AttackButtonHeld) return "attack input";
         if (_vehicle == null)
         {
             if (controller.Pawn != pawn || pawn.DrivenVehicle != null ||
@@ -451,6 +484,9 @@ internal sealed class HandFingerRig
                  controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor })) ||
             _cockpit is not { ExitPending: false, ExteriorBattle: false }) return "Batmobile";
 
+        // Steering, throttle and brake may drive authored animation slots, but the seated
+        // driver's fingers can follow the controllers independently of those animations.
+        if (_vehicle != null) return null;
         if (!_animationGraphReady || _tree == null || (_tree.bRebuildAnimTickArray && _meshNodeCount <= 0))
             return "animation graph";
         if (!gadgetInUse) foreach (var slot in _animationSlots)

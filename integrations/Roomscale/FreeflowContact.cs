@@ -225,33 +225,40 @@ internal static class FreeflowContact
     internal static bool ReachedVaultContact(Vector3 player, Vector3 enemy, Vector3 ramp, Vector3 direction)
     {
         Vector3 gap = enemy-player;
-        if (MathF.Abs(gap.Z) > 85f) return false;
+        if (MathF.Abs(gap.Z) > 95f) return false;
         gap.Z = 0f;
         Vector3 remaining = ramp-player;
         remaining.Z = 0f;
-        return gap.LengthSquared() <= 68f*68f && Vector3.Dot(gap,direction) >= -4f &&
-            remaining.LengthSquared() <= 10f*10f;
+        return gap.LengthSquared() <= 115f*115f && Vector3.Dot(gap,direction) >= -8f &&
+            remaining.LengthSquared() <= 24f*24f;
     }
 
-    internal const long RedirectApproachMs = 440;
-    internal const long RedirectAirMs = 2260;
-    internal const long RedirectLandingMs = 390;
-    internal const float RedirectDescentStart = 0.72f;
+    internal const long RedirectApproachMs = 290;
+    internal const long RedirectAirMs = 2200;
+    internal const long RedirectLandingMs = 440;
+    internal const float RedirectDescentStart = 0.78f;
+    internal const float RedirectPeakLiftUu = 212f;
 
     internal static float RedirectApproach(float t) => Ease(Math.Clamp(t, 0f, 1f));
 
     internal static (float Travel, float Lift, float Turn, float Descent) SampleRedirectAir(float t)
     {
         t = Math.Clamp(t, 0f, 1f);
-        const float ramp = 0.16f;
-        float tail = 1f - t;
-        float travel = t < ramp ? t * t / (2f * ramp) :
-            tail < ramp ? 1f - ramp - tail * tail / (2f * ramp) : t - ramp * 0.5f;
-        const float riseEnd = 0.17f;
+        // Brief ~75ms boot-plant push-off (0..0.035) so the foot on the enemy's chest reads clearly,
+        // then fast vault-over followed by a smooth slow backward drift during plateau hover.
+        float vaultPhase = Ease(Math.Clamp((t - 0.035f) / 0.235f, 0f, 1f));
+        float driftPhase = Ease(Math.Clamp((t - 0.16f) / 0.84f, 0f, 1f));
+        float travel = 0.64f * vaultPhase + 0.36f * driftPhase;
+
+        // Steep rise to fixed plateau height (0..21%), level hover (21..78%), clean descent (78..100%).
+        const float riseEnd = 0.21f;
+        float rise = Ease(Math.Clamp(t / riseEnd, 0f, 1f));
         float descent = Ease(Math.Clamp((t - RedirectDescentStart) / (1f - RedirectDescentStart), 0f, 1f));
-        float lift = 158f * (Ease(Math.Clamp(t / riseEnd, 0f, 1f)) - descent);
-        float turn = Ease(Math.Clamp((t - 0.14f) / 0.28f, 0f, 1f));
-        return (travel / (1f - ramp), lift, turn, descent);
+        float lift = RedirectPeakLiftUu * (rise - descent);
+
+        // Fast 180-degree mid-air turn completing right as Batman reaches plateau hover (~150..460ms).
+        float turn = Ease(Math.Clamp((t - 0.07f) / 0.14f, 0f, 1f));
+        return (travel, lift, turn, descent);
     }
 
     internal static float RedirectFarSideDepth(Vector3 landing, Vector3 enemy, Vector3 across) =>
@@ -263,8 +270,18 @@ internal static class FreeflowContact
         float lateral = delta.Y * across.X - delta.X * across.Y;
         return RedirectFarSideDepth(landing, enemy, across) < 135f || MathF.Abs(lateral) > 125f;
     }
+
     internal static float RedirectHeadingDelta(float from, float to) =>
         MathF.IEEERemainder(to - from, 360f);
+
+    // Resolves the +-180-degree branch cut so camera and body always spin in the same direction.
+    internal static float RedirectTurnDelta(float from, float to, float preferredSign = -1f)
+    {
+        float delta = MathF.IEEERemainder(to - from, 360f);
+        if (MathF.Abs(delta) >= 165f)
+            delta = preferredSign < 0f ? -MathF.Abs(delta) : MathF.Abs(delta);
+        return delta;
+    }
 
     private static float Ease(float t) => t * t * (3f - 2f * t);
 

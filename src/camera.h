@@ -104,6 +104,7 @@ bool           akvr_camera_base_yaw_deg(float& deg);
 // Present-thread query: recent positive first-person/on-foot identification,
 // with the camera's existing yaw-only OpenXR recenter reference in radians.
 bool           akvr_camera_locomotion_reference(float& referenceYaw);
+bool           akvr_grapple_rail_exit_heading(float& viewYaw, float& controlYaw, uint64_t& ticket);
 bool           akvr_camera_arm_reference(float& referenceYaw);
 bool           akvr_camera_cockpit_arm_reference(float& referenceYaw);
 bool           akvr_camera_roomscale_allowed();

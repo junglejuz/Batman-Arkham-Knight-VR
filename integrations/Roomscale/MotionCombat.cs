@@ -71,10 +71,15 @@ public sealed unsafe class MotionCombat : Script
     private const float HitSlideMaxSpeedUuPerMs = 0.56f;
     private const float BatclawMaxRange = 1100f;     // 11m Batclaw hook acquisition range
     private const float BatclawPullSpeedUuPerMs = 2.8f;
-    private const float BatclawSlowMoScale = 0.28f;  // 1-to-1 Arkham Shadow airborne slow-mo before Hammer-Down Slam!
+    private const float BatclawSlowMoScale = 0.55f;  // Complements Shadow's baked slow-mo in Followup_010_PunchTo
+    private const float BatclawLungeStandoff = 120f; // 1.20m arm's-reach standoff framing full upper body & arms
+    private const long BatclawLungeDurationMs = 100; // ~100ms (6 frames @ 60fps) Arkham Shadow zip-lunge into launch
+    private const float BatclawLungeMinSpeedUuPerMs = 7.2f;
+    private const long BatclawSlamCueDelayMs = 180;  // ~180ms post-launch flash before Hammer-Down fist cue pops in
+    private const long BatclawDefaultFloatMs = 1450; // Generous slow-mo hang window matching Arkham Shadow
 
     private enum LeapResult { Moving, Arrived, Blocked }
-    private enum BatclawPhase { None, Hooked, Pulling, MidAirPunch, SlowMoSlam }
+    private enum BatclawPhase { None, Hooked, Pulling, MidAirPunch, Lunging, SlowMoSlam }
 
     private readonly CombatHandMotion[] hands = new CombatHandMotion[2];
     private readonly long[] sampled = new long[2];
@@ -123,6 +128,7 @@ public sealed unsafe class MotionCombat : Script
 
     // Evade / Redirect, OpenXR Haptics, VR button A, and native VR camera yaw snap bridges
     private delegate* unmanaged<float*, float*, uint*, int> _readEvade;
+    private delegate* unmanaged<nint, int> _railExitActive;
     private delegate* unmanaged<float*, float*, int> _readRightStick;
     private delegate* unmanaged<float*, float*, int> _readButtons;
     private delegate* unmanaged<int> _readNoEnemyAttacks;
@@ -153,11 +159,11 @@ public sealed unsafe class MotionCombat : Script
     private RPawnPlayerBm? vaultPlayer;
     private WorldInfo? vaultSlowMoWorld;
     private Vector3 vaultStartPos, vaultRampPos, vaultLandPos, vaultLandingGoal, vaultDir;
-    private float vaultFloorZ, vaultViewStart, vaultViewDelta, vaultTargetHeading;
+    private float vaultFloorZ, vaultViewStart, vaultViewDelta, vaultBodyDelta, vaultTargetHeading;
     private long vaultStartedAt, vaultContactAt, vaultNextFloorCheck, vaultAirBlockedAt;
     private bool vaultEnemyFacingOwned, vaultEnemyPreviousLock, vaultEnemyPreviousDesired;
     private Rotator vaultEnemyPreviousRotation;
-    private bool vaultPromptShown, vaultStumbledEnemy, vaultStruckMidAir, vaultAllowsAerial;
+    private bool vaultPromptShown, vaultStumbledEnemy, vaultPlayedJumpOff, vaultStruckMidAir, vaultAllowsAerial;
     private bool soloDodgeMode;
     private long vaultStrikeLandStartAt;
     private Vector3 vaultStrikeStartPos, vaultStrikeDestPos, vaultStrikeLaunchDir, vaultStrikeHandWorld;
@@ -186,6 +192,9 @@ public sealed unsafe class MotionCombat : Script
     private ReactionProfile? batclawLaunchProfile;
     private long batclawCooldownUntil;
     private float batclawPullStartDist;
+    private int batclawLungeHand;
+    private float batclawLungeSpeedUuPerMs;
+    private Vector3 batclawHangOrigin;
     private bool batclawRopeStraightened;
     private readonly float[] batclawMaxX = new float[2];
 
@@ -243,6 +252,7 @@ public sealed unsafe class MotionCombat : Script
         if (module != 0)
         {
             _readEvade = (delegate* unmanaged<float*, float*, uint*, int>)GetProcAddress(module, "akvr_combat_evade_read");
+            _railExitActive = (delegate* unmanaged<nint, int>)GetProcAddress(module, "akvr_fp_rail_exit_active");
             _readRightStick = (delegate* unmanaged<float*, float*, int>)GetProcAddress(module, "akvr_combat_right_stick_read");
             _readButtons = (delegate* unmanaged<float*, float*, int>)GetProcAddress(module, "akvr_batmobile_handle_buttons");
             _readNoEnemyAttacks = (delegate* unmanaged<int>)GetProcAddress(module, "akvr_combat_no_enemy_attacks");
@@ -261,6 +271,8 @@ public sealed unsafe class MotionCombat : Script
 
     internal static void PublishGestureView(nint pawn)
     {
+        if (pawn == 0 && ManualLadder.HasDirectHold)
+            return;
         if (_publishGestureView != null) _publishGestureView(pawn);
     }
 
@@ -1238,7 +1250,7 @@ public sealed unsafe class MotionCombat : Script
 
         // Native Arkham Knight Double-Tap-A Redirect / Vault-Over-Enemy (left stick + click kept as before).
         bool forwardDodge = stick.Y > MathF.Abs(stick.X);
-        if (forwardDodge && manager is null) return;
+        if (forwardDodge && manager is null && (_railExitActive == null || _railExitActive(player.Ptr) == 0)) return;
         RPawnVillain? redirectTarget = forwardDodge && manager is not null
             ? FindEvadeRedirectTarget(player, manager, world2D, neutralStick) : null;
         if (redirectTarget != null)
@@ -1355,16 +1367,22 @@ public sealed unsafe class MotionCombat : Script
         Vector3 dir, out Vector3 landing)
     {
         landing = default;
-        if (!TryVaultGround(player, floorReference, out float startGround)) return false;
-        Vector3 traceStart = new(target.X, target.Y, floorReference.Z + 45f);
+        if (!TryVaultGround(player, floorReference, out float startGround))
+            startGround = floorReference.Z - 88f;
+        // Trace overhead against world geometry only so nearby thugs behind the target never reject the vault.
+        Vector3 traceStart = new(target.X, target.Y, floorReference.Z + 110f);
         Vector3 right = new(-dir.Y, dir.X, 0f);
-        foreach (var (forward, lateral) in new[] { (230f,0f), (185f,0f), (145f,0f), (105f,0f),
-            (145f,70f), (145f,-70f), (105f,85f), (105f,-85f) })
+        foreach (var (forward, lateral) in new[] {
+            (380f, 0f), (330f, 0f), (280f, 0f), (230f, 0f), (185f, 0f), (145f, 0f), (105f, 0f), (85f, 0f),
+            (280f, 80f), (280f, -80f), (210f, 80f), (210f, -80f), (145f, 70f), (145f, -70f), (105f, 85f), (105f, -85f),
+            (70f, 70f), (70f, -70f) })
         {
             Vector3 probe = traceStart + dir * forward + right * lateral;
-            Vector3 floorProbe = probe - Vector3.UnitZ * 45f;
-            if (!player.FastTrace(probe, traceStart, Vector3.Zero, false) ||
-                !TryVaultGround(player, floorProbe, out float ground) || MathF.Abs(ground - startGround) > 58f) continue;
+            Vector3 floorProbe = probe - Vector3.UnitZ * 110f;
+            var wallHit = player.Trace(out _, out _, probe, traceStart,
+                Component.ECollisionFilter.COF_TraceWorldActors, Vector3.Zero, out _, 0);
+            if (wallHit is { IsValid: true } ||
+                !TryVaultGround(player, floorProbe, out float ground) || MathF.Abs(ground - startGround) > 72f) continue;
             landing = floorProbe + Vector3.UnitZ * (ground - startGround);
             return true;
         }
@@ -1395,7 +1413,7 @@ public sealed unsafe class MotionCombat : Script
         vaultTarget = target;
         vaultPlayer = player;
         vaultStartPos = startPos;
-        vaultRampPos = startPos + dir * MathF.Max(0f, dist - 42f);
+        vaultRampPos = startPos + dir * MathF.Max(0f, dist - 60f);
         vaultDir = dir;
         vaultStartedAt = now;
         vaultContactAt = 0;
@@ -1404,6 +1422,7 @@ public sealed unsafe class MotionCombat : Script
         vaultAllowsAerial = IsBeatdownEligible(target, now);
         vaultPromptShown = false;
         vaultStumbledEnemy = false;
+        vaultPlayedJumpOff = false;
         vaultStruckMidAir = false;
         vaultStrikeTarget = null;
         vaultStrikeImpactApplied = false;
@@ -1455,9 +1474,12 @@ public sealed unsafe class MotionCombat : Script
         // and deliver the heavy impact punch on arrival at melee standoff!
         if (vaultStruckMidAir)
         {
-            const float DiveDurationMs = 200f;
+            const float DiveDurationMs = 240f;
             float dtDrop = Math.Clamp((now - vaultStrikeLandStartAt) / DiveDurationMs, 0f, 1f);
             float ease = dtDrop * dtDrop * (3f - 2f * dtDrop);
+            // Sweep forward first and drop Z smoothly (quadratic ease-in) so the chest/shoulders never
+            // pitch up into the VR camera during the opening dive frames.
+            float zEase = dtDrop * dtDrop;
 
             // Track live enemy position if still valid so the dive always lands right at melee standoff!
             if (ValidTarget(vaultStrikeTarget))
@@ -1473,14 +1495,31 @@ public sealed unsafe class MotionCombat : Script
                 vaultStrikeLaunchDir = approach;
             }
 
-            Vector3 divePos = Vector3.Lerp(vaultStrikeStartPos, vaultStrikeDestPos, ease);
+            Vector3 divePos = new(
+                vaultStrikeStartPos.X + (vaultStrikeDestPos.X - vaultStrikeStartPos.X) * ease,
+                vaultStrikeStartPos.Y + (vaultStrikeDestPos.Y - vaultStrikeStartPos.Y) * ease,
+                vaultStrikeStartPos.Z + (vaultStrikeDestPos.Z - vaultStrikeStartPos.Z) * zEase);
+            float diveYawRad = MathF.Atan2(vaultStrikeLaunchDir.Y, vaultStrikeLaunchDir.X);
+            AlignRedirectBody(player, diveYawRad);
+            // Keep both gesture view and redirect heading live throughout PHYS_Flying so camera.cpp never
+            // drops out of first-person mode at the 150ms timeout mid-dive!
+            PublishGestureView(player.Ptr);
+            if (_redirectHeading != null) _redirectHeading(player.Ptr, vaultViewStart + vaultViewDelta);
             try
             {
-                // Use PHYS_Flying (never PHYS_Falling!) so UE3 never triggers RSpecialMoveInstance_Land!
+                // Use PHYS_Flying + smooth swept Move() only (no mid-dive SetLocation teleport) so the mesh
+                // and VR camera stay strictly in lockstep throughout the travel.
                 player.SetPhysics(Actor.EPhysics.PHYS_Flying);
                 player.Velocity = Vector3.Zero;
-                if (!player.SetLocation(divePos))
-                    player.Move(divePos - player.Location);
+                Vector3 step = divePos - player.Location;
+                float stepLen = step.Length();
+                if (stepLen > 0.5f)
+                {
+                    int chunks = Math.Clamp((int)MathF.Ceiling(stepLen / 24f), 1, 8);
+                    Vector3 chunk = step / chunks;
+                    for (int c = 0; c < chunks; ++c)
+                        player.Move(chunk);
+                }
                 if (player.Anim is { IsValid: true } diveAnim)
                 {
                     diveAnim.StopFaceAt();
@@ -1490,10 +1529,19 @@ public sealed unsafe class MotionCombat : Script
             }
             catch (Exception) { }
 
-            if (!vaultStrikeImpactApplied && dtDrop >= 0.82f)
+            if (dtDrop >= 1f)
             {
+                // Land and stop player motion cleanly BEFORE firing ApplyHit (and its hit-stop TimeDilation)
+                // so Batman's skeletal mesh never freezes out-of-sync with the camera mid-travel.
+                var impactTarget = vaultStrikeTarget;
+                int impactHand = vaultStrikeHand;
+                Vector3 impactDir = vaultStrikeLaunchDir;
+                Vector3 impactHandWorld = vaultStrikeHandWorld;
                 vaultStrikeImpactApplied = true;
-                if (ValidTarget(vaultStrikeTarget))
+                EndAerialVault(restoreTime: true, playLandAnim: true);
+                hitSlideLockUntil = Math.Max(hitSlideLockUntil, now + 380);
+                bodyStabilizeUntil = Math.Max(bodyStabilizeUntil, now + 380);
+                if (ValidTarget(impactTarget))
                 {
                     var aerialProfile = EnemyReactionConfig.Get(ReactionGesture.FlurryFinisher).Clone();
                     var aerial = EnemyReactionConfig.Get(ReactionGesture.AerialVaultPunch);
@@ -1510,20 +1558,13 @@ public sealed unsafe class MotionCombat : Script
                     aerialProfile.LiftPower = MathF.Max(aerialProfile.LiftPower, 180f);
                     aerialProfile.HeavyImpact = true;
                     aerialProfile.AllowKo = true;
-                    ApplyHit(pc, player, vaultStrikeTarget!, vaultStrikeHand, aerialProfile,
+                    ApplyHit(pc, player, impactTarget!, impactHand, aerialProfile,
                         counter: false, critical: true, isSwing: false, isHead: false,
                         aerialProfile.Damage, allowKo: true, directionalThrow: true, applyLaunch: true,
-                        vaultStrikeLaunchDir,
-                        ComputeContactPoint(vaultStrikeTarget!, vaultStrikeHandWorld, hasHandWorld: true, isHead: false),
+                        impactDir,
+                        ComputeContactPoint(impactTarget!, impactHandWorld, hasHandWorld: true, isHead: false),
                         now, out _, batmanGestureOverride: ReactionGesture.AerialVaultPunch);
                 }
-            }
-
-            if (dtDrop >= 1f)
-            {
-                EndAerialVault(restoreTime: true, playLandAnim: true);
-                hitSlideLockUntil = Math.Max(hitSlideLockUntil, now + 380);
-                bodyStabilizeUntil = Math.Max(bodyStabilizeUntil, now + 380);
                 PulseHaptic(3u, 0.35f, 0.10f, 80f);
             }
             return true;
@@ -1542,26 +1583,28 @@ public sealed unsafe class MotionCombat : Script
             Vector3 toTarget = target.Location - vaultStartPos;
             toTarget.Z = 0f;
             float range = toTarget.Length();
-            if (range > 42f && Vector3.Dot(toTarget, vaultDir) > 0f)
+            if (range > 60f && Vector3.Dot(toTarget, vaultDir) > 0f)
             {
                 vaultDir = toTarget / range;
-                vaultRampPos = vaultStartPos + vaultDir * (range - 42f);
+                vaultRampPos = vaultStartPos + vaultDir * (range - 60f);
             }
             Vector3 groundGoal = Vector3.Lerp(vaultStartPos, vaultRampPos, FreeflowContact.RedirectApproach(approachTime));
             Vector3 approach = groundGoal - player.Location;
             approach.Z = 0f;
             float distance = approach.Length();
-            if (distance > 1f && !MoveSafeChunks(player, approach / distance, MathF.Min(distance, 36f), out _) &&
+            bool blockedApproach = distance > 1f && !MoveSafeChunks(player, approach / distance, MathF.Min(distance, 48f), out _);
+            bool closeEnough = HorizontalDistSq(player.Location, target.Location) <= 135f * 135f;
+            if (blockedApproach && !closeEnough &&
                 !FreeflowContact.ReachedVaultContact(player.Location, target.Location, vaultRampPos, vaultDir))
             {
                 Debug.Log($"AKVR vault cancelled before contact: tick={now} target={target.Ptr} reason=blocked approach");
                 EndAerialVault(restoreTime:true);
                 return false;
             }
-            if (approachTime < 0.88f) return true;
-            if (!FreeflowContact.ReachedVaultContact(player.Location,target.Location,vaultRampPos,vaultDir))
+            if (!blockedApproach && approachTime < 0.85f) return true;
+            if (!closeEnough && !FreeflowContact.ReachedVaultContact(player.Location,target.Location,vaultRampPos,vaultDir))
             {
-                if (approachTime < 1.4f) return true;
+                if (approachTime < 1.85f) return true;
                 Debug.Log($"AKVR vault cancelled before contact: tick={now} target={target.Ptr} gap={Vector3.Distance(player.Location,target.Location):F1} rampError={MathF.Sqrt(HorizontalDistSq(player.Location,vaultRampPos)):F1}");
                 evadeCooldownUntil = now + 150;
                 EndAerialVault(restoreTime:true);
@@ -1584,17 +1627,20 @@ public sealed unsafe class MotionCombat : Script
             vaultRampPos = player.Location;
             Vector3 backToTarget = target.Location - vaultLandPos;
             float travelHeading = MathF.Atan2(vaultDir.Y, vaultDir.X);
+            float travelHeadingDeg = travelHeading * (180f / MathF.PI);
             float targetHeading = MathF.Atan2(backToTarget.Y, backToTarget.X) * (180f / MathF.PI);
             AlignRedirectBody(player, travelHeading);
             if (!HeadsetGaze.TryReadView(out _, out float gazeAtContact))
-                gazeAtContact = travelHeading * (180f / MathF.PI);
+                gazeAtContact = travelHeadingDeg;
             float baseAtContact = gazeAtContact;
             if (_readFpBaseYaw != null && _readFpBaseYaw(&baseAtContact) == 0) baseAtContact = gazeAtContact;
             vaultViewStart = baseAtContact;
-            vaultViewDelta = FreeflowContact.RedirectHeadingDelta(gazeAtContact, targetHeading);
+            vaultViewDelta = FreeflowContact.RedirectTurnDelta(gazeAtContact, targetHeading, -1f);
+            float spinSign = vaultViewDelta < 0f ? -1f : 1f;
+            vaultBodyDelta = FreeflowContact.RedirectTurnDelta(travelHeadingDeg, targetHeading, spinSign);
             vaultTargetHeading = targetHeading;
             if (_redirectHeading != null) _redirectHeading(player.Ptr, vaultViewStart);
-            Debug.Log($"AKVR vault contact: tick={now} target={target.Ptr} player={player.Location} landing={vaultLandPos} viewBase={baseAtContact:F1} turn={vaultViewDelta:F1}");
+            Debug.Log($"AKVR vault contact: tick={now} target={target.Ptr} player={player.Location} landing={vaultLandPos} viewBase={baseAtContact:F1} turn={vaultViewDelta:F1} bodyTurn={vaultBodyDelta:F1}");
             BatmanGestureAnimation.Play(player, ReactionGesture.VaultContact, 0.62f);
             try
             {
@@ -1604,8 +1650,8 @@ public sealed unsafe class MotionCombat : Script
                 DeferOtherEnemyAttacks(manager, player, target);
                 if (cachedVaultCapeSfx is { IsValid: true }) player.StartAudioEvent(cachedVaultCapeSfx);
                 if (cachedVaultGearSfx is { IsValid: true }) player.StartAudioEvent(cachedVaultGearSfx);
-                bool imported = EnemyAnimPlayer.PlayRedirectStumble(target,player);
-                Debug.Log($"AKVR vault enemy reaction dispatched: tick={now} target={target.Ptr} imported={imported}");
+                bool imported = EnemyAnimPlayer.PlayRedirectStumble(target, player, startStage: true);
+                Debug.Log($"AKVR vault enemy stage1 (aerial contact) dispatched: tick={now} target={target.Ptr} imported={imported}");
                 if (!imported)
                 {
                     target.Velocity = new Vector3(vaultDir.X * 100f, vaultDir.Y * 100f, target.Velocity.Z);
@@ -1625,21 +1671,22 @@ public sealed unsafe class MotionCombat : Script
 
         float airTime = Math.Clamp((now - vaultContactAt) / (float)FreeflowContact.RedirectAirMs, 0f, 1f);
         var (travel, lift, turn, descent) = FreeflowContact.SampleRedirectAir(airTime);
-        if (liveEnemy && airTime < FreeflowContact.RedirectDescentStart && now >= vaultNextFloorCheck)
+        // Stage 2: right after Batman impulses off the enemy's chest (~175ms), chain the enemy from
+        // ReDirect_Forward_Aerial into ReDirect_Forward_JumpOff so he stumbles forward with his back facing us.
+        if (!vaultPlayedJumpOff && airTime >= 0.08f)
         {
-            vaultNextFloorCheck = now + 100;
-            if (FreeflowContact.NeedsRedirectLandingUpdate(vaultLandingGoal, target.Location, vaultDir) &&
-                TryPlanRedirectLanding(player, vaultRampPos, target.Location, vaultDir, out var revised))
+            vaultPlayedJumpOff = true;
+            if (liveEnemy)
             {
-                vaultLandingGoal = revised;
-                Debug.Log($"AKVR redirect landing adjusted: tick={now} target={target.Location} goal={revised}");
+                bool chained = EnemyAnimPlayer.PlayRedirectStumble(target, player, startStage: false);
+                Debug.Log($"AKVR vault enemy stage2 (jump-off) dispatched: tick={now} target={target.Ptr} chained={chained}");
             }
         }
-        float frameTime = dt / 1000f;
-        Vector3 landingDelta = vaultLandingGoal - vaultLandPos;
-        float remaining = landingDelta.Length();
-        if (remaining > 0.01f)
-            vaultLandPos += landingDelta * MathF.Min(1f, frameTime * 370f / remaining);
+        // Release enemy yaw lock as soon as the stumble clip finishes so the enemy can naturally turn back toward Batman.
+        if (vaultEnemyFacingOwned && (!liveEnemy || (vaultPlayedJumpOff && now - vaultContactAt >= 650 && !ImportedPosePreview.IsActiveFor(target))))
+            ReleaseRedirectEnemyFacing();
+
+        // Keep aerial trajectory strictly world-locked to the contact-planned landing point (never follow enemy drift).
         Vector3 desiredPos = Vector3.Lerp(vaultRampPos, vaultLandPos, travel);
         desiredPos.Z = vaultRampPos.Z + lift + (vaultLandPos.Z - vaultRampPos.Z) * descent;
         player.SetPhysics(Actor.EPhysics.PHYS_Flying);
@@ -1660,19 +1707,8 @@ public sealed unsafe class MotionCombat : Script
         if (_redirectHeading != null)
         {
             float travelHeading = MathF.Atan2(vaultDir.Y, vaultDir.X) * (180f / MathF.PI);
-            float headingDelta = vaultViewDelta;
-            if (turn > 0f && liveEnemy)
-            {
-                Vector3 toEnemy = target.Location - vaultLandPos;
-                if (travel > 0.55f && HorizontalDistSq(target.Location, player.Location) > 95f * 95f &&
-                    Vector3.Dot(target.Location - player.Location, vaultDir) < -60f)
-                    toEnemy = target.Location - player.Location;
-                float aim = MathF.Atan2(toEnemy.Y, toEnemy.X) * (180f / MathF.PI);
-                headingDelta += Math.Clamp(FreeflowContact.RedirectHeadingDelta(vaultTargetHeading, aim), -45f, 45f);
-            }
-            _redirectHeading(player.Ptr, vaultViewStart + headingDelta * turn);
-            float bodyDelta = FreeflowContact.RedirectHeadingDelta(travelHeading, vaultTargetHeading) + headingDelta - vaultViewDelta;
-            AlignRedirectBody(player, (travelHeading + bodyDelta * turn) * (MathF.PI / 180f));
+            _redirectHeading(player.Ptr, vaultViewStart + vaultViewDelta * turn);
+            AlignRedirectBody(player, (travelHeading + vaultBodyDelta * turn) * (MathF.PI / 180f));
         }
 
         try
@@ -1686,9 +1722,9 @@ public sealed unsafe class MotionCombat : Script
         }
         catch (Exception) { }
 
-        // The standard redirect glides through at normal world speed. The
-        // cape-stunned aerial follow-up owns its own prompt and time dilation.
-        if (vaultAllowsAerial && airTime >= 0.26f && airTime <= 0.78f && ValidTarget(target))
+        // Show the mid-air punch reticle and allow dive-punch on ANY vaulted enemy (matching Arkham Shadow).
+        // Only apply 0.15x slow-mo for cape-stunned aerial follow-ups; standard vaults run at crisp 1.0x world speed.
+        if (airTime >= 0.18f && airTime <= 0.85f && ValidTarget(target))
         {
             if (!vaultPromptShown)
             {
@@ -1696,7 +1732,7 @@ public sealed unsafe class MotionCombat : Script
                 focus = null;
                 currentStep = default;
             }
-            if (player.WorldInfo is { IsValid: true } wi)
+            if (vaultAllowsAerial && player.WorldInfo is { IsValid: true } wi)
             {
                 vaultSlowMoWorld = wi;
                 wi.TimeDilation = 0.15f;
@@ -1856,6 +1892,7 @@ public sealed unsafe class MotionCombat : Script
         vaultPlayer = null;
         vaultPromptShown = false;
         vaultStumbledEnemy = false;
+        vaultPlayedJumpOff = false;
         vaultPostLandLogFrames = 0;
     }
 
@@ -1871,6 +1908,7 @@ public sealed unsafe class MotionCombat : Script
         target.DesiredRotation = facing;
         target.bDesiredRotationSet = true;
         target.bLockDesiredRotation = true;
+        if (vaultPlayer is { IsValid: true } vp) target.IgnoreCollisionWithPawn = vp;
         if (target.Anim is { IsValid: true } anim) anim.StopFaceAt();
     }
 
@@ -1884,6 +1922,7 @@ public sealed unsafe class MotionCombat : Script
             target.bLockDesiredRotation = vaultEnemyPreviousLock;
             target.bDesiredRotationSet = vaultEnemyPreviousDesired;
             target.DesiredRotation = vaultEnemyPreviousRotation;
+            target.IgnoreCollisionWithPawn = null;
         }
         catch (Exception) { }
     }
@@ -2291,6 +2330,8 @@ public sealed unsafe class MotionCombat : Script
                     player.SpawnRainImpactFX(enemy, rainBone, dirRot);
                 }
                 catch (Exception) { }
+                if (spawnedNativeVfx)
+                    WorldIndicatorCapture.Record("punch", enemy.Ptr, critical || isKo || directionalThrow ? 1u : 0u, contact);
                 Debug.Log($"AKVR native hit VFX: ps={impactPs.GetPathName()} spawned={spawnedNativeVfx} crit={critical || isKo || directionalThrow}");
             }
         }
@@ -2788,7 +2829,7 @@ public sealed unsafe class MotionCombat : Script
             {
                 focus = null;
                 currentStep = default;
-                // Keep the real 3D Batclaw gun mesh + NATIVE UE3 HarpoonRope[0] locked from claw muzzle -> enemy chest!
+                // Keep the real 3D Batclaw gun mesh + NATIVE UE3 HarpoonRope[0] locked straight from muzzle -> enemy chest!
                 if (batclawGun is { IsValid: true } heldGun)
                 {
                     try
@@ -2799,7 +2840,7 @@ public sealed unsafe class MotionCombat : Script
                     }
                     catch (Exception) { }
                 }
-                // Pure native UE3 rope ONLY (no fallback texture cable) + flat cyan Pull-Back arrow on top of Batclaw barrel!
+                // Pure native UE3 steel rope ONLY (no custom texture cable) + on-gadget cyan Pull-Back arrow!
                 CounterIndicators.SetBatclawVisual(true, showPullOnHand: true, rightMuzzle, victimChest, drawFallbackCable: false);
 
                 // Detect pull-back yank with right hand (or left hand) toward Batman's chest!
@@ -2820,13 +2861,13 @@ public sealed unsafe class MotionCombat : Script
                 focus = null;
                 currentStep = default;
                 if (EnemyReactionConfig.Get(ReactionGesture.BatclawPull).DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
-                // Keep the native 3D UE3 steel rope taut & reeling in while the enemy is pulled toward Batman!
+                // Keep the native 3D UE3 steel rope taut & straight while reeling the enemy in!
                 if (batclawGun is { IsValid: true } pullingGun)
                 {
                     try { UpdateNativeBatclawRope(pullingGun, player, victim, rightMuzzle, victimChest); }
                     catch (Exception) { }
                 }
-                // Hide the cyan Pull-Back arrow on yank; never show any fallback texture cable!
+                // Hide the cyan Pull-Back arrow on yank; never show any custom texture cable!
                 CounterIndicators.SetBatclawVisual(false, showPullOnHand: false, default, default, drawFallbackCable: false);
 
                 // Allow throwing the punch IMMEDIATELY while the enemy is being pulled toward us!
@@ -2838,18 +2879,17 @@ public sealed unsafe class MotionCombat : Script
                         hands[side].TryMatchDirectionalArrow(now, StrikePrompt.Uppercut, Vector3.UnitX, out _, out _);
                     if (punched)
                     {
-                        ExecuteBatclawTeleportLaunch(pc, player, manager, victim, side, gazeYawDeg, gazeForward, handWorld[side], now);
+                        StartBatclawLunge(pc, player, manager, victim, side, gazeYawDeg, gazeForward, handWorld[side], now);
                         return true;
                     }
                 }
 
-                // 1-to-1 Arkham Shadow: pull the enemy only SLIGHTLY forward (~1.2m yank) so they stay at medium range
-                // with the Punch-To Reticle ready, then your punch teleports Batman right to them for the Slow-Mo Slam!
+                // 1-to-1 Arkham Shadow: pull the enemy ~2.8m toward Batman while keeping medium range for the zip-lunge!
                 Vector3 toPlayer = player.Location - victim.Location;
                 toPlayer.Z = 0f;
                 float dist = toPlayer.Length();
-                float minStop = MathF.Max(140f, player.GetCollisionRadius() + victim.GetCollisionRadius() + 45f);
-                float stopDist = MathF.Max(minStop, batclawPullStartDist - 125f);
+                float minStop = MathF.Max(220f, player.GetCollisionRadius() + victim.GetCollisionRadius() + 120f);
+                float stopDist = MathF.Max(minStop, batclawPullStartDist - 280f);
 
                 if (dist <= stopDist + 14f)
                 {
@@ -2870,7 +2910,7 @@ public sealed unsafe class MotionCombat : Script
             case BatclawPhase.MidAirPunch:
             {
                 // Enemy has been pulled forward with the Arkham Shadow Punch-To Reticle on their chest!
-                // Throwing a punch teleports Batman right to them, flips them floating upside-down in mid-air, and triggers Slow-Mo!
+                // Throwing a punch zip-lunges Batman right to them and triggers the Slow-Mo Hammer-Down Slam!
                 focus = null;
                 currentStep = default;
                 if (EnemyReactionConfig.Get(ReactionGesture.BatclawPull).DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
@@ -2883,9 +2923,39 @@ public sealed unsafe class MotionCombat : Script
                         hands[side].TryMatchDirectionalArrow(now, StrikePrompt.Uppercut, Vector3.UnitX, out _, out _);
                     if (punched)
                     {
-                        ExecuteBatclawTeleportLaunch(pc, player, manager, victim, side, gazeYawDeg, gazeForward, handWorld[side], now);
+                        StartBatclawLunge(pc, player, manager, victim, side, gazeYawDeg, gazeForward, handWorld[side], now);
                         return true;
                     }
+                }
+                return true;
+            }
+
+            case BatclawPhase.Lunging:
+            {
+                focus = null;
+                currentStep = default;
+                CounterIndicators.SetBatclawVisual(false, false, default, default);
+                if (EnemyReactionConfig.Get(ReactionGesture.BatclawLaunch).DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
+
+                Vector3 delta = victim.Location - player.Location;
+                delta.Z = 0f;
+                float dist = delta.Length();
+                float stop = MathF.Max(BatclawLungeStandoff, player.GetCollisionRadius() + victim.GetCollisionRadius() + 46f);
+                if (dist <= stop + 16f)
+                {
+                    Vector3 handPos = handValid[batclawLungeHand] ? handWorld[batclawLungeHand] : eye + gazeForward * 50f;
+                    ExecuteBatclawTeleportLaunch(pc, player, manager, victim, batclawLungeHand, gazeYawDeg, gazeForward, handPos, now);
+                    return true;
+                }
+
+                Vector3 dir = delta / dist;
+                float step = MathF.Min(dist - stop, dtMs * batclawLungeSpeedUuPerMs);
+                MoveSafeChunks(player, dir, step, out float moved);
+                float rem = MathF.Sqrt(HorizontalDistSq(player.Location, victim.Location));
+                if (rem <= stop + 20f || moved < 2f)
+                {
+                    Vector3 handPos = handValid[batclawLungeHand] ? handWorld[batclawLungeHand] : eye + gazeForward * 50f;
+                    ExecuteBatclawTeleportLaunch(pc, player, manager, victim, batclawLungeHand, gazeYawDeg, gazeForward, handPos, now);
                 }
                 return true;
             }
@@ -2894,26 +2964,55 @@ public sealed unsafe class MotionCombat : Script
             {
                 focus = victim;
                 comboEnds = now + 1500;
-                currentStep = new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head);
+                long slowMoAge = now - batclawSlowMoStartedAt;
+                // Delay the Hammer-Down fist cue by ~180ms so the launch starburst flash clears cleanly first (1-to-1 Shadow).
+                if (slowMoAge >= BatclawSlamCueDelayMs)
+                {
+                    if (currentStep.Prompt != StrikePrompt.HammerDown)
+                    {
+                        currentStep = new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head);
+                        promptShownAt = now;
+                    }
+                }
+                else
+                {
+                    currentStep = default;
+                }
                 CounterIndicators.SetBatclawVisual(false, false, default, default);
                 // Keep other enemies circling naturally WITHOUT attacking or interrupting the slow-mo Hammer-Down Slam!
                 var launchTuning = batclawLaunchProfile ?? EnemyReactionConfig.Get(ReactionGesture.BatclawLaunch);
                 if (launchTuning.DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
-                // Keep slow-motion active & smoothly hold the enemy FLOATING UPSIDE-DOWN in mid-air (1-to-1 Arkham Shadow!)
+                // Keep slow-motion active & freeze horizontal knockback drift so enemy hangs rock-steady in place.
                 if (player.WorldInfo is { IsValid: true } wi)
                 {
                     slowMoWorld = wi;
-                    wi.TimeDilation = launchTuning.SlowMo;
+                    wi.TimeDilation = launchTuning.SlowMo > 0.05f ? launchTuning.SlowMo : BatclawSlowMoScale;
                 }
-                UpdateUpsideDownFloat(victim, now);
-                for (int side = 0; side < 2; ++side)
+                try
                 {
-                    if (!handValid[side]) continue;
-                    // Downward Hammer-Down slam gesture (vv)!
-                    if (hands[side].TryMatchDirectionalArrow(now, StrikePrompt.HammerDown, Vector3.UnitX, out _, out float slamSpeed))
+                    if (victim.Velocity.X != 0f || victim.Velocity.Y != 0f)
+                        victim.Velocity = new Vector3(0f, 0f, victim.Velocity.Z);
+                    if (victim.Acceleration.X != 0f || victim.Acceleration.Y != 0f)
+                        victim.Acceleration = new Vector3(0f, 0f, victim.Acceleration.Z);
+                    // Cancel native UE3 hit-reaction root-motion capsule drift so the slow-mo hang stays rock-steady.
+                    Vector3 drift = batclawHangOrigin - victim.Location;
+                    drift.Z = 0f;
+                    if (drift.LengthSquared() > 4f && drift.LengthSquared() < 120f * 120f)
+                        victim.Move(drift);
+                }
+                catch (Exception) { }
+                UpdateUpsideDownFloat(victim, now);
+                if (slowMoAge >= 120L)
+                {
+                    for (int side = 0; side < 2; ++side)
                     {
-                        ExecuteBatclawSlowMoSlam(pc, player, victim, side, slamSpeed, gazeForward, handWorld[side], now);
-                        return true;
+                        if (!handValid[side]) continue;
+                        // Downward Hammer-Down slam gesture (vv)!
+                        if (hands[side].TryMatchDirectionalArrow(now, StrikePrompt.HammerDown, Vector3.UnitX, out _, out float slamSpeed))
+                        {
+                            ExecuteBatclawSlowMoSlam(pc, player, victim, side, slamSpeed, gazeForward, handWorld[side], now);
+                            return true;
+                        }
                     }
                 }
                 return true;
@@ -2969,6 +3068,7 @@ public sealed unsafe class MotionCombat : Script
                 // Prevent GadgetPoseOverride from redirecting FireHarpoonProjectile onto a random wall/surface!
                 GadgetPoseOverride.SuppressNextHarpoonAimRedirect = true;
                 gun.FireHarpoonProjectile(0, chestPos);
+                PinBatclawProjectile(gun, chestPos);
             }
             catch (Exception) { }
         }
@@ -3044,6 +3144,31 @@ public sealed unsafe class MotionCombat : Script
         Debug.Log("AKVR Batclaw enemy pulled -> Punch-To Reticle ready for Teleport Launch!");
     }
 
+    private void StartBatclawLunge(RPlayerControllerCombat pc, RPawnPlayerBm player, RBMCombatManager manager,
+        RPawnVillain victim, int handSide, float gazeYawDeg, Vector3 gazeForward, Vector3 handWorldPos, long now)
+    {
+        StowBatclawGunOnly();
+        CounterIndicators.SetBatclawVisual(false, false, default, default);
+        if (EnemyReactionConfig.Get(ReactionGesture.BatclawLaunch).DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
+
+        Vector3 delta = victim.Location - player.Location;
+        delta.Z = 0f;
+        float dist = delta.Length();
+        float stop = MathF.Max(BatclawLungeStandoff, player.GetCollisionRadius() + victim.GetCollisionRadius() + 46f);
+        if (dist <= stop + 18f)
+        {
+            ExecuteBatclawTeleportLaunch(pc, player, manager, victim, handSide, gazeYawDeg, gazeForward, handWorldPos, now);
+            return;
+        }
+
+        batclawPhase = BatclawPhase.Lunging;
+        batclawLungeHand = handSide;
+        batclawLungeSpeedUuPerMs = MathF.Max(BatclawLungeMinSpeedUuPerMs, (dist - stop) / BatclawLungeDurationMs);
+        batclawPhaseEnds = now + 240;
+        FaceTargetYaw(pc, player, victim, gazeYawDeg, minDeltaDeg: 8f);
+        Debug.Log($"AKVR Batclaw zip-lunge start dist={dist:F0}uu stop={stop:F0}uu speed={batclawLungeSpeedUuPerMs:F2}uu/ms");
+    }
+
     private void ExecuteBatclawTeleportLaunch(RPlayerControllerCombat pc, RPawnPlayerBm player, RBMCombatManager manager,
         RPawnVillain victim, int handSide, float gazeYawDeg, Vector3 gazeForward, Vector3 handWorldPos, long now)
     {
@@ -3053,17 +3178,23 @@ public sealed unsafe class MotionCombat : Script
         batclawLaunchProfile = launch;
         if (launch.DeferOthers) DeferOtherEnemyAttacks(manager, player, victim);
 
-        // 1-to-1 Arkham Shadow: Batman TELEPORTS right up to the pulled enemy and faces them cleanly!
-        TeleportToStandoff(player, victim);
+        // Ensure clean arm's-reach standoff & facing (1.20m) so enemy upper body & outstretched arms frame cleanly.
+        Vector3 toEnemy = victim.Location - player.Location;
+        toEnemy.Z = 0f;
+        float dist = toEnemy.Length();
+        float stop = MathF.Max(BatclawLungeStandoff, player.GetCollisionRadius() + victim.GetCollisionRadius() + 46f);
+        if (dist > stop + 14f)
+            MoveSafeChunks(player, toEnemy / dist, dist - stop, out _);
         FaceTargetYaw(pc, player, victim, gazeYawDeg, minDeltaDeg: 8f);
 
         Vector3 fwd = victim.Location - player.Location;
         fwd.Z = 0f;
         fwd = fwd.LengthSquared() > 1f ? Vector3.Normalize(fwd) : Vector3.UnitX;
+        FaceActorToward(victim, -fwd);
         Vector3 launchDir = Vector3.Normalize(fwd * 0.35f + Vector3.UnitZ * 0.94f);
 
         // Non-lethal AIRBORNE launch punch: keep pose-driven (directionalThrow: false so RDmgType_BeatDown runs
-        // and bCanBeHitInCombat stays true during 0.25x Slow-Mo!) while Beatdown_Strike_End_01 launches them upside-down!
+        // and bCanBeHitInCombat stays true during slow-mo).
         bool launchHead = launch.TargetBone != "Chest";
         if (!ApplyHit(pc, player, victim, handSide, launch, counter: false, critical: false, isSwing: false, isHead: launchHead,
             launch.Damage, allowKo: false, directionalThrow: false, applyLaunch: false, launchDir,
@@ -3099,16 +3230,17 @@ public sealed unsafe class MotionCombat : Script
         if (player.WorldInfo is { IsValid: true } wi)
         {
             slowMoWorld = wi;
-            wi.TimeDilation = launch.SlowMo;
+            wi.TimeDilation = launch.SlowMo > 0.05f ? launch.SlowMo : BatclawSlowMoScale;
         }
-        long floatMs = Math.Max(300L, (long)launch.FloatMs);
+        long floatMs = launch.FloatMs > 0f ? Math.Max(300L, (long)launch.FloatMs) : BatclawDefaultFloatMs;
+        batclawHangOrigin = victim.Location;
         batclawPhase = BatclawPhase.SlowMoSlam;
         batclawPhaseEnds = now + floatMs;
         focus = victim;
-        currentStep = new ComboPromptStep(StrikePrompt.HammerDown, StrikeZone.Head);
+        currentStep = default; // Hammer-Down cue pops in cleanly after BatclawSlamCueDelayMs (~180ms)
         promptShownAt = now;
         comboEnds = now + floatMs;
-        Debug.Log($"AKVR Batclaw launch entered slow-motion slam window; legacyMeshFlip={wantsCustomFlip}");
+        Debug.Log($"AKVR Batclaw launch entered slow-motion slam window ({floatMs}ms); legacyMeshFlip={wantsCustomFlip}");
     }
 
     private void UpdateUpsideDownFloat(RPawnVillain victim, long now)
@@ -3259,7 +3391,7 @@ public sealed unsafe class MotionCombat : Script
 
         Vector3 fwd = new(gazeForward.X, gazeForward.Y, 0f);
         fwd = fwd.LengthSquared() > 0.001f ? Vector3.Normalize(fwd) : Vector3.UnitX;
-        Vector3 slamDir = Vector3.Normalize(fwd * 0.45f - Vector3.UnitZ * 0.89f);
+        Vector3 slamDir = Vector3.Normalize(fwd * 0.25f - Vector3.UnitZ * 0.97f);
 
         // Restore walking physics & hit eligibility just before ApplyHit so DamagedBy ALWAYS accepts the Slow-Mo Slam finisher!
         try
@@ -3270,12 +3402,16 @@ public sealed unsafe class MotionCombat : Script
         }
         catch (Exception) { }
 
-        // Massive Batclaw Slam finisher (RDmgType_BatClawSlamSuper) -> slams the floating enemy straight down into the pavement!
+        // Massive Batclaw Slam finisher -> plays exact Arkham Shadow Batclaw_Followup_020_KDwn straight into the floor!
         var slam = EnemyReactionConfig.Get(ReactionGesture.BatclawSlowMoSlam);
         bool slamHead = slam.TargetBone != "Chest";
-        ApplyHit(pc, player, victim, handSide, slam, counter: false, critical: true, isSwing: false, isHead: slamHead,
+        if (!ApplyHit(pc, player, victim, handSide, slam, counter: false, critical: true, isSwing: false, isHead: slamHead,
             slam.Damage, allowKo: slam.AllowKo && !slam.KeepStanding, directionalThrow: true, applyLaunch: true, slamDir,
-            ComputeContactPoint(victim, handWorldPos, hasHandWorld: true, isHead: slamHead), now, out _);
+            ComputeContactPoint(victim, handWorldPos, hasHandWorld: true, isHead: slamHead), now, out _))
+        {
+            EnemyAnimPlayer.Arm(victim, slam, 0, faceTarget: player);
+            EnemyAnimPlayer.Commit(victim);
+        }
         PulseHaptic(3u, 1.0f, 0.65f, 70f);
 
         focus = null;
@@ -3380,46 +3516,35 @@ public sealed unsafe class MotionCombat : Script
             rope.SetHidden(false);
 
             // Pin the 3-prong claw projectile right onto the enemy's chest & mark bFixed=true to stop flight curve!
-            try
-            {
-                var projs = gun.Projectile;
-                if (projs.Count > 0 && projs[0] is { IsValid: true } proj0)
-                {
-                    proj0.bFixed = true;
-                    proj0.WiggleSize = 0f;
-                    proj0.WiggleOffset = 0f;
-                    proj0.WigglePeriod = 0f;
-                    proj0.FireSpeed = 0f;
-                    proj0.SetLocation(victimChest);
-                    proj0.Velocity = default;
-                }
-                for (int i = 1; i < projs.Count; ++i)
-                {
-                    if (projs[i] is { IsValid: true } extraProj) extraProj.Hide(true);
-                }
-            }
-            catch (Exception) { }
+            PinBatclawProjectile(gun, victimChest);
 
-            // Rebuild the rope spline straight once after FireHarpoonProjectile so zero leftover lateral curve remains!
+            // Force native RSimpleRopeComponent to a SINGLE straight taut segment (RopeSectionLength > span => 2 endpoints,
+            // zero intermediate sag nodes, zero spline curve, continuous auto-length with 0 slack!).
             float span = MathF.Max(Vector3.Distance(muzzleWorld, victimChest), 20f);
+            float singleSection = MathF.Max(span * 1.5f, 1500f);
             rope.SetNoCollisions();
+            rope.RopeSplinePath = null;
             rope.bEnableRopeSpooling = false;
             rope.SpoolEffectStength = 0f;
             rope.RopeSphereWeight = 0f;
+            rope.RopeStretch = 0f;
             rope.AutoRopeLengthSlackRatio = 0f;
             rope.AutoRopeLengthMinLength = 10f;
-            rope.AutoRopeLengthMaxLength = span;
+            rope.AutoRopeLengthMaxLength = singleSection;
+            rope.RopeLengthControlType = RRopeComponentBase.ERopeLengthControlType.ROPELENGTHCONTROLTYPE_ContinuousAutoLength;
             rope.RopeLength = span;
-            rope.RopeSectionLength = span;
+            rope.RopeSectionLength = singleSection;
+            // Attach End1/End2 using world-space component coords (AttachBone = default) so muzzleWorld -> victimChest
+            // stays pinned to the exact Batclaw muzzle and enemy chest while singleSection keeps the native rope laser-straight.
             rope.AttachRopeEnd1WorldSpace(player, muzzleWorld, default, player.Mesh, 0f);
             rope.AttachRopeEnd2WorldSpace(victim, victimChest, default, victim.Mesh, 0f);
             if (!batclawRopeStraightened || !rope.GetIsRopeInitialised())
             {
+                try { gun.ProjectileReachedDest(0); } catch (Exception) { }
                 try { rope.FinaliseRope(); } catch (Exception) { }
                 rope.InitialiseRope();
                 batclawRopeStraightened = true;
             }
-            rope.SetGradualRopeLengthChange(span, (RRopeComponentBase.ERopeLengthChangeType)0, 0.01f);
             rope.UpdateRope();
             return true;
         }
@@ -3456,6 +3581,29 @@ public sealed unsafe class MotionCombat : Script
             GadgetPoseOverride.HolsterRelease("batclaw stowed");
         }
         batclawGun = null;
+    }
+
+    private static void PinBatclawProjectile(RHarpoonGun gun, Vector3 victimChest)
+    {
+        try
+        {
+            var projs = gun.Projectile;
+            if (projs.Count > 0 && projs[0] is { IsValid: true } proj0)
+            {
+                proj0.bFixed = true;
+                proj0.WiggleSize = 0f;
+                proj0.WiggleOffset = 0f;
+                proj0.WigglePeriod = 0f;
+                proj0.FireSpeed = 0f;
+                proj0.SetLocation(victimChest);
+                proj0.Velocity = default;
+            }
+            for (int i = 1; i < projs.Count; ++i)
+            {
+                if (projs[i] is { IsValid: true } extraProj) extraProj.Hide(true);
+            }
+        }
+        catch (Exception) { }
     }
 
     private static void HideNativeBatclawRope(RHarpoonGun gun)

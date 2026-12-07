@@ -38,6 +38,7 @@ bool akvr_camera_sample_arm_bones(hud_attachments::RigPose& out);
 #include <cstdio>         // camera trace CSV dump
 #include <cstdlib>
 #include <atomic>
+#include "world_view_trace.h"
 #include <MinHook.h>      // projVR: whole-function hook on BuildProjectionMatrix
 
 extern volatile LONG g_charWanted, g_charOk; extern volatile float g_charPos[3], g_charHead[3];   // CHARPOS (defined near akvr_camera_game_fov)
@@ -631,6 +632,13 @@ namespace
     struct FpGestureView { uintptr_t pawn; ULONGLONG tick; };
     akvr::AtomicSnapshot<FpGestureView> g_fpGestureView;
     akvr::AtomicSnapshot<FpGestureView> g_fpRedirectLanding;
+
+    bool read_fp_gesture_view(uintptr_t pawn, ULONGLONG now)
+    {
+        FpGestureView gesture{};
+        return pawn && g_fpGestureView.read(gesture) && gesture.pawn == pawn &&
+            gesture.tick && now >= gesture.tick && now - gesture.tick <= 150;
+    }
     struct FpRedirectHeading { uintptr_t pawn; ULONGLONG tick; float degrees; };
     akvr::AtomicSnapshot<FpRedirectHeading> g_fpRedirectHeading;
 
@@ -642,10 +650,24 @@ namespace
     }
     uintptr_t g_fpGesturePawn = 0, g_fpGestureMesh = 0;
     float g_fpGestureOffset[3] = {};
+    float g_fpGestureYaw = 0.0f;
     bool g_fpGestureHasOffset = false;
     float g_fpGestureWeight = 0.0f;
     struct TorsoAnchor { uintptr_t mesh, pawn; ULONGLONG tick; float offset[3]; };
     akvr::AtomicSnapshot<TorsoAnchor> g_fpTorsoAnchor;
+    struct GrappleBodyAnchor {
+        uintptr_t mesh, pawn;
+        ULONGLONG tick;
+        late_camera::Vec offset;
+        int32_t yaw;
+    };
+    akvr::AtomicSnapshot<GrappleBodyAnchor> g_grappleBodyAnchor;
+
+    bool read_grapple_body_anchor(GrappleBodyAnchor& anchor) {
+        return g_grappleBodyAnchor.read(anchor) && anchor.tick && GetTickCount64() - anchor.tick < 100 &&
+            akvr_fp_active() && !akvr_xr_screen_frozen() && !akvr_xr_pause_live() &&
+            !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected();
+    }
     struct TorsoLean { uint64_t tick, tracking; float world[3]; };
     akvr::AtomicSnapshot<TorsoLean> g_fpTorsoLean;
     uintptr_t g_fpBobMesh = 0, g_fpBobPawn = 0, g_fpBobController = 0;
@@ -657,6 +679,25 @@ namespace
     std::atomic<bool> g_fpActive{false};
     std::atomic<ULONGLONG> g_fpActiveAt{0};
     std::atomic<bool> g_fpGrappling{false};
+    std::atomic<ULONGLONG> g_fpGlideLevelAt{0};
+    bool fp_glide_level() {
+        const auto tick = g_fpGlideLevelAt.load();
+        return tick && GetTickCount64() - tick < 100 && akvr_fp_active();
+    }
+    struct GrappleArmView { uintptr_t pawn; ULONGLONG tick; int phase; };
+    akvr::AtomicSnapshot<GrappleArmView> g_grappleArmView;
+    struct GrappleEye {
+        uintptr_t pawn = 0;
+        ULONGLONG grappleAt = 0, releaseAt = 0;
+        late_camera::GrappleTraversal sequence;
+        bool railExitPending = false;
+        bool sampled = false, boostedGlide = false;
+        float offset[3]{};
+        bool lowEyeActive = false, yawValid = false;
+        float lowEyeZ = 0.f;
+        int32_t yaw = 0;
+        ULONGLONG lowEyeReleaseAt = 0;
+    } g_grappleEye;
     // CHALLENGEFP: pre-fight combat challenges stay 3rd-person with head visible, then smoothly
     // glide into 1st-person (hiding head + engaging IK) when fighting begins.
     std::atomic<int> g_fpChallengeDefer{0};
@@ -688,6 +729,19 @@ namespace
     struct FpViewYawSample { uint64_t tick; int32_t yaw; };
     akvr::AtomicSnapshot<FpViewYawSample> g_fpViewYaw;
     late_camera::ViewYaw g_fpYawAccumulator;
+    late_camera::GrappleHeading g_grappleHeading;
+    uintptr_t g_grappleHeadingPawn = 0;
+    late_camera::Vec g_grappleCameraOffset{};
+    bool g_grappleCameraOffsetValid = false;
+    late_camera::Vec g_grappleTorsoOffset{};
+    uintptr_t g_grappleTorsoMesh = 0;
+    std::atomic<ULONGLONG> g_grappleHeadingAt{0};
+    struct GrappleRailExit { uintptr_t pawn, controller; ULONGLONG tick; };
+    akvr::AtomicSnapshot<GrappleRailExit> g_grappleRailExit;
+    bool fp_grapple_heading_live() {
+        const auto tick = g_grappleHeadingAt.load();
+        return tick && GetTickCount64() - tick < 100;
+    }
     uintptr_t g_fpYawPawn = 0, g_fpYawMesh = 0, g_fpYawCamera = 0;
 
     bool read_fp_view_yaw(int32_t& yaw)
@@ -794,12 +848,6 @@ namespace
     constexpr int kFpHeadN = (int)(sizeof(kFpHeadNames) / sizeof(kFpHeadNames[0]));
     uint64_t g_fpHeads[kFpHeadN] = {};
     int g_fpHeadIdx = 0;
-    const wchar_t* const kFpArmNames[6] = {
-        L"Bip01_L_UpperArm", L"Bip01_L_Forearm", L"Bip01_L_Hand",
-        L"Bip01_R_UpperArm", L"Bip01_R_Forearm", L"Bip01_R_Hand",
-    };
-    uint64_t g_fpArmBones[6] = {};
-    float g_fpGrappleClear[3] = {};
     bool fp_bone(uintptr_t mesh, float out[3]) { return fp_bone_named(mesh, g_fpHead, out); }
     bool fp_origin(uintptr_t mesh, float o[3])
     {
@@ -818,11 +866,6 @@ namespace
         {
             __try { ((FpNameFn)(g_fpExe + 0xF38AE0))(&g_fpHeads[i], kFpHeadNames[i], 0); }
             __except (EXCEPTION_EXECUTE_HANDLER) { g_fpHeads[i] = 0; }
-        }
-        for (int i = 0; i < 6; ++i)
-        {
-            __try { ((FpNameFn)(g_fpExe + 0xF38AE0))(&g_fpArmBones[i], kFpArmNames[i], 0); }
-            __except (EXCEPTION_EXECUTE_HANDLER) { g_fpArmBones[i] = 0; }
         }
         g_fpHead = g_fpHeads[0];
         return g_fpHead != 0;
@@ -965,7 +1008,7 @@ namespace
         if (!have) { ++g_fpMisses; g_fpOffOk = false; return false; }
         return true;
     }
-    constexpr uintptr_t kControllerPawn = 668, kPawnLocation = 196, kPawnYaw = 212;
+    constexpr uintptr_t kControllerPawn = 668, kPawnLocation = 196, kPawnYaw = 212, kDrivenVehicle = 812;
     bool fp_gadget_wheel_open(const FpWheelView& view)
     {
         // Steam layout from BmSDK: RPlayerController.RadialGadgetSelect and
@@ -1034,11 +1077,11 @@ namespace
              fp_class_is(name, "RSpecialMoveInstance_GrappleThruGrate"));
         return s_grapple;
     }
-    bool fp_on_foot_pawn(float root[3], float& yaw, bool& standing, bool& lowPose, bool& traversal, bool& crouchFraming, bool& smoothSteps, bool& stabilizeLowPose, bool& railingTraversal, bool& grappling)
+    bool fp_on_foot_pawn(float root[3], float& yaw, bool& standing, bool& lowPose, bool& traversal, bool& crouchFraming, bool& smoothSteps, bool& stabilizeLowPose, bool& railingTraversal, bool& grappling, bool& gliding, bool& sliding, int& grapplePhase)
     {
         // Layouts from the BmSDK bindings for the executable checked by fp_init.
         constexpr uintptr_t kClass = 68;
-        constexpr uintptr_t kController = 700, kDrivenVehicle = 812;
+        constexpr uintptr_t kController = 700;
         constexpr uintptr_t kPhysics = 283, kVelocity = 444, kPawnFlags = 936;
         constexpr uintptr_t kHealth = 1144, kCurrentSpecialMove = 2768, kTraversalFlags = 7428;
         constexpr uintptr_t kCurrentHidePoint = 2340;
@@ -1047,7 +1090,7 @@ namespace
         constexpr uint32_t kCinematic = 1u << 16;
         constexpr uint32_t kIsGrappling = 1u << 20;
         constexpr uint32_t kIsGliding = 1u << 21;
-        constexpr uint8_t kWalking = 1, kFalling = 2, kFlying = 4;
+        constexpr uint8_t kWalking = 1, kFalling = 2, kFlying = 4, kCustom = 13;
         const uintptr_t pawn = g_fpActor, pc = g_fpPc;
         uintptr_t controlled = 0, owner = 0, pawnClass = 0, controllerClass = 0;
         if (!pc || !pawn || !fp_rd(pc + kControllerPawn, controlled) || controlled != pawn ||
@@ -1082,11 +1125,9 @@ namespace
             // GADGETFP: every gadget aim (Batarang hold-to-aim, stock LT aim, any other gadget) keeps the
             // headset view, tracked arms and hidden head, so the gadget flags no longer end on-foot play.
             if (*(const int32_t*)(pawn + kHealth) <= 0 || *(const uintptr_t*)(pawn + kDrivenVehicle) ||
-                (traversalFlags & kIsGliding) ||
                 (*(const uint32_t*)(pc + kCinematicFlags) & kCinematic)) return false;
 
             const uintptr_t specialMove = *(const uintptr_t*)(pawn + kCurrentSpecialMove);
-            const bool isGrappling = (traversalFlags & kIsGrappling) != 0 || fp_grapple_move(specialMove);
 
             // Perches can use their own physics or a special move. Treat them as
             // on-foot for headset pitch, but keep the eye on the animated head.
@@ -1095,26 +1136,65 @@ namespace
                 (controllerFlags & kForceCrouch);
             FpTraversal observation{};
             const auto now = GetTickCount64();
-            const bool animatedTraversal = g_fpTraversal.read(observation) && observation.pawn == pawn &&
+            const bool observed = g_fpTraversal.read(observation) && observation.pawn == pawn &&
                 observation.tick && now - observation.tick < 100;
+            const int actions = observed ? observation.flags : 0;
+            gliding = (traversalFlags & kIsGliding) || (actions & 16);
+            sliding = !gliding && (actions & 32);
+            if (g_grappleEye.pawn != pawn) {
+                g_grappleEye = {};
+                g_grappleEye.pawn = pawn;
+            }
+            const bool recentGrapple = g_grappleEye.sequence.lastPull &&
+                now - g_grappleEye.sequence.lastPull < 400;
+            const bool isGrappling = !gliding && ((traversalFlags & kIsGrappling) ||
+                (actions & 4) || fp_grapple_move(specialMove) || (recentGrapple && (actions & 8)));
+            const float* location = (const float*)(pawn + kPawnLocation);
+            for (int axis = 0; axis < 3; ++axis) root[axis] = location[axis];
+            const bool rootValid = std::fabs(root[0]) < 1e7f && std::fabs(root[1]) < 1e7f &&
+                std::fabs(root[2]) < 1e7f;
+            if (gliding || !rootValid) {
+                g_grappleEye.sequence = {};
+                g_grappleEye.railExitPending = false;
+                gliding = gliding && rootValid;
+                return false;
+            }
+
+            const float* velocity = (const float*)(pawn + kVelocity);
+            const bool airborne = physics == kCustom || physics == kFalling || physics == kFlying;
+            grapplePhase = g_grappleEye.sequence.update(now, isGrappling, (actions & (64 | 1)) != 0, airborne, velocity[2]);
+            const bool animatedTraversal = observed && ((actions & 3) || actions == 0);
+            if (grapplePhase && (actions & (1 | 128))) g_grappleEye.railExitPending = true;
+            if (g_grappleEye.railExitPending && physics == kWalking && !specialMove &&
+                !perched && !animatedTraversal && !isGrappling) {
+                // Rail alignment belongs to the native move until ordinary walking resumes.
+                g_grappleEye.railExitPending = false;
+                if (g_grappleHeadingPawn == pawn && g_grappleHeading.lastViewAt) {
+                    auto& controlYaw = *reinterpret_cast<int32_t*>(pc + kPawnYaw);
+                    controlYaw = g_grappleHeading.yaw;
+                    g_fpYawAccumulator.heading = static_cast<uint16_t>(controlYaw);
+                    g_fpYawAccumulator.previous = static_cast<uint16_t>(controlYaw);
+                    g_grappleRailExit.publish({pawn, pc, now});
+                }
+            }
             const bool crouchedTraversal = animatedTraversal && (observation.flags & 1) != 0;
             const bool hangingTraversal = animatedTraversal && (observation.flags & 2) != 0;
-            const bool poseAttached = !isGrappling && (perched || crouched || animatedTraversal);
+            const bool poseAttached = !isGrappling && (perched || crouched || animatedTraversal || sliding);
             const bool keepGadgetIk = akvr_gadget_keep_ik_active();
             FpRedirectHeading redirect{};
             const bool midRedirect = read_fp_redirect_heading(pawn, redirect);
-            const bool allowedMove = !specialMove || keepGadgetIk || isGrappling || midRedirect || fp_gadget_move(specialMove);
-            if (!isGrappling && !poseAttached &&
+            const bool trackedCombat = read_fp_gesture_view(pawn, now);
+            const bool allowedMove = !specialMove || keepGadgetIk || isGrappling || midRedirect ||
+                trackedCombat || fp_gadget_move(specialMove);
+            if (!isGrappling && !grapplePhase && !poseAttached &&
                 ((physics != kWalking && !keepGadgetIk &&
-                  !((physics == kFalling || physics == kFlying) && (midRedirect || g_fpRemoveLocomotionBob.load()))) ||
+                  !((physics == kFalling || physics == kFlying) &&
+                    (midRedirect || trackedCombat || g_fpRemoveLocomotionBob.load()))) ||
                  !allowedMove)) return false;
-            const float* location = (const float*)(pawn + kPawnLocation);
-            const float* velocity = (const float*)(pawn + kVelocity);
             standing = !isGrappling && physics == kWalking &&
                 velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2] < 100.0f;
             smoothSteps = !isGrappling && (physics == kWalking ||
                 (physics == kFalling && velocity[2] <= 0.f && velocity[2] >= -250.f));
-            for (int axis = 0; axis < 3; ++axis) root[axis] = location[axis];
             const auto yawUnits = static_cast<uint16_t>(*(const int32_t*)(pawn + kPawnYaw));
             yaw = yawUnits * ROT2DEG * DEG2RAD;
             lowPose = poseAttached;
@@ -1125,105 +1205,43 @@ namespace
             grappling = isGrappling;
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-        return std::fabs(root[0]) < 1e7f && std::fabs(root[1]) < 1e7f && std::fabs(root[2]) < 1e7f;
+        return true;
     }
 
-    // GRAPPLECLEAR: during the native grapple-fly animation, Batman's raised grappling arm
-    // and shoulder can sweep through the first-person near plane (showing the hollow inside
-    // of the arm mesh). Smoothly nudge the eye just outside the closest arm capsule so the
-    // native animation plays untouched without near-plane clipping.
-    void fp_apply_grapple_arm_clearance(uintptr_t mesh, float eye[3], float eyeYaw, float unitsPerCm, float dt, bool grappling)
-    {
-        float desired[3] = { 0.0f, 0.0f, 0.0f };
-        if (grappling && mesh && unitsPerCm > 0.0f)
-        {
-            const float cy = std::cos(eyeYaw), sy = std::sin(eyeYaw);
-            const float fwd[3] = { cy, sy, 0.0f };
-            const float right[3] = { -sy, cy, 0.0f };
-            float p[3] = { eye[0], eye[1], eye[2] };
-
-            auto pushFromSegment = [&](const float a[3], const float b[3], float radius, const float escape[3]) {
-                const float ab[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
-                const float abLenSq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
-                if (abLenSq < 1e-4f) return;
-                float t = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1] + (p[2] - a[2]) * ab[2]) / abLenSq;
-                t = std::clamp(t, 0.0f, 1.0f);
-                const float q[3] = { a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t };
-                float v[3] = { p[0] - q[0], p[1] - q[1], p[2] - q[2] };
-                const float distSq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-                if (distSq >= radius * radius) return;
-                const float dist = std::sqrt(distSq);
-                float dir[3];
-                if (dist > 0.5f) {
-                    dir[0] = v[0] / dist; dir[1] = v[1] / dist; dir[2] = v[2] / dist;
-                } else {
-                    dir[0] = escape[0]; dir[1] = escape[1]; dir[2] = escape[2];
-                }
-                const float align = dir[0] * escape[0] + dir[1] * escape[1] + dir[2] * escape[2];
-                if (align < 0.45f) {
-                    dir[0] += escape[0] * 1.1f;
-                    dir[1] += escape[1] * 1.1f;
-                    dir[2] += escape[2] * 1.1f;
-                    const float n = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
-                    if (n > 1e-4f) { dir[0] /= n; dir[1] /= n; dir[2] /= n; }
-                }
-                p[0] = q[0] + dir[0] * radius;
-                p[1] = q[1] + dir[1] * radius;
-                p[2] = q[2] + dir[2] * radius;
-            };
-
-            const float upperRadius = 26.0f * unitsPerCm;
-            const float forearmRadius = 22.0f * unitsPerCm;
-            for (int side = 0; side < 2; ++side)
-            {
-                const int base = side * 3;
-                if (!g_fpArmBones[base] || !g_fpArmBones[base + 1] || !g_fpArmBones[base + 2]) continue;
-                float upper[3], forearm[3], hand[3];
-                if (!fp_bone_named(mesh, g_fpArmBones[base], upper) ||
-                    !fp_bone_named(mesh, g_fpArmBones[base + 1], forearm) ||
-                    !fp_bone_named(mesh, g_fpArmBones[base + 2], hand))
-                    continue;
-                // Escape away from the clipping arm's side, slightly up and forward.
-                const float sideSign = side == 0 ? 1.0f : -1.0f;
-                float escape[3] = {
-                    sideSign * 0.65f * right[0] + 0.46f * fwd[0],
-                    sideSign * 0.65f * right[1] + 0.46f * fwd[1],
-                    0.60f
-                };
-                const float eLen = std::sqrt(escape[0] * escape[0] + escape[1] * escape[1] + escape[2] * escape[2]);
-                if (eLen > 1e-4f) { escape[0] /= eLen; escape[1] /= eLen; escape[2] /= eLen; }
-                pushFromSegment(upper, forearm, upperRadius, escape);
-                pushFromSegment(forearm, hand, forearmRadius, escape);
-            }
-
-            desired[0] = p[0] - eye[0];
-            desired[1] = p[1] - eye[1];
-            desired[2] = p[2] - eye[2];
-            const float maxShift = 30.0f * unitsPerCm;
-            const float shiftLen = std::sqrt(desired[0] * desired[0] + desired[1] * desired[1] + desired[2] * desired[2]);
-            if (shiftLen > maxShift && shiftLen > 1e-4f) {
-                const float s = maxShift / shiftLen;
-                desired[0] *= s; desired[1] *= s; desired[2] *= s;
-            }
-        }
-
-        if (dt <= 0.0f || dt > 0.5f) {
-            for (int i = 0; i < 3; ++i) g_fpGrappleClear[i] = desired[i];
-        } else {
-            const float curSq = g_fpGrappleClear[0] * g_fpGrappleClear[0] + g_fpGrappleClear[1] * g_fpGrappleClear[1] + g_fpGrappleClear[2] * g_fpGrappleClear[2];
-            const float desSq = desired[0] * desired[0] + desired[1] * desired[1] + desired[2] * desired[2];
-            const float tau = desSq > curSq ? 0.035f : 0.14f;
-            const float a = 1.0f - std::exp(-dt / tau);
-            for (int i = 0; i < 3; ++i)
-                g_fpGrappleClear[i] += (desired[i] - g_fpGrappleClear[i]) * a;
-        }
-        for (int i = 0; i < 3; ++i) eye[i] += g_fpGrappleClear[i];
-    }
-
-    bool fp_eye(uintptr_t camera, float eye[3], const float cam[3], bool& level)
+    bool fp_eye(uintptr_t camera, float eye[3], const float cam[3], bool& level, bool& gliding, int& grappleArmPhase)
     {
         float head[3] = {}, org[3] = {};
-        if (!fp_body(head, org, cam)) { g_fpAimOnFoot.store(false); g_fpGrappling.store(false); g_fpGrappleClear[0] = g_fpGrappleClear[1] = g_fpGrappleClear[2] = 0.0f; g_fpLocomotionBob.interrupt(); g_fpCrouchBlend.reset(); g_fpTorsoAnchor.publish({}); return false; }
+        if (!fp_body(head, org, cam)) {
+            // Camera target changes can briefly hide the head bone even while
+            // the same player pawn is still crossing the ledge.
+            const auto recentView = g_fpActiveAt.load();
+            if (g_grappleEye.sampled && g_grappleEye.sequence.lastPull && recentView &&
+                GetTickCount64() - recentView < 100 && akvr_xr_head_tracking_generation() &&
+                !akvr_xr_pause_live() && !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected() &&
+                !akvr_xr_screen_frozen() && !akvr_gamepad_menu()) {
+                const auto previousActor = g_fpActor;
+                g_fpActor = g_grappleEye.pawn;
+                float root[3], yaw;
+                bool standing, lowPose, traversal, crouchFraming, smoothSteps, stabilizeLowPose;
+                bool railing, grappling = false, sliding;
+                if (fp_on_foot_pawn(root, yaw, standing, lowPose, traversal, crouchFraming, smoothSteps,
+                    stabilizeLowPose, railing, grappling, gliding, sliding, grappleArmPhase) && grappleArmPhase) {
+                    for (int axis = 0; axis < 3; ++axis) eye[axis] = root[axis] + g_grappleEye.offset[axis];
+                    g_fpGrappling.store(grappling);
+                    g_fpAimOnFoot.store(true);
+                    level = true;
+                    return true;
+                }
+                g_fpActor = previousActor;
+                grappleArmPhase = 0;
+            }
+            g_fpAimOnFoot.store(false);
+            g_fpGrappling.store(false);
+            g_fpLocomotionBob.interrupt();
+            g_fpCrouchBlend.reset();
+            g_fpTorsoAnchor.publish({});
+            return false;
+        }
         LARGE_INTEGER qn, qf; QueryPerformanceCounter(&qn); QueryPerformanceFrequency(&qf);
         const float dt = g_fpLast.QuadPart ? (float)((double)(qn.QuadPart - g_fpLast.QuadPart) / (double)qf.QuadPart) : 0.0f;
         g_fpLast = qn;
@@ -1234,22 +1252,34 @@ namespace
             g_fpBobHeadOn = g_fpHeadOn;
         }
         float root[3], pawnYaw, center[3];
-        bool standing = false, lowPose = false, traversal = false, crouchFraming = false, smoothSteps = false, stabilizeLowPose = false, railingTraversal = false, grappling = false;
+        bool standing = false, lowPose = false, traversal = false, crouchFraming = false, smoothSteps = false, stabilizeLowPose = false, railingTraversal = false, grappling = false, sliding = false;
         const uint64_t tracking = akvr_xr_head_tracking_generation();
         // GADGETFP: on foot is checked first, so a left-trigger gadget aim (g_rbHead) keeps the level view.
         const bool onFoot = tracking && (!akvr_xr_pause_live() || ::akvr_radial_wheel_open()) &&
-            fp_on_foot_pawn(root, pawnYaw, standing, lowPose, traversal, crouchFraming, smoothSteps, stabilizeLowPose, railingTraversal, grappling) &&
-            std::fabs(head[0] - root[0]) < 400.0f && std::fabs(head[1] - root[1]) < 400.0f &&
-            std::fabs(head[2] - root[2]) < 400.0f;
+            fp_on_foot_pawn(root, pawnYaw, standing, lowPose, traversal, crouchFraming, smoothSteps, stabilizeLowPose, railingTraversal, grappling, gliding, sliding, grappleArmPhase) &&
+            (grappleArmPhase || (std::fabs(head[0] - root[0]) < 400.0f && std::fabs(head[1] - root[1]) < 400.0f &&
+            std::fabs(head[2] - root[2]) < 400.0f));
+        const auto traversalNow = GetTickCount64();
+        if (g_grappleEye.pawn != g_fpActor || (dt > .25f && !grappleArmPhase) ||
+            (!onFoot && !gliding && (!g_grappleEye.grappleAt || traversalNow - g_grappleEye.grappleAt >= 400))) {
+            g_grappleEye = {};
+            g_grappleEye.pawn = g_fpActor;
+        }
+        if (gliding && g_grappleEye.grappleAt && traversalNow - g_grappleEye.grappleAt < 400)
+            g_grappleEye.boostedGlide = true;
+        if (!gliding) g_grappleEye.boostedGlide = false;
+        const bool boostGlide = gliding && g_grappleEye.boostedGlide;
         g_fpAimOnFoot.store(onFoot);
         level = onFoot;
         grappling = level && grappling;
+        if (!level) grappleArmPhase = 0;
+        sliding = level && sliding;
         g_fpGrappling.store(grappling);
         traversal = level && traversal;
         crouchFraming = level && crouchFraming;
         FpRedirectHeading redirect{};
         const bool redirectOwnsYaw = read_fp_redirect_heading(g_fpActor, redirect);
-        if (level && (!lowPose || redirectOwnsYaw) && !akvr_gamepad_menu() && !akvr_xr_screen_frozen()) {
+        if (level && (!lowPose || redirectOwnsYaw || sliding) && !akvr_gamepad_menu() && !akvr_xr_screen_frozen()) {
             const auto controllerYaw = *reinterpret_cast<const int32_t*>(g_fpPc + kPawnYaw);
             const bool reset = g_fpYawPawn != g_fpActor || g_fpYawMesh != g_fpMesh ||
                 g_fpYawCamera != camera;
@@ -1259,11 +1289,13 @@ namespace
             const int32_t syncDelta = syncTotal - syncApplied;
             // Native steering may rotate the controller and view during a
             // reversal. Integrate its yaw delta only for player stick turns.
-            auto yaw = g_fpYawAccumulator.update(*g_bYaw, controllerYaw, reset,
-                !redirectOwnsYaw && akvr_gamepad_turn_active());
+            const bool nativeTraversalYaw = grappling || sliding;
+            const auto seed = nativeTraversalYaw && g_grappleEye.yawValid ? g_grappleEye.yaw : *g_bYaw;
+            auto yaw = g_fpYawAccumulator.update(seed, controllerYaw, reset,
+                !nativeTraversalYaw && !redirectOwnsYaw && akvr_gamepad_turn_active());
             if (syncDelta != 0) {
                 g_roomSyncApplied.store(syncTotal, std::memory_order_release);
-                if (!redirectOwnsYaw && !reset && !akvr_gamepad_turn_active()) {
+                if (!nativeTraversalYaw && !redirectOwnsYaw && !reset && !akvr_gamepad_turn_active()) {
                     const int32_t nextControllerYaw = static_cast<int32_t>(
                         static_cast<uint32_t>(controllerYaw) + static_cast<uint32_t>(syncDelta));
                     *reinterpret_cast<int32_t*>(g_fpPc + kPawnYaw) = nextControllerYaw;
@@ -1287,6 +1319,10 @@ namespace
             g_fpYawCamera = camera;
             g_fpViewYaw.publish({GetTickCount64(), yaw});
         } else clear_fp_view_yaw();
+        if (level) {
+            g_grappleEye.yaw = camera_view_yaw();
+            g_grappleEye.yawValid = true;
+        }
         const bool followHead = g_fpHeadOn || (level && (lowPose || grappling));
         float off[3] = { head[0] - org[0], head[1] - org[1], head[2] - org[2] };
         for (int i = 0; i < 3; ++i) off[i] = off[i] < -250.0f ? -250.0f : (off[i] > 250.0f ? 250.0f : off[i]);
@@ -1331,8 +1367,7 @@ namespace
             g_fpLowPoseYawValid = false;
         }
         const float bobYaw = (level && lowPose) ? lowPoseYaw : pawnYaw;
-        // During grapple, blend smoothly from the standing anchor to the animated
-        // head (and back on landing) instead of interrupting the anchor in one frame.
+        // Preserve the ordinary pose solver as the destination when releasing the grapple anchor.
         const bool stabilized = useStableAnchor && g_fpLocomotionBob.stabilize(center, root, bobYaw, standing, dt, lowPose || grappling, org[2], smoothSteps, stabilizeLowPose);
         if (stabilized) {
             // Rebase on the current pawn location when the animation helper
@@ -1343,10 +1378,8 @@ namespace
         } else {
             g_fpTorsoAnchor.publish({});
         }
-        FpGestureView gesture{};
         const ULONGLONG gestureNow = GetTickCount64();
-        const bool holdGestureOffset = g_fpGestureView.read(gesture) && gesture.pawn == g_fpActor &&
-            gesture.tick != 0 && gestureNow >= gesture.tick && gestureNow - gesture.tick <= 150;
+        const bool holdGestureOffset = read_fp_gesture_view(g_fpActor, gestureNow);
         if (g_fpGesturePawn != g_fpActor || g_fpGestureMesh != g_fpMesh) {
             g_fpGesturePawn = g_fpActor;
             g_fpGestureMesh = g_fpMesh;
@@ -1355,22 +1388,32 @@ namespace
         }
         if (holdGestureOffset && g_fpGestureHasOffset) g_fpGestureWeight = 1.0f;
         else g_fpGestureWeight = (std::max)(0.0f, g_fpGestureWeight - (std::max)(0.0f, dt) / 0.12f);
-        for (int axis = 0; axis < 3; ++axis) {
-            if (g_fpGestureWeight > 0.0f)
-                center[axis] += (root[axis] + g_fpGestureOffset[axis] - center[axis]) * g_fpGestureWeight;
-            else g_fpGestureOffset[axis] = center[axis] - root[axis];
+        if (g_fpGestureWeight > 0.0f) {
+            // Rotate the captured horizontal offset from capture yaw into current baseYaw so a 180-degree
+            // vault turn never pins the VR camera behind Batman's chest/cape during mid-air dive punches.
+            const float dy = baseYaw - g_fpGestureYaw;
+            const float c = cosf(dy), s = sinf(dy);
+            const float ox = g_fpGestureOffset[0] * c - g_fpGestureOffset[1] * s;
+            const float oy = g_fpGestureOffset[0] * s + g_fpGestureOffset[1] * c;
+            center[0] += (root[0] + ox - center[0]) * g_fpGestureWeight;
+            center[1] += (root[1] + oy - center[1]) * g_fpGestureWeight;
+            center[2] += (root[2] + g_fpGestureOffset[2] - center[2]) * g_fpGestureWeight;
+        } else {
+            g_fpGestureOffset[0] = center[0] - root[0];
+            g_fpGestureOffset[1] = center[1] - root[1];
+            g_fpGestureOffset[2] = center[2] - root[2];
+            g_fpGestureYaw = baseYaw;
         }
         g_fpGestureHasOffset = true;
         if (g_fpGestureWeight > 0.0f) {
             FpGestureView landing{};
             if (holdGestureOffset && g_fpRedirectLanding.read(landing) && landing.pawn == g_fpActor &&
-                landing.tick != 0 && gestureNow >= landing.tick && gestureNow - landing.tick < 390) {
+                landing.tick != 0 && gestureNow >= landing.tick && gestureNow - landing.tick < 440) {
                 const float ms = static_cast<float>(gestureNow - landing.tick);
                 const auto ease = [](float t) { return t*t*(3.0f - 2.0f*t); };
                 float offset;
-                if (ms < 90.0f) offset = -8.5f * ease(ms / 90.0f);
-                else if (ms < 215.0f) offset = -8.5f + 11.5f * ease((ms - 90.0f) / 125.0f);
-                else offset = 3.0f * (1.0f - ease((ms - 215.0f) / 175.0f));
+                if (ms < 115.0f) offset = -24.0f * ease(ms / 115.0f);
+                else offset = -24.0f * (1.0f - ease((ms - 115.0f) / 325.0f));
                 center[2] += offset * unitsPerCm;
             }
             const float x = center[0] - root[0], y = center[1] - root[1];
@@ -1392,7 +1435,52 @@ namespace
         }
         const float eyeYaw = (level && lowPose) ? lowPoseYaw : ((stabilized || traversal || grappling) ? pawnYaw : (!level && g_fpActor ? actorYaw : yaw));
         akvr::body::anchor_eye(eye, center, zero, eyeYaw, fwdCm, upCm, unitsPerCm);
-        fp_apply_grapple_arm_clearance(g_fpMesh, eye, eyeYaw, unitsPerCm, dt, grappling);
+        // Hold the last untracked eye offset while the gameplay capsule ascends.
+        // Lean and stereo separation are applied outside this anchor.
+        if (grappleArmPhase) {
+            g_grappleEye.grappleAt = traversalNow;
+            g_grappleEye.lowEyeActive = false;
+            g_grappleEye.releaseAt = 0;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (!g_grappleEye.sampled) g_grappleEye.offset[axis] = eye[axis] - root[axis];
+                eye[axis] = root[axis] + g_grappleEye.offset[axis];
+            }
+            g_grappleEye.sampled = true;
+        } else if (level || boostGlide) {
+            if (g_grappleEye.grappleAt && !g_grappleEye.releaseAt)
+                g_grappleEye.releaseAt = traversalNow;
+            if (g_grappleEye.releaseAt) {
+                const float duration = boostGlide ? 450.f : 280.f;
+                const float t = std::clamp((traversalNow - g_grappleEye.releaseAt) / duration, 0.f, 1.f);
+                const float weight = t * t * (3.f - 2.f * t);
+                for (int axis = 0; axis < 3; ++axis) {
+                    const float anchoredEye = root[axis] + g_grappleEye.offset[axis];
+                    eye[axis] = anchoredEye + (eye[axis] - anchoredEye) * weight;
+                }
+                if (t >= 1.f) g_grappleEye.grappleAt = g_grappleEye.releaseAt = 0;
+            }
+            if (!g_grappleEye.grappleAt && level) {
+                for (int axis = 0; axis < 3; ++axis)
+                    g_grappleEye.offset[axis] = eye[axis] - root[axis];
+                g_grappleEye.sampled = true;
+            }
+        }
+        // Keep the vertical eye offset relative to the gameplay capsule during slides,
+        // so terrain still moves the camera while slide pose animation does not.
+        if (sliding) {
+            if (!g_grappleEye.lowEyeActive) {
+                g_grappleEye.lowEyeZ = eye[2] - root[2];
+            }
+            g_grappleEye.lowEyeActive = true;
+            g_grappleEye.lowEyeReleaseAt = 0;
+            eye[2] = root[2] + g_grappleEye.lowEyeZ;
+        } else if (level && !grappling && g_grappleEye.lowEyeActive) {
+            if (!g_grappleEye.lowEyeReleaseAt) g_grappleEye.lowEyeReleaseAt = traversalNow;
+            const float t = std::clamp((traversalNow - g_grappleEye.lowEyeReleaseAt) / 180.f, 0.f, 1.f);
+            const float height = root[2] + g_grappleEye.lowEyeZ;
+            eye[2] = height + (eye[2] - height) * t * t * (3.f - 2.f * t);
+            if (t >= 1.f) g_grappleEye.lowEyeActive = false;
+        }
         ++g_fpFrames;
         return true;
     }
@@ -1419,7 +1507,7 @@ namespace
     ExRec g_exRec = {};              // the last rotation written by exact_head, as (field - saved base)
     volatile LONG g_exRecSeq = 0;
     LONG g_exWrites = 0;
-    void exact_head(uintptr_t cam, bool level = false);  // below decompose_basis
+    void exact_head(uintptr_t cam, bool level = false, late_camera::Pose* grapplePose = nullptr);  // below decompose_basis
     void tp_orbit_limit(uintptr_t cam);   // TPPITCH2 (below)
     void ue3_axes(int32_t yaw, int32_t pitch, int32_t roll, float fwd[3], float right[3], float up[3]);
     struct GazeSample {
@@ -1430,6 +1518,7 @@ namespace
     static_assert(sizeof(GazeSample) == 48);
     akvr::AtomicSnapshot<GazeSample> g_gaze;
     std::atomic<unsigned> g_gazeOptions{0};
+
     struct BattleCamera { uintptr_t camera; uint64_t tick, revision; int viewpoint; };
     struct BattleRay {
         uintptr_t camera;
@@ -1594,6 +1683,85 @@ namespace
             !akvr_xr_main_menu_detected() && !akvr_xr_menu_scene();
     }
 
+    // Keep the completed headset view available to native gameplay readers
+    // until the next camera calculation begins. The previous stock cache is
+    // restored before the camera calculates or rotates its history.
+    struct GameplayViewReadback {
+        uintptr_t camera = 0;
+        late_camera::Pose stock{}, tracked{};
+    };
+    SRWLOCK g_gameplayViewLock = SRWLOCK_INIT;
+    GameplayViewReadback g_gameplayViewReadback;
+    struct GameplayViewUpdate { uintptr_t camera = 0; uint64_t tick = 0, finalizeBeforeUpdate = 0; };
+    akvr::AtomicSnapshot<GameplayViewUpdate> g_gameplayViewUpdate;
+    static_assert(sizeof(late_camera::Pose) == OFF_FOV - OFF_X);
+
+    void restore_gameplay_view_locked(uintptr_t camera)
+    {
+        auto& view = g_gameplayViewReadback;
+        if (!view.camera || (camera && camera != view.camera)) return;
+        __try {
+            auto* position = reinterpret_cast<void*>(view.camera + OFF_X);
+            auto* rotation = reinterpret_cast<void*>(view.camera + OFF_PITCH);
+            if (std::memcmp(position, &view.tracked.position, sizeof(view.tracked.position)) == 0)
+                std::memcpy(position, &view.stock.position, sizeof(view.stock.position));
+            if (std::memcmp(rotation, &view.tracked.rotation, sizeof(view.tracked.rotation)) == 0)
+                std::memcpy(rotation, &view.stock.rotation, sizeof(view.stock.rotation));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        view = {};
+    }
+
+    void restore_gameplay_view(uintptr_t camera = 0)
+    {
+        AcquireSRWLockExclusive(&g_gameplayViewLock);
+        restore_gameplay_view_locked(camera);
+        ReleaseSRWLockExclusive(&g_gameplayViewLock);
+    }
+
+    bool wants_gameplay_head_view(uintptr_t camera)
+    {
+        const auto now = GetTickCount64();
+        GameplayViewUpdate update{};
+        uintptr_t pawn = 0, vehicle = 0;
+        return (akvr_gaze_options() & AKVR_GAZE_GRAPPLE) && gaze_camera_eligible() &&
+            akvr_fp_level_view() && !g_fpWheelHeld.load() && !akvr_xr_pause_live() &&
+            g_gameplayViewUpdate.read(update) && camera && update.camera == camera &&
+            update.tick && now >= update.tick && now - update.tick <= 100 &&
+            g_fpPc && g_fpActor && fp_rd(g_fpPc + kControllerPawn, pawn) && pawn == g_fpActor &&
+            fp_rd(pawn + kDrivenVehicle, vehicle) && !vehicle;
+    }
+
+    void publish_gameplay_head_view(uintptr_t camera, uint64_t finalize, const late_camera::Pose& tracked)
+    {
+        AcquireSRWLockExclusive(&g_gameplayViewLock);
+        restore_gameplay_view_locked(0);
+        // If the next game update already entered its camera calculation, keep
+        // the stock camera for this frame and try again after its finalize.
+        GameplayViewUpdate update{};
+        if (akvr_camera_finalize_count() == finalize && wants_gameplay_head_view(camera) &&
+            g_gameplayViewUpdate.read(update) && update.finalizeBeforeUpdate != finalize) {
+            __try {
+                auto* fields = reinterpret_cast<void*>(camera + OFF_X);
+                g_gameplayViewReadback.camera = camera;
+                std::memcpy(&g_gameplayViewReadback.stock, fields, sizeof(tracked));
+                g_gameplayViewReadback.tracked = tracked;
+                std::memcpy(fields, &tracked, sizeof(tracked));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                g_gameplayViewReadback = {};
+            }
+        }
+        if (world_view_trace_enabled()) {
+            const auto& stock = g_gameplayViewReadback.stock;
+            const float values[12] = {tracked.position.x, tracked.position.y, tracked.position.z,
+                tracked.rotation.pitch * ROT2DEG, tracked.rotation.yaw * ROT2DEG, tracked.rotation.roll * ROT2DEG,
+                stock.position.x, stock.position.y, stock.position.z,
+                stock.rotation.pitch * ROT2DEG, stock.rotation.yaw * ROT2DEG, stock.rotation.roll * ROT2DEG};
+            world_view_trace(WorldTraceKind::cache, finalize, -1, camera,
+                g_gameplayViewReadback.camera != 0, update.finalizeBeforeUpdate, values);
+        }
+        ReleaseSRWLockExclusive(&g_gameplayViewLock);
+    }
+
     void publish_gaze(uintptr_t cam)
     {
         const uint64_t generation = gaze_camera_eligible() ? akvr_xr_head_tracking_generation() : 0;
@@ -1612,6 +1780,15 @@ namespace
         } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
         for (float value : gaze.position) if (!std::isfinite(value)) return;
         g_gaze.publish(gaze);
+        if (akvr_fp_level_view()) world_view_trace_observe_gameplay(gaze.tick);
+        if (world_view_trace_enabled()) {
+            const float values[12] = {gaze.position[0], gaze.position[1], gaze.position[2],
+                gaze.direction[0], gaze.direction[1], gaze.direction[2],
+                static_cast<int16_t>(*g_bPitch) * ROT2DEG, static_cast<int16_t>(*g_bYaw) * ROT2DEG,
+                static_cast<int16_t>(*g_bRoll) * ROT2DEG};
+            world_view_trace(WorldTraceKind::camera, akvr_camera_finalize_count(), -1,
+                cam, generation, akvr_fp_level_view(), values);
+        }
     }
 
     void smooth_cb_body(uintptr_t cam);
@@ -1632,7 +1809,17 @@ namespace
                 g_fpBobMesh = 0; g_fpBobPawn = 0; g_fpBobController = 0;
                 g_fpBobPawnClass = 0; g_fpBobControllerClass = 0; g_fpBobVerified = false;
                 g_fpYawPawn = 0; g_fpYawMesh = 0; g_fpYawCamera = 0;
+                g_grappleHeading = {};
+                g_grappleHeadingPawn = 0;
+                g_grappleCameraOffsetValid = false;
+                g_grappleTorsoMesh = 0;
+                g_grappleBodyAnchor.publish({});
+                g_grappleHeadingAt.store(0);
+                g_grappleRailExit.publish({});
                 g_fpLocomotionBob.reset(); g_fpCrouchBlend.reset();
+                g_grappleEye = {};
+                g_grappleArmView.publish({});
+                g_fpGlideLevelAt.store(0);
                 g_fpGrappling.store(false); g_fpActive.store(false); g_fpActiveAt.store(0); g_fpLevelAt.store(0);
                 g_fpHeadHideAllowed.store(true);
                 g_fpBlend = 1.0f; g_fpBlendActive = false; g_fpBlendLast.QuadPart = 0;
@@ -1647,11 +1834,64 @@ namespace
             g_smoothApplied[0] = g_smoothApplied[1] = g_smoothApplied[2] = 0.0f;
             {   // FIRSTPERSON: the camera at Batman's head (CAMRESTORE takes it off again for the game, like CAMSMOOTH's part)
                 float e[3];
-                bool level = false;
+                bool level = false, gliding = false;
+                int grappleArmPhase = 0;
                 const bool deferred = fp_challenge_deferred();
                 const bool pullingOut = deferred && g_fpOn && g_fpActive.load() && g_fpBlend > 0.0f;
                 const bool wantEye = (!deferred || pullingOut) && g_fpOn && !akvr_batarang_remote_camera_active();
-                const bool haveEye = wantEye && fp_eye(cam, e, p, level);
+                const bool haveEye = wantEye && fp_eye(cam, e, p, level, gliding, grappleArmPhase);
+                if (!haveEye) g_grappleEye = {};
+                const auto headingNow = GetTickCount64();
+                uintptr_t controlledPawn = 0, drivenVehicle = 0;
+                const bool headingEligible = haveEye && !deferred && !akvr_gamepad_menu() &&
+                    !akvr_xr_pause_live() && !akvr_xr_screen_frozen() && !gliding &&
+                    g_fpPc && g_fpActor && fp_rd(g_fpPc + kControllerPawn, controlledPawn) &&
+                    controlledPawn == g_fpActor && fp_rd(controlledPawn + kDrivenVehicle, drivenVehicle) &&
+                    !drivenVehicle;
+                if (!headingEligible || g_grappleHeadingPawn != controlledPawn) {
+                    g_grappleHeading = {};
+                    g_grappleHeadingPawn = headingEligible ? controlledPawn : 0;
+                    g_grappleCameraOffsetValid = false;
+                    g_grappleTorsoMesh = 0;
+                }
+                const bool holdGrappleHeading = headingEligible && g_grappleHeading.update(
+                    headingNow, akvr_gamepad_grapple_press_tick(), grappleArmPhase != 0);
+                const auto grappleRoot = headingEligible
+                    ? *reinterpret_cast<const late_camera::Vec*>(controlledPawn + kPawnLocation) : late_camera::Vec{};
+                const bool haveGrappleRoot = headingEligible &&
+                    std::fabs(grappleRoot.x) < 1e7f && std::fabs(grappleRoot.y) < 1e7f && std::fabs(grappleRoot.z) < 1e7f;
+                if (haveGrappleRoot && level && (!holdGrappleHeading || !g_grappleCameraOffsetValid)) {
+                    g_grappleCameraOffset = {e[0]-grappleRoot.x, e[1]-grappleRoot.y, e[2]-grappleRoot.z};
+                    g_grappleCameraOffsetValid = true;
+                }
+                const bool overrideGrapplePose = holdGrappleHeading && haveGrappleRoot && g_grappleCameraOffsetValid;
+                if (!overrideGrapplePose) {
+                    g_grappleBodyAnchor.publish({});
+                    TorsoAnchor torso{};
+                    if (headingEligible && level && !holdGrappleHeading && g_fpTorsoAnchor.read(torso) &&
+                        torso.pawn == controlledPawn && torso.mesh && torso.tick && headingNow - torso.tick < 100) {
+                        const auto yawUnits = static_cast<uint16_t>(*reinterpret_cast<const int32_t*>(controlledPawn + kPawnYaw));
+                        const auto basis = late_camera::basis(yawUnits * late_camera::to_rad, 0, 0);
+                        g_grappleTorsoOffset = late_camera::transform(basis, {torso.offset[0], torso.offset[1], torso.offset[2]});
+                        g_grappleTorsoMesh = torso.mesh;
+                    }
+                }
+                g_grappleHeadingAt.store(holdGrappleHeading ? headingNow : 0);
+                if (holdGrappleHeading) {
+                    // The native view starts steering on the input frame, before
+                    // the pawn's grapple flag or its on-foot camera state settles.
+                    g_fpYawAccumulator.heading = static_cast<uint16_t>(g_grappleHeading.yaw);
+                    g_fpYawPawn = g_fpActor;
+                    g_fpYawMesh = g_fpMesh;
+                    g_fpYawCamera = cam;
+                    g_fpViewYaw.publish({headingNow, g_grappleHeading.yaw});
+                } else if (headingEligible && level) {
+                    g_grappleHeading.observe(headingNow, camera_view_yaw());
+                }
+                const bool levelGlide = haveEye && gliding &&
+                    akvr_head_pitch_unlink() == 0 && akvr_head_pitch_keep() < .001f;
+                g_fpGlideLevelAt.store(levelGlide ? GetTickCount64() : 0);
+                if (!grappleArmPhase) g_grappleArmView.publish({});
                 if (deferred && !haveEye) {
                     g_fpBlend = 0.0f;
                     g_fpBlendActive = true;
@@ -1718,18 +1958,55 @@ namespace
                     g_fpActive = true;
                     g_fpActiveAt.store(GetTickCount64());
                     g_fpLevelAt.store((level && ikReadyNow) ? GetTickCount64() : 0);
-                    if (level && s >= 0.5f) exact_head(cam, true);
                     const auto correction=akvr_roomscale_camera_correction();
-                    e[0]-=correction.x; e[1]-=correction.z;
-                    for (int i = 0; i < 3; ++i) {
-                        const float blended = s < 1.0f ? (p[i] + (e[i] - p[i]) * s) : e[i];
-                        P[i] = blended;
-                        g_smoothApplied[i] = blended - p[i];
+                    if (overrideGrapplePose) {
+                        // The absolute view ignores the ordinary walk blend.
+                        // Its first visible release frame must start at weight zero.
+                        g_grappleEye.grappleAt = headingNow;
+                        g_grappleEye.releaseAt = 0;
+                        const auto offset = g_grappleCameraOffset;
+                        g_grappleEye.offset[0] = offset.x;
+                        g_grappleEye.offset[1] = offset.y;
+                        g_grappleEye.offset[2] = offset.z;
+                        g_grappleEye.sampled = true;
+                        const auto anchor = late_camera::add(grappleRoot, offset);
+                        e[0] = anchor.x - correction.x;
+                        e[1] = anchor.y - correction.z;
+                        e[2] = anchor.z;
+                        // Replace the whole rendered pose. Cancel the ordinary
+                        // position deltas that the epilogue adds after this callback.
+                        late_camera::Pose pose{{e[0], e[1], e[2]}, {}};
+                        exact_head(cam, true, &pose);
+                        if (!g_grappleTorsoMesh && g_fpMesh) {
+                            const float yaw = static_cast<uint16_t>(g_grappleHeading.yaw) * late_camera::to_rad;
+                            const float scale = g_posScale / 100.f;
+                            const auto eyeBias = late_camera::transform(late_camera::basis(yaw, 0, 0),
+                                {-g_fpFwdCm * scale, 0, -g_fpUpCm * scale});
+                            g_grappleTorsoOffset = late_camera::add(offset, eyeBias);
+                            g_grappleTorsoMesh = g_fpMesh;
+                        }
+                        g_grappleBodyAnchor.publish({g_grappleTorsoMesh, controlledPawn, headingNow,
+                            g_grappleTorsoOffset, g_grappleHeading.yaw});
+                        P[0] = pose.position.x - *g_dPosX;
+                        P[1] = pose.position.y - *g_dPosY;
+                        P[2] = pose.position.z - *g_dPosZ;
+                        for (int i = 0; i < 3; ++i) g_smoothApplied[i] = P[i] - p[i];
+                        if (ikReadyNow) publish_arm_view(P);
+                    } else {
+                        if ((level || levelGlide || holdGrappleHeading) && s >= 0.5f) exact_head(cam, true);
+                        e[0]-=correction.x; e[1]-=correction.z;
+                        for (int i = 0; i < 3; ++i) {
+                            const float blended = s < 1.0f ? (p[i] + (e[i] - p[i]) * s) : e[i];
+                            P[i] = blended;
+                            g_smoothApplied[i] = blended - p[i];
+                        }
+                        if (ikReadyNow) publish_arm_view(e);
                     }
                     if (level && ikReadyNow && cam == cam_base() && g_fpPc && g_fpActor)
                         g_lastFpWheelView.publish({cam, g_fpPc, g_fpActor, GetTickCount64(),
                             camera_view_yaw(), {e[0], e[1], e[2]}});
-                    if (ikReadyNow) publish_arm_view(e);
+                    if (ikReadyNow && level && grappleArmPhase)
+                        g_grappleArmView.publish({g_fpActor, GetTickCount64(), grappleArmPhase});
                     g_smHave = false;
                     return;
                 }
@@ -2131,16 +2408,18 @@ namespace
     // DIVEFIX (see g_exSeq): the rigid composition of akvr_head_update (TIPPED + ROLLSIGN), done again in the finalize
     // stub onto the camera about to be shown - the game's fresh angle plus copy_fix and tilt_smooth, exactly as they
     // added them to the fields.
-    void exact_head(uintptr_t cam, bool level)
+    void exact_head(uintptr_t cam, bool level, late_camera::Pose* grapplePose)
     {
         if (!g_bYaw || !g_bPitch || !g_bRoll) return;
         float h[3], q[4];
+        late_camera::Vec lean{};
         int32_t exSync = 0;
         for (int tries = 0;; ++tries)
         {
             const LONG s0 = g_exSeq;
             MemoryBarrier();
             memcpy(h, g_exHead, sizeof(h)); memcpy(q, g_exQ, sizeof(q));
+            if (grapplePose) lean = {g_exLean[0], g_exLean[1], g_exLean[2]};
             exSync = g_exRoomSync;
             MemoryBarrier();
             if (!(s0 & 1) && s0 == g_exSeq) break;
@@ -2149,7 +2428,14 @@ namespace
         }
         if (level)
         {
-            const auto rot = late_camera::on_foot_rotation(camera_view_yaw_at(exSync), {h[0], h[1], h[2], {}});
+            const auto heading = camera_view_yaw_at(exSync);
+            const late_camera::Head head{h[0], h[1], h[2], lean};
+            auto rot = late_camera::on_foot_rotation(heading, head);
+            if (grapplePose) {
+                const float eyeSeparation = g_curEye < 0 ? 0.f : (g_curEye == 1 ? g_stereoHalfUU : -g_stereoHalfUU);
+                *grapplePose = late_camera::grapple_pose(grapplePose->position, {}, heading, head, eyeSeparation);
+                rot = grapplePose->rotation;
+            }
             *(int32_t*)(cam + OFF_YAW) = rot.yaw;
             *(int32_t*)(cam + OFF_PITCH) = rot.pitch;
             *(int32_t*)(cam + OFF_ROLL) = rot.roll;
@@ -2636,7 +2922,7 @@ bool akvr_head_frame_quat(float q[4], int* age)
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     const uint32_t dy = (cy - (uint32_t)*g_bYaw) & 0xFFFF, dp = (cp - (uint32_t)*g_bPitch) & 0xFFFF,
                    dr = (cr - (uint32_t)*g_bRoll) & 0xFFFF;
-    if (g_exOn || akvr_fp_level_view() || g_scriptFc == akvr_camera_finalize_count())
+    if (g_exOn || akvr_fp_level_view() || fp_glide_level() || fp_grapple_heading_live() || g_scriptFc == akvr_camera_finalize_count())
     {   // DIVEFIX: the finalize callback wrote the rotation itself (head + the copy fix + the ease)
         ExRec e; LONG s0 = g_exRecSeq; MemoryBarrier(); e = g_exRec; MemoryBarrier();
         if (!(s0 & 1) && s0 == g_exRecSeq && ((uint32_t)e.y & 0xFFFF) == dy && ((uint32_t)e.p & 0xFFFF) == dp && ((uint32_t)e.r & 0xFFFF) == dr)
@@ -2912,6 +3198,8 @@ uint64_t akvr_camera_write_count() { return akvr_camera_finalize_count() + (uint
 
 void akvr_head_update()
 {
+    const uintptr_t gameplayCamera = cam_base();
+    if (!wants_gameplay_head_view(gameplayCamera)) restore_gameplay_view();
     if (!g_htOn || !g_dYaw || !akvr_xr_session_running()) {
         g_heldFpWheelView = {};
         g_fpWheelHeld.store(false);
@@ -2956,7 +3244,7 @@ void akvr_head_update()
     euler_nearest(b2yaw, b2pitch, b2roll, byaw, bpitch, broll);
     // TPPITCH2: the view's tilt limited like the camera's orbit (only matters when the view follows the game's tilt)
     const float b2pitchV = tp_limit_on() && g_charOk && b2pitch < -g_tpPitchMax * DEG2RAD ? -g_tpPitchMax * DEG2RAD : b2pitch;
-    const bool fpLevel = fpWheel || akvr_fp_level_view();
+    const bool fpLevel = fpWheel || akvr_fp_level_view() || fp_glide_level() || fp_grapple_heading_live();
 
     // Head offset: strip ONLY the recenter heading (delta = Ry(-refYaw) * cur), which
     // leaves pitch/roll gravity-absolute — see g_refYawDeg. Note neither plain
@@ -2979,7 +3267,7 @@ void akvr_head_update()
         if (syncDt > 0.05f) syncDt = 0.05f;
         int32_t fpYawDummy = 0;
         FpRedirectHeading redirect{};
-        const bool syncEligible = fpLevel && !fpWheel && !g_fpGrappling.load() && read_fp_view_yaw(fpYawDummy) &&
+        const bool syncEligible = fpLevel && !fpWheel && !fp_glide_level() && !fp_grapple_heading_live() && !g_fpGrappling.load() && read_fp_view_yaw(fpYawDummy) &&
             !read_fp_redirect_heading(g_fpActor, redirect) &&
             !akvr_xr_screen_frozen() && !akvr_xr_pause_live() &&
             !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected() &&
@@ -3407,6 +3695,10 @@ void akvr_head_update()
             // GADGETAIMING: a gadget aimed by the holster / trigger mapping counts like a held left trigger
             const bool aimNow = battleTracking || (!battleActive && g_aimHead &&
                 (akvr_gamepad_left_trigger_ms() < 300 || akvr_gadget_aiming_now()) && !akvr_battle_monitor_render_active()) || g_headSteer != 0;   // HEADSTEER test switch (default off)
+            late_camera::Pose trackedView{};
+            const bool keepGameplayView = !battleActive && wants_gameplay_head_view(cb);
+            if (keepGameplayView)
+                std::memcpy(&trackedView, reinterpret_cast<const void*>(cb + OFF_X), sizeof(trackedView));
             g_rbHead = aimNow;
             g_rbBattle = battleTracking != 0;
             if (aimNow) ++g_aimFrames;
@@ -3467,6 +3759,11 @@ void akvr_head_update()
             }
             if (rsFovAbs && *g_bFov > 1.0f) *(float*)(cb + OFF_FOV) = *g_bFov;
             g_restoredFc = rsFc;
+            if (keepGameplayView && std::isfinite(trackedView.position.x) &&
+                std::isfinite(trackedView.position.y) && std::isfinite(trackedView.position.z))
+                publish_gameplay_head_view(cb, rsFc, trackedView);
+            else if (world_view_trace_enabled())
+                world_view_trace(WorldTraceKind::cache, rsFc, -1, cb, 0, 0, nullptr);
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { g_restoredFc = rsFc; }
     }
@@ -4055,6 +4352,39 @@ bool akvr_camera_cockpit_arm_reference(float& referenceYaw)
         akvr_arm_ik_cockpit_current(akvr_camera_finalize_count());
 }
 
+static bool read_grapple_rail_exit(GrappleRailExit& exit)
+{
+    uintptr_t controlled = 0;
+    return g_grappleRailExit.read(exit) && exit.tick && GetTickCount64() - exit.tick < 1600 &&
+        gaze_camera_eligible() && akvr_fp_active() && exit.controller &&
+        fp_rd(exit.controller + kControllerPawn, controlled) && controlled == exit.pawn;
+}
+
+bool akvr_grapple_rail_exit_heading(float& viewYaw, float& controlYaw, uint64_t& ticket)
+{
+    GrappleRailExit exit{};
+    GazeSample gaze{};
+    const auto now = GetTickCount64();
+    if (!read_grapple_rail_exit(exit) ||
+        !g_gaze.read(gaze) || !gaze.generation || gaze.generation != akvr_xr_head_tracking_generation() ||
+        !gaze.tick || now - gaze.tick >= 100 ||
+        gaze.direction[0]*gaze.direction[0] + gaze.direction[1]*gaze.direction[1] < .0025f)
+        return false;
+    __try {
+        const auto controllerYaw = *reinterpret_cast<const int32_t*>(exit.controller + kPawnYaw);
+        viewYaw = std::atan2(gaze.direction[1], gaze.direction[0]);
+        controlYaw = static_cast<uint16_t>(controllerYaw) * late_camera::to_rad;
+        ticket = exit.tick;
+        return std::isfinite(viewYaw);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+extern "C" __declspec(dllexport) int akvr_fp_rail_exit_active(uintptr_t pawn)
+{
+    GrappleRailExit exit{};
+    return read_grapple_rail_exit(exit) && exit.pawn == pawn;
+}
+
 bool akvr_camera_locomotion_reference(float& referenceYaw)
 {
     return !akvr_gamepad_menu() && akvr_camera_arm_reference(referenceYaw);
@@ -4244,6 +4574,12 @@ bool  akvr_fp_level_view() {
         !pause_blocks_fp() && !akvr_xr_screen_frozen() && !aim_blocks_fp();   // GADGETFP
 }
 extern "C" __declspec(dllexport) int akvr_fp_tracked_prompts() { return akvr_fp_level_view() ? 1 : 0; }
+extern "C" __declspec(dllexport) int akvr_fp_grapple_arm_phase(uintptr_t pawn)
+{
+    GrappleArmView sample{};
+    return akvr_fp_level_view() && g_grappleArmView.read(sample) && sample.pawn == pawn &&
+        sample.tick && GetTickCount64() - sample.tick < 100 ? sample.phase : 0;
+}
 extern "C" __declspec(dllexport) int akvr_fp_head_hide_active()
 {
     if (akvr_batarang_remote_camera_active()) return 0;
@@ -4267,6 +4603,7 @@ extern "C" __declspec(dllexport) void akvr_fp_challenge_defer(int defer)
 }
 extern "C" __declspec(dllexport) void akvr_world_reset()
 {
+    restore_gameplay_view();
     g_fpChallengeDefer.store(0, std::memory_order_release);
     g_fpChallengeDeferTick.store(0, std::memory_order_release);
     g_fpHeadHideAllowed.store(true, std::memory_order_release);
@@ -4291,8 +4628,27 @@ extern "C" __declspec(dllexport) int akvr_fp_traversal_observe_v2(uintptr_t pawn
     g_fpTraversal.publish({pawn, GetTickCount64(), flags});
     return g_fpActive.load() ? 1 : 0;
 }
+extern "C" __declspec(dllexport) int akvr_fp_grapple_body_active(uintptr_t pawn)
+{
+    GrappleBodyAnchor anchor{};
+    return pawn && read_grapple_body_anchor(anchor) && anchor.pawn == pawn;
+}
+
 static int fp_torso_anchor(uintptr_t mesh, float position[3], float* heading)
 {
+    GrappleBodyAnchor grapple{};
+    if (mesh && position && read_grapple_body_anchor(grapple) && grapple.mesh == mesh) {
+        uintptr_t pawn = 0;
+        if (!g_fpPc || !fp_rd(g_fpPc + kControllerPawn, pawn) || pawn != grapple.pawn) return 0;
+        __try {
+            const auto* root = reinterpret_cast<const float*>(pawn + kPawnLocation);
+            position[0] = root[0] + grapple.offset.x;
+            position[1] = root[1] + grapple.offset.y;
+            position[2] = root[2] + grapple.offset.z;
+            if (heading) *heading = static_cast<uint16_t>(grapple.yaw) * late_camera::to_rad;
+            return 1;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    }
     TorsoAnchor anchor{};
     const auto now = GetTickCount64();
     if (!mesh || !position || !g_fpRemoveLocomotionBob.load() || !akvr_fp_level_view() ||
@@ -4322,7 +4678,8 @@ extern "C" __declspec(dllexport) int akvr_fp_torso_lean(float position[3])
 {
     TorsoLean lean{};
     const auto now = GetTickCount64();
-    if (!position || !akvr_fp_level_view() || !g_fpTorsoLean.read(lean) ||
+    GrappleBodyAnchor grapple{};
+    if (!position || (!akvr_fp_level_view() && !read_grapple_body_anchor(grapple)) || !g_fpTorsoLean.read(lean) ||
         !lean.tracking || lean.tracking != akvr_xr_head_tracking_generation() ||
         now < lean.tick || now - lean.tick >= 100) return 0;
     const auto correction = akvr_roomscale_camera_correction();
@@ -4402,6 +4759,16 @@ extern "C" __declspec(dllexport) unsigned akvr_gaze_read_v1(GazeSample* output)
     return options;
 }
 
+extern "C" __declspec(dllexport) void akvr_gameplay_view_before_update_v1(uintptr_t camera)
+{
+    if (!camera) return;
+    AcquireSRWLockExclusive(&g_gameplayViewLock);
+    restore_gameplay_view_locked(camera);
+    if (camera == cam_base())
+        g_gameplayViewUpdate.publish({camera, GetTickCount64(), akvr_camera_finalize_count()});
+    ReleaseSRWLockExclusive(&g_gameplayViewLock);
+}
+
 extern "C" __declspec(dllexport) void akvr_combat_gesture_view_v1(uintptr_t pawn)
 {
     g_fpGestureView.publish({pawn, pawn ? GetTickCount64() : 0});
@@ -4429,7 +4796,16 @@ extern "C" __declspec(dllexport) int akvr_direct_head_pose_read_v1(DirectHeadSam
     if (!g_directHeadSample.read(pose) || pose.generation != gaze.generation ||
         pose.recenter != g_directHeadRecenter.load() || now < pose.tick || now - pose.tick > 100 ||
         !std::isfinite(pose.yaw) || !std::isfinite(pose.pitch) || !std::isfinite(pose.roll)) return 0;
-    pose.heading = gaze.gameYaw * ROT2DEG;
+    GrappleBodyAnchor grapple{};
+    GrappleRailExit exit{};
+    const bool matchView = akvr_fp_level_view() || read_grapple_rail_exit(exit) || read_grapple_body_anchor(grapple);
+    const float horizontal = gaze.direction[0]*gaze.direction[0] + gaze.direction[1]*gaze.direction[1];
+    if (matchView && horizontal > 1e-6f)
+        pose.heading = std::remainder(std::atan2(gaze.direction[1], gaze.direction[0]) * RAD2DEG - pose.yaw, 360.f);
+    else if (matchView && g_bYaw)
+        pose.heading = static_cast<int16_t>(camera_view_yaw()) * ROT2DEG;
+    else
+        pose.heading = gaze.gameYaw * ROT2DEG;
     *output = pose;
     return 1;
 }
