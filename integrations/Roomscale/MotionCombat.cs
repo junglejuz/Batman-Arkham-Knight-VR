@@ -2190,16 +2190,27 @@ public sealed unsafe class MotionCombat : Script
         bool importedAvailable = importedVisual && hasCustomClip;
 
         // Non-lethal combo protection: keep the enemy standing at >= 1 HP until the combination finisher!
-        // Also: when the user configured a real Arkham Knight clip in akvr_enemy_reactions.json (e.g. arrow swipes,
-        // Beatdown finishers), keep the hit pose-driven (non-ragdoll RDmgType_BeatDown, no instant PhysX ragdoll
-        // takedown) so RAnimNode_Pose.ChangePose ALWAYS runs and plays the tuned animation clip!
+        // Also: when the user configured a real Arkham Knight/Shadow KO or finisher clip in akvr_enemy_reactions.json,
+        // defer ragdoll until the clip finishes. NEVER defer a lethal KO behind an in-place standing recoil
+        // (Beatdown_HitReaction_* / Generic_Hit_Reaction) — let native KO trigger immediately on impact instead!
         bool lethalWithClip = false;
         if (profile.KeepStanding) allowKo = false;
         float effectiveDamage = damage;
+        bool standingRecoilClip = chosenClip.Clip.StartsWith("Beatdown_HitReaction_", StringComparison.OrdinalIgnoreCase) ||
+            chosenClip.Clip.Equals("Generic_Hit_Reaction", StringComparison.OrdinalIgnoreCase);
         if (hasCustomClip && allowKo && enemy.Health <= damage)
         {
-            lethalWithClip = true;
-            allowKo = false;
+            if (standingRecoilClip)
+            {
+                hasCustomClip = false;
+                importedAvailable = false;
+                adaptive = null;
+            }
+            else
+            {
+                lethalWithClip = true;
+                allowKo = false;
+            }
         }
         if (!allowKo)
         {

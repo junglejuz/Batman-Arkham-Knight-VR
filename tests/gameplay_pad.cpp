@@ -507,7 +507,32 @@ void test_cape_glide() {
     }
 }
 
+static void check_ladder_movement_lock() {
+    LadderMovementLock lock;
+    const XINPUT_STATE walking{17, {XINPUT_GAMEPAD_LEFT_THUMB, 23, 42, -12000, 23000, 10000, 3200}};
+    auto input = walking;
+    lock.observe(true, 1000);
+    lock.filter(input, 1000);
+    CHECK(input.Gamepad.sThumbLX == 0 && input.Gamepad.sThumbLY == 0);
+    CHECK(input.Gamepad.sThumbRX == 10000 && input.Gamepad.sThumbRY == 3200);
+    CHECK(input.Gamepad.wButtons == XINPUT_GAMEPAD_LEFT_THUMB);
+    CHECK(input.Gamepad.bLeftTrigger == 23 && input.Gamepad.bRightTrigger == 42);
+    CHECK(input.dwPacketNumber != walking.dwPacketNumber);
+    lock.observe(false, 1010);
+    input = walking;
+    lock.filter(input, 1010);
+    CHECK(input.Gamepad.sThumbLX == -12000 && input.dwPacketNumber == walking.dwPacketNumber);
+    lock.observe(true, 1030);
+    lock.filter(input, 1281);
+    CHECK(input.Gamepad.sThumbLY == 23000 && input.dwPacketNumber == walking.dwPacketNumber);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--ladder-movement") == 0) {
+        check_ladder_movement_lock();
+        return 0;
+    }
+    check_ladder_movement_lock();
     if (argc == 2 && std::strcmp(argv[1], "--forearm-batmobile") == 0) {
         test_forearm_batmobile_button();
         return 0;

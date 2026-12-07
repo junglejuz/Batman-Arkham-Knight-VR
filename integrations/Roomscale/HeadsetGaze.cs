@@ -363,7 +363,7 @@ public sealed class HeadsetGaze : Script
         var socket = GrapnelSocket();
         if (mesh.MatchRefBone(socket) < 0) return false;
         if (!gun.IsGadgetAttachedToHand() || gun.CurrEquippedBoneName != socket)
-            gun.AttachToHand(default);
+            AttachGrapnelWithoutMirroring(gun, socket, gun.AttachToHand);
 
         // Native AttachToHand can leave components on the old weapon bone
         // when a second shot reuses the already equipped grapnel.
@@ -385,7 +385,9 @@ public sealed class HeadsetGaze : Script
             var attachment = attachments[i];
             if (attachment.Component?.Ptr != part.Ptr) continue;
             if (attachment.BoneName == socket) return true;
-            if (attachment.BoneName != new FName("Gundummy02"))
+            var leftHand = new FName("Bip01_L_Hand");
+            if (attachment.BoneName != new FName("Gundummy02") &&
+                attachment.BoneName != leftHand && !mesh.BoneIsChildOf(attachment.BoneName, leftHand))
                 return false;
             var location = attachment.RelativeLocation;
             var rotation = attachment.RelativeRotation;
@@ -397,24 +399,45 @@ public sealed class HeadsetGaze : Script
         return false;
     }
 
-    internal static FName GrapnelAttachBone(RInventoryGadget gadget, FName original)
+    internal static bool TryGetGrapnelAttachBone(RInventoryGadget gadget, out FName socket)
     {
+        socket = default;
         if (_firingGrapnel != null && _firingGrapnel.Ptr == gadget.Ptr)
-            return default;
-        if (_pendingGrapnelAt != 0 && _hookedGun is { IsValid: true, bPreFire: true } gun &&
-            gun.Ptr == gadget.Ptr && Environment.TickCount64 - _pendingGrapnelAt <= 1600 &&
-            _pawn?.Mesh is { IsValid: true } mesh)
         {
-            if (mesh.MatchRefBone(GrapnelSocket()) >= 0) return default;
+            socket = GrapnelSocket();
+            return true;
         }
-        return original;
+        if (_hookedGun is not { IsValid: true } gun || gun.Ptr != gadget.Ptr ||
+            _pawn is not { Mesh: { IsValid: true } mesh } pawn)
+            return false;
+
+        bool preparing = gun.bPreFire && _pendingGrapnelAt != 0 &&
+            Environment.TickCount64 - _pendingGrapnelAt <= 1600;
+        bool traversing = _shotActive && (pawn.IsGrappling || pawn.IsLineLaunching);
+        socket = GrapnelSocket();
+        return (IsPlayerGrapple(gun) || preparing || traversing) && mesh.MatchRefBone(socket) >= 0;
+    }
+
+    internal static void AttachGrapnelWithoutMirroring(RInventoryGadget gun, FName socket, Action<FName> attach)
+    {
+        // CalculateEquipBoneName applies pose mirroring after resolving CustomBone.
+        bool canMirror = gun.bGadgetCanBeMirrored;
+        gun.bGadgetCanBeMirrored = false;
+        try
+        {
+            attach(socket);
+        }
+        finally
+        {
+            if (gun.IsValid) gun.bGadgetCanBeMirrored = canMirror;
+        }
     }
 
     internal static void FireGrapnel(RGrappleGun gun, Vector3 target)
     {
         if (_pawn is not { IsValid: true, Health: > 0 } pawn || pawn.GrappleGun != gun ||
             _controller is not { IsValid: true, bCinematicMode: false } || _controller.Pawn != pawn ||
-            (_firstPerson?.Invoke() != 1 && !TracksGrappleBody(pawn.Ptr) && _pendingGrapnelAt == 0))
+            (!IsPlayerGrapple(gun) && _pendingGrapnelAt == 0))
         {
             gun.FireProjectile(target);
             return;
@@ -429,10 +452,13 @@ public sealed class HeadsetGaze : Script
         try
         {
             gun.FireProjectile(target);
+            if (gun.IsGadgetAttachedToHand())
+                attached = AttachGrapnel(gun);
             if (attached && gun.Projectile is { IsValid: true } projectile)
             {
                 // Stock can reuse the rope projectile between shots.
                 projectile.AttachToBoneName = GrapnelSocket();
+                Debug.Log($"AKVR grapnel shot: equipped={gun.CurrEquippedBoneName} rope={projectile.AttachToBoneName}");
             }
         }
         finally
@@ -450,6 +476,22 @@ public sealed class HeadsetGaze : Script
             socket = false;
         }
         rope.Initialise(bone, socket);
+    }
+
+    private static readonly FName GrappleStance = new("Grapple");
+
+    internal static bool UsesRightGrapnelPose(RPawnCharacter pawn, FName movementStance)
+    {
+        if (_pawn?.Ptr != pawn.Ptr || _pawn.GrappleGun is not { IsValid: true } gun ||
+            !IsPlayerGrapple(gun) || movementStance == FName.None)
+            return false;
+
+        if (_pawn.CurrentSpecialMove is RSpecialMoveInstance_FireGrapple { IsValid: true } grapple)
+            return movementStance == GrappleStance || movementStance == grapple.GrappleAimPose;
+
+        // The initial pose can be submitted before the native move is assigned to the pawn.
+        return movementStance == GrappleStance && (gun.bPreFire || pawn is RPawnPlayer { IsGrappling: true } ||
+            (_pendingGrapnelAt != 0 && Environment.TickCount64 - _pendingGrapnelAt <= 1600));
     }
 
     private static bool IsPlayerGrapple(RGrappleGun gun) =>

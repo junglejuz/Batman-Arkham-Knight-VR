@@ -34,7 +34,9 @@ internal sealed class CombatTuningValues
     // 0 = keep clips flagged inPlace in akvr_enemy_reactions.json pinned where the hit landed.
     public float ImportedClipRootMotion = 1f;
     // Seconds of output smoothing on imported reaction poses (removes per-frame jitter). 0 = off.
-    public float ReactionPoseSmoothing = 0.025f;
+    public float ReactionPoseSmoothing = 0.012f;
+    // Blend-in duration (seconds) when entering an imported Shadow reaction clip.
+    public float ReactionEntranceBlendSeconds = 0.09f;
 
     // Impact slow motion (PlayerCombatSlomo curves). Strength 1 follows the curve exactly; 0 disables.
     public float SlomoRegularStrength = 0.45f;

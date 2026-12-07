@@ -64,6 +64,8 @@ internal sealed class HandFingerRig
     internal float LastGrip(int side) => side is 0 or 1 ? _poses[side].Grip : 0f;
     internal Vector3 PalmFacingLocal(int side) => side is 0 or 1 ? _palmFacingLocal[side] : default;
     internal Vector3 PalmForwardLocal(int side) => side is 0 or 1 ? _palmForwardLocal[side] : default;
+    internal Vector3 ThumbBaseLocal(int side) => _calibrated && side is 0 or 1 && (_boundHands & (1u << side)) != 0
+        ? _joints[side, 0].BasePos : default;
     internal Vector3 PalmCenterLocal(int side) => _calibrated && side is 0 or 1 && (_boundHands & (1u << side)) != 0
         ? _joints[side, 6].BasePos * .65f : default;
     private ReadPose? _read;
@@ -412,9 +414,10 @@ internal sealed class HandFingerRig
             var target = posePreset >= 0 ? Corner(posePreset) : nativeHold && !holdingSmoke ? Corner(7) : targets[side];
             bool ladderGrip = (ladderHands & bit) != 0 && preview < 0;
             if (ladderGrip)
-                target = (ladderRails & bit) != 0
-                    ? new Pose { Grip = .76f, Index = .72f, Thumb = .88f }
-                    : new Pose { Grip = .86f, Index = .82f, Thumb = .70f };
+            {
+                posePreset = (ladderRails & bit) != 0 ? HandPoseLibrary.LadderRail : HandPoseLibrary.LadderRung;
+                target = Corner(posePreset);
+            }
             float t = previous == 0 ? 1 : 1 - MathF.Exp(-Math.Clamp(now - previous, 0, 100) / 45f);
             ref var pose = ref _poses[side];
             pose.Grip = Lerp(pose.Grip, target.Grip, t);
@@ -432,7 +435,7 @@ internal sealed class HandFingerRig
                     : posePreset >= 0
                     ? PresetRotation(posePreset, side, joint)
                     : HandPoseTuning.HasPresets ? TunedRotation(pose, side, joint) : DefaultRotation(pose, binding, joint);
-                if (preview < 0 && blend > 0)
+                if (preview < 0 && !ladderGrip && blend > 0)
                     baseRots[joint] = Quaternion.Slerp(baseRots[joint], PresetRotation(HandPoseLibrary.SmokeBomb, side, joint),
                         blend * blend * (3f - 2f * blend));
             }
@@ -742,7 +745,7 @@ internal sealed class HandFingerRig
         return true;
     }
 
-    internal float[]? CaptureNativePose(int side, bool forPreset = true)
+    internal float[]? CaptureNativePose(int side, bool forPreset = true, bool useTracking = false)
     {
         if (side is < 0 or > 1 || !_calibrated || _boundHands != 3 ||
             _mesh is not { IsValid: true } mesh || mesh.Animations != _tree) return null;
@@ -750,6 +753,8 @@ internal sealed class HandFingerRig
         var pawn = (controller.Pawn as RVehicleBatmobileBase)?.Driver ?? controller.Pawn;
         if (pawn is not RPawnPlayerAnim { IsValid: true } batman || batman.Mesh != mesh ||
             batman.WorldInfo?.Pauser != null) return null;
+        Pose tracked = default;
+        if (useTracking && _read?.Invoke((uint)side, out tracked) != 1) return null;
         // Local animation atoms are parent-relative. SpaceBases includes the skeletal controls.
         var atoms = mesh.LocalAtoms;
         if (atoms.Stride != 32 || atoms.Count <= _lastJointBone || atoms.Count > 8192 || atoms.Count > atoms.Capacity) return null;
@@ -758,7 +763,9 @@ internal sealed class HandFingerRig
         {
             var source = _joints[side, joint];
             var other = _joints[1 - side, joint];
-            if (!Rotation(atoms[source.Bone], out var local)) return null;
+            Quaternion local;
+            if (useTracking) local = DefaultRotation(tracked, source, joint);
+            else if (!Rotation(atoms[source.Bone], out local)) return null;
             var delta = Quaternion.Conjugate(source.Neutral) * local;
             var anatomical = Quaternion.Conjugate(source.Basis) * delta * source.Basis;
             var mirrored = other.Neutral * other.Basis * Mirror(anatomical) * Quaternion.Conjugate(other.Basis);
@@ -808,13 +815,17 @@ internal sealed class HandFingerRig
     }
 
     private static Quaternion Mirror(Quaternion q) => new(-q.X, -q.Y, q.Z, q.W);
-    private static Pose Corner(int mask) => mask == HandPoseLibrary.SmokeBomb
-        ? new Pose { Index = .32f, Thumb = .55f, Grip = .64f }
-        : new Pose
+    private static Pose Corner(int mask) => mask switch
     {
-        Index = (mask & 1) != 0 ? 1 : 0,
-        Thumb = (mask & 2) != 0 ? 1 : 0,
-        Grip = (mask & 4) != 0 ? 1 : 0
+        HandPoseLibrary.SmokeBomb => new Pose { Index = .32f, Thumb = .55f, Grip = .64f },
+        HandPoseLibrary.LadderRail => new Pose { Grip = .76f, Index = .72f, Thumb = .88f },
+        HandPoseLibrary.LadderRung => new Pose { Grip = .86f, Index = .82f, Thumb = .70f },
+        _ => new Pose
+        {
+            Index = (mask & 1) != 0 ? 1 : 0,
+            Thumb = (mask & 2) != 0 ? 1 : 0,
+            Grip = (mask & 4) != 0 ? 1 : 0
+        }
     };
     private static Quaternion DefaultRotation(Pose pose, Joint joint, int index) =>
         joint.Neutral * Quaternion.CreateFromAxisAngle(joint.Axis, JointAngle(pose, index) * (MathF.PI / 180f));

@@ -263,7 +263,7 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
         Owner.LastFrameCameraCache = previous;
         bool drawn = BatmobileCameraNative.Draw(Owner.Ptr, driver.Ptr, car.Ptr, car.Location, rot, blend);
         if (drawn) BatmobileHandles.Active?.PublishSwitchPreviewAnchors(car);
-        BatmobileCameraNative.ReportHeadHide(drawn && hideHead && blend >= .95f);
+        BatmobileCameraNative.ReportHeadHide(drawn && hideHead);
         if (!drawn)
         {
             Owner.CameraCache = current;
@@ -755,7 +755,12 @@ internal static class BatmobileCameraNative
 
     internal static void LeaveSeat() => _leaveSeat?.Invoke();
 
-    internal static void ReportHeadHide(bool hide) => _headHide?.Invoke(hide ? 1 : 0);
+    internal static bool DriverHeadView { get; private set; }
+    internal static void ReportHeadHide(bool hide)
+    {
+        DriverHeadView = hide;
+        _headHide?.Invoke(hide ? 1 : 0);
+    }
 
     internal static bool BoardingEye(nint camera, Vector3 head, Vector3 eye, float entryYaw, Rotator chassis, float blend) =>
         _boarding?.Invoke(camera, eye.X, eye.Y, eye.Z, entryYaw, chassis.Yaw,

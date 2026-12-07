@@ -148,7 +148,7 @@ internal static class EnemyAnimPlayer
         if (!choice.IsSet) return;
         try
         {
-            if (enemy is not { IsValid: true } || enemy.Health <= 0) return;
+            if (enemy is not { IsValid: true } || enemy.Health <= 0 || ImportedPosePreview.OwnsReactionPose(enemy)) return;
             var sequence = FindSequence(choice.Clip);
             if (sequence == null)
             {

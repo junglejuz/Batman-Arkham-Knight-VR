@@ -87,3 +87,38 @@ try
 }
 finally { File.Delete(file); }
 Console.WriteLine("Playable rig binding, correction precedence, and switch checks passed.");
+
+var origin = new Vector3(20, 0, 0);
+var nativePole = new Vector3(10, 8, 0);
+var oppositePole = new Vector3(10, -8, 0);
+ArmTrackingReturn Begin(long time) => new(time, origin, Quaternion.Identity, nativePole, Vector3.Zero);
+var left = Begin(1000);
+var right = Begin(1000);
+var far = origin * 3;
+var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitX, 240 * MathF.PI / 180);
+Check(left.Advance(1000, far, turn, 40) == 0 && left.BlendTarget(far) == origin &&
+    left.BlendRotation(turn) == Quaternion.Identity && left.BlendPole(oppositePole, Vector3.Zero, far) == nativePole,
+    "first displayed pose");
+Check(right.Advance(1045, origin, Quaternion.Identity, 40) == 1 && left.Weight == 0, "independent quick return");
+const float midpointWeight = .68359375f;
+Check(MathF.Abs(left.Advance(1075, origin, Quaternion.Identity, 40) - midpointWeight) < .00001f,
+    "fast response without changing the deadline");
+var moving = far + Vector3.UnitZ * 12;
+Check(left.BlendTarget(moving) == Vector3.Lerp(origin, moving, midpointWeight), "live destination");
+var halfway = Quaternion.CreateFromAxisAngle(Vector3.UnitX, -2f * MathF.PI / 3f * midpointWeight);
+Check(MathF.Abs(Quaternion.Dot(left.BlendRotation(turn), halfway)) > .99999f, "short wrist arc");
+Check(MathF.Abs(left.BlendPole(oppositePole, Vector3.Zero, far).Z) > 6.5f, "opposed elbow planes");
+foreach (int interval in new[] { 7, 11, 16, 33 })
+{
+    var replay = Begin(1000);
+    for (int t = 1000; t < 1075; t += interval) replay.Advance(t, origin, turn, 40);
+    Check(MathF.Abs(replay.Advance(1075, moving, turn, 40) - left.Weight) < .00001f, "rotation-only duration");
+    Check(replay.Advance(1150, moving, turn, 40) == 1 && replay.BlendTarget(moving) == moving &&
+        replay.BlendRotation(turn) == turn && replay.BlendPole(oppositePole, Vector3.Zero, moving) == oppositePole,
+        "full tracking at deadline");
+}
+var displayed = left.BlendTarget(moving);
+var rebound = new ArmTrackingReturn(1075, displayed, halfway, nativePole, Vector3.Zero);
+Check(rebound.Advance(1075, far, turn, 40) == 0 && rebound.BlendTarget(far) == displayed,
+    "reacquire from the interrupted pose");
+Console.WriteLine("Per-arm native-to-tracked return checks passed.");

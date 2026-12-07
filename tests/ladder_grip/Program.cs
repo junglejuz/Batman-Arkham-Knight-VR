@@ -5,6 +5,8 @@ CheckLadderGripMotion();
 CheckClimbHeight();
 CheckBottomExit();
 CheckRailGripAndLegPhase();
+CheckFootSteps();
+CheckShoulderSupport();
 Console.WriteLine("Manual ladder grip tests passed.");
 
 static void Check(bool condition)
@@ -26,16 +28,16 @@ static void CheckClimbHeight()
         // Simulate a competing native update taking back half of the move.
         if (i < 29) current -= step * .5f;
     }
-    Check(climb.Target == 135 && MathF.Abs(current - 135) < .001f);
+    Check(climb.Target == 120 && MathF.Abs(current - 120) < .001f);
     float blocked = climb.Request(current, 2, 90, 400);
     climb.Accept(current, blocked, 0);
     Check(climb.Request(current, 0, 90, 400) == 0);
-    Check(climb.Request(current, -2, 90, 400) == -3);
+    Check(climb.Request(current, -2, 90, 400) == -2);
 
     climb.Begin(92);
     Check(climb.Request(92, -1, 90, 400) == 0);
-    Check(climb.Request(92, 4, 90, 400) == 6);
-    Check(climb.Request(98, -6, 90, 400) == -8);
+    Check(climb.Request(92, 4, 90, 400) == 4);
+    Check(climb.Request(96, -6, 90, 400) == -6);
 }
 
 static void CheckBottomExit()
@@ -78,9 +80,48 @@ static void CheckRailGripAndLegPhase()
         Check(Vector3.DistanceSquared(Vector3.Transform(palmNormal, q), Vector3.UnitY) < .00001f);
         Check(Vector3.DistanceSquared(Vector3.Transform(Vector3.UnitX, q), targetForward) < .00001f);
     }
+    foreach (var palmNormal in new[] { Vector3.UnitZ, -Vector3.UnitZ })
+    {
+        // Both mirrored wrists put their palms over the rung and fingers toward the wall.
+        Check(LadderGripMotion.TryPalmRotation(palmNormal, Vector3.UnitX, -Vector3.UnitZ, -Vector3.UnitY, out var q));
+        Check(Vector3.DistanceSquared(Vector3.Transform(palmNormal, q), -Vector3.UnitZ) < .00001f);
+        Check(Vector3.DistanceSquared(Vector3.Transform(Vector3.UnitX, q), -Vector3.UnitY) < .00001f);
+    }
     Check(LadderGripMotion.LegPhase(0) == 0);
     Check(MathF.Abs(LadderGripMotion.LegPhase(21.35f) - .25f) < .001f);
     Check(MathF.Abs(LadderGripMotion.LegPhase(-21.35f) - .75f) < .001f);
+}
+
+static void CheckFootSteps()
+{
+    var rungs = LadderGripMotion.GetStockRungs("GAMEPLAY_Ladder_512_Mesh_Ref");
+    Vector3 entry = new(-12, 42, 9);
+    Vector3 boot = new(-12, 14, 9);
+    LadderGripMotion.FootStep At(float distance, bool lead = true, int first = 0, int direction = 1) =>
+        LadderGripMotion.StepFoot(LadderGripMotion.GetStockRungs("GAMEPLAY_Ladder_512_Mesh_Ref"),
+            entry, boot, first, direction, lead, distance);
+    Check(At(0).Ankle == entry);
+    Check(At(5).Ankle.Z > entry.Z && At(5).Planted < 1f);
+    Check(At(5, false).Ankle == entry);
+    Check(At(26).Ankle == At(50).Ankle && At(26).Planted == 1f);
+    Check(MathF.Abs(At(60, false).Ankle.Z - (rungs[1].Start.Z + rungs[1].Radius + boot.Z)) < .001f);
+    Check(At(55).Planted < 1f && At(55, false).Ankle == At(60, false).Ankle);
+    Check(At(70).Ankle.Y > boot.Y + rungs[0].Start.Y && At(80, false).Ankle == At(60, false).Ankle);
+    Check(MathF.Abs(At(86).Ankle.Z - (rungs[2].Start.Z + rungs[2].Radius + boot.Z)) < .001f);
+    Check(MathF.Abs(At(120, first: 5, direction: -1).Ankle.Z -
+        (rungs[3].Start.Z + rungs[3].Radius + boot.Z)) < .001f);
+    Check(At(1000).Ankle.Z <= rungs[^1].Start.Z + rungs[^1].Radius + boot.Z);
+}
+
+static void CheckShoulderSupport()
+{
+    Check(LadderGripMotion.ShoulderSupport(new(39, 20, 8), 53) == Vector3.Zero);
+    var reach = new Vector3(53, 40, 20);
+    Vector3 support = LadderGripMotion.ShoulderSupport(reach, 53);
+    Check(support.Z == 0 && MathF.Abs(support.Length() - 14f) < .001f);
+    Check((reach - support).Length() < 60f);
+    Check(Vector3.DistanceSquared(LadderGripMotion.ShoulderSupport(new(53, -40, 20), 53),
+        new Vector3(support.X, -support.Y, 0)) < .00001f);
 }
 
 static void CheckLadderGripMotion() {

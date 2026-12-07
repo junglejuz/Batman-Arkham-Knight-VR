@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../integrations/Roomscale/ArmTrackingReturn.cs" Link="ArmTrackingReturn.cs" />
     <Compile Include="../../integrations/Roomscale/PlayableRigCorrection.cs" Link="PlayableRigCorrection.cs" />
   </ItemGroup>
 </Project>

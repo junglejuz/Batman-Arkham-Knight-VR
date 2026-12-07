@@ -31,15 +31,15 @@ internal sealed class HandPoseLibrary
 {
     public HandPoseLibrary() { }
     public const int Version = 1;
-    internal const int GestureCount = 9, SmokeBomb = 8;
+    internal const int GestureCount = 11, SmokeBomb = 8, LadderRung = 9, LadderRail = 10;
     public int Format { get; set; } = Version;
     public HandPosePreset?[] Presets { get; set; } = new HandPosePreset?[GestureCount];
 
     internal static HandPoseLibrary Load(string directory)
     {
         var library = HandPoseFiles.Read<HandPoseLibrary>(directory, "poses.json");
-        if (library?.Format != Version || library.Presets?.Length is not (8 or GestureCount)) return new();
-        if (library.Presets.Length == 8)
+        if (library?.Format != Version || library.Presets?.Length is not (8 or 9 or GestureCount)) return new();
+        if (library.Presets.Length < GestureCount)
         {
             var upgraded = new HandPosePreset?[GestureCount];
             library.Presets.CopyTo(upgraded, 0);
@@ -128,6 +128,9 @@ public sealed unsafe class HandPoseTuning : Script
     private static HandPoseLibrary _library = new();
     private static Editor _editor;
     private static long _saveDue;
+    private const uint TrackedCapture = 0x80000000u;
+    private uint _pendingTrackedCapture;
+    private long _captureReadyAt;
     private static bool _dirty;
     private HandPosePreset? _clipboard;
     private int _clipboardFinger = -1;
@@ -195,13 +198,13 @@ public sealed unsafe class HandPoseTuning : Script
 
     private void Resolve(long now)
     {
-        if (now < _nextResolve || sizeof(Editor) != 1744) return;
+        if (now < _nextResolve || sizeof(Editor) != 2120) return;
         _nextResolve = now + 1000;
         foreach (string name in new[] { "dinput8Hooked.dll", "dinput8.dll", "version.dll" })
         {
             var module = GetModuleHandleW(name);
             if (module == 0) continue;
-            var read = GetProcAddress(module, "akvr_hand_tuner_read_v4");
+            var read = GetProcAddress(module, "akvr_hand_tuner_read_v5");
             var load = GetProcAddress(module, "akvr_hand_tuner_load");
             var report = GetProcAddress(module, "akvr_hand_tuner_result");
             var captured = GetProcAddress(module, "akvr_hand_tuner_captured");
@@ -215,7 +218,7 @@ public sealed unsafe class HandPoseTuning : Script
                 _clipboardFinger = saved.Finger;
             }
             PublishClipboard();
-            var exchange = GetProcAddress(module, "akvr_hand_tuner_family");
+            var exchange = GetProcAddress(module, "akvr_hand_tuner_family_v5");
             if (exchange != 0) _exchange = Marshal.GetDelegateForFunctionPointer<ExchangeFamily>(exchange);
             _read = Marshal.GetDelegateForFunctionPointer<ReadEditor>(read);
             _report = Marshal.GetDelegateForFunctionPointer<ReportCapture>(report);
@@ -230,7 +233,7 @@ public sealed unsafe class HandPoseTuning : Script
                 fixed (float* values = pose?.Degrees ?? defaults)
                     loadPreset(gesture, values, pose?.HasBase == true ? 1u : 0u);
             }
-            HasPresets = _library.Presets.Any(preset => preset != null);
+            HasPresets = _library.Presets.Take(HandPoseLibrary.LadderRung).Any(preset => preset != null);
             BmSDK.Framework.Debug.Log("AKVR hand pose tuner: VR editor connected");
             return;
         }
@@ -271,16 +274,28 @@ public sealed unsafe class HandPoseTuning : Script
             Array.Clear(Revisions);
             Array.Clear(ClearRevisions);
             _read(out _editor);
-            HasPresets = incoming.Presets.Any(p => p != null);
+            HasPresets = incoming.Presets.Take(HandPoseLibrary.LadderRung).Any(preset => preset != null);
             return;
         }
         if (editor.ClipboardAction != 0) HandleClipboard(editor, now);
         if (_dirty && now >= _saveDue) Save();
         if (editor.Status != Waiting) return;
+        bool tracked = (editor.CaptureHand & TrackedCapture) != 0;
+        int hand = (int)(editor.CaptureHand & ~TrackedCapture);
+        if (tracked)
+        {
+            if (_pendingTrackedCapture != editor.Capture || _captureReadyAt == 0)
+            {
+                _pendingTrackedCapture = editor.Capture;
+                _captureReadyAt = now + 2000;
+            }
+            if (now < _captureReadyAt) return;
+        }
+        _captureReadyAt = 0;
         float[]? rotations = null;
         try
         {
-            rotations = HandFingerRig.Active?.CaptureNativePose((int)editor.CaptureHand);
+            rotations = HandFingerRig.Active?.CaptureNativePose(hand, useTracking: tracked);
         }
         catch (InvalidOperationException) { }
         if (rotations == null)
@@ -292,11 +307,11 @@ public sealed unsafe class HandPoseTuning : Script
         captured.Capture = rotations;
         captured.CaptureFingers = 31;
         captured.BaseGestures = null;
-        captured.SourceHand = (int)editor.CaptureHand;
-        HasPresets = true;
+        captured.SourceHand = hand;
+        HasPresets = _library.Presets.Take(HandPoseLibrary.LadderRung).Any(preset => preset != null);
         _dirty = true;
         _report?.Invoke(editor.Capture, Save() ? 2u : 4u, editor.CaptureGesture);
-        BmSDK.Framework.Debug.Log($"AKVR hand pose tuner: captured gesture {editor.CaptureGesture} from hand {editor.CaptureHand}");
+        BmSDK.Framework.Debug.Log($"AKVR hand pose tuner: captured gesture {editor.CaptureGesture} from hand {hand}");
     }
 
     private void ApplyEdits(Editor editor,long now)
@@ -311,7 +326,7 @@ public sealed unsafe class HandPoseTuning : Script
             if (clear) { pose.Capture = null; pose.BaseGestures = null; pose.CaptureFingers = 31; }
             new ReadOnlySpan<float>(editor.Degrees + gesture * 45, 45).CopyTo(pose.Degrees);
             if (!pose.HasBase && pose.Degrees.All(angle => angle == 0)) _library.Presets[gesture] = null;
-            HasPresets = _library.Presets.Any(preset => preset != null);
+            HasPresets = _library.Presets.Take(HandPoseLibrary.LadderRung).Any(preset => preset != null);
             _dirty = true;
             _saveDue = now + 250;
             if (clear) _captured?.Invoke(CustomBaseMask());
@@ -337,7 +352,7 @@ public sealed unsafe class HandPoseTuning : Script
                 (_library.Presets[gesture] ??= new HandPosePreset()).PasteFinger(_clipboard, _clipboardFinger, gesture);
             else _library.Presets[gesture] = _clipboard.Copy(gesture);
             angles = _library.Presets[gesture]!.Degrees;
-            HasPresets = true;
+            HasPresets = _library.Presets.Take(HandPoseLibrary.LadderRung).Any(preset => preset != null);
             _dirty = true;
             _saveDue = now + 250;
         }

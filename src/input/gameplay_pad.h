@@ -13,6 +13,22 @@
 namespace akvr::input {
 enum class PromptAction : int { Grapnel = 1, CallBatmobile = 2, Crouch = 3, DetectiveMode = 4 };
 
+// Suppress only the movement axes on game-facing reads. Raw menu and
+// tracking samples remain available, and an interrupted script expires.
+class LadderMovementLock {
+    std::atomic<uint64_t> observed_{0};
+public:
+    void observe(bool held, uint64_t now) { observed_.store(held ? now : 0, std::memory_order_relaxed); }
+    void filter(XINPUT_STATE& input, uint64_t now) const {
+        const auto observed = observed_.load(std::memory_order_relaxed);
+        if (!observed || now < observed || now - observed > 250 ||
+            (!input.Gamepad.sThumbLX && !input.Gamepad.sThumbLY)) return;
+        input.Gamepad.sThumbLX = 0;
+        input.Gamepad.sThumbLY = 0;
+        input.dwPacketNumber ^= 0x08000000u;
+    }
+};
+
 // One Present-thread producer; any number of game/menu readers. Atomic payload
 // fields make bounded sequence reads data-race-free (ordinary seqlocks do not).
 class GameplayPad {

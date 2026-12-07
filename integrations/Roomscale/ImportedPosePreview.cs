@@ -21,8 +21,6 @@ internal sealed class ImportedPosePreview
     private const string Marker = "akvr_imported_pose_preview.enabled";
     private const string Tracks = "akvr_animation_import_probe.tracks.json";
     private const float BlendSeconds = 0.12f;
-    // Shadow blends hit reactions in almost instantly (0.01 s); keep a hair of smoothing for the rig.
-    private const float EntranceBlendSeconds = 0.05f;
     // The tuner places Stand_Idle_Combat in a frame with +X away from Batman
     // and +Y to his right. Its pelvis-to-chest cross shoulder axis points back.
     private const float TunerOpeningBackYaw = 41.00427f * MathF.PI / 180f;
@@ -78,6 +76,8 @@ internal sealed class ImportedPosePreview
     // Shadow-style root motion: the clip's horizontal travel moves the enemy's capsule (collision-checked)
     // instead of sliding the pelvis away from it, so a reaction that throws the enemy back carries them back.
     private bool _rootToCapsule;
+    private bool _savedDiscardRootMotion;
+    private bool _hadDiscardRootMotion;
     private Vector3 _anchorCorrection;
     // Output smoothing: last rotation written per bone and last pelvis position, filtered toward the
     // freshly computed pose so per-frame noise from stacked corrections never reaches the screen.
@@ -347,12 +347,22 @@ internal sealed class ImportedPosePreview
         for (int track = 1; track < clip.Bones.Length; track++)
         {
             FName name = new(clip.Bones[track]);
-            if (name != pelvis && !HasRotation(clip, track)) continue;
+            bool required = name == pelvis || HasRotation(clip, track);
+            if (!required && name != Spine1) continue;
             int bone = mesh.MatchRefBone(name);
-            if (bone < 0) throw new InvalidDataException($"Animated bone {name} is missing on the live mesh.");
+            if (bone < 0)
+            {
+                if (!required) continue;
+                throw new InvalidDataException($"Animated bone {name} is missing on the live mesh.");
+            }
+            bool owned = false;
             for (int i = 0; i < lists.Count; i++)
-                if (lists[i].BoneName == name)
-                    throw new InvalidOperationException($"A native control already owns {name}.");
+                if (lists[i].BoneName == name) { owned = true; break; }
+            if (owned)
+            {
+                if (!required) continue;
+                throw new InvalidOperationException($"A native control already owns {name}.");
+            }
             candidates.Add((track, bone, name));
         }
         if (candidates.Count is < 2 or > 64 || clip.Bones[0] != "Bip01" || mesh.MatchRefBone(pelvis) < 0)
@@ -380,7 +390,7 @@ internal sealed class ImportedPosePreview
         bool isBatclawClip = IsBatclawClip(clip.Name);
         bool honourInPlace = CombatTuning.Current.ImportedClipRootMotion < 0.5f || isBatclawClip;
         _lockHorizontal = (choice?.InPlace == true && honourInPlace) || clip.IsCueKnockdown;
-        _standingContact = _lockHorizontal && !vaultContact && clip.GroundedContact &&
+        _standingContact = !vaultContact && clip.GroundedContact &&
             !clip.IsCueKnockdown && StaysUpright(clip,_startTrim,_endTrim);
         _vaultContact = vaultContact;
         _vaultRootOffset = Vector3.Zero;
@@ -424,7 +434,7 @@ internal sealed class ImportedPosePreview
             // pre-snap chest bone so AKVR_Shadow_BsAi_ReDirect_Forward_JumpOff always stumbles along the push-off.
             _authoredWorldFrame = HeadingRotation(opening.ComponentVector, previewBack);
         }
-        _pelvisComponentSpace = isBatclawClip && _authoredWorldFrame.HasValue;
+        _pelvisComponentSpace = _authoredWorldFrame.HasValue;
         _rootToCapsule = !_lockHorizontal && !vaultContact && !clip.IsCueKnockdown && _authoredWorldFrame.HasValue;
         _cueTravel = Vector3.Zero;
         _cueTravelApplied = _cueDistance = 0f;
@@ -491,6 +501,9 @@ internal sealed class ImportedPosePreview
             if (registered != 1) throw new InvalidOperationException($"Control registration failed on {binding.Name}.");
         }
         PrepareContactRig(mesh);
+        _hadDiscardRootMotion = mesh.bForceDiscardRootMotion;
+        _savedDiscardRootMotion = true;
+        mesh.bForceDiscardRootMotion = true;
         _clip = clip;
         var clock = _bindings.Find(binding => binding.Name == Pelvis)?.Control;
         if (clock is { IsValid: true })
@@ -568,7 +581,8 @@ internal sealed class ImportedPosePreview
             var origin = clip.SampleKey(clip.SampleFrame(_startTrim),0).Position;
             var offset = clip.SampleKey(clip.SampleFrame(Math.Min(_startTrim + elapsed,_endTrim)),0).Position - origin;
             offset.Z = 0f;
-            var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitZ,_choice.Turn * (MathF.PI / 180f));
+            float turnEase = Smooth(Math.Clamp(elapsed / 0.14f, 0f, 1f));
+            var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, _choice.Turn * turnEase * (MathF.PI / 180f));
             rootTravel = Vector3.Transform(offset,turn * facing) * Smooth(Math.Clamp(elapsed / BlendSeconds,0f,1f));
             rootTravel.Z = 0f;
         }
@@ -585,7 +599,8 @@ internal sealed class ImportedPosePreview
             // back, a per-frame back-and-forth that reads as jitter.
             var acceleration = enemy.Acceleration;
             if (acceleration.X != 0f || acceleration.Y != 0f) enemy.Acceleration = new Vector3(0f, 0f, acceleration.Z);
-            if (length <= 1.5f) return;
+            float deadzone = _rootToCapsule ? 0.05f : 0.25f;
+            if (length <= deadzone) return;
             float wantedStep = Math.Min(length, 40f);
             var before = enemy.Location;
             enemy.Move(drift * (wantedStep / length));
@@ -664,13 +679,17 @@ internal sealed class ImportedPosePreview
         if (_lockHorizontal || _vaultContact || _rootToCapsule) rootOffset = rootOffset.Z * Vector3.UnitZ;
         var pelvisAlignment = PelvisAlignment(mesh, clip.OpeningFacing);
         float manualHeight = 0f;
+        Quaternion? componentRot = null;
+        Quaternion worldToComponent = Quaternion.Identity;
         if (_authoredWorldFrame is Quaternion worldFrame && mesh.SpaceBases.Count > 0)
         {
             var component = FromQuat(mesh.LocalToWorldBoneAtom.Rotation);
             var liveRoot = FromQuat(mesh.SpaceBases[0].Rotation);
             if (MathF.Abs(component.LengthSquared()-1f) < 0.02f && MathF.Abs(liveRoot.LengthSquared()-1f) < 0.02f)
             {
-                var worldToComponent = Quaternion.Conjugate(Quaternion.Normalize(component));
+                var compNorm = Quaternion.Normalize(component);
+                componentRot = compNorm;
+                worldToComponent = Quaternion.Conjugate(compNorm);
                 var originalFrame = worldToComponent * worldFrame;
                 if (_lockHorizontal || _vaultContact || _rootToCapsule) authoredOffset = authoredOffset.Z * Vector3.UnitZ;
                 var authoredToComponent = originalFrame;
@@ -706,7 +725,8 @@ internal sealed class ImportedPosePreview
                 rootOffset = Vector3.Transform(authoredOffset,authoredToComponent) + positionEdit;
             }
         }
-        float entrance = Math.Clamp(poseTime / EntranceBlendSeconds, 0f, 1f);
+        float entranceSeconds = Math.Clamp(CombatTuning.Current.ReactionEntranceBlendSeconds, 0.01f, 0.5f);
+        float entrance = Math.Clamp(poseTime / entranceSeconds, 0f, 1f);
         float exit = _koAttacker is not null ? 1f : 1f - Math.Clamp((elapsed - duration) / tail, 0f, 1f);
         float openingWeight = Smooth(entrance);
         float strength = Smooth(exit);
@@ -736,7 +756,15 @@ internal sealed class ImportedPosePreview
             if (binding.OpeningPose is Quaternion opening)
                 rotation = Quaternion.Normalize(Quaternion.Slerp(opening,rotation,openingWeight));
             else controlWeight *= openingWeight;
-            rotation = SmoothRotation(binding.Bone, rotation, smoothing);
+            if (binding.Name == Pelvis && _pelvisComponentSpace && componentRot is Quaternion comp)
+            {
+                var worldRot = SmoothRotation(binding.Bone, Quaternion.Normalize(comp * rotation), smoothing);
+                rotation = Quaternion.Normalize(worldToComponent * worldRot);
+            }
+            else
+            {
+                rotation = SmoothRotation(binding.Bone, rotation, smoothing);
+            }
             control.BoneRotation = GadgetPoseOverride.ToRotator(rotation);
             if (control.bApplyTranslation) pelvisControl = control;
             if (_contactRig.Count > 0) _commandedContactRotations[binding.Bone] = rotation;
@@ -746,13 +774,17 @@ internal sealed class ImportedPosePreview
         }
         if (clip.IsCueKnockdown && elapsed >= duration * 0.48f)
             rootOffset += LandingWallOffset(mesh,stepSeconds);
-        var pelvisPosition = pelvisBase + rootOffset * openingWeight;
-        if (_fixedPelvis) pelvisPosition = Vector3.Lerp(_openingPelvis ?? _pelvisAnchorLocal,pelvisBase,openingWeight) + rootOffset * openingWeight;
-        pelvisPosition += GroundCorrection(mesh,strength*openingWeight,authoredContact,manualHeight,pelvisPosition,stepSeconds) *
+        var pelvisAnchor = _fixedPelvis
+            ? Vector3.Lerp(_openingPelvis ?? _pelvisAnchorLocal, pelvisBase, openingWeight)
+            : pelvisBase;
+        var pelvisOffset = rootOffset * openingWeight;
+        var pelvisPosition = pelvisAnchor + pelvisOffset;
+        pelvisOffset += GroundCorrection(mesh, strength * openingWeight, authoredContact, manualHeight, pelvisPosition, stepSeconds) *
             openingWeight;
         if (_smoothedPelvis is Vector3 lastPelvis && smoothing < 1f)
-            pelvisPosition = Vector3.Lerp(lastPelvis, pelvisPosition, smoothing);
-        _smoothedPelvis = pelvisPosition;
+            pelvisOffset = Vector3.Lerp(lastPelvis, pelvisOffset, smoothing);
+        _smoothedPelvis = pelvisOffset;
+        pelvisPosition = pelvisAnchor + pelvisOffset;
         if (pelvisControl is not null) pelvisControl.BoneTranslation = pelvisPosition;
     }
 
@@ -795,6 +827,7 @@ internal sealed class ImportedPosePreview
         "Bip01_L_Hand" or "Bip01_R_Hand" or "Bip01_L_Foot" or "Bip01_R_Foot" or "Bip01_L_Toe0" or "Bip01_R_Toe0";
 
     private static readonly FName Pelvis = new("Bip01_Pelvis");
+    private static readonly FName Spine1 = new("Bip01_Spine1");
     private const string UppercutClip = "AKVR_Shadow_BsAi_Knockout_Uppercut_01";
     private const string HammerKoClip = "AKVR_Shadow_BsAi_020_Hammer_KO";
     private const string LeftHookKoClip = "AKVR_Shadow_BsAi_Knockout_LeftHook_01";
@@ -909,9 +942,9 @@ internal sealed class ImportedPosePreview
     private static Quaternion TunerClipRotation(ClipChoice choice, float ease)
     {
         const float radians = MathF.PI / 180f;
-        return Quaternion.CreateFromAxisAngle(Vector3.UnitZ,choice.Turn * radians) *
-            Quaternion.CreateFromAxisAngle(Vector3.UnitY,-choice.Pitch * ease * radians) *
-            Quaternion.CreateFromAxisAngle(Vector3.UnitX,choice.Roll * ease * radians);
+        return Quaternion.CreateFromAxisAngle(Vector3.UnitZ, choice.Turn * ease * radians) *
+            Quaternion.CreateFromAxisAngle(Vector3.UnitY, -choice.Pitch * ease * radians) *
+            Quaternion.CreateFromAxisAngle(Vector3.UnitX, choice.Roll * ease * radians);
     }
 
     private void Stop(string reason = "replaced or interrupted")
@@ -958,6 +991,9 @@ internal sealed class ImportedPosePreview
         catch (Exception error) { Debug.Log($"AKVR imported pose ragdoll handoff: {error.Message}"); }
         try
         {
+            if (_savedDiscardRootMotion && _mesh is { IsValid: true } restoreMesh)
+                restoreMesh.bForceDiscardRootMotion = _hadDiscardRootMotion;
+            _savedDiscardRootMotion = false;
             RemovePoseControls(_mesh,_tree,_bindings);
             if (clip is not null)
                 Debug.Log($"AKVR imported pose preview ended: {clip.Name}, samples={_samples}, forearmTravel={_observedDegrees:0.0}deg, " +
@@ -1271,7 +1307,7 @@ internal sealed class ImportedPosePreview
         float previous = _floorApplied;
         if (strength >= 0.45f)
         {
-            float predicted = _contactRig.Count > 0 && strength >= 0.95f
+            float predicted = _contactRig.Count > 0
                 ? PredictFloorSupport(mesh,pelvisPosition,floor,component.Translation,rotation,scale)
                 : float.PositiveInfinity;
             bool usePrediction = float.IsFinite(predicted);

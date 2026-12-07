@@ -1236,17 +1236,22 @@ namespace
             const auto fallMove = fp_fall_move(specialMove);
             const bool freeFall = physics == kFalling && !(actions & 8) &&
                 (!specialMove || fallMove == FallMove::falling);
-            const bool landing = fallMove == FallMove::landing || (actions & kFpHardLanding);
+            const bool shortLanding = fallMove == FallMove::landing;
+            const bool railDeparture = (actions & 128) &&
+                (physics == kWalking || physics == kFalling || physics == kFlying);
+            const bool groundedGrappleArrival = physics == kWalking && (actions & 64) && !(actions & 128);
+            const bool trackedTraversal = shortLanding || railDeparture || groundedGrappleArrival;
+            const bool landing = (actions & kFpHardLanding) != 0;
             if (landingPose) *landingPose = landing && !isGrappling;
             const bool poseAttached = !isGrappling && (perched || crouched || animatedTraversal || sliding || landing);
             const bool keepGadgetIk = akvr_gadget_keep_ik_active();
             FpRedirectHeading redirect{};
             const bool midRedirect = read_fp_redirect_heading(pawn, redirect);
             const bool trackedCombat = read_fp_gesture_view(pawn, now);
-            const bool allowedMove = !specialMove || keepGadgetIk || isGrappling || midRedirect ||
+            const bool allowedMove = !specialMove || trackedTraversal || keepGadgetIk || isGrappling || midRedirect ||
                 trackedCombat || fp_gadget_move(specialMove);
             if (!manualLadder && !isGrappling && !grapplePhase && !poseAttached &&
-                ((physics != kWalking && !freeFall && !keepGadgetIk &&
+                ((physics != kWalking && !freeFall && !trackedTraversal && !keepGadgetIk &&
                   !((physics == kFalling || physics == kFlying) &&
                     (midRedirect || trackedCombat || g_fpRemoveLocomotionBob.load()))) ||
                   (!allowedMove && !freeFall))) return false;

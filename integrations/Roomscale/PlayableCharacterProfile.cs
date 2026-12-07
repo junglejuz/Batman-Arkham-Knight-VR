@@ -17,7 +17,8 @@ public sealed unsafe class PlayableCharacterProfile : Script
     internal static bool SettingsReady { get; private set; }
     private nint _pawn;
     private delegate* unmanaged<int,int> _select;
-    private delegate* unmanaged<int> _hide;
+    private bool _driverView;
+    private int _goldId = -2;
     private long _nextScan, _nextResolve;
     private SkeletalMesh? _asset;
     private readonly Dictionary<SkeletalMesh, int> _ids = new();
@@ -49,14 +50,16 @@ public sealed unsafe class PlayableCharacterProfile : Script
             var module = GetModuleHandleW("dinput8Hooked.dll");
             if (module == 0) module = GetModuleHandleW("dinput8.dll");
             _select = (delegate* unmanaged<int,int>)GetProcAddress(module,"akvr_character_family");
-            _hide = (delegate* unmanaged<int>)GetProcAddress(module,"akvr_character_head_hide");
             var stereo = GetModuleHandleW("XINPUT9_1_0.dll");
             _meshId = (delegate* unmanaged<byte*,int>)GetProcAddress(stereo, "akvr_eye_head_mesh");
             _setIds = (delegate* unmanaged<uint*,uint,void>)GetProcAddress(stereo, "akvr_eye_head_set");
         }
         var pc = Game.GetPlayerController(0);
         var controlled = pc is { IsValid: true } ? pc.Pawn : null;
-        var pawn = ((controlled as RVehicleBatmobileBase)?.Driver ?? controlled) as RPawnPlayerAnim;
+        var car = controlled as RVehicleBatmobileBase;
+        var pawn = car is { IsValid: true }
+            ? car.Driver as RPawnPlayerAnim ?? pc.CombatPawn as RPawnPlayerAnim
+            : controlled as RPawnPlayerAnim;
         if (pawn is not { IsValid: true }) { Restore(); _pawn = 0; SettingsReady = false; return; }
         if (pawn.Ptr != _pawn)
         {
@@ -66,13 +69,23 @@ public sealed unsafe class PlayableCharacterProfile : Script
             Debug.Log($"AKVR character settings: {Names[Family]} ({pawn.Class.GetPathName()})");
         }
         SettingsReady = _select != null && _select(Family) == Family;
-        if (controlled != pawn || pc.bCinematicMode || _hide == null || _hide() == 0 ||
-            pawn.Mesh is not { IsValid: true } mesh) { Restore(); return; }
-        if (_setIds == null || _meshId == null || (mesh.SkeletalMesh == _asset && now < _nextScan)) return;
+        // Publish mesh identity independently of visibility. The renderer decides for
+        // each eye pass, including the pause, on-foot and cockpit camera transitions.
+        if (pawn.Mesh is not { IsValid: true } mesh) { Restore(); return; }
+        bool driverView = car != null || BatmobileCameraNative.DriverHeadView;
+        if (_setIds == null || _meshId == null || (driverView == _driverView && mesh.SkeletalMesh == _asset && now < _nextScan)) return;
+        _driverView = driverView;
         _nextScan = now + 350;
         _asset = mesh.SkeletalMesh;
         int count = 0;
         AddMesh(mesh, ref count);
+        if (driverView && pawn is BmSDK.BmScript.RPawnPlayerBm driver)
+        {
+            var extra = driver.ExtraMeshes;
+            if (extra.Count is >= 0 and <= 64)
+                for (int i = 0; i < extra.Count; ++i)
+                    if (extra[i] is SkeletalMeshComponent { IsValid: true } part) AddMesh(part, ref count);
+        }
         var components = pawn.AllComponents;
         for (int i = 0; i < components.Count; ++i)
             if (components[i] is SkeletalMeshComponent { IsValid: true } part && part != mesh && part.Owner == pawn)
@@ -88,16 +101,12 @@ public sealed unsafe class PlayableCharacterProfile : Script
         if (!_ids.TryGetValue(asset, out int id))
         {
             string name = asset.Name.ToString();
-            // The original suit already has a verified eye-pass filter.
-            if (name.Equals("Batman_BM3_V2_Skin_Head_Gold_Symbol", StringComparison.OrdinalIgnoreCase)) id = -1;
-            else
-            {
-                var bytes = System.Text.Encoding.UTF8.GetBytes(name + "\0");
-                fixed (byte* text = bytes) id = _meshId(text);
-            }
+            var bytes = System.Text.Encoding.UTF8.GetBytes(name + "\0");
+            fixed (byte* text = bytes) id = _meshId(text);
+            if (name.Equals("Batman_BM3_V2_Skin_Head_Gold_Symbol", StringComparison.OrdinalIgnoreCase)) _goldId = id;
             _ids[asset] = id;
         }
-        if (id >= 0 && Array.IndexOf(_active, (uint)id, 0, count) < 0) _active[count++] = (uint)id;
+        if (id >= 0 && (id != _goldId || _driverView) && Array.IndexOf(_active, (uint)id, 0, count) < 0) _active[count++] = (uint)id;
     }
 
     private void Restore()

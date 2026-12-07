@@ -23,7 +23,8 @@
   "_reactions": "1 = Shadow enemy reactions carry the enemy with the clip's own movement; 0 = keep inPlace clips pinned where the hit landed.",
   "ImportedClipRootMotion": 1,
   "_smoothing": "Seconds of smoothing on Shadow reaction poses to remove per-frame jitter. 0 = off; higher = softer but laggier.",
-  "ReactionPoseSmoothing": 0.025,
+  "ReactionPoseSmoothing": 0.012,
+  "ReactionEntranceBlendSeconds": 0.09,
 
   "_slomo": "Impact time dip (Shadow PlayerCombatSlomo). 1 = full curve (regular dips to 0.30x, KO to 0.20x), 0 = off. Scaled by swing speed relative to SlomoSpeedReference.",
   "SlomoRegularStrength": 0.45,

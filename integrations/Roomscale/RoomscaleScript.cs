@@ -57,6 +57,7 @@ public sealed unsafe class RoomscaleScript : Script
     private bool _hardLandingObserved;
     private nint _landingPawn;
     private long _lastFastFall;
+    private float _fallTop = float.NaN;
     private RAnimUtil_PosePlayer.FTransitionId? _landingTransition;
     private long _landingReleaseAt, _landingUprightSince, _nextStandingHeadSample;
     private float _standingHeadHeight = float.NaN;
@@ -572,37 +573,59 @@ public sealed unsafe class RoomscaleScript : Script
 
     private bool ObserveHardLanding(RPawnPlayer pawn, long now)
     {
-        if (_landingPawn != pawn.Ptr || pawn.IsGrappling || pawn.IsLineLaunching || pawn.bGliding ||
-            MotionCombat.IsAerialVaulting || pawn.CombatMove != null || pawn.RemovingCombatMove != null)
+        if (_landingPawn != pawn.Ptr)
         {
             _landingPawn = pawn.Ptr;
+            _standingHeadHeight = float.NaN;
+            _fallTop = float.NaN;
             _lastFastFall = 0;
             ClearLandingRecovery();
-            _standingHeadHeight = float.NaN;
+        }
+        if (pawn.IsGrappling || pawn.IsLineLaunching || pawn.bGliding ||
+            MotionCombat.IsAerialVaulting || pawn.CombatMove != null || pawn.RemovingCombatMove != null)
+        {
+            _lastFastFall = 0;
+            _fallTop = float.NaN;
+            ClearLandingRecovery();
             return false;
         }
+        float heightAtPawn = pawn.Location.Z;
+        if (pawn.Physics == Actor.EPhysics.PHYS_Falling &&
+            pawn.CurrentSpecialMove is not RSpecialMoveInstance_Land)
+        {
+            ClearLandingRecovery();
+            _fallTop = float.IsFinite(_fallTop) ? MathF.Max(_fallTop, heightAtPawn) : heightAtPawn;
+            if (pawn.Velocity.Z < -850f) _lastFastFall = now;
+            return false;
+        }
+        float fallDistance = _fallTop - heightAtPawn;
+        bool highImpact = _lastFastFall != 0 && now - _lastFastFall is >= 0 and < 180 &&
+            fallDistance >= 800f;
         if (pawn.CurrentSpecialMove is RSpecialMoveInstance_Land land)
         {
+            if (_landingReleaseAt == 0 && !highImpact)
+            {
+                _lastFastFall = 0;
+                _fallTop = float.NaN;
+                return false;
+            }
+            if (_landingReleaseAt == 0)
+                BmSDK.Framework.Debug.Log($"AKVR hard landing impact: fall={fallDistance:F0}cm");
             var transition = land.GetTransitionId();
             if (transition.Id != RAnimNode_Pose.GetNullTransitionId().Id) _landingTransition = transition;
             _landingReleaseAt = now;
             _landingUprightSince = 0;
             return true;
         }
-        if (pawn.Physics == Actor.EPhysics.PHYS_Falling)
-        {
-            ClearLandingRecovery();
-            if (pawn.Velocity.Z < -850f) _lastFastFall = now;
-            return false;
-        }
         if (pawn.CurrentSpecialMove != null || pawn.Physics != Actor.EPhysics.PHYS_Walking)
         {
             _lastFastFall = 0;
+            _fallTop = float.NaN;
             ClearLandingRecovery();
             return false;
         }
         if ((_landingTransition is { } active && pawn.IsInTransition(active, RAnimUtil.EFuzziness.FUZZ_BlendingOut)) ||
-            (_lastFastFall != 0 && now - _lastFastFall < 180 && pawn.IsFallingOrLanding()))
+            (highImpact && pawn.IsFallingOrLanding()))
         {
             if (_landingTransition == null)
             {
@@ -614,10 +637,12 @@ public sealed unsafe class RoomscaleScript : Script
             return true;
         }
 
+        _lastFastFall = 0;
+        _fallTop = float.NaN;
         if (_landingReleaseAt == 0)
         {
-            if (now < _nextStandingHeadSample || pawn.bIsCrouched || _controller?.CurrentHidePoint != null ||
-                now - _lastFastFall <= 180) return false;
+            if (highImpact || now < _nextStandingHeadSample || pawn.bIsCrouched || _controller?.CurrentHidePoint != null)
+                return false;
             _nextStandingHeadSample = now + 80;
         }
         _landingHeadBone ??= new FName("Bip01_Head");

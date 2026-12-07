@@ -19,6 +19,59 @@ internal sealed class LadderGripMotion
         return cycles - MathF.Floor(cycles);
     }
 
+    internal readonly record struct FootStep(Vector3 Ankle, float Planted);
+
+    internal static FootStep StepFoot(ReadOnlySpan<Rung> rungs, Vector3 entry, Vector3 bootOffset,
+        int firstRung, int direction, bool leading, float distance)
+    {
+        float spacing = (rungs[^1].Start.Z - rungs[0].Start.Z) / (rungs.Length - 1);
+        float stride = distance / spacing;
+        float firstStart = leading ? 0f : .46f;
+        if (stride <= firstStart) return new FootStep(entry, 1f);
+
+        // Let go of the low rung sooner. The support boot is already planted
+        // before the lead boot lifts a second time.
+        const float swingDuration = .72f;
+        float secondStart = leading ? 1.24f : 2.24f;
+        int cycle = stride < secondStart ? 0 : 1 + (int)MathF.Floor((stride - secondStart) / 2f);
+        int first = firstRung + (leading ? 0 : direction);
+        int destination = Math.Clamp(first + direction * 2 * cycle, 0, rungs.Length - 1);
+        Vector3 end = RungAnkle(rungs[destination], bootOffset);
+        Vector3 start = cycle == 0 ? entry :
+            RungAnkle(rungs[Math.Clamp(first + direction * 2 * (cycle - 1), 0, rungs.Length - 1)], bootOffset);
+        if (start == end) return new FootStep(end, 1f);
+
+        // Start the mount on the first pull. Later swings begin while the other
+        // boot is still on a rung, and spend the rest of the stride planted.
+        float startStride = cycle == 0 ? firstStart : secondStart + 2f * (cycle - 1);
+        float duration = cycle == 0 ? (leading ? .42f : .54f) : swingDuration;
+        float t = Math.Clamp((stride - startStride) / duration, 0f, 1f);
+        float eased = t * t * (3f - 2f * t);
+        // Lift the boot before moving it toward the rung. The path clears the
+        // rung face in either direction, then settles vertically onto contact.
+        float reach = Math.Clamp((t - .2f) / .65f, 0f, 1f);
+        reach *= reach * (3f - 2f * reach);
+        float arch = 4f * t * (1f - t);
+        Vector3 ankle = Vector3.Lerp(start, end, reach);
+        ankle.Y += MathF.CopySign(6f * arch, bootOffset.Y);
+        ankle.Z = float.Lerp(start.Z, end.Z, eased) + (cycle == 0 ? 16f : 12f) * arch;
+        return new FootStep(ankle, 1f - 4f * t * (1f - t));
+    }
+
+    private static Vector3 RungAnkle(Rung rung, Vector3 offset) =>
+        new(Math.Clamp(offset.X, rung.Start.X + 4f, rung.End.X - 4f),
+            rung.Start.Y + offset.Y, rung.Start.Z + rung.Radius + offset.Z);
+
+    internal static Vector3 ShoulderSupport(Vector3 reach, float armLength)
+    {
+        Vector3 horizontal = new(reach.X, reach.Y, 0f);
+        float distance = horizontal.Length();
+        if (!(distance > .01f) || !float.IsFinite(reach.Z)) return default;
+        float allowance = armLength + 2f;
+        float supportedDistance = MathF.Sqrt(MathF.Max(0f, allowance * allowance - reach.Z * reach.Z));
+        return horizontal * (Math.Clamp(distance - supportedDistance, 0f, 14f) / distance);
+    }
+
     internal static bool BottomExit(ref float descent, float pull, bool atBottom)
     {
         if (!atBottom || pull > 0)

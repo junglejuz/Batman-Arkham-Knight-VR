@@ -1253,6 +1253,11 @@ namespace
         append( "close_elbow_swivel_deg=%.1f,%.1f\n", akvr_close_elbow_swivel(0), akvr_close_elbow_swivel(1));
         append( "arm_forearm_twist_deg=%.1f,%.1f\n", akvr_arm_forearm_twist(0), akvr_arm_forearm_twist(1));
         append( "arm_upper_roll_deg=%.1f,%.1f\n", akvr_arm_upper_roll(0), akvr_arm_upper_roll(1));
+        for (unsigned surface = 0; surface < 2; ++surface)
+            for (unsigned hand = 0; hand < 2; ++hand) {
+                const auto offset = akvr::hand_tuner::palm_offset(surface, hand);
+                append("ladder_palm_cm_%u_%u=%.2f,%.2f,%.2f\n", surface, hand, offset[0], offset[1], offset[2]);
+            }
         append("fp_side_cm=%.1f\n", akvr_fp_side());
         append( "fp_forward_cm=%.1f\n", akvr_fp_fwd());
         append( "fp_up_cm=%.1f\n", akvr_fp_up());
@@ -1336,6 +1341,10 @@ namespace
                 }
             }
             if (sscanf(line, "fp_head_smooth=%f", &v) == 1) akvr_fp_smooth_set(v);
+            unsigned surface, hand;
+            akvr::hand_tuner::PalmOffset palm{};
+            if (sscanf(line, "ladder_palm_cm_%u_%u=%f,%f,%f", &surface, &hand, &palm[0], &palm[1], &palm[2]) == 5)
+                akvr::hand_tuner::set_palm_offset(surface, hand, palm);
             float leftBend, rightBend;
             if (sscanf(line, "wrist_side_bend_deg=%f,%f", &leftBend, &rightBend) == 2) {
                 akvr_wrist_side_bend_set(0, leftBend);
@@ -1412,6 +1421,9 @@ namespace
         if (!old) batmanSettings = current;
         else if (!save_character(old,current)) return;
         akvr_clear_character_gadget_modes();
+        for (unsigned surface = 0; surface < 2; ++surface)
+            for (unsigned hand = 0; hand < 2; ++hand)
+                akvr::hand_tuner::set_palm_offset(surface, hand, {});
         apply_character_text(batmanSettings);
         if (next) {
             if (auto* f = _wfopen(family_file(next).c_str(),L"rb")) {
@@ -4166,7 +4178,9 @@ namespace
                 {
                     const std::lock_guard lock(mutex);
                     static constexpr const char* names[] = {"Relaxed", "Index curled", "Thumb resting",
-                        "Index and thumb curled", "Point (thumb out)", "Thumbs up", "Point (thumb in)", "Fist", "Smoke bomb hold"};
+                        "Index and thumb curled", "Point (thumb out)", "Thumbs up", "Point (thumb in)", "Fist", "Smoke bomb hold",
+                        "Ladder rung grip", "Ladder rail grip"};
+                    static_assert(IM_ARRAYSIZE(names) == akvr::hand_tuner::gestures);
                     static constexpr const char* hands[] = {"Left", "Right"};
                     static constexpr const char* fingers[] = {"Thumb", "Index", "Middle", "Ring", "Little"};
                     static constexpr const char* joints[] = {"Base", "Middle", "Tip"};
@@ -4193,8 +4207,22 @@ namespace
                         state.captureHand = state.hand;
                         state.status = Waiting;
                     }
+                    if (gesture >= 9) {
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(!drive || !gestures);
+                        if (ImGui::Button("Capture tracked grip")) {
+                            if (++state.capture == 0) ++state.capture;
+                            state.captureGesture = state.gesture;
+                            state.captureHand = state.hand | trackedCapture;
+                            state.mode = Preview;
+                            state.status = Waiting;
+                        }
+                        ImGui::EndDisabled();
+                    }
                     ImGui::EndDisabled();
-                    if (state.status == Captured) ImGui::TextUnformatted("Native pose captured and saved.");
+                    if (state.status == Waiting && (state.captureHand & trackedCapture))
+                        ImGui::TextUnformatted("Make the grip now and hold it for two seconds.");
+                    if (state.status == Captured) ImGui::TextUnformatted("Base pose captured and saved.");
                     if (state.status == NoPose) ImGui::TextUnformatted("No fresh pose. Enable arm tracking near Batman first.");
                     if (state.status == SaveFailed) ImGui::TextUnformatted("Could not save hand poses.");
                     ImGui::TextUnformatted((state.captured & (1u << gesture)) ? "Base pose: customized" : "Base pose: default");
@@ -4243,6 +4271,27 @@ namespace
                     if (changed) ++state.revisions[gesture];
                     ImGui::EndDisabled();
                     if (!ready.load()) ImGui::TextDisabled("Waiting for the game script.");
+                }
+                ImGui::TreePop();
+            }
+            if (ImGui::TreeNode("Ladder hand alignment")) {
+                using namespace akvr::hand_tuner;
+                static int surface = 0, hand = 0;
+                static constexpr const char* surfaces[] = {"Rung", "Side rail"};
+                static constexpr const char* hands[] = {"Left", "Right"};
+                ImGui::Combo("Surface", &surface, surfaces, IM_ARRAYSIZE(surfaces));
+                ImGui::Combo("Hand", &hand, hands, IM_ARRAYSIZE(hands));
+                auto offset = palm_offset(surface, hand);
+                bool changed = SliderStep("Across (cm)", &offset[0], -palmOffsetLimit, palmOffsetLimit, "%.1f");
+                changed |= SliderStep("Away from ladder (cm)", &offset[1], -palmOffsetLimit, palmOffsetLimit, "%.1f");
+                changed |= SliderStep("Up (cm)", &offset[2], -palmOffsetLimit, palmOffsetLimit, "%.1f");
+                if (ImGui::Button("Reset ladder hand offset")) {
+                    offset = {};
+                    changed = true;
+                }
+                if (changed) {
+                    set_palm_offset(surface, hand, offset);
+                    settings_save();
                 }
                 ImGui::TreePop();
             }

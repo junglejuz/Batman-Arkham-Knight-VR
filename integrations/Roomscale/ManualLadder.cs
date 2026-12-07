@@ -15,6 +15,9 @@ internal sealed class ManualLadder
     internal delegate int ReadGrip(uint side, out float height, out float squeeze, out uint generation);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate int ObserveView(nint pawn, int flags);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void ObserveMovement(int held);
+    internal ObserveMovement? PublishMovement { get; set; }
     internal const int ViewFlag = 256;
     internal ObserveView? PublishView { get; set; }
 
@@ -38,6 +41,10 @@ internal sealed class ManualLadder
     private float _pendingBlend;
     private float _bottomDescent;
     internal float LegTravel { get; private set; }
+    internal ReadOnlySpan<LadderGripMotion.Rung> FootRungs => LadderGripMotion.GetStockRungs(_meshName);
+    internal Matrix4x4 LadderToWorld => _matrix;
+    internal Matrix4x4 WorldToLadder => _inverse;
+    internal float LadderSide => _ladderSide;
     private readonly Vector3[] _gripWristPositions = new Vector3[2];
     private readonly Quaternion[] _gripWristRotations = new Quaternion[2];
     private readonly Vector3[] _gripEntryPositions = new Vector3[2];
@@ -100,7 +107,10 @@ internal sealed class ManualLadder
             PublishView?.Invoke(0, 0);
         }
         if (s_activeHold == this)
+        {
             s_activeHold = null;
+            PublishMovement?.Invoke(0);
+        }
         if (_enabledTickSpecial && _pawn is { IsValid: true } tickPawn)
             tickPawn.bScriptTickSpecial = _scriptTickSpecialBeforeHold;
         _enabledTickSpecial = false;
@@ -233,6 +243,8 @@ internal sealed class ManualLadder
             if (!pawn.HasScriptComponent<ManualLadderPawnTick>())
                 pawn.AttachScriptComponent<ManualLadderPawnTick>();
             s_activeHold = this;
+            // Discard locomotion axes sampled before this grip acquired the ladder.
+            controller.ResetPlayerMovementInput();
             if (direct)
             {
                 if (!pawn.HasScriptComponent<ManualLadderLateTick>())
@@ -251,6 +263,7 @@ internal sealed class ManualLadder
             Drop(controller, pawn, "pawn tick unavailable");
             return;
         }
+        PublishMovement?.Invoke(1);
         _pendingPull += frame.Travel;
         _pendingBlend = frame.MountBlend;
     }
@@ -460,8 +473,12 @@ internal sealed class ManualLadder
 
     public bool IsRailGrip(int side) => _motion.TryGetContact(side, out _, out var surface) && surface.IsRail;
 
-    public bool ApplyWristGrip(int side, long now, Vector3 palmFacingLocal, Vector3 palmForwardLocal,
-        Vector3 palmCenterLocal, ref Vector3 wristPosition, ref Quaternion wristRotation)
+    [System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)]
+    internal delegate void ReadPalmOffset(uint surface, uint hand, out Vector3 offset);
+    internal ReadPalmOffset? PalmOffset;
+
+    public bool ApplyWristGrip(int side, long now, Vector3 visibleWrist, Quaternion visibleRotation, Vector3 palmFacingLocal, Vector3 palmForwardLocal,
+        Vector3 thumbBaseLocal, Vector3 palmCenterLocal, ref Vector3 wristPosition, ref Quaternion wristRotation)
     {
         _gripWristsValid[side] = false;
         if (!_motion.TryGetContact(side, out var anchor, out var surface) ||
@@ -471,20 +488,28 @@ internal sealed class ManualLadder
         Vector3 up = Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitZ, _matrix));
         Vector3 palmFacing = surface.IsRail ? -outward : -up;
         Vector3 fingers = surface.IsRail
-            ? Vector3.TransformNormal(new(-MathF.CopySign(1, anchor.X), 0, .25f), _matrix) : -outward;
+            ? Vector3.TransformNormal(new(-MathF.CopySign(1, anchor.X), 0, 0), _matrix) : -outward;
         if (!LadderGripMotion.TryPalmRotation(palmFacingLocal, palmForwardLocal, palmFacing, fingers, out var rotation))
+            return false;
+        if (surface.IsRail && Vector3.Dot(Vector3.Transform(thumbBaseLocal, rotation), up) < 0 &&
+            !LadderGripMotion.TryPalmRotation(palmFacingLocal, palmForwardLocal, palmFacing, -fingers, out rotation))
             return false;
         if (_gripEntryLatch[side] != _latchedAt[side])
         {
             _gripEntryLatch[side] = _latchedAt[side];
-            _gripEntryPositions[side] = wristPosition;
-            _gripEntryRotations[side] = wristRotation;
+            _gripEntryPositions[side] = visibleWrist;
+            _gripEntryRotations[side] = visibleRotation;
         }
-        float t = Math.Clamp((now - _latchedAt[side]) / 80f, 0, 1);
+        float t = Math.Clamp((now - _latchedAt[side]) / 110f, 0, 1);
         t *= t * (3 - 2 * t);
         Vector3 localPalm = surface.IsRail
             ? anchor + new Vector3(0, _ladderSide * (surface.DepthRadius + .8f), 0)
             : anchor + new Vector3(0, _ladderSide * 1.5f, surface.Radius + .8f);
+        if (PalmOffset is { } read)
+        {
+            read(surface.IsRail ? 1u : 0u, (uint)side, out var offset);
+            localPalm += new Vector3(offset.X * _ladderSide, offset.Y * _ladderSide, offset.Z);
+        }
         Vector3 palm = Vector3.Transform(localPalm, _matrix);
         wristPosition = Vector3.Lerp(_gripEntryPositions[side], palm - Vector3.Transform(palmCenterLocal, rotation), t);
         wristRotation = Quaternion.Slerp(_gripEntryRotations[side], rotation, t);
@@ -492,6 +517,12 @@ internal sealed class ManualLadder
         _gripWristRotations[side] = wristRotation;
         _gripWristsValid[side] = true;
         return true;
+    }
+
+    internal bool TryGetHeldWrist(int side, out Vector3 wrist)
+    {
+        wrist = _gripWristPositions[side];
+        return _gripWristsValid[side] && HasGrip(side);
     }
 
     internal bool TryFingerContact(int side, out Vector3 wrist, out Quaternion rotation,

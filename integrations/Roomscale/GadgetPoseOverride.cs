@@ -1546,6 +1546,11 @@ public sealed unsafe class GadgetPoseOverride : Script
 
     internal static void HandleAttachToHand(RInventoryGadget self, FName customBone, Action<FName> callOriginal)
     {
+        if (HeadsetGaze.TryGetGrapnelAttachBone(self, out var socket))
+        {
+            HeadsetGaze.AttachGrapnelWithoutMirroring(self, socket, callOriginal);
+            return;
+        }
         Seen("AttachToHand", $"{ClassName(self)} bone={customBone}");
         bool canHold = _pawn is { IsValid: true } && _gadget is { IsValid: true } current && self.Ptr == current.Ptr &&
             Enabled && On(MaskHold) && BodyOverride && !(HolsterHeld() && HolsterSafeStage >= 1);
@@ -1560,7 +1565,7 @@ public sealed unsafe class GadgetPoseOverride : Script
 
     [Redirect(typeof(RInventoryGadget), nameof(RInventoryGadget.AttachToHand))]
     private static void AttachToHandSeen(RInventoryGadget self, FName customBone) =>
-        HandleAttachToHand(self, HeadsetGaze.GrapnelAttachBone(self, customBone), b => self.AttachToHand(b));
+        HandleAttachToHand(self, customBone, b => self.AttachToHand(b));
 
     // GADGETSTATE: log the game's own gadget state whenever it changes, so a test shows which pose and stance names
     // the native equip uses and what takes the camera out of first person.
@@ -2060,11 +2065,29 @@ public sealed class PawnPose : ScriptComponent<RPawnCharacter>
             ? StandingStance
             : movementStance;
 
+    [ComponentRedirect(nameof(RPawnCharacter.EndChangePose))]
+    private RAnimUtil_PosePlayer.FTransitionId EndChangePose()
+    {
+        ref var pose = ref Owner.Pose;
+        if (HeadsetGaze.UsesRightGrapnelPose(Owner, pose.MovementStance))
+        {
+            // FireGrapple also uses its mirror flag for trajectory math. Change only the pose.
+            pose.Mirrored = false;
+            pose.TransitionMirrored = RAnimUtil.EMirrorChoice.MC_No;
+            GadgetPoseOverride.Seen("Grapnel.RightPose", $"move={pose.MovementStance} transition={pose.TransitionName}");
+        }
+        return Owner.EndChangePose();
+    }
+
     [ComponentRedirect(nameof(RPawnCharacter.ChangePose))]
     private RAnimUtil_PosePlayer.FTransitionId ChangePose(FName movementStance, FName weaponStance, FName transitionName,
         bool mirrored, RPawnCharacter.FCustomTransitionConfig customTransition, RPawnCharacter.FCustomIdleConfig customIdle,
         RAnimUtil.EMirrorChoice transitionMirrored, float durationScale)
     {
+        if (HeadsetGaze.UsesRightGrapnelPose(Owner, movementStance))
+            return Owner.ChangePose(movementStance, weaponStance, transitionName, false, customTransition,
+                customIdle, RAnimUtil.EMirrorChoice.MC_No, durationScale);
+
         movementStance = RewriteCombatStance(movementStance);
         bool rewrite = Rewrite() && weaponStance != GadgetPoseOverride.LastNormalWeaponStance;
         bool mirrorLeft = GadgetPoseOverride.LeftAnimActive && (transitionName != FName.None || weaponStance != GadgetPoseOverride.LastNormalWeaponStance);
@@ -2079,6 +2102,10 @@ public sealed class PawnPose : ScriptComponent<RPawnCharacter>
         Inventory newTransitionWeapon, FName transitionName, bool mirrored, RPawnCharacter.FCustomTransitionConfig customTransition,
         RPawnCharacter.FCustomIdleConfig customIdle, RAnimUtil.EMirrorChoice transitionMirrored)
     {
+        if (HeadsetGaze.UsesRightGrapnelPose(Owner, movementStance))
+            return Owner.ChangePoseWeapon(movementStance, weaponStance, newWeapon, newTransitionWeapon,
+                transitionName, false, customTransition, customIdle, RAnimUtil.EMirrorChoice.MC_No);
+
         movementStance = RewriteCombatStance(movementStance);
         bool rewrite = Rewrite() && weaponStance != GadgetPoseOverride.LastNormalWeaponStance;
         bool mirrorLeft = GadgetPoseOverride.LeftAnimActive && (transitionName != FName.None || weaponStance != GadgetPoseOverride.LastNormalWeaponStance);

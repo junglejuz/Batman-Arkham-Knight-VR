@@ -793,10 +793,8 @@ void save(FILE* file) {
             fputc('\n', file);
         }
     }
-    if (!raycast_offset_is_default(raycast_offset)) {
-        fprintf(file, "hudraycast=%.6g:%.6g:%.6g:%.6g\n",
-            raycast_offset.right_deg, raycast_offset.up_deg, raycast_offset.depth_m, raycast_offset.scale);
-    }
+    fprintf(file, "hudraycast=%.6g:%.6g:%.6g:%.6g\n",
+        raycast_offset.right_deg, raycast_offset.up_deg, raycast_offset.depth_m, raycast_offset.scale);
     fprintf(file, "visorhud=%d:%d:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%.6g:%d:%d\n",
         visor_settings.enabled ? 1 : 0, visor_settings.variant,
         visor_settings.position[0], visor_settings.position[1], visor_settings.position[2],

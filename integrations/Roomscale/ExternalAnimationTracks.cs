@@ -78,10 +78,36 @@ internal sealed record ExternalAnimationTracks(string Name, float Rate, string[]
 
     internal (Vector3 Position, Quaternion Rotation) SampleKey((int From, int To, float Weight) sample, int bone)
     {
-        var a = GetKey(sample.From, bone);
-        var b = GetKey(sample.To, bone);
-        return (Vector3.Lerp(a.Position, b.Position, sample.Weight),
-            Quaternion.Normalize(Quaternion.Slerp(a.Rotation, b.Rotation, sample.Weight)));
+        float t = sample.Weight;
+        if (t <= 0f || sample.From == sample.To) return GetKey(sample.From, bone);
+        if (t >= 1f) return GetKey(sample.To, bone);
+
+        var (p0, q0) = GetKey(Math.Max(0, sample.From - 1), bone);
+        var (p1, q1) = GetKey(sample.From, bone);
+        var (p2, q2) = GetKey(sample.To, bone);
+        var (p3, q3) = GetKey(Math.Min(Frames.Length - 1, sample.To + 1), bone);
+
+        float t2 = t * t;
+        float t3 = t2 * t;
+        var pos = 0.5f * (
+            2f * p1 +
+            (p2 - p0) * t +
+            (2f * p0 - 5f * p1 + 4f * p2 - p3) * t2 +
+            (-p0 + 3f * p1 - 3f * p2 + p3) * t3);
+
+        if (Quaternion.Dot(q0, q1) < 0f) q0 = Quaternion.Negate(q0);
+        if (Quaternion.Dot(q1, q2) < 0f) q2 = Quaternion.Negate(q2);
+        if (Quaternion.Dot(q2, q3) < 0f) q3 = Quaternion.Negate(q3);
+
+        var rot = (
+            q1 * 2f +
+            (q2 - q0) * t +
+            (q0 * 2f - q1 * 5f + q2 * 4f - q3) * t2 +
+            (-q0 + q1 * 3f - q2 * 3f + q3) * t3) * 0.5f;
+        rot = rot.LengthSquared() > 1e-6f
+            ? Quaternion.Normalize(rot)
+            : Quaternion.Normalize(Quaternion.Slerp(q1, q2, t));
+        return (pos, rot);
     }
 
     private static Quaternion DecodeRotation(float[] f, int i) => new(f[i+3], f[i+4], f[i+5], f[i+6]);

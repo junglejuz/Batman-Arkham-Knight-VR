@@ -1,5 +1,6 @@
 #include "gamepad.h"
 #include "input/gameplay_bridge.h"
+#include "input/gameplay_pad.h"
 #include "xr.h"
 #include "camera.h"
 #include <algorithm>
@@ -23,6 +24,7 @@ namespace
     XIGS_t oXIGS = nullptr;          // original (un-intercepted) XInputGetState, via MinHook trampoline
     bool   g_hooked = false;
     std::atomic<bool> g_menu{false};
+    akvr::input::LadderMovementLock g_ladderMovement;
     std::atomic<bool> g_swallowMenuB{false};
     XINPUT_GAMEPAD g_menuPad{};   // one unrotated sample shared by the panel and its shortcuts
     bool g_menuClosePressed = false;
@@ -149,6 +151,8 @@ namespace
     }
     void game_read(DWORD idx, XINPUT_STATE* st, DWORD r)
     {
+        if (r == ERROR_SUCCESS && st && idx < 4 && !g_menu && !akvr_xr_pause_live())
+            g_ladderMovement.filter(*st, GetTickCount64());
         // AIMTRIGGER2 2026-10-03 - JJ holds the left trigger but head aiming was lost: the trigger was only looked
         // for on pad slot 0. Any slot the game reads counts for the trigger now (menu blanking stays slot 0).
         if (r == ERROR_SUCCESS && st && idx != 0 && idx < 4 && st->Gamepad.bLeftTrigger > 64) { g_ltAt = GetTickCount64(); g_ltIdx = (int)idx; }
@@ -349,6 +353,11 @@ bool akvr_gamepad_menu_chord_pressed()
     }
     return false;
 }
+extern "C" __declspec(dllexport) void akvr_ladder_movement_observe(int held)
+{
+    g_ladderMovement.observe(held != 0, GetTickCount64());
+}
+
 bool akvr_gamepad_chord_double_tap() { const bool v = g_chordDoubleTap; g_chordDoubleTap = false; return v; }
 
 GamepadDiag akvr_gamepad_diag()

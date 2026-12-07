@@ -42,8 +42,15 @@ void akvr_arm_ik_enable(bool value) {
 bool akvr_arm_ik_drive_enabled() { return drive.load(); }
 bool akvr_hand_gestures_enabled() { return handGestures.load(); }
 
-extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v4(akvr::hand_tuner::Editor* editor) {
+extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v4(akvr::hand_tuner::EditorV4* editor) {
+    if (editor) *editor = akvr::hand_tuner::legacy_editor(akvr::hand_tuner::read());
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v5(akvr::hand_tuner::Editor* editor) {
     if (editor) *editor = akvr::hand_tuner::read();
+}
+extern "C" __declspec(dllexport) void akvr_ladder_palm_offset(
+    unsigned surface, unsigned hand, akvr::hand_tuner::PalmOffset* offset) {
+    if (offset) *offset = akvr::hand_tuner::palm_offset(surface, hand);
 }
 extern "C" __declspec(dllexport) void akvr_hand_tuner_clipboard(
     unsigned request, unsigned status, unsigned gesture, const float* degrees, unsigned customBases) {
@@ -56,20 +63,29 @@ extern "C" __declspec(dllexport) void akvr_hand_tuner_clipboard(
     state.clipboardAction = 0;
     state.clipboardStatus = status;
 }
-// Exchange the entire editor under its UI lock so revisions and pending capture requests belong to one family.
-extern "C" __declspec(dllexport) void akvr_hand_tuner_family(const float* angles, unsigned captured,
-    akvr::hand_tuner::Editor* outgoing) {
+// The family swap and outgoing revisions belong to the same UI snapshot.
+static auto exchange_hand_tuner_family(const float* angles, unsigned captured, unsigned count) {
     using namespace akvr::hand_tuner;
-    if (!angles || !outgoing) return;
     const std::lock_guard lock(mutex);
-    *outgoing = state;
-    const auto mode = state.mode & NativeAnimation;
+    Editor outgoing = state;
     state = {};
-    state.mode = mode;
+    state.mode = outgoing.mode & NativeAnimation;
     state.captured = captured;
-    for (unsigned g = 0; g < gestures; ++g)
+    for (unsigned g = 0; g < count; ++g)
         std::copy_n(angles + g * adjustments, adjustments, state.degrees[g].begin());
     ready.store(true);
+    return outgoing;
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_family(const float* angles, unsigned captured,
+    akvr::hand_tuner::EditorV4* outgoing) {
+    if (angles && outgoing)
+        *outgoing = akvr::hand_tuner::legacy_editor(exchange_hand_tuner_family(
+            angles, captured, akvr::hand_tuner::legacyGestures));
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_family_v5(const float* angles, unsigned captured,
+    akvr::hand_tuner::Editor* outgoing) {
+    if (angles && outgoing)
+        *outgoing = exchange_hand_tuner_family(angles, captured, akvr::hand_tuner::gestures);
 }
 extern "C" __declspec(dllexport) void akvr_hand_tuner_clipboard_state(unsigned status, unsigned finger) {
     using namespace akvr::hand_tuner;
