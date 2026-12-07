@@ -55,6 +55,13 @@ FILES = {  # package path -> source path (relative to akvr/)
     'files/README.txt': 'install/files/README.txt',
 }
 
+# The AKVR launcher (launcher/build.ps1). The installer puts it in the game folder and points the VR shortcuts at it.
+# CI builds it into builds/current/launcher like the other build outputs; a plain local build lands in launcher/bin.
+_launcher = '../builds/current/launcher/AKVR-Launcher.exe'
+if not os.path.isfile(os.path.join(AKVR, _launcher)):
+    _launcher = 'launcher/bin/AKVR-Launcher.exe'
+FILES['AKVR-Launcher.exe'] = _launcher
+
 # Bundle all Roomscale BmSDK scripts so the release includes VR hands, holsters, cape, and cockpit.
 for _cs in sorted(glob.glob(os.path.join(AKVR, 'integrations', 'Roomscale', '*.cs'))):
     _name = os.path.basename(_cs)
