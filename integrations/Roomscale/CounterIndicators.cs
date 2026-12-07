@@ -73,9 +73,9 @@ public sealed unsafe class CounterIndicators : Script
     private static Vector3 batclawCableEnd;
 
     // Tunable Arkham Shadow 1-to-1 Hammer-Down (Batclaw Slam) indicator placement & scale
-    private const float HammerDownSizeMult = 1.10f;
+    private const float HammerDownSizeMult = 1.05f;
     private const float HammerDownBoneOffsetZ = 4f;
-    private const float HammerDownTowardEyeOffset = 14f;
+    private const float HammerDownTowardEyeOffset = 18f;
     private const float HammerDownMaxReach = 74f;
 
     internal static void SetBatclawVisual(bool cableActive, bool showPullOnHand, Vector3 startWorld, Vector3 endWorld,
@@ -156,7 +156,7 @@ public sealed unsafe class CounterIndicators : Script
         }
         try
         {
-            if (_controller is not { IsValid: true, bCinematicMode: false, Pawn: RPawnPlayerBm player } ||
+            if (_controller is not { IsValid: true, bCinematicMode: false, Pawn: RPawnPlayer player } ||
                 _controller.IsPaused() || !player.IsValid || player.Health <= 0 ||
                 (player.Physics != Actor.EPhysics.PHYS_Walking && !MotionCombat.IsAerialVaulting) ||
                 player.CombatManager is not { IsValid: true } manager)
@@ -496,22 +496,22 @@ public sealed unsafe class CounterIndicators : Script
 
     private static Vector3 HammerDownWorldPosition(RPawnVillain target, Vector3 fallbackAnchor, Vector3 eye, float wave)
     {
-        // Anchor tightly over the tilted enemy's upper chest / collarbone / neck (1-to-1 Arkham Shadow).
-        Vector3 bonePos = fallbackAnchor + Vector3.UnitZ * 50f;
+        // Anchor directly over the tilted enemy's upper chest / sternum (Bip01_Spine2, 1-to-1 Arkham Shadow).
+        Vector3 bonePos = fallbackAnchor + Vector3.UnitZ * 44f;
         if (target.Mesh is { IsValid: true } mesh)
         {
             try
             {
-                Vector3 neck = mesh.GetBoneLocation(new FName("Bip01_Neck"), 0);
-                if (float.IsFinite(neck.X) && neck.LengthSquared() > 1f)
+                Vector3 chest = mesh.GetBoneLocation(new FName("Bip01_Spine2"), 0);
+                if (float.IsFinite(chest.X) && chest.LengthSquared() > 1f)
                 {
-                    bonePos = neck + Vector3.UnitZ * HammerDownBoneOffsetZ;
+                    bonePos = chest + Vector3.UnitZ * HammerDownBoneOffsetZ;
                 }
                 else
                 {
-                    Vector3 spine = mesh.GetBoneLocation(new FName("Bip01_Spine2"), 0);
-                    if (float.IsFinite(spine.X) && spine.LengthSquared() > 1f)
-                        bonePos = spine + Vector3.UnitZ * (HammerDownBoneOffsetZ + 10f);
+                    Vector3 neck = mesh.GetBoneLocation(new FName("Bip01_Neck"), 0);
+                    if (float.IsFinite(neck.X) && neck.LengthSquared() > 1f)
+                        bonePos = neck - Vector3.UnitZ * 8f;
                 }
             }
             catch (Exception) { }
@@ -581,10 +581,10 @@ public sealed unsafe class CounterIndicators : Script
         _ => anchor + Vector3.UnitZ * 24f,
     };
 
-    internal static bool Eligible(RPawnVillain enemy, RPawnPlayerBm player)
+    internal static bool Eligible(RPawnVillain enemy, RPawnPlayer player)
     {
         var move = enemy.CombatMove;
-        if (move is not { IsValid: true }) return false;
+        if (move is not { IsValid: true } || ShadowEnemyAi.IsDefended(enemy.Ptr)) return false;
         if (move is RCombatMove_VillainSimultaneousAttack group)
         {
             if (group.Target != player || !group.bCounterPromptOn) return false;
@@ -600,10 +600,10 @@ public sealed unsafe class CounterIndicators : Script
             attack.bCanCounter && (attack.bCounterIconOn || attack.bCounterPromptOn);
     }
 
-    private static int ClassifyThreatCue(RPawnVillain enemy, RPawnPlayerBm player)
+    private static int ClassifyThreatCue(RPawnVillain enemy, RPawnPlayer player)
     {
         var move = enemy.CombatMove;
-        if (move is not { IsValid: true }) return -1;
+        if (move is not { IsValid: true } || ShadowEnemyAi.IsDefended(enemy.Ptr)) return -1;
         if (move is RCombatMove_VillainSimultaneousAttack group)
         {
             if (group.Target != player || !group.bCounterPromptOn) return -1;

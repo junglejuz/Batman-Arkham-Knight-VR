@@ -56,6 +56,27 @@ extern "C" __declspec(dllexport) void akvr_hand_tuner_clipboard(
     state.clipboardAction = 0;
     state.clipboardStatus = status;
 }
+// Exchange the entire editor under its UI lock so revisions and pending capture requests belong to one family.
+extern "C" __declspec(dllexport) void akvr_hand_tuner_family(const float* angles, unsigned captured,
+    akvr::hand_tuner::Editor* outgoing) {
+    using namespace akvr::hand_tuner;
+    if (!angles || !outgoing) return;
+    const std::lock_guard lock(mutex);
+    *outgoing = state;
+    const auto mode = state.mode & NativeAnimation;
+    state = {};
+    state.mode = mode;
+    state.captured = captured;
+    for (unsigned g = 0; g < gestures; ++g)
+        std::copy_n(angles + g * adjustments, adjustments, state.degrees[g].begin());
+    ready.store(true);
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_clipboard_state(unsigned status, unsigned finger) {
+    using namespace akvr::hand_tuner;
+    const std::lock_guard lock(mutex);
+    state.clipboardStatus = status;
+    state.clipboardFinger = finger;
+}
 extern "C" __declspec(dllexport) void akvr_hand_tuner_load(
     unsigned preset, const float* degrees, unsigned captured) {
     using namespace akvr::hand_tuner;

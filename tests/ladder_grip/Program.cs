@@ -4,6 +4,7 @@ using AKVRRoomscale;
 CheckLadderGripMotion();
 CheckClimbHeight();
 CheckBottomExit();
+CheckRailGripAndLegPhase();
 Console.WriteLine("Manual ladder grip tests passed.");
 
 static void Check(bool condition)
@@ -30,6 +31,11 @@ static void CheckClimbHeight()
     climb.Accept(current, blocked, 0);
     Check(climb.Request(current, 0, 90, 400) == 0);
     Check(climb.Request(current, -2, 90, 400) == -3);
+
+    climb.Begin(92);
+    Check(climb.Request(92, -1, 90, 400) == 0);
+    Check(climb.Request(92, 4, 90, 400) == 6);
+    Check(climb.Request(98, -6, 90, 400) == -8);
 }
 
 static void CheckBottomExit()
@@ -41,6 +47,40 @@ static void CheckBottomExit()
     Check(!LadderGripMotion.BottomExit(ref descent, -3, false) && descent == 0);
     Check(!LadderGripMotion.BottomExit(ref descent, -3, true));
     Check(LadderGripMotion.BottomExit(ref descent, -3, true));
+}
+
+static void CheckRailGripAndLegPhase()
+{
+    foreach (string mesh in new[] { "GAMEPLAY_Ladder_384_Mesh_Ref", "GAMEPLAY_Ladder_512_Mesh_Ref" })
+    {
+        var surfaces = LadderGripMotion.GetStockGrips(mesh);
+        Check(surfaces[^2].IsRail && surfaces[^1].IsRail);
+        foreach (var rail in surfaces[^2..])
+        {
+            Vector3 near = new(rail.Start.X, -12, 180);
+            Check(LadderGripMotion.TryContact(rail, near, 4, out var anchor, 12) && anchor.Z == 180);
+            Check(!LadderGripMotion.TryContact(rail, near with { X = 0 }, 4, out _, 12));
+            Check(!LadderGripMotion.TryContact(rail, near with { Z = 550 }, 4, out _, 12));
+        }
+        var motion = new LadderGripMotion();
+        motion.BeginGrip(0, surfaces[4].Start, new(0, 0, 100), surfaces[4]);
+        var left = new LadderGripMotion.Hand(true, true, surfaces[4].Start, new(0, 0, 90));
+        var right = new LadderGripMotion.Hand(true, true, new(30, -8, 210), new(0, 0, 130));
+        Check(motion.Update(left, right, surfaces, Vector3.UnitZ, 1, 4, .02f, (_, _, _) => true, 12).Travel == 0);
+        Check(motion.TryGetContact(1, out var railAnchor, out var captured) && captured.IsRail && railAnchor.Z == 210);
+        Check(motion.Update(left, right with { TrackingPosition = new(0, 0, 120) }, surfaces,
+            Vector3.UnitZ, 1, 4, .02f, (_, _, _) => true, 12).Travel == 10);
+    }
+    foreach (var palmNormal in new[] { Vector3.UnitZ, -Vector3.UnitZ })
+    foreach (var targetForward in new[] { Vector3.UnitZ, Vector3.UnitX, -Vector3.UnitX })
+    {
+        Check(LadderGripMotion.TryPalmRotation(palmNormal, Vector3.UnitX, Vector3.UnitY, targetForward, out var q));
+        Check(Vector3.DistanceSquared(Vector3.Transform(palmNormal, q), Vector3.UnitY) < .00001f);
+        Check(Vector3.DistanceSquared(Vector3.Transform(Vector3.UnitX, q), targetForward) < .00001f);
+    }
+    Check(LadderGripMotion.LegPhase(0) == 0);
+    Check(MathF.Abs(LadderGripMotion.LegPhase(21.35f) - .25f) < .001f);
+    Check(MathF.Abs(LadderGripMotion.LegPhase(-21.35f) - .75f) < .001f);
 }
 
 static void CheckLadderGripMotion() {

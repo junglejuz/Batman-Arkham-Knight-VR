@@ -179,6 +179,12 @@ extern "C" __declspec(dllexport) void akvr_batarang_focus_publish(uintptr_t pawn
     batarangFocus.publish({pawn, actor, {x, y, z}, {freeX, freeY, freeZ}, pawn ? GetTickCount64() : 0});
 }
 
+bool akvr_batarang_focus_active()
+{
+    BatarangFocus focus{};
+    return batarangFocus.read(focus) && focus.pawn && recent(focus.tick);
+}
+
 bool akvr_batarang_focus_point(const float head[3], const float forward[3], float out[3], bool& locked)
 {
     // Target selection ticks on the game thread. Use the compositor pose for free-aim direction
@@ -828,10 +834,19 @@ std::string akvr_gadget_aim_serialize()
     return out;
 }
 
+void akvr_clear_character_gadget_modes()
+{
+    std::lock_guard guard(lock);
+    modes.clear();
+    useIk.clear();
+    throwTrigger.clear();
+}
+
 void akvr_gadget_aim_parse(const char* value)
 {
     if (!value) return;
     std::lock_guard guard(lock);
+    modes.clear();
     std::string item;
     auto take = [&] {
         const auto colon = item.rfind(':');
@@ -914,6 +929,7 @@ void akvr_gadget_use_ik_parse(const char* value)
 {
     if (!value) return;
     std::lock_guard guard(lock);
+    useIk.clear();
     std::string item;
     auto take = [&] {
         const auto colon = item.rfind(':');
@@ -982,6 +998,7 @@ void akvr_gadget_throw_parse(const char* value)
 {
     if (!value) return;
     std::lock_guard guard(lock);
+    throwTrigger.clear();
     std::string item;
     auto take = [&] {
         const auto colon = item.rfind(':');

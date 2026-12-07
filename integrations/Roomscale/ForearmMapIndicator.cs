@@ -349,7 +349,7 @@ public sealed unsafe class ForearmMapIndicator : Script
             AkWwise.StartGlobalAudioEvent(sound, AkWwise.EGlobalAudioSourceID.AK_HUD_SOURCE_ID);
     }
 
-    private void Activate(RPlayerController pc, RPawnPlayerBm pawn, int arm, Action action)
+    private void Activate(RPlayerController pc, RPawnPlayer pawn, int arm, Action action)
     {
         Debug.Log($"AKVR forearm touch: {action} on {(arm == 0 ? "left" : "right")} arm");
         switch (action)
@@ -393,7 +393,7 @@ public sealed unsafe class ForearmMapIndicator : Script
         return float.IsFinite(tip.LengthSquared());
     }
 
-    private void Attach(RPlayerController pc, RPawnPlayerBm pawn, SkeletalMeshComponent skeleton)
+    private void Attach(RPlayerController pc, RPawnPlayer pawn, SkeletalMeshComponent skeleton)
     {
         Detach();
         for (int arm = 0; arm < 2; arm++)
@@ -430,7 +430,7 @@ public sealed unsafe class ForearmMapIndicator : Script
             }
     }
 
-    private void AttachGlyph(RPawnPlayerBm pawn, SkeletalMeshComponent skeleton, StaticMesh mesh,
+    private void AttachGlyph(RPawnPlayer pawn, SkeletalMeshComponent skeleton, StaticMesh mesh,
         MaterialInstanceConstant material, int arm, Vector3 center, Vector3 travel, Stroke[] glyph, ref int markerIndex)
     {
         var facing = LauncherFacing(arm);

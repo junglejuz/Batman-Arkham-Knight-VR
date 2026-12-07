@@ -7,12 +7,17 @@ namespace AKVRRoomscale;
 // the fixed tracking frame. Only verified rung geometry should be passed in.
 internal sealed class LadderGripMotion
 {
-    internal readonly record struct Rung(Vector3 Start, Vector3 End, float Radius, float DepthRadius = 0);
+    internal readonly record struct Rung(Vector3 Start, Vector3 End, float Radius, float DepthRadius = 0, bool IsRail = false);
     internal readonly record struct Hand(bool Tracked, bool Squeezed, Vector3 Palm, Vector3 TrackingPosition);
     internal readonly record struct Frame(float Travel, bool ReleasedLastGrip, float MountBlend);
 
     internal const float MountBlendSeconds = 0.14f;
-    internal const float PullGain = 1.5f;
+    internal const float PullGain = 1f;
+    internal static float LegPhase(float travel)
+    {
+        float cycles = travel / 85.4f; // Two stock rung intervals.
+        return cycles - MathF.Floor(cycles);
+    }
 
     internal static bool BottomExit(ref float descent, float pull, bool atBottom)
     {
@@ -29,16 +34,20 @@ internal sealed class LadderGripMotion
     {
         public float Target { get; private set; }
         public float Start { get; private set; }
+        private bool _leftMountHeight;
 
         public void Begin(float height)
         {
             Start = height;
             Target = height;
+            _leftMountHeight = false;
         }
 
         public float Request(float current, float pull, float bottom, float top)
         {
-            Target = Math.Clamp(Target + pull * PullGain, Math.Min(bottom, Start), Math.Max(top, Start));
+            _leftMountHeight |= current > Start + 3;
+            float minimum = !_leftMountHeight && Start <= bottom + 8 ? Start : Math.Min(bottom, Start);
+            Target = Math.Clamp(Target + pull * PullGain, minimum, Math.Max(top, Start));
             return Math.Clamp(Target - current, -12, 12);
         }
 
@@ -55,6 +64,19 @@ internal sealed class LadderGripMotion
         [21.36f, 64.18f, 106.91f, 149.44f, 192, 234.88f, 277.38f, 320, 362.75f]);
     private static readonly Rung[] Ladder512 = BuildRungs(
         [21.36f, 64.18f, 106.91f, 149.44f, 192, 234.88f, 277.38f, 320, 362.75f, 405, 447.63f, 490.25f]);
+    private static readonly Rung[] Grips384 = AddRails(Ladder384, 385);
+    private static readonly Rung[] Grips512 = AddRails(Ladder512, 510);
+
+    public static ReadOnlySpan<Rung> GetStockGrips(string meshName) => meshName switch
+    {
+        "GAMEPLAY_Ladder_384_Mesh_Ref" => Grips384,
+        "GAMEPLAY_Ladder_512_Mesh_Ref" => Grips512,
+        _ => [],
+    };
+
+    private static Rung[] AddRails(Rung[] rungs, float top) =>
+        [.. rungs, new(new(-29.9f, -.1f, 0), new(-29.9f, -.1f, top), 3.4f, 5.56f, true),
+            new(new(29.9f, -.1f, 0), new(29.9f, -.1f, top), 3.4f, 5.56f, true)];
 
     public static ReadOnlySpan<Rung> GetStockRungs(string meshName) => meshName switch
     {
@@ -80,6 +102,7 @@ internal sealed class LadderGripMotion
         public bool Held;
         public bool WasSqueezed;
         public Vector3 Anchor;
+        public Rung Surface;
         public bool TrackingInterrupted;
         public float MissingSeconds;
         public float ReachSeconds;
@@ -96,10 +119,16 @@ internal sealed class LadderGripMotion
         return _hands[side].Held;
     }
 
-    public void BeginGrip(int side, Vector3 anchor, Vector3 trackingPosition)
+    public bool TryGetContact(int side, out Vector3 anchor, out Rung surface)
+    {
+        surface = _hands[side].Surface;
+        return TryGetAnchor(side, out anchor);
+    }
+
+    public void BeginGrip(int side, Vector3 anchor, Vector3 trackingPosition, Rung surface = default)
     {
         Reset();
-        _hands[side] = new Grip { Held = true, WasSqueezed = true, Anchor = anchor };
+        _hands[side] = new Grip { Held = true, WasSqueezed = true, Anchor = anchor, Surface = surface };
         _driver = side;
         _previousTrackingPosition = trackingPosition;
     }
@@ -194,6 +223,7 @@ internal sealed class LadderGripMotion
 
             nearest = distance;
             grip.Anchor = anchor;
+            grip.Surface = rung;
             grip.Held = true;
             grip.TrackingInterrupted = false;
             grip.ReachSeconds = 0;
@@ -215,9 +245,40 @@ internal sealed class LadderGripMotion
             return false;
         anchor = rung.Start + along * fraction;
         Vector3 offset = palm - anchor;
+        if (rung.IsRail)
+            return MathF.Abs(offset.X) <= rung.Radius + slop &&
+                MathF.Abs(offset.Y) <= rung.DepthRadius + slop + extraDepth;
         return MathF.Abs(offset.Z) <= rung.Radius + slop &&
             new Vector2(offset.X, offset.Y).Length() <=
                 (rung.DepthRadius > 0 ? rung.DepthRadius : rung.Radius) + slop + extraDepth;
+    }
+
+    internal static bool TryPalmRotation(Vector3 localNormal, Vector3 localForward,
+        Vector3 worldNormal, Vector3 worldForward, out Quaternion rotation)
+    {
+        rotation = Quaternion.Identity;
+        if (!TryPalmBasis(localNormal, localForward, out var local) ||
+            !TryPalmBasis(worldNormal, worldForward, out var world))
+            return false;
+        rotation = Quaternion.Normalize(world * Quaternion.Conjugate(local));
+        return true;
+    }
+
+    private static bool TryPalmBasis(Vector3 normal, Vector3 forward, out Quaternion basis)
+    {
+        basis = Quaternion.Identity;
+        if (!IsFinite(normal) || !IsFinite(forward) || normal.LengthSquared() < .25f)
+            return false;
+        normal = Vector3.Normalize(normal);
+        forward -= Vector3.Dot(forward, normal) * normal;
+        if (forward.LengthSquared() < .25f)
+            return false;
+        forward = Vector3.Normalize(forward);
+        Vector3 side = Vector3.Cross(normal, forward);
+        basis = Quaternion.CreateFromRotationMatrix(new Matrix4x4(
+            forward.X, forward.Y, forward.Z, 0, side.X, side.Y, side.Z, 0,
+            normal.X, normal.Y, normal.Z, 0, 0, 0, 0, 1));
+        return true;
     }
 
     private static bool IsFinite(Vector3 vector) =>

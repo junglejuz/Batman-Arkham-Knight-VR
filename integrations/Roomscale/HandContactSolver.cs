@@ -4,6 +4,7 @@ using System.IO;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using BmSDK;
+using BmSDK.BmGame;
 using BmSDK.BmScript;
 using BmSDK.Engine;
 
@@ -194,7 +195,7 @@ internal sealed unsafe class HandContactSolver
     private readonly List<HandPhysicsGeometry.Capsule> _selfCapsules = new(BatmanBodyCollisionData.Capsules.Length + 8);
     private int[]? _bodyBones;      // Live bone index per fitted body capsule.
     private readonly List<int> _selfSource = new(BatmanBodyCollisionData.Capsules.Length); // Data index per self capsule.
-    private nint _bodyMeshPtr;
+    private PlayableRig? _bodyRig;
     private int _bodyFit;           // 1 = fitted body in use, -1 = skeleton mismatch (hand-made capsules), 0 = unchecked.
     private bool _bodyMirrorY;
     private bool _bodyFitLogged;
@@ -256,7 +257,7 @@ internal sealed unsafe class HandContactSolver
 
     // Call once per tick before resolving left/right hands.
     // Performs locomotion frame-riding and updates Batman's self-body capsules.
-    internal void BeginFrame(RPawnPlayerBm pawn, TArray<GameObject.FBoneAtom> poses,
+    internal void BeginFrame(RPawnPlayerAnim pawn, PlayableRig rig, TArray<GameObject.FBoneAtom> poses,
         GameObject.FBoneAtom component, Quaternion componentRot, long now)
     {
         if (now >= _nextFlagCheck)
@@ -299,13 +300,13 @@ internal sealed unsafe class HandContactSolver
         _lastPawnPtr = pawn.Ptr;
         _hasPawnLocation = HandPhysicsGeometry.IsFinite(pawnPos);
 
-        BuildSelfCapsules(pawn, poses, component, componentRot, now);
+        BuildSelfCapsules(pawn, rig, poses, component, componentRot, now);
     }
 
     // Resolve one hand against the opposite hand, nearby characters, its own body, and then world geometry.
     // `desiredPos` and `desiredWorldRot` are in WORLD SPACE. `grip` (0..1) sets how far the fingertips reach.
     // Returns true if the desired wrist pose was modified.
-    internal bool ResolveHand(int side, RPawnPlayerBm pawn, Vector3 shoulder, Vector3 elbow,
+    internal bool ResolveHand(int side, RPawnPlayerAnim pawn, Vector3 shoulder, Vector3 elbow,
         ref Vector3 desiredPos, ref Quaternion desiredWorldRot,
         Vector3 palmFacingLocal, Vector3 palmForwardLocal, bool allowSelfBody, long now, float grip = 0f,
         Vector3 renderedWrist = default)
@@ -846,7 +847,7 @@ internal sealed unsafe class HandContactSolver
 
     // Short trace from the palm centre out to a proxy point; returns the push that puts the point's sphere
     // back on the surface it reached.
-    private static bool ReachProbe(RPawnPlayerBm pawn, Vector3 palm, Vector3 point, float radius,
+    private static bool ReachProbe(RPawnPlayerAnim pawn, Vector3 palm, Vector3 point, float radius,
         out Vector3 push, out Vector3 normal)
     {
         push = Vector3.Zero;
@@ -870,10 +871,10 @@ internal sealed unsafe class HandContactSolver
     }
 
     // Characters are handled by their bone capsules; their movement cylinders would hold hands far off the body.
-    private static bool IsWorldBlock(Actor? hit, RPawnPlayerBm pawn) =>
+    private static bool IsWorldBlock(Actor? hit, RPawnPlayerAnim pawn) =>
         hit is { IsValid: true } && hit.Ptr != pawn.Ptr && hit is not Pawn;
 
-    private static bool PathClear(RPawnPlayerBm pawn, Vector3 from, Vector3 to)
+    private static bool PathClear(RPawnPlayerAnim pawn, Vector3 from, Vector3 to)
     {
         if (!HandPhysicsGeometry.IsFinite(from) || !HandPhysicsGeometry.IsFinite(to)) return true;
         Actor? hit = pawn.Trace(out _, out _, to, from,
@@ -882,7 +883,7 @@ internal sealed unsafe class HandContactSolver
     }
 
     // Seed position that never starts inside geometry: stop the palm where the shoulder-to-hand line meets a surface.
-    private static Vector3 SafeSeed(RPawnPlayerBm pawn, Vector3 shoulder, Vector3 desired, Vector3 palmOffset)
+    private static Vector3 SafeSeed(RPawnPlayerAnim pawn, Vector3 shoulder, Vector3 desired, Vector3 palmOffset)
     {
         Vector3 palm = desired + palmOffset;
         Actor? hit = pawn.Trace(out var loc, out var hitNorm, palm, shoulder,
@@ -987,7 +988,7 @@ internal sealed unsafe class HandContactSolver
         h.ShapeCount = MaxProxy;
     }
 
-    private static bool SweepWorld(RPawnPlayerBm pawn, Vector3 start, ref Vector3 target, Vector3 handVelocity,
+    private static bool SweepWorld(RPawnPlayerAnim pawn, Vector3 start, ref Vector3 target, Vector3 handVelocity,
         out Vector3 lastNormal)
     {
         lastNormal = Vector3.Zero;
@@ -1050,7 +1051,7 @@ internal sealed unsafe class HandContactSolver
     private static float BoxSupportRadius(Vector3 normal, Vector3 extent) =>
         MathF.Abs(normal.X) * extent.X + MathF.Abs(normal.Y) * extent.Y + MathF.Abs(normal.Z) * extent.Z;
 
-    internal void ProbeFingerSurfaces(RPawnPlayerBm pawn, int side, in FingerSurfaceSolver.HandInput input, long now)
+    internal void ProbeFingerSurfaces(RPawnPlayerAnim pawn, int side, in FingerSurfaceSolver.HandInput input, long now)
     {
         var hand = _hands[side];
         hand.Planes.Clear();
@@ -1097,7 +1098,7 @@ internal sealed unsafe class HandContactSolver
         hand.LastFingerProbe = now;
     }
 
-    private static void TraceFingerSurface(RPawnPlayerBm pawn, HandState hand, int probe, Vector3 sample,
+    private static void TraceFingerSurface(RPawnPlayerAnim pawn, HandState hand, int probe, Vector3 sample,
         Vector3 start, Vector3 end, float halfExtent, long now)
     {
         ref var previous = ref hand.StaticProbeHits[probe];
@@ -1133,7 +1134,7 @@ internal sealed unsafe class HandContactSolver
 
     // One-time log of the character's authored collision bodies (per-bone sphyls/boxes/spheres/convex hulls) and
     // per-poly collision bones, to size exact body collision from the game's own data.
-    private void DumpPhysicsAsset(RPawnPlayerBm pawn)
+    private void DumpPhysicsAsset(RPawnPlayerAnim pawn)
     {
         try
         {
@@ -1195,7 +1196,7 @@ internal sealed unsafe class HandContactSolver
         return f[0].ToString("F1") + "," + f[1].ToString("F1") + "," + f[2].ToString("F1");
     }
 
-    private static void DebugContact(int side, HandState h, RPawnPlayerBm pawn, Vector3 palm, int sources,
+    private static void DebugContact(int side, HandState h, RPawnPlayerAnim pawn, Vector3 palm, int sources,
         int proxyCount, float grip, Vector3 renderedWrist, Vector3 previousConstrained, long now)
     {
         bool touching = h.IsTouching(now);
@@ -1250,23 +1251,21 @@ internal sealed unsafe class HandContactSolver
         }
     }
 
-    private void BuildSelfCapsules(RPawnPlayerBm pawn, TArray<GameObject.FBoneAtom> poses,
+    private void BuildSelfCapsules(RPawnPlayerAnim pawn, PlayableRig rig, TArray<GameObject.FBoneAtom> poses,
         GameObject.FBoneAtom component, Quaternion compRot, long now)
     {
         _selfCapsules.Clear();
         _selfSource.Clear();
-        if (poses.Stride != 32 || poses.Count < 170) return;
-        if (BuildFittedBody(pawn, poses, component, compRot, now)) return;
+        if (poses.Stride != 32 || !rig.Fits(poses.Count)) return;
+        if (BuildFittedBody(pawn, rig, poses, component, compRot, now)) return;
 
-        // Batman skeleton indices (matching ArmIkProbe):
-        // 3 = Spine, 6 = Neck, 7 = Head, 104 = L_UpperArm, 105 = L_Forearm, 161 = R_UpperArm, 162 = R_Forearm.
-        Vector3 spine = WorldPos(poses[3], component, compRot);
-        Vector3 neck = WorldPos(poses[6], component, compRot);
-        Vector3 head = WorldPos(poses[7], component, compRot);
-        Vector3 leftShoulder = WorldPos(poses[104], component, compRot);
-        Vector3 leftElbow = WorldPos(poses[105], component, compRot);
-        Vector3 rightShoulder = WorldPos(poses[161], component, compRot);
-        Vector3 rightElbow = WorldPos(poses[162], component, compRot);
+        Vector3 spine = WorldPos(poses[rig.Spine1], component, compRot);
+        Vector3 neck = WorldPos(poses[rig.Neck], component, compRot);
+        Vector3 head = WorldPos(poses[rig.Head], component, compRot);
+        Vector3 leftShoulder = WorldPos(poses[rig.Upper[0]], component, compRot);
+        Vector3 leftElbow = WorldPos(poses[rig.Elbow[0]], component, compRot);
+        Vector3 rightShoulder = WorldPos(poses[rig.Upper[1]], component, compRot);
+        Vector3 rightElbow = WorldPos(poses[rig.Elbow[1]], component, compRot);
 
         if (HandPhysicsGeometry.Unit(neck - spine, out var up) &&
             HandPhysicsGeometry.Unit(rightShoulder - leftShoulder, out var lat))
@@ -1302,13 +1301,13 @@ internal sealed unsafe class HandContactSolver
 
     // Batman's own body as capsules fitted to his skin mesh (tools/body_collision), moved with the live pose.
     // Falls back to the hand-made capsules when the live skeleton does not match the fitted bind pose.
-    private bool BuildFittedBody(RPawnPlayerBm pawn, TArray<GameObject.FBoneAtom> poses,
+    private bool BuildFittedBody(RPawnPlayerAnim pawn, PlayableRig rig, TArray<GameObject.FBoneAtom> poses,
         GameObject.FBoneAtom component, Quaternion compRot, long now)
     {
         if (pawn.Mesh is not { IsValid: true } mesh) return false;
-        if (mesh.Ptr != _bodyMeshPtr)
+        if (rig != _bodyRig)
         {
-            _bodyMeshPtr = mesh.Ptr;
+            _bodyRig = rig;
             _bodyBones = null;
             _bodyFit = 0;
             _bodyFitLogged = false;

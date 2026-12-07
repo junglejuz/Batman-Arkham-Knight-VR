@@ -24,6 +24,11 @@ extern "C" __declspec(dllexport) int akvr_batmobile_roof_options()
 }
 static volatile LONG g_battleMonitorPreview = 0;
 static volatile LONG g_combatNoEnemyAttacks = 0;
+static volatile LONG g_shadowEnemyAi = 1;
+extern "C" __declspec(dllexport) int akvr_shadow_enemy_ai()
+{
+    return InterlockedCompareExchange(&g_shadowEnemyAi, 0, 0);
+}
 static volatile LONG g_combatForceGesture = 0;
 extern "C" __declspec(dllexport) int akvr_combat_no_enemy_attacks()
 {
@@ -165,7 +170,8 @@ int         akvr_xr_engine_shape();                    // SAMEDIR: the drawn len
 void        akvr_dlss_mode_set(int m);
 void        akvr_flareoff_set(int v);                  // FLAREOFF3 (hudsplit.cpp)
 int         g_afwSet = 0, g_afwModeSet = 3;            // AFW (akvr_native/NOTES.md "AFW PLAN"): saved here, AKN reads afw= / afwmode= at start
-static bool g_fpHideHead = false;
+extern "C" int akvr_fp_head_hide_active();
+static std::atomic<bool> g_fpHideHead{false};
 int         akvr_engine_shape();                       // wide:tall x1000
 void        akvr_engine_shape_set(int s);
 bool        akvr_engine_res_on();
@@ -1209,6 +1215,215 @@ namespace
         InterlockedExchange(&g_nativeSettingsAvailable, 1);
     }
 
+    constexpr const char* familyNames[] = {"Batman","Catwoman","Robin","Nightwing","Batgirl","HarleyQuinn",
+        "RedHood","Azrael","BruceWayne","Gordon","Joker","Cop"};
+    std::atomic<int> requestedFamily{0}, appliedFamily{0};
+    std::string batmanSettings, loadedFamilySettings;
+
+    std::wstring family_file(int family)
+    {
+        auto base = settings_path();
+        return base.substr(0, base.find_last_of(L"\\/") + 1) + L"akvr_character_" +
+            std::wstring(familyNames[family], familyNames[family] + strlen(familyNames[family])) + L".ini";
+    }
+
+    std::string capture_character_settings()
+    {
+        std::string result;
+        auto append = [&](const char* format, auto... args) {
+            int n = snprintf(nullptr, 0, format, args...);
+            if (n <= 0) return;
+            size_t pos = result.size();
+            result.resize(pos + n + 1);
+            snprintf(result.data() + pos, n + 1, format, args...);
+            result.resize(pos + n);
+        };
+        const auto forearm = akvr::forearm::settings();
+        append("forearm_hologram=%.4f,%.3f,%.3f,%d\n", forearm.along, forearm.lift, forearm.side, forearm.map);
+        append("forearm_beam=%d\n", akvr::forearm::beam_enabled() ? 1 : 0);
+        const auto offsets = akvr::forearm::offsets();
+        append("forearm_offsets=%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+            offsets.launcher[0], offsets.launcher[1], offsets.launcher[2],
+            offsets.panel[0], offsets.panel[1], offsets.panel[2]);
+        const auto angles = akvr::forearm::angles();
+        append("forearm_angles=%.2f,%.2f,%.2f,%.2f\n",
+            angles.launcher[0], angles.launcher[1], angles.panel[0], angles.panel[1]);
+        append("forearm_launcher_scale=%.3f\n", akvr::forearm::launcher_scale());
+        append( "wrist_side_bend_deg=%.1f,%.1f\n", akvr_wrist_side_bend(0), akvr_wrist_side_bend(1));
+        append( "close_elbow_swivel_deg=%.1f,%.1f\n", akvr_close_elbow_swivel(0), akvr_close_elbow_swivel(1));
+        append( "arm_forearm_twist_deg=%.1f,%.1f\n", akvr_arm_forearm_twist(0), akvr_arm_forearm_twist(1));
+        append( "arm_upper_roll_deg=%.1f,%.1f\n", akvr_arm_upper_roll(0), akvr_arm_upper_roll(1));
+        append("fp_side_cm=%.1f\n", akvr_fp_side());
+        append( "fp_forward_cm=%.1f\n", akvr_fp_fwd());
+        append( "fp_up_cm=%.1f\n", akvr_fp_up());
+        append( "fp_crouch_forward_cm=%.1f\n", akvr_fp_crouch_fwd());
+        append( "fp_crouch_up_cm=%.1f\n", akvr_fp_crouch_up());
+        append( "fp_crouch_torso_upright=%.2f\n", akvr_fp_crouch_torso_upright());
+        append( "fp_crouch_torso_lift_cm=%.1f\n", akvr_fp_crouch_torso_lift());
+        append( "fp_head=%d\n", akvr_fp_head() ? 1 : 0);
+        append( "fp_remove_locomotion_bob=%d\n", akvr_fp_remove_locomotion_bob() ? 1 : 0);
+        append( "gadget_native_pose=%d\ngadget_pose_overrides=%d\n", akvr_gadget_pose_on() ? 1 : 0,
+            akvr_gadget_pose_mask());   // GADGETPOSE
+        append( "gadget_aim=%s\n", akvr_gadget_aim_serialize().c_str());
+        append( "gadget_use_ik=%s\n", akvr_gadget_use_ik_serialize().c_str());   // GADGETKEEPIK
+        append( "gadget_throw_trigger=%s\n", akvr_gadget_throw_serialize().c_str());   // GADGETTHROW
+        append( "holsters=%d\nholster_left=%s\nholster_right=%s\nholster_left_gadget=%s\nholster_right_gadget=%s\n",   // GADGETHOLSTERS
+            akvr_holsters_on() ? 1 : 0, akvr_holster_offset_text(HolsterLeft).c_str(), akvr_holster_offset_text(HolsterRight).c_str(),
+            akvr_holster_gadget(HolsterLeft).c_str(), akvr_holster_gadget(HolsterRight).c_str());
+        append( "left_hand_adjust=%s\n", akvr_left_hand_adjust_text().c_str());   // GADGETHOLSTERS step 8
+        const auto smoke = akvr_smoke_holster_offset();
+        append( "smoke_holster_offset=%.3f,%.2f,%.2f\n", smoke.along, smoke.outward, smoke.underside);
+        append( "smoke_holster_glow=%.3f\n", akvr_smoke_holster_glow());
+        const auto heldSmoke = akvr_smoke_held_transform();
+        append( "smoke_held_transform=%.2f,%.2f,%.2f,%.3f\n",
+                heldSmoke.forward, heldSmoke.across, heldSmoke.palm, heldSmoke.scale);
+        append( "fp_head_smooth=%.3f\n", akvr_fp_smooth());
+        return result;
+    }
+
+    void apply_character_line(const char* line)
+    {
+        float v; int iv;
+            akvr::forearm::Settings forearm;
+            if (sscanf(line, "forearm_hologram=%f,%f,%f,%d", &forearm.along, &forearm.lift, &forearm.side, &forearm.map) == 4)
+                akvr::forearm::set_settings(forearm);
+            if (sscanf(line, "forearm_beam=%d", &iv) == 1)
+                akvr::forearm::set_beam_enabled(iv != 0);
+            akvr::forearm::Offsets offsets;
+            if (sscanf(line, "forearm_offsets=%f,%f,%f,%f,%f,%f",
+                &offsets.launcher[0], &offsets.launcher[1], &offsets.launcher[2],
+                &offsets.panel[0], &offsets.panel[1], &offsets.panel[2]) == 6)
+                akvr::forearm::set_offsets(offsets);
+            akvr::forearm::Angles angles;
+            if (sscanf(line, "forearm_angles=%f,%f,%f,%f",
+                &angles.launcher[0], &angles.launcher[1], &angles.panel[0], &angles.panel[1]) == 4)
+                akvr::forearm::set_angles(angles);
+            if (sscanf(line, "forearm_launcher_scale=%f", &v) == 1)
+                akvr::forearm::set_launcher_scale(v);
+            if (sscanf(line, "fp_side_cm=%f", &v) == 1) akvr_fp_side_set(v);
+            if (sscanf(line, "fp_forward_cm=%f", &v) == 1) akvr_fp_fwd_set(v);
+            if (sscanf(line, "fp_up_cm=%f", &v) == 1) akvr_fp_up_set(v);
+            if (sscanf(line, "fp_crouch_forward_cm=%f", &v) == 1) akvr_fp_crouch_fwd_set(v);
+            if (sscanf(line, "fp_crouch_up_cm=%f", &v) == 1) akvr_fp_crouch_up_set(v);
+            if (sscanf(line, "fp_crouch_torso_upright=%f", &v) == 1) akvr_fp_crouch_torso_upright_set(v);
+            if (sscanf(line, "fp_crouch_torso_lift_cm=%f", &v) == 1) akvr_fp_crouch_torso_lift_set(v);
+            if (sscanf(line, "fp_head=%d", &iv) == 1) akvr_fp_head_set(iv != 0);
+            if (sscanf(line, "fp_remove_locomotion_bob=%d", &iv) == 1) akvr_fp_remove_locomotion_bob_set(iv != 0);
+            if (sscanf(line, "gadget_native_pose=%d", &iv) == 1) akvr_gadget_pose_on_set(iv != 0);   // GADGETPOSE
+            if (sscanf(line, "gadget_pose_overrides=%d", &iv) == 1) akvr_gadget_pose_mask_set(iv);   // GADGETSTATE: was gadget_pose_mask
+            if (!strncmp(line, "gadget_aim=", 11)) akvr_gadget_aim_parse(line + 11);
+            if (!strncmp(line, "gadget_use_ik=", 14)) akvr_gadget_use_ik_parse(line + 14);   // GADGETKEEPIK
+            if (!strncmp(line, "gadget_throw_trigger=", 21)) akvr_gadget_throw_parse(line + 21);   // GADGETTHROW
+            if (sscanf(line, "holsters=%d", &iv) == 1) akvr_holsters_on_set(iv != 0);   // GADGETHOLSTERS
+            SmokeHolsterOffset smoke{};
+            if (sscanf(line, "smoke_holster_offset=%f,%f,%f", &smoke.along, &smoke.outward, &smoke.underside) == 3)
+                akvr_smoke_holster_offset_set(smoke);
+            float smokeGlow;
+            if (sscanf(line, "smoke_holster_glow=%f", &smokeGlow) == 1)
+                akvr_smoke_holster_glow_set(smokeGlow);
+            SmokeHeldTransform heldSmoke{};
+            if (sscanf(line, "smoke_held_transform=%f,%f,%f,%f", &heldSmoke.forward, &heldSmoke.across,
+                       &heldSmoke.palm, &heldSmoke.scale) == 4)
+                akvr_smoke_held_transform_set(heldSmoke);
+            if (!strncmp(line, "holster_left=", 13)) akvr_holster_offset_parse(HolsterLeft, line + 13);
+            if (!strncmp(line, "holster_right=", 14)) akvr_holster_offset_parse(HolsterRight, line + 14);
+            if (!strncmp(line, "left_hand_adjust=", 17)) akvr_left_hand_adjust_parse(line + 17);
+            for (int side = 0; side < 2; ++side) {
+                const char* key = side ? "holster_right_gadget=" : "holster_left_gadget=";
+                if (!strncmp(line, key, strlen(key))) {
+                    const char* value = line + strlen(key);
+                    akvr_holster_gadget_set(side, std::string(value, strcspn(value, "\r\n")));
+                }
+            }
+            if (sscanf(line, "fp_head_smooth=%f", &v) == 1) akvr_fp_smooth_set(v);
+            float leftBend, rightBend;
+            if (sscanf(line, "wrist_side_bend_deg=%f,%f", &leftBend, &rightBend) == 2) {
+                akvr_wrist_side_bend_set(0, leftBend);
+                akvr_wrist_side_bend_set(1, rightBend);
+            }
+            float leftSwivel, rightSwivel;
+            if (sscanf(line, "close_elbow_swivel_deg=%f,%f", &leftSwivel, &rightSwivel) == 2) {
+                akvr_close_elbow_swivel_set(0, leftSwivel);
+                akvr_close_elbow_swivel_set(1, rightSwivel);
+            }
+            float leftTwist, rightTwist;
+            if (sscanf(line, "arm_forearm_twist_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
+                akvr_arm_forearm_twist_set(0, leftTwist);
+                akvr_arm_forearm_twist_set(1, rightTwist);
+            }
+            if (sscanf(line, "arm_upper_roll_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
+                akvr_arm_upper_roll_set(0, leftTwist);
+                akvr_arm_upper_roll_set(1, rightTwist);
+            }
+    }
+
+    void apply_character_text(const std::string& text)
+    {
+        size_t pos = 0;
+        while (pos < text.size()) {
+            const auto end = text.find('\n',pos);
+            apply_character_line(text.substr(pos,end-pos).c_str());
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+    }
+
+    bool save_character(int family, const std::string& value)
+    {
+        if (!family || value == loadedFamilySettings) return true;
+        auto path = family_file(family), temp = path + L".tmp";
+        FILE* f = _wfopen(temp.c_str(), L"wb");
+        if (!f) return false;
+        std::string overrides;
+        size_t pos = 0;
+        while (pos < value.size()) {
+            size_t end = value.find('\n', pos);
+            size_t length = end == std::string::npos ? value.size() - pos : end + 1 - pos;
+            auto line = value.substr(pos, length);
+            auto match = batmanSettings.find(line);
+            if (match == std::string::npos || (match && batmanSettings[match - 1] != '\n'))
+                overrides += line;
+            pos += length;
+        }
+        bool ok = fwrite(overrides.data(),1,overrides.size(),f) == overrides.size();
+        ok = fclose(f) == 0 && ok;
+        if (!ok || !MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(temp.c_str()); return false;
+        }
+        loadedFamilySettings = value;
+        return true;
+    }
+
+    void write_character_settings(FILE* f)
+    {
+        auto current = capture_character_settings();
+        int family = appliedFamily.load();
+        if (family) save_character(family,current);
+        const auto& global = family ? batmanSettings : current;
+        fwrite(global.data(),1,global.size(),f);
+    }
+
+    void update_character_family()
+    {
+        int next = requestedFamily.load(), old = appliedFamily.load();
+        if (next == old) return;
+        const std::lock_guard lock(g_settingsWriteMutex);
+        auto current = capture_character_settings();
+        if (!old) batmanSettings = current;
+        else if (!save_character(old,current)) return;
+        akvr_clear_character_gadget_modes();
+        apply_character_text(batmanSettings);
+        if (next) {
+            if (auto* f = _wfopen(family_file(next).c_str(),L"rb")) {
+                char line[8192];
+                while (fgets(line,sizeof(line),f)) apply_character_line(line);
+                fclose(f);
+            }
+        }
+        loadedFamilySettings = capture_character_settings();
+        appliedFamily.store(next);
+    }
+
     void settings_save()
     {
         const std::lock_guard lock(g_settingsWriteMutex);
@@ -1226,10 +1441,7 @@ namespace
         fprintf(f, "armik_preview=%d\n",akvr_arm_ik_enabled()?1:0);
         fprintf(f, "armik_drive=%d\n",akvr_arm_ik_drive_enabled()?1:0);
         fprintf(f, "hand_gestures=%d\n",akvr_hand_gestures_enabled()?1:0);
-        fprintf(f, "wrist_side_bend_deg=%.1f,%.1f\n", akvr_wrist_side_bend(0), akvr_wrist_side_bend(1));
-        fprintf(f, "close_elbow_swivel_deg=%.1f,%.1f\n", akvr_close_elbow_swivel(0), akvr_close_elbow_swivel(1));
-        fprintf(f, "arm_forearm_twist_deg=%.1f,%.1f\n", akvr_arm_forearm_twist(0), akvr_arm_forearm_twist(1));
-        fprintf(f, "arm_upper_roll_deg=%.1f,%.1f\n", akvr_arm_upper_roll(0), akvr_arm_upper_roll(1));
+        write_character_settings(f);
         akvr::ik::ArmCalibration armCalibration{};
         if (akvr_arm_calibration_get(armCalibration)) {
             fprintf(f, "arm_calibration_v1=%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
@@ -1337,6 +1549,7 @@ namespace
         fprintf(f, "windowed=%d\n", g_forceWindowed ? 1 : 0);
         fprintf(f, "desktop_mirror=%d\ndesktop_mirror_rate=%d\n", g_desktopMirror ? 1 : 0, g_desktopMirrorRate);
         fprintf(f, "posepredict=%d\n", akvr_xr_pose_predict());   // POSEPREDICT
+        fprintf(f, "shadow_enemy_ai=%ld\n", akvr_shadow_enemy_ai() ? 1L : 0L);
         fprintf(f, "hand_smoothing=%ld\n", g_handSmoothing);
         fprintf(f, "sharpen=%.2f\n", akvr_xr_sharpen());   // SHARPEN
         fprintf(f, "rtprio=%d\n", akvr_xr_rt_prio());   // RTPRIO
@@ -1368,36 +1581,12 @@ namespace
         fprintf(f, "batmobile_hide_driver_head=%d\nbatmobile_seat_cm=%.2f,%.2f,%.2f\n",
                 g_batmobileHideDriverHead.load() ? 1 : 0,
                 g_batmobileSeatCm[0].load(),g_batmobileSeatCm[1].load(),g_batmobileSeatCm[2].load());
-        fprintf(f, "fp_forward_cm=%.1f\n", akvr_fp_fwd());
-        fprintf(f, "fp_up_cm=%.1f\n", akvr_fp_up());
-        fprintf(f, "fp_crouch_forward_cm=%.1f\n", akvr_fp_crouch_fwd());
-        fprintf(f, "fp_crouch_up_cm=%.1f\n", akvr_fp_crouch_up());
-        fprintf(f, "fp_crouch_torso_upright=%.2f\n", akvr_fp_crouch_torso_upright());
-        fprintf(f, "fp_crouch_torso_lift_cm=%.1f\n", akvr_fp_crouch_torso_lift());
-        fprintf(f, "fp_head=%d\n", akvr_fp_head() ? 1 : 0);
-        fprintf(f, "fp_remove_locomotion_bob=%d\n", akvr_fp_remove_locomotion_bob() ? 1 : 0);
         fprintf(f, "fp_hide_head=%d\n", g_fpHideHead ? 1 : 0);
-        fprintf(f, "gadget_native_pose=%d\ngadget_pose_overrides=%d\n", akvr_gadget_pose_on() ? 1 : 0,
-            akvr_gadget_pose_mask());   // GADGETPOSE
-        fprintf(f, "gadget_aim=%s\n", akvr_gadget_aim_serialize().c_str());
-        fprintf(f, "gadget_use_ik=%s\n", akvr_gadget_use_ik_serialize().c_str());   // GADGETKEEPIK
-        fprintf(f, "gadget_throw_trigger=%s\n", akvr_gadget_throw_serialize().c_str());   // GADGETTHROW
         fprintf(f, "gadget_reticle_parts=%s\n", akvr_gadget_reticle_keys());   // GADGETRETICLE6 (gadget_reticle= held noise)
-        fprintf(f, "holsters=%d\nholster_left=%s\nholster_right=%s\nholster_left_gadget=%s\nholster_right_gadget=%s\n",   // GADGETHOLSTERS
-            akvr_holsters_on() ? 1 : 0, akvr_holster_offset_text(HolsterLeft).c_str(), akvr_holster_offset_text(HolsterRight).c_str(),
-            akvr_holster_gadget(HolsterLeft).c_str(), akvr_holster_gadget(HolsterRight).c_str());
         const auto emblem = akvr_batarang_emblem_tuning();
         fprintf(f, "batarang_emblem=%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f\n",
                 emblem.width, emblem.height, emblem.thickness, emblem.pitch, emblem.yaw, emblem.roll,
                 emblem.forward, emblem.up, emblem.lateral);
-        fprintf(f, "left_hand_adjust=%s\n", akvr_left_hand_adjust_text().c_str());   // GADGETHOLSTERS step 8
-        const auto smoke = akvr_smoke_holster_offset();
-        fprintf(f, "smoke_holster_offset=%.3f,%.2f,%.2f\n", smoke.along, smoke.outward, smoke.underside);
-        fprintf(f, "smoke_holster_glow=%.3f\n", akvr_smoke_holster_glow());
-        const auto heldSmoke = akvr_smoke_held_transform();
-        fprintf(f, "smoke_held_transform=%.2f,%.2f,%.2f,%.3f\n",
-                heldSmoke.forward, heldSmoke.across, heldSmoke.palm, heldSmoke.scale);
-        fprintf(f, "fp_head_smooth=%.3f\n", akvr_fp_smooth());
         fprintf(f, "afwmode=%d\n",      g_afwModeSet);
         fprintf(f, "engineshape=%d\n",  akvr_engine_shape());
         fprintf(f, "geo11shape=%d\n",   akvr_geo11_shape());   // read by earlyres.cpp at load
@@ -1436,17 +1625,6 @@ namespace
         fprintf(f, "xrspace=%d\n",      akvr_xr_space_mode());   // SVRSPACE
         fprintf(f, "svrstraight=%d\n",  akvr_xr_svr_straight());   // SVRSTRAIGHT
         hud_attachments::save(f);
-        const auto forearm = akvr::forearm::settings();
-        fprintf(f, "forearm_hologram=%.4f,%.3f,%.3f,%d\n", forearm.along, forearm.lift, forearm.side, forearm.map);
-        fprintf(f, "forearm_beam=%d\n", akvr::forearm::beam_enabled() ? 1 : 0);
-        const auto offsets = akvr::forearm::offsets();
-        fprintf(f, "forearm_offsets=%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
-            offsets.launcher[0], offsets.launcher[1], offsets.launcher[2],
-            offsets.panel[0], offsets.panel[1], offsets.panel[2]);
-        const auto angles = akvr::forearm::angles();
-        fprintf(f, "forearm_angles=%.2f,%.2f,%.2f,%.2f\n",
-            angles.launcher[0], angles.launcher[1], angles.panel[0], angles.panel[1]);
-        fprintf(f, "forearm_launcher_scale=%.3f\n", akvr::forearm::launcher_scale());
         fclose(f);
     }
 
@@ -1460,22 +1638,6 @@ namespace
         while (fgets(line, sizeof(line), f))
         {
             float v; int iv;
-            akvr::forearm::Settings forearm;
-            if (sscanf(line, "forearm_hologram=%f,%f,%f,%d", &forearm.along, &forearm.lift, &forearm.side, &forearm.map) == 4)
-                akvr::forearm::set_settings(forearm);
-            if (sscanf(line, "forearm_beam=%d", &iv) == 1)
-                akvr::forearm::set_beam_enabled(iv != 0);
-            akvr::forearm::Offsets offsets;
-            if (sscanf(line, "forearm_offsets=%f,%f,%f,%f,%f,%f",
-                &offsets.launcher[0], &offsets.launcher[1], &offsets.launcher[2],
-                &offsets.panel[0], &offsets.panel[1], &offsets.panel[2]) == 6)
-                akvr::forearm::set_offsets(offsets);
-            akvr::forearm::Angles angles;
-            if (sscanf(line, "forearm_angles=%f,%f,%f,%f",
-                &angles.launcher[0], &angles.launcher[1], &angles.panel[0], &angles.panel[1]) == 4)
-                akvr::forearm::set_angles(angles);
-            if (sscanf(line, "forearm_launcher_scale=%f", &v) == 1)
-                akvr::forearm::set_launcher_scale(v);
             // 2026-10-06: newer keys as separate checks (the else-if chain below hit MSVC's nesting limit, C1061)
             if (strncmp(line, "hudattach=", 10) == 0 || strncmp(line, "hudpartname=", 12) == 0 || strncmp(line, "hudpiece=", 9) == 0 || strncmp(line, "hudraycast=", 11) == 0 || strncmp(line, "visorhud=", 9) == 0 || strncmp(line, "hudhealth", 9) == 0 || strncmp(line, "huddetective=", 13) == 0) hud_attachments::load_line(line);
             if (sscanf_s(line, "headset_gaze=%d", &iv) == 1 && iv >= 0 &&
@@ -1488,6 +1650,7 @@ namespace
             if (sscanf(line, "menufit=%d", &iv) == 1) akvr_menu_fit_set(iv != 0);   // MENUFIT
             if (sscanf(line, "desktop_mirror=%d", &iv) == 1) g_desktopMirror = (iv != 0);
             if (sscanf(line, "posepredict=%d", &iv) == 1) akvr_xr_pose_predict_set(iv);   // POSEPREDICT
+            { int mode; if (sscanf(line, "shadow_enemy_ai=%d", &mode) == 1 && (mode == 0 || mode == 1)) InterlockedExchange(&g_shadowEnemyAi, mode); }
             { int percent; if (sscanf(line, "hand_smoothing=%d", &percent) == 1) g_handSmoothing = std::clamp(percent, 0, 100); }
             { float sv = 0.0f; if (sscanf(line, "sharpen=%f", &sv) == 1) akvr_xr_sharpen_set(sv); }   // SHARPEN
             if (sscanf(line, "rtprio=%d", &iv) == 1) akvr_xr_rt_prio_set(iv);   // RTPRIO
@@ -1513,44 +1676,14 @@ namespace
             if (sscanf(line, "batmobile_seat_cm=%f,%f,%f", &seat[0], &seat[1], &seat[2]) == 3)
                 for (int axis = 0; axis < 3; ++axis)
                     g_batmobileSeatCm[axis].store(std::isfinite(seat[axis]) ? std::clamp(seat[axis],-45.f,45.f) : 0.f);
-            if (sscanf(line, "fp_forward_cm=%f", &v) == 1) akvr_fp_fwd_set(v);
-            if (sscanf(line, "fp_up_cm=%f", &v) == 1) akvr_fp_up_set(v);
-            if (sscanf(line, "fp_crouch_forward_cm=%f", &v) == 1) akvr_fp_crouch_fwd_set(v);
-            if (sscanf(line, "fp_crouch_up_cm=%f", &v) == 1) akvr_fp_crouch_up_set(v);
-            if (sscanf(line, "fp_crouch_torso_upright=%f", &v) == 1) akvr_fp_crouch_torso_upright_set(v);
-            if (sscanf(line, "fp_crouch_torso_lift_cm=%f", &v) == 1) akvr_fp_crouch_torso_lift_set(v);
-            if (sscanf(line, "fp_head=%d", &iv) == 1) akvr_fp_head_set(iv != 0);
-            if (sscanf(line, "fp_remove_locomotion_bob=%d", &iv) == 1) akvr_fp_remove_locomotion_bob_set(iv != 0);
+            apply_character_line(line);
             if (sscanf(line, "fp_hide_head=%d", &iv) == 1) g_fpHideHead = iv != 0;
-            if (sscanf(line, "gadget_native_pose=%d", &iv) == 1) akvr_gadget_pose_on_set(iv != 0);   // GADGETPOSE
-            if (sscanf(line, "gadget_pose_overrides=%d", &iv) == 1) akvr_gadget_pose_mask_set(iv);   // GADGETSTATE: was gadget_pose_mask
-            if (!strncmp(line, "gadget_aim=", 11)) akvr_gadget_aim_parse(line + 11);
-            if (!strncmp(line, "gadget_use_ik=", 14)) akvr_gadget_use_ik_parse(line + 14);   // GADGETKEEPIK
-            if (!strncmp(line, "gadget_throw_trigger=", 21)) akvr_gadget_throw_parse(line + 21);   // GADGETTHROW
             if (!strncmp(line, "gadget_reticle_parts=", 21)) akvr_gadget_reticle_keys_set(line + 21);   // GADGETRETICLE6
-            if (sscanf(line, "holsters=%d", &iv) == 1) akvr_holsters_on_set(iv != 0);   // GADGETHOLSTERS
-            SmokeHolsterOffset smoke{};
-            if (sscanf(line, "smoke_holster_offset=%f,%f,%f", &smoke.along, &smoke.outward, &smoke.underside) == 3)
-                akvr_smoke_holster_offset_set(smoke);
-            float smokeGlow;
-            if (sscanf(line, "smoke_holster_glow=%f", &smokeGlow) == 1)
-                akvr_smoke_holster_glow_set(smokeGlow);
-            SmokeHeldTransform heldSmoke{};
-            if (sscanf(line, "smoke_held_transform=%f,%f,%f,%f", &heldSmoke.forward, &heldSmoke.across,
-                       &heldSmoke.palm, &heldSmoke.scale) == 4)
-                akvr_smoke_held_transform_set(heldSmoke);
-            if (!strncmp(line, "holster_left=", 13)) akvr_holster_offset_parse(HolsterLeft, line + 13);
-            if (!strncmp(line, "holster_right=", 14)) akvr_holster_offset_parse(HolsterRight, line + 14);
             BatarangEmblemTuning emblem;
             if (sscanf(line, "batarang_emblem=%f,%f,%f,%f,%f,%f,%f,%f,%f", &emblem.width, &emblem.height,
                        &emblem.thickness, &emblem.pitch, &emblem.yaw, &emblem.roll, &emblem.forward, &emblem.up,
                        &emblem.lateral) >= 8)
                 akvr_batarang_emblem_tuning_set(emblem);
-            if (!strncmp(line, "left_hand_adjust=", 17)) akvr_left_hand_adjust_parse(line + 17);
-            { char g[96] = "";
-              if (sscanf(line, "holster_left_gadget=%95s", g) == 1) akvr_holster_gadget_set(HolsterLeft, g);
-              else if (sscanf(line, "holster_right_gadget=%95s", g) == 1) akvr_holster_gadget_set(HolsterRight, g); }
-            if (sscanf(line, "fp_head_smooth=%f", &v) == 1) akvr_fp_smooth_set(v);
             if (sscanf(line, "flareoff=%d", &iv) == 1) akvr_flareoff_set(iv);   // FLAREOFF3
             if (sscanf(line, "tonetest=%d", &iv) == 1) g_toneTest = iv != 0;   // TONETEST
             // "worldscale" is the current unit; "depth" is the old raw one, still read
@@ -1561,25 +1694,6 @@ namespace
             if (sscanf(line, "armik_preview=%d", &iv) == 1) akvr_arm_ik_enable(iv!=0);
             if (sscanf(line, "armik_drive=%d", &iv) == 1) akvr_arm_ik_drive_enable(iv!=0);
             if (sscanf(line, "hand_gestures=%d", &iv) == 1) akvr_hand_gestures_enable(iv!=0);
-            float leftBend, rightBend;
-            if (sscanf(line, "wrist_side_bend_deg=%f,%f", &leftBend, &rightBend) == 2) {
-                akvr_wrist_side_bend_set(0, leftBend);
-                akvr_wrist_side_bend_set(1, rightBend);
-            }
-            float leftSwivel, rightSwivel;
-            if (sscanf(line, "close_elbow_swivel_deg=%f,%f", &leftSwivel, &rightSwivel) == 2) {
-                akvr_close_elbow_swivel_set(0, leftSwivel);
-                akvr_close_elbow_swivel_set(1, rightSwivel);
-            }
-            float leftTwist, rightTwist;
-            if (sscanf(line, "arm_forearm_twist_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
-                akvr_arm_forearm_twist_set(0, leftTwist);
-                akvr_arm_forearm_twist_set(1, rightTwist);
-            }
-            if (sscanf(line, "arm_upper_roll_deg=%f,%f", &leftTwist, &rightTwist) == 2) {
-                akvr_arm_upper_roll_set(0, leftTwist);
-                akvr_arm_upper_roll_set(1, rightTwist);
-            }
             if (strncmp(line, "arm_calibration_v1=", 19) == 0) {
                 akvr::ik::ArmCalibration profile{};
                 if (sscanf(line + 19, "%f,%f,%f,%f,%f,%f",
@@ -2152,6 +2266,7 @@ namespace
         // F8 edge-detect toggle (no input hook needed). Hiding the overlay ALSO forces
         // menu mode off, so the game can never be left with a blanked pad behind a
         // hidden panel â€” the invariant is "pad is blanked only while the panel shows."
+        update_character_family();
         static bool f8Held = false;
         bool f8Down = key_down(VK_F8);
         if (f8Down && !f8Held) { g_showOverlay = !g_showOverlay; akvr_gamepad_set_menu(g_showOverlay); }
@@ -2941,6 +3056,16 @@ namespace
                     akvr_physx_cpu_active() ? "CPU" : "GPU / driver default");
         }
         ImGui::SetNextItemOpen(false, ImGuiCond_Once);
+        if (ImGui::CollapsingHeader("COMBAT"))
+        {
+            int mode = akvr_shadow_enemy_ai();
+            const char* modes[] = { "Knight", "Shadow" };
+            if (ImGui::Combo("Enemy AI", &mode, modes, 2)) {
+                InterlockedExchange(&g_shadowEnemyAi, mode);
+                settings_save();
+            }
+        }
+        ImGui::SetNextItemOpen(false, ImGuiCond_Once);
         if (ImGui::CollapsingHeader("COMBAT TESTING"))
         {
             bool noEnemyAtk = InterlockedCompareExchange(&g_combatNoEnemyAttacks, 0, 0) != 0;
@@ -2980,7 +3105,8 @@ namespace
         {
             // VIEWTIDY 2026-10-19 (JJ: "we need to clean up these options in the view menu. It's starting to get a bit messy"): grouped,
             // shorter labels, same settings.
-            ImGui::SeparatorText("First person");   // VIEWTIDY
+            ImGui::SeparatorText("First person");
+            ImGui::Text("Character profile: %s", familyNames[appliedFamily.load()]);   // VIEWTIDY
             if (ImGui::TreeNode("Headset gaze test")) {
                 const auto options = akvr_gaze_options();
                 bool head = (options & AKVR_GAZE_HEAD) != 0;
@@ -3001,7 +3127,9 @@ namespace
                 if (fp)
                 {
                     if (akn_query("akn_cowl_test_state") >= 0) {
-                        if (ImGui::Checkbox("Hide head (experimental, gold-symbol suit)", &g_fpHideHead)) {
+                        bool hideHead = g_fpHideHead.load();
+                        if (ImGui::Checkbox("Hide head in first person", &hideHead)) {
+                            g_fpHideHead.store(hideHead);
                             akn_command(g_fpHideHead ? "cowltest 1" : "cowltest 0");
                             settings_save();
                         }
@@ -3162,6 +3290,8 @@ namespace
                         }
                         ImGui::TreePop();
                     }
+                    float lateral = akvr_fp_side();
+                    if (SliderStep("Camera left / right (cm)", &lateral, -30.f, 30.f, "%.1f")) { akvr_fp_side_set(lateral); s_fpDirty = true; }
                     float f = akvr_fp_fwd(), u = akvr_fp_up();
                     if (SliderStep("Camera forward / back (cm)", &f, kAkvrFpForwardMinCm, kAkvrFpForwardMaxCm, "%.0f")) { akvr_fp_fwd_set(f); s_fpDirty = true; }
                     if (SliderStep("Camera height offset (cm)", &u, kAkvrFpUpMinCm, kAkvrFpUpMaxCm, "%.0f")) { akvr_fp_up_set(u); s_fpDirty = true; }
@@ -3169,6 +3299,7 @@ namespace
                     if (SliderStep("Crouch / perch torso raise (%)", &ctu, 0.0f, 100.0f, "%.0f%%")) { akvr_fp_crouch_torso_upright_set(ctu / 100.0f); s_fpDirty = true; }
                     if (SliderStep("Crouch / perch torso lift (cm)", &ctl, -10.0f, 20.0f, "%.0f")) { akvr_fp_crouch_torso_lift_set(ctl); s_fpDirty = true; }
                     if (ImGui::Button("Chest framing preset")) {
+                        akvr_fp_side_set(0.0f);
                         akvr_fp_fwd_set(24.0f);
                         akvr_fp_up_set(-8.0f);
                         settings_save();
@@ -4083,6 +4214,8 @@ namespace
                         state.clipboardGesture = state.gesture;
                         if (action == 2) state.clipboardFinger = unsigned(finger);
                     };
+                    ImGui::Text("Character: %s", familyNames[appliedFamily.load()]);
+                    ImGui::TextDisabled("Copy here, then paste into the selected gesture on another character.");
                     if (ImGui::Button("Copy pose")) clipboard(1);
                     ImGui::SameLine();
                     if (ImGui::Button("Copy finger")) clipboard(2);
@@ -6217,6 +6350,17 @@ void akvr_stop()
     akvr_audiosync_shutdown();   // AUDIOSYNC: never leave the sound held
     akvr_camera_shutdown();
     if (!akvr_early_geo11()) kiero::shutdown();   // never initialised on the geo-11 path
+}
+
+extern "C" __declspec(dllexport) int akvr_character_family(int family)
+{
+    if (family >= 0 && family < static_cast<int>(sizeof(familyNames)/sizeof(familyNames[0]))) requestedFamily.store(family);
+    return appliedFamily.load();
+}
+
+extern "C" __declspec(dllexport) int akvr_character_head_hide()
+{
+    return g_fpHideHead && akvr_fp_head_hide_active();
 }
 
 extern "C" __declspec(dllexport) int akvr_native_settings_get(int setting)

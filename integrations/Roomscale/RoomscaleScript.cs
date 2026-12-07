@@ -42,11 +42,30 @@ public sealed unsafe class RoomscaleScript : Script
     private Version? _firstPersonGameplay;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadHeadPose(out float heading);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadMovementIntent(out float right, out float forward);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ReadMovementStick(out float right, out float forward, out uint clicks);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void FlagReport(int value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void WorldReset();
     private ReadHeadPose? _readHeadPose;
     private ReadHeadPose? _readViewBaseYaw;
     private ReadMovementIntent? _readMovementIntent;
+    private ReadMovementStick? _readRailStick;
+    private nint _railDropPawn;
+    private long _railDropSince, _railDropLastSample;
+    private Vector3 _railDropDirection;
+    private bool _railDropIssued;
+    private long _nextRailDropLog;
+    private bool _hardLandingObserved;
+    private nint _landingPawn;
+    private long _lastFastFall;
+    private RAnimUtil_PosePlayer.FTransitionId? _landingTransition;
+    private long _landingReleaseAt, _landingUprightSince, _nextStandingHeadSample;
+    private float _standingHeadHeight = float.NaN;
+    private FName? _landingHeadBone;
+    private static nint _landingPosePawn;
+    private static long _landingPoseSampleAt;
+
+    internal static bool IsFollowingLanding(RPawnPlayer pawn) =>
+        _landingPosePawn == pawn.Ptr && Environment.TickCount64 - _landingPoseSampleAt < 100;
     private FlagReport? _reportFrontend;
     private FlagReport? _reportChallengeDefer;
     private WorldReset? _worldReset;
@@ -366,6 +385,9 @@ public sealed unsafe class RoomscaleScript : Script
             var movementIntent=GetProcAddress(module,"akvr_gameplay_movement_intent");
             if(movementIntent!=IntPtr.Zero)
                 _readMovementIntent=Marshal.GetDelegateForFunctionPointer<ReadMovementIntent>(movementIntent);
+            var railStick = GetProcAddress(module, "akvr_combat_evade_read");
+            if (railStick != IntPtr.Zero)
+                _readRailStick = Marshal.GetDelegateForFunctionPointer<ReadMovementStick>(railStick);
             var frontendReport=GetProcAddress(module,"akvr_xr_frontend_report");
             if(frontendReport!=IntPtr.Zero)
                 _reportFrontend=Marshal.GetDelegateForFunctionPointer<FlagReport>(frontendReport);
@@ -473,12 +495,168 @@ public sealed unsafe class RoomscaleScript : Script
         }
     }
 
+    private void UpdateRailDrop(RPlayerController? controller, RPawnPlayer? pawn, long now)
+    {
+        if (_readRailStick == null || _readRailStick(out float right, out float forward, out _) != 1)
+        {
+            _railDropSince = 0;
+            return;
+        }
+        if (!(forward >= .70f) || !float.IsFinite(right) || !float.IsFinite(forward))
+        {
+            _railDropSince = 0;
+            _railDropIssued = false;
+            return;
+        }
+
+        if (pawn is not { IsValid: true, Health: > 0 } ||
+            controller is not { IsValid: true, bCinematicMode: false } || controller.IsPaused() ||
+            _traversalPose != "railing balance" || !controller.IsRailingMode() ||
+            pawn.IsGrappling || pawn.IsLineLaunching || pawn.bGliding || pawn.CombatMove != null ||
+            _capeLaunchPawn == pawn.Ptr || pawn.CurrentSpecialMove is RSpecialMoveInstance_DiveOverRailing ||
+            _firstPersonGameplay?.Invoke() != 1)
+        {
+            _railDropSince = 0;
+            return;
+        }
+
+        pawn.GetRailingTop(out Vector3 railStart, out Vector3 railEnd);
+        Vector3 rail = railEnd - railStart;
+        var normal = new Vector3(-rail.Y, rail.X, 0f);
+        float lengthSquared = normal.LengthSquared();
+        if (!float.IsFinite(lengthSquared) || lengthSquared < .01f)
+        {
+            normal = controller.GetRailingJumpDirection();
+            normal.Z = 0f;
+            lengthSquared = normal.LengthSquared();
+        }
+        if (!float.IsFinite(lengthSquared) || lengthSquared < .01f)
+        {
+            _railDropSince = 0;
+            return;
+        }
+        normal /= MathF.Sqrt(lengthSquared);
+        if (!HeadsetGaze.TryReadView(out _, out float yaw)) yaw = controller.Rotation.Yaw;
+        float radians = yaw * (MathF.PI / 180f);
+        var viewForward = new Vector3(MathF.Cos(radians), MathF.Sin(radians), 0f);
+        var viewRight = new Vector3(-viewForward.Y, viewForward.X, 0f);
+        var movement = Vector3.Normalize(viewForward * forward + viewRight * right);
+        float across = Vector3.Dot(movement, normal);
+        if (MathF.Abs(across) < .70710678f)
+        {
+            if (now >= _nextRailDropLog)
+            {
+                _nextRailDropLog = now + 1000;
+                BmSDK.Framework.Debug.Log($"AKVR rail drop: forward={forward:F2} across={across:F2}, input along rail");
+            }
+            _railDropSince = 0;
+            return;
+        }
+        Vector3 direction = across >= 0f ? normal : -normal;
+        if (_railDropSince == 0 || _railDropPawn != pawn.Ptr ||
+            now - _railDropLastSample > 125 || Vector3.Dot(direction, _railDropDirection) < .5f)
+        {
+            _railDropPawn = pawn.Ptr;
+            _railDropDirection = direction;
+            _railDropSince = now;
+        }
+        _railDropLastSample = now;
+        if (_railDropIssued || now - _railDropSince < 300) return;
+        _railDropIssued = true;
+
+        var start = pawn.Location + Vector3.UnitZ * 30f;
+        bool clear = pawn.FastTrace(start + direction * 75f, start);
+        BmSDK.Framework.Debug.Log($"AKVR rail drop: forward={forward:F2} across={across:F2} clear={clear} move={pawn.CurrentSpecialMove?.GetType().Name ?? "none"}");
+        if (clear) controller.JumpOffRailing(direction, false);
+    }
+
+    private bool ObserveHardLanding(RPawnPlayer pawn, long now)
+    {
+        if (_landingPawn != pawn.Ptr || pawn.IsGrappling || pawn.IsLineLaunching || pawn.bGliding ||
+            MotionCombat.IsAerialVaulting || pawn.CombatMove != null || pawn.RemovingCombatMove != null)
+        {
+            _landingPawn = pawn.Ptr;
+            _lastFastFall = 0;
+            ClearLandingRecovery();
+            _standingHeadHeight = float.NaN;
+            return false;
+        }
+        if (pawn.CurrentSpecialMove is RSpecialMoveInstance_Land land)
+        {
+            var transition = land.GetTransitionId();
+            if (transition.Id != RAnimNode_Pose.GetNullTransitionId().Id) _landingTransition = transition;
+            _landingReleaseAt = now;
+            _landingUprightSince = 0;
+            return true;
+        }
+        if (pawn.Physics == Actor.EPhysics.PHYS_Falling)
+        {
+            ClearLandingRecovery();
+            if (pawn.Velocity.Z < -850f) _lastFastFall = now;
+            return false;
+        }
+        if (pawn.CurrentSpecialMove != null || pawn.Physics != Actor.EPhysics.PHYS_Walking)
+        {
+            _lastFastFall = 0;
+            ClearLandingRecovery();
+            return false;
+        }
+        if ((_landingTransition is { } active && pawn.IsInTransition(active, RAnimUtil.EFuzziness.FUZZ_BlendingOut)) ||
+            (_lastFastFall != 0 && now - _lastFastFall < 180 && pawn.IsFallingOrLanding()))
+        {
+            if (_landingTransition == null)
+            {
+                var transition = pawn.GetHeadTransition();
+                if (transition.Id != RAnimNode_Pose.GetNullTransitionId().Id) _landingTransition = transition;
+            }
+            _landingReleaseAt = now;
+            _landingUprightSince = 0;
+            return true;
+        }
+
+        if (_landingReleaseAt == 0)
+        {
+            if (now < _nextStandingHeadSample || pawn.bIsCrouched || _controller?.CurrentHidePoint != null ||
+                now - _lastFastFall <= 180) return false;
+            _nextStandingHeadSample = now + 80;
+        }
+        _landingHeadBone ??= new FName("Bip01_Head");
+        float height = pawn.Mesh is { IsValid: true } mesh
+            ? mesh.GetBoneLocation(_landingHeadBone.Value).Z - pawn.Location.Z : float.NaN;
+        if (_landingReleaseAt != 0)
+        {
+            const int minimumRecoveryMs = 140, maximumRecoveryMs = 2400, uprightSettleMs = 80;
+            bool upright = float.IsFinite(height) && float.IsFinite(_standingHeadHeight) &&
+                MathF.Abs(height - _standingHeadHeight) <= 8f;
+            _landingUprightSince = upright ? (_landingUprightSince == 0 ? now : _landingUprightSince) : 0;
+            long elapsed = now - _landingReleaseAt;
+            if (elapsed < maximumRecoveryMs && (elapsed < minimumRecoveryMs ||
+                _landingUprightSince == 0 || now - _landingUprightSince < uprightSettleMs)) return true;
+            BmSDK.Framework.Debug.Log($"AKVR landing recovery: {elapsed}ms, upright={upright}, head={height:F1}, standing={_standingHeadHeight:F1}");
+            ClearLandingRecovery();
+            _lastFastFall = 0;
+            _nextStandingHeadSample = now + 500;
+            return false;
+        }
+        if (float.IsFinite(height) && height is > 45f and < 215f && !pawn.bIsCrouched &&
+            _controller?.CurrentHidePoint == null)
+            _standingHeadHeight = float.IsFinite(_standingHeadHeight) ?
+                _standingHeadHeight + Math.Clamp(height - _standingHeadHeight, -6f, 6f) * .05f : height;
+        return false;
+    }
+
+    private void ClearLandingRecovery()
+    {
+        _landingTransition = null;
+        _landingReleaseAt = _landingUprightSince = 0;
+    }
+
     private void ObserveCape()
     {
         if (_capeObserve == null) return;
         try {
             if (_controller is not { IsValid: true, bCinematicMode: false } controller ||
-                controller.Pawn is not BmSDK.BmScript.RPawnPlayerBm { IsValid: true, Health: > 0 } pawn ||
+                controller.Pawn is not BmSDK.BmGame.RPawnPlayer { IsValid: true, Health: > 0 } pawn ||
                 pawn.Physics == Actor.EPhysics.PHYS_Driving || pawn.DrivenVehicle != null) {
                 ClearCape();
                 return;
@@ -552,6 +730,7 @@ public sealed unsafe class RoomscaleScript : Script
                 if (pawn.IsGrappling) actionFlags |= 4;
                 if (pawn.IsLineLaunching) actionFlags |= 8;
                 if (pawn.bGliding) actionFlags |= 16;
+                if (ObserveHardLanding(pawn, Environment.TickCount64)) actionFlags |= 512;
                 if (pawn.CurrentSpecialMove is RSpecialMoveInstance_Slide) actionFlags |= 32;
                 if (pawn.CurrentSpecialMove is RSpecialMoveInstance_DiveOverRailing)
                     actionFlags |= 64 | 128;
@@ -572,7 +751,17 @@ public sealed unsafe class RoomscaleScript : Script
             BmSDK.Framework.Debug.Log("AKVR traversal pose query stopped: "+error.Message);
             return false;
         }
-        int traversalFlags=pose=="railing balance" ? 1 : (pose=="gargoyle hang" ? 2 : 0);
+        bool landing = (actionFlags & 512) != 0;
+        _landingPosePawn = landing ? pawn!.Ptr : 0;
+        _landingPoseSampleAt = landing ? Environment.TickCount64 : 0;
+        if (_hardLandingObserved != landing)
+        {
+            _hardLandingObserved = landing;
+            BmSDK.Framework.Debug.Log(landing ? "AKVR hard landing camera: following native animation" :
+                "AKVR hard landing camera: native animation released");
+        }
+        int traversalFlags=ManualLadder.ControlsPawn(pawn) ? ManualLadder.ViewFlag :
+            pose=="railing balance" ? 1 : (pose=="gargoyle hang" ? 2 : 0);
         bool firstPerson=_traversalObserve(pose!=null || actionFlags!=0 ? pawn!.Ptr : IntPtr.Zero,
             traversalFlags | actionFlags)==1;
         if(pose!=_traversalPose) {
@@ -1081,6 +1270,7 @@ public sealed unsafe class RoomscaleScript : Script
             // On railings, FaceAtRequest owns actor yaw while ArmIkProbe rotates
             // Bip01_Spine with the HMD +-35 deg deadzone. Do not fight actor yaw here.
             long now=Environment.TickCount64;
+            UpdateRailDrop(_controller, pawn, now);
             UpdateFirstPersonCover(pawn, now);
             if (gate==0) _lastGroundedBodyAt=now;
             // A curb may report Falling for a few frames. Pause the facing

@@ -17,6 +17,34 @@ inline float smoothstep01(float t) {
     return t * t * (3.f - 2.f * t);
 }
 
+struct LandingEyeBlend {
+    void reset() { *this = {}; }
+
+    void apply(float eye[3], const float root[3], bool landing, float dt) {
+        if (landing) {
+            for (int axis = 0; axis < 3; ++axis) lastOffset_[axis] = eye[axis] - root[axis];
+            wasLanding_ = true;
+            remaining_ = 0.f;
+            return;
+        }
+        constexpr float seconds = .24f;
+        if (wasLanding_) {
+            for (int axis = 0; axis < 3; ++axis)
+                correction_[axis] = root[axis] + lastOffset_[axis] - eye[axis];
+            remaining_ = seconds;
+            wasLanding_ = false;
+        }
+        if (remaining_ <= 0.f) return;
+        float weight = smoothstep01(remaining_ / seconds);
+        for (int axis = 0; axis < 3; ++axis) eye[axis] += correction_[axis] * weight;
+        if (dt > 0.f) remaining_ = std::fmax(0.f, remaining_ - dt);
+    }
+
+private:
+    float lastOffset_[3] = {}, correction_[3] = {}, remaining_ = 0.f;
+    bool wasLanding_ = false;
+};
+
 struct LocomotionBob {
     void reset() { hasAnchor_ = false; hasGroundZ_ = false; reset_crouch(); interrupt(); }
     void interrupt() { standingSeconds_ = 0.f; poseWeight_ = 0.f; reset_crouch(); reset_step(); }
@@ -32,7 +60,7 @@ struct LocomotionBob {
     // Return true only when the matching standing torso anchor can be applied.
     bool stabilize(float center[3], const float root[3], float yaw, bool standing, float dt,
                    bool lowPose = false, float groundZ = NAN, bool smoothSteps = false,
-                   bool stabilizeLowPose = false) {
+                   bool stabilizeLowPose = false, bool snapToLowPose = false) {
         const bool validGroundZ = std::isfinite(groundZ);
         if (!hasAnchor_) {
             if (lowPose || !(dt > 0.f && dt <= .1f)) { interrupt(); return false; }
@@ -55,7 +83,9 @@ struct LocomotionBob {
             return true;
         }
 
-        if (dt > 0.f && dt <= .1f) {
+        if (lowPose && snapToLowPose) {
+            poseWeight_ = 1.f;
+        } else if (dt > 0.f && dt <= .1f) {
             constexpr float kPoseTransitionSeconds = .15f;
             const float step = dt / kPoseTransitionSeconds;
             poseWeight_ = lowPose ? std::fmin(1.f, poseWeight_ + step) : std::fmax(0.f, poseWeight_ - step);

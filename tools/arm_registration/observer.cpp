@@ -108,6 +108,7 @@ bool gadgetHoldActive() {
 }
 std::atomic<bool> orientationReady{false};
 SRWLOCK orientationLock = SRWLOCK_INIT;
+std::array<std::atomic<uintptr_t>, 2> orientedControls{};
 struct OrientationTarget {
     uintptr_t mesh, control;
     akvr::ik::CalibratedLimbPose pose;
@@ -183,13 +184,16 @@ void observe(void* mesh) {
 void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
     const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress()) - image;
     const int originalCount = output ? output->count : -1;
-    if (caller != limbReturnRva || (bone != 106 && bone != 163) || originalCount != 0 ||
+    const auto address = reinterpret_cast<uintptr_t>(control);
+    if (caller != limbReturnRva || originalCount != 0 ||
+        (address != orientedControls[0].load(std::memory_order_relaxed) &&
+         address != orientedControls[1].load(std::memory_order_relaxed)) ||
         !TryAcquireSRWLockShared(&orientationLock)) {
         originalLimb(control, bone, mesh, output);
         return;
     }
 
-    const unsigned side = bone == 106 ? 0u : 1u;
+    const unsigned side = orientations[0].control == reinterpret_cast<uintptr_t>(control) ? 0u : 1u;
     const auto target = orientations[side];
     ReleaseSRWLockShared(&orientationLock);
     const auto now = GetTickCount64();
@@ -271,6 +275,7 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
 }
 
 // BmSDK field offsets for the executable fingerprint checked by install().
+bool fingerHasTraversalFlags = false; // Protected by fingerLock.
 bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
     __try {
         const auto& owners = frame.owners;
@@ -299,8 +304,8 @@ bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
             const bool stationaryCrouch = physics == 0 && !owners.move && !read<uintptr_t>(controller, 2340) &&
                 ((read<uint32_t>(pawn, 936) & (1u << 4)) || (read<uint32_t>(controller, 3448) & (1u << 11)));
             if ((physics != 1 && !stationaryCrouch && !hold) || read<uintptr_t>(pawn, 812) ||
-                (read<uint32_t>(pawn, 7428) & (1048576 | 2097152)) ||
-                (read<uint32_t>(pawn, 7432) & (64 | 128)) || (read<uint32_t>(pawn, 7436) & 0x80000000u)) return false;
+                (fingerHasTraversalFlags && ((read<uint32_t>(pawn, 7428) & (1048576 | 2097152)) ||
+                (read<uint32_t>(pawn, 7432) & (64 | 128)) || (read<uint32_t>(pawn, 7436) & 0x80000000u)))) return false;
         }
         if (!hold) {
             for (unsigned i = 0; i < frame.slotCount; ++i) {
@@ -466,8 +471,8 @@ DWORD WINAPI install(void* module) {
 }
 }
 
-extern "C" __declspec(dllexport) int akvr_finger_evaluation_bind_v2(uintptr_t mesh,
-    const uintptr_t* controls, unsigned count) {
+extern "C" __declspec(dllexport) int akvr_finger_evaluation_bind_v3(uintptr_t mesh,
+    const uintptr_t* controls, unsigned count, int traversalFlags) {
     if (callbackThread.load(std::memory_order_acquire) != GetCurrentThreadId()) return 0;
     if (!mesh && !controls && !count) {
         AcquireSRWLockExclusive(&fingerLock);
@@ -490,7 +495,7 @@ extern "C" __declspec(dllexport) int akvr_finger_evaluation_bind_v2(uintptr_t me
     std::array<uintptr_t, 30> verified{};
     void* entry = nullptr;
     for (unsigned i = 0; i < count; ++i) {
-        if (!controls[i]) return 0;
+        if (!controls[i]) continue; // An entire unavailable hand has zero entries.
         const auto vtable = read<uintptr_t>(reinterpret_cast<void*>(controls[i]), 0);
         if (vtable < image || vtable - image > imageSize - calculateTransformsSlot - sizeof(void*)) return 0;
         const auto function = read<void*>(reinterpret_cast<void*>(vtable), calculateTransformsSlot);
@@ -514,6 +519,7 @@ extern "C" __declspec(dllexport) int akvr_finger_evaluation_bind_v2(uintptr_t me
     }
     if (singleBoneEntry != entry) return 0;
     AcquireSRWLockExclusive(&fingerLock);
+    fingerHasTraversalFlags = traversalFlags != 0;
     fingerControls = verified;
     readFingerInput = readInput;
     fingerFrame.mask = 0;
@@ -523,6 +529,11 @@ extern "C" __declspec(dllexport) int akvr_finger_evaluation_bind_v2(uintptr_t me
     fingerMesh.store(mesh, std::memory_order_release);
     ReleaseSRWLockExclusive(&fingerLock);
     return 1;
+}
+
+extern "C" __declspec(dllexport) int akvr_finger_evaluation_bind_v2(uintptr_t mesh,
+    const uintptr_t* controls, unsigned count) {
+    return akvr_finger_evaluation_bind_v3(mesh, controls, count, 1);
 }
 
 extern "C" __declspec(dllexport) void akvr_finger_gadget_hold(int on) {
@@ -597,6 +608,7 @@ extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v3(
             std::memcpy(reinterpret_cast<std::byte*>(control) + 248, &next.pose.target, sizeof(next.pose.target));
     }
     orientations[side] = next;
+    orientedControls[side].store(next.control, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&orientationLock);
     return 1;
 }
@@ -702,6 +714,7 @@ extern "C" __declspec(dllexport) void akvr_arm_registration_reset_world() {
     AcquireSRWLockExclusive(&orientationLock);
     orientations[0] = {};
     orientations[1] = {};
+    for (auto& control : orientedControls) control.store(0, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&orientationLock);
 
     AcquireSRWLockExclusive(&fingerLock);

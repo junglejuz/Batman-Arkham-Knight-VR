@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using BmSDK;
+using BmSDK.BmGame;
 using BmSDK.BmScript;
 using BmSDK.Engine;
 
@@ -68,7 +69,7 @@ internal sealed class CharacterContactGrab
     internal void Release(int side) => _holds[side] = null;
 
     // Scan nearby characters and emit world-space skeletal capsule proxies for hand & finger collision.
-    internal void RefreshCapsules(RPawnPlayerBm player)
+    internal void RefreshCapsules(RPawnPlayerAnim player)
     {
         _capsules.Clear();
         _nearbyPawns.Clear();

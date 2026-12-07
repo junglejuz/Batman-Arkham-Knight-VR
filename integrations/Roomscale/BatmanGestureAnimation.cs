@@ -1,3 +1,4 @@
+using BmSDK.BmGame;
 #nullable enable
 using System;
 using System.Collections.Generic;
@@ -21,7 +22,7 @@ public sealed class BatmanGestureAnimation : Script
         Quaternion? Entry);
     private static BatmanGestureAnimation? instance;
     private readonly List<Channel> channels = new();
-    private RPawnPlayerBm? pawn;
+    private RPawnPlayer? pawn;
     private SkeletalMeshComponent? mesh;
     private AnimTree? tree;
     private BatmanAnimationMask mask;
@@ -46,9 +47,9 @@ public sealed class BatmanGestureAnimation : Script
     public override void OnEnterMenu() => Clear();
     public override void OnUnload() { Clear(); if (instance == this) instance = null; }
 
-    internal static bool OwnsPose(RPawnPlayerBm pawn) => instance?.pawn?.Ptr == pawn.Ptr;
+    internal static bool OwnsPose(RPawnPlayer pawn) => instance?.pawn?.Ptr == pawn.Ptr;
 
-    internal static bool ClaimsLegs(RPawnPlayerBm pawn) =>
+    internal static bool ClaimsLegs(RPawnPlayer pawn) =>
         instance is { } value && value.pawn?.Ptr == pawn.Ptr && value.mask is (BatmanAnimationMask.Legs or BatmanAnimationMask.FullBody);
 
     internal static void Stop(ReactionGesture? only = null)
@@ -66,7 +67,7 @@ public sealed class BatmanGestureAnimation : Script
         }
     }
 
-    internal static void Play(RPawnPlayerBm pawn, ReactionGesture gesture, float seconds = 0f)
+    internal static void Play(RPawnPlayer pawn, ReactionGesture gesture, float seconds = 0f)
     {
         if (instance is not { } player) return;
         var profile = EnemyReactionConfig.Get(gesture);
@@ -88,7 +89,7 @@ public sealed class BatmanGestureAnimation : Script
         }
     }
 
-    private void Start(RPawnPlayerBm player, ReactionGesture requestedGesture, string name,
+    private void Start(RPawnPlayer player, ReactionGesture requestedGesture, string name,
         BatmanAnimationMask selectedMask, bool mirrored, float seconds)
     {
         if (!name.StartsWith(NamePrefix,StringComparison.Ordinal) || !EnemyReactionConfig.IsValidAnimationName(name) ||
@@ -109,7 +110,7 @@ public sealed class BatmanGestureAnimation : Script
         StartTrack(player, target, graph, requestedGesture, selectedMask, mirrored, seconds, clip);
     }
 
-    internal static void PlayRedirectLanding(RPawnPlayerBm player)
+    internal static void PlayRedirectLanding(RPawnPlayer player)
     {
         if (instance is not { } driver || player.Mesh is not { IsValid: true } target ||
             target.Animations is not AnimTree { IsValid: true } graph || graph.Ptr == target.AnimTreeTemplate?.Ptr ||
@@ -147,7 +148,7 @@ public sealed class BatmanGestureAnimation : Script
         return new("Redirect landing", 30, 13f / 30f, Space, bones);
     }
 
-    private void StartTrack(RPawnPlayerBm player, SkeletalMeshComponent target, AnimTree graph, ReactionGesture requestedGesture,
+    private void StartTrack(RPawnPlayer player, SkeletalMeshComponent target, AnimTree graph, ReactionGesture requestedGesture,
         BatmanAnimationMask selectedMask, bool mirrored, float seconds, Track clip, bool landing = false)
     {
         var atoms = target.SpaceBases;

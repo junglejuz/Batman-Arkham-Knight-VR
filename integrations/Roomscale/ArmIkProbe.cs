@@ -103,6 +103,9 @@ public sealed class ArmIkProbe : Script
     private float _pelvisAppliedStrength;
     private Quaternion? _standingSpine;
     private Vector3 _standingChestOffset;
+    private nint _ladderChestMesh;
+    private float _ladderStandingChest;
+    private long _nextLadderPelvisLog;
     private readonly float[] _standingShoulderHeight = new float[2];
     private float _sampledChestHeight, _locomotionUpperBodyWeight;
     private int _torsoSpineIndex = -1;
@@ -125,12 +128,22 @@ public sealed class ArmIkProbe : Script
     private bool _torsoTraceWaitForStanding;
     private SetRegistrationCallback? _setRegistrationCallback;
     private GCHandle _registrationCallback;
-    private AnimTree? _lastRegistrationTree;
     private long _nextRegistrationCheck;
     private readonly SkelControlLimb?[] _registeredLimbs = new SkelControlLimb?[2];
     private readonly SkelControlSingleBone?[] _registeredShoulders = new SkelControlSingleBone?[2];
     private AnimTree? _verifiedTree;
+    private SkeletalMeshComponent? _verifiedMesh;
+    private SkeletalMesh? _verifiedAsset;
+    private PlayableRig _rig = null!;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void BindArmBones(nint mesh, nint asset, int lu, int le, int lh, int ru, int re, int rh);
+    private BindArmBones? _bindArmBones;
+    private nint _verifiedPawn;
+    private readonly PlayableRigCorrection[] _corrections = new PlayableRigCorrection[2];
+    private readonly Quaternion[] _wristTrim = new Quaternion[2];
     private readonly ArmBinding?[] _armBindings = new ArmBinding?[2];
+    private readonly WristCalibration?[] _onFootWristCalibration = new WristCalibration?[2];
+    private uint _landingArmsToResume;
     private readonly string[] _stopSamples = new string[192];
     private readonly string[] _stopArmRelease = new string[2];
     private bool _stopTraceArmed, _stopTraceSawMotion;
@@ -222,6 +235,12 @@ public sealed class ArmIkProbe : Script
     private bool _driveFault;
     private const float ElbowBendReserve = .5f;
 
+    private readonly record struct WristCalibrationKey(nint Tree, uint NeutralGripKind, Quaternion NeutralGrip,
+        float Span, float GripForearm, float WristOffset, float UnitsPerMeter);
+
+    private readonly record struct WristCalibration(WristCalibrationKey Key, Vector3 Position,
+        Quaternion Rotation, Vector3 DorsalAxis, bool RotationCalibrated);
+
     private sealed class ArmBinding
     {
         public required AnimTree Tree;
@@ -250,6 +269,7 @@ public sealed class ArmIkProbe : Script
     private Evaluate? _evaluate;
     private SkeletalMeshComponent? _mesh;
     private AnimNode? _runtimeTree;
+    private SkeletalMesh? _inventoryAsset;
     private readonly FName[] _bones=new FName[6];
     private readonly bool[] _found=new bool[6];
     private readonly SkelControl_CCD_IK?[] _wristControls = new SkelControl_CCD_IK?[2];
@@ -304,6 +324,8 @@ public sealed class ArmIkProbe : Script
         _worldPropGrab.ReleaseAll();
         _characterContact.ReleaseAll();
         ReleaseArms(reason);
+        Array.Clear(_onFootWristCalibration);
+        _landingArmsToResume = 0;
         _fingerRig.Unbind();
         ReleaseTorso();
         _registeredTorso = null;
@@ -312,8 +334,8 @@ public sealed class ArmIkProbe : Script
         Array.Clear(_registeredShoulders);
         Array.Clear(_registeredFeet);
         _standingSpine = null;
+        _bindArmBones?.Invoke(0, 0, -1, -1, -1, -1, -1, -1);
         _verifiedTree = null;
-        _lastRegistrationTree = null;
         _nextRegistrationCheck = 0;
         _armVehicle = 0;
         _airborneSmooth = false;
@@ -343,35 +365,49 @@ public sealed class ArmIkProbe : Script
         _registrationCallback.Free();
     }
 
+    private static PlayableRig ResolveRig(SkeletalMeshComponent mesh) => new(
+        name => mesh.MatchRefBone(new FName(name)),
+        (bone, parent) => mesh.GetParentBone(new FName(bone)) == new FName(parent),
+        (bone, parent) => mesh.BoneIsChildOf(new FName(bone), new FName(parent)));
+
+    // Add our control after the existing controls on the same bone.
+    internal static bool AppendControl(AnimTree tree, FName bone, SkelControlBase control)
+    {
+        var lists = tree.SkelControlLists;
+        if (lists.Count >= 2048 || control.Outer != tree || control.NextControl != null) return false;
+        for (int i = 0; i < lists.Count; ++i)
+        {
+            if (lists[i].BoneName != bone) continue;
+            var tail = lists[i].ControlHead;
+            for (int depth = 0; depth < 64 && tail is { IsValid: true } && tail.Outer == tree; ++depth)
+            {
+                if (tail == control || tail.ControlName == control.ControlName) return false;
+                if (tail.NextControl is not { } next) { tail.NextControl = control; return true; }
+                tail = next;
+            }
+            return false;
+        }
+        lists.Add(new AnimTree.FSkelControlListHead { BoneName = bone, ControlHead = control });
+        return true;
+    }
+
     private unsafe void PrepareLimbs(nint meshPointer, nint treePointer)
     {
         try
         {
             var mesh = MarshalUtil.ToManaged<SkeletalMeshComponent>(&meshPointer);
-            if (mesh.Outer is not BmSDK.BmScript.RPawnPlayerBm pawn ||
+            if (mesh.Outer is not (RPawnPlayer or RPawnPlayerFPS) ||
                 mesh.IsClassDefaultObject || mesh.Animations is not AnimTree tree || tree.Ptr != treePointer ||
-                mesh.AnimTreeTemplate is not { } template || template == tree ||
-                template.GetPathName() != "AnimTree_Generic.PlayerCharacter" || tree == _lastRegistrationTree)
+                mesh.AnimTreeTemplate is not { } template || template == tree)
                 return;
-
-            // The pawn can publish its Mesh pointer after this registration call.
-            // Identify the incoming rig by its wrist and clavicle slots instead.
-            if (mesh.MatchRefBone(new FName("Bip01_L_Hand")) != 106 ||
-                mesh.MatchRefBone(new FName("Bip01_R_Hand")) != 163 ||
-                mesh.MatchRefBone(new FName("Bip01_L_Clavicle")) != 103 ||
-                mesh.MatchRefBone(new FName("Bip01_R_Clavicle")) != 160)
-                return;
-
-            if (pawn.Mesh != mesh)
-                BmSDK.Framework.Debug.Log("AKVR IK verified incoming Batman rig before pawn mesh assignment");
-            _lastRegistrationTree = tree;
-            PrepareLimb(mesh, tree, "L", 106, "LeftHandIk", LeftLimbName);
-            PrepareLimb(mesh, tree, "R", 163, "RightHandIK", RightLimbName);
-            PrepareClavicle(mesh, tree, 0, 103);
-            PrepareClavicle(mesh, tree, 1, 160);
+            var rig = ResolveRig(mesh);
+            if (!rig.Fits(8192)) return;
+            PrepareLimb(mesh, tree, "L", rig.Hand[0], LeftLimbName);
+            PrepareLimb(mesh, tree, "R", rig.Hand[1], RightLimbName);
+            PrepareClavicle(mesh, tree, 0, rig.Clavicle[0]);
+            PrepareClavicle(mesh, tree, 1, rig.Clavicle[1]);
             var spine = new FName(TorsoRootBone);
             if (mesh.BoneIsChildOf(new FName("Bip01_Spine3"), spine) &&
-                mesh.BoneIsChildOf(new FName("Bip01_Head"), spine) &&
                 mesh.BoneIsChildOf(new FName("Bip01_L_Clavicle"), spine) &&
                 mesh.BoneIsChildOf(new FName("Bip01_R_Clavicle"), spine))
             {
@@ -404,9 +440,7 @@ public sealed class ArmIkProbe : Script
         var lists = tree.SkelControlLists;
         if (index < 0 || mesh.MatchRefBone(bone) != index || lists.Count <= 0 || lists.Count >= 2048)
             return;
-        for (int i = 0; i < lists.Count; i++)
-            if (lists[i].BoneName == bone)
-                return;
+        if (tree.FindSkelControl(new FName(name)) != null) return;
 
         var control = new SkelControlSingleBone(tree, name)
         {
@@ -425,20 +459,17 @@ public sealed class ArmIkProbe : Script
             BoneTranslationSpace = SkelControlBase.EBoneControlSpace.BCS_ComponentSpace,
         };
         if (control.Outer == tree && control.NextControl == null)
-            lists.Add(new AnimTree.FSkelControlListHead { BoneName = bone, ControlHead = control });
+            AppendControl(tree, bone, control);
     }
 
     private static void PrepareLimb(SkeletalMeshComponent mesh, AnimTree tree, string side, int wristIndex,
-        string anchorName, string controlName)
+        string controlName)
     {
         var wrist = new FName($"Bip01_{side}_Hand");
         var forearm = new FName($"Bip01_{side}_Forearm");
         var upper = new FName($"Bip01_{side}_UpperArm");
         if (mesh.MatchRefBone(wrist) != wristIndex || !mesh.BoneIsChildOf(wrist, forearm) ||
             !mesh.BoneIsChildOf(forearm, upper) ||
-            tree.FindSkelControl(new FName(anchorName)) is not SkelControl_CCD_IK anchor ||
-            anchor.Outer != tree || anchor.NextControl != null ||
-            anchor.ControlStrength != 0f || anchor.StrengthTarget != 0f ||
             tree.FindSkelControl(new FName(controlName)) != null)
         {
             BmSDK.Framework.Debug.Log($"AKVR IK inactive arm registration skipped: side={side} wrist chain or control list differs");
@@ -464,7 +495,7 @@ public sealed class ArmIkProbe : Script
         }
 
         // InitSkelControls follows NextControl and builds the per-mesh caches.
-        anchor.NextControl = limb;
+        if (!AppendControl(tree, wrist, limb)) return;
         BmSDK.Framework.Debug.Log($"AKVR IK inactive arm control linked before native registration: side={side}");
     }
 
@@ -513,6 +544,9 @@ public sealed class ArmIkProbe : Script
             var report=GetProcAddress(module,"akvr_arm_ik_rig_report");
             var evaluate=GetProcAddress(module,"akvr_arm_ik_evaluate");
             if(version==IntPtr.Zero || active==IntPtr.Zero || report==IntPtr.Zero || evaluate==IntPtr.Zero || Marshal.GetDelegateForFunctionPointer<Active>(version)()!=1) continue;
+            var ladderView=GetProcAddress(module,"akvr_fp_traversal_observe_v2");
+            if(ladderView!=IntPtr.Zero)
+                _manualLadder.PublishView=Marshal.GetDelegateForFunctionPointer<ManualLadder.ObserveView>(ladderView);
             _active=Marshal.GetDelegateForFunctionPointer<Active>(active);
             _report=Marshal.GetDelegateForFunctionPointer<Report>(report);
             _evaluate=Marshal.GetDelegateForFunctionPointer<Evaluate>(evaluate);
@@ -591,7 +625,7 @@ public sealed class ArmIkProbe : Script
         // GetBoneNames(out TArray) returns an ephemeral wrapper in this SDK.
         // Use the stable component-owned header solely for count, then value names.
         int count=mesh.SpaceBases.Count;
-        if(count<=0 || count>512) return;
+        if(count<=0 || count>8192) return;
         var tree=mesh.Animations;
         BmSDK.Framework.Debug.Log($"AKVR IK rig: mesh={mesh.GetPathName()} bones={count} runtimeTree={tree?.GetPathName()} treeOuter={tree?.Outer?.GetPathName()} template={mesh.AnimTreeTemplate?.GetPathName()}");
         ReportRegistration(mesh, tree);
@@ -678,10 +712,10 @@ public sealed class ArmIkProbe : Script
         _nextRegistrationCheck = Environment.TickCount64 + 1000;
 
         var possessed = Game.GetPlayerController(0).Pawn;
-        var pawn = (possessed as RVehicleBatmobileBase)?.Driver as BmSDK.BmScript.RPawnPlayerBm ??
-            possessed as BmSDK.BmScript.RPawnPlayerBm;
-        if (pawn == null || !pawn.IsValid || pawn.Mesh is not { } mesh || !mesh.IsValid ||
-            mesh.Animations is not AnimTree tree || tree == _verifiedTree)
+        var pawn = (possessed as RVehicleBatmobileBase)?.Driver as RPawnPlayerAnim ??
+            possessed as RPawnPlayerAnim;
+        if (pawn is not (RPawnPlayer or RPawnPlayerFPS) || !pawn.IsValid || pawn.Mesh is not { } mesh || !mesh.IsValid ||
+            mesh.Animations is not AnimTree tree || (pawn.Ptr == _verifiedPawn && tree == _verifiedTree && mesh == _verifiedMesh && mesh.SkeletalMesh == _verifiedAsset))
             return;
 
         var instances = mesh.SkelControlInstances;
@@ -693,10 +727,44 @@ public sealed class ArmIkProbe : Script
         _registeredPelvis = null;
         Array.Clear(_registeredFeet);
         _standingSpine = null;
+        ReleaseArms("playable rig changed");
+        _handContact.Reset();
+        _worldPropGrab.ReleaseAll();
+        _characterContact.ReleaseAll();
+        _landingArmsToResume = 0;
+        _ladderChestMesh = 0;
+        _lastHandPhysicsTick = 0;
+        _sampledChestHeight = 0f;
+        Array.Clear(_standingShoulderHeight);
+        _airborneSmoothUntil = _verticalStepSmoothUntil = 0;
+        _hasMeshLocalOffset = _hasPrevPawnLocation = false;
+        _prevComponentZ = float.NaN;
+        _driveFault = false;
+        Array.Clear(_onFootWristCalibration);
+        _verifiedPawn = pawn.Ptr;
+        _verifiedMesh = mesh;
+        _verifiedAsset = mesh.SkeletalMesh;
+        _rig = ResolveRig(mesh);
         _verifiedTree = tree;
+        _bindArmBones?.Invoke(mesh.Ptr, _verifiedAsset?.Ptr ?? 0, _rig.Upper[0], _rig.Elbow[0], _rig.Hand[0],
+            _rig.Upper[1], _rig.Elbow[1], _rig.Hand[1]);
+        string character = pawn.Class.GetPathName(), outfit = _verifiedAsset?.GetPathName() ?? "";
+        try
+        {
+            string directory = System.IO.Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+            PlayableRigCorrection.Load(System.IO.Path.Combine(directory, "akvr_ik_corrections.json"),
+                character, outfit, _corrections);
+        }
+        catch (Exception error)
+        {
+            Array.Clear(_corrections);
+            BmSDK.Framework.Debug.Log($"AKVR ignored invalid IK corrections: {error.Message}");
+        }
+        for (int side = 0; side < 2; ++side) _wristTrim[side] = _corrections[side].Rotation;
+        BmSDK.Framework.Debug.Log($"AKVR playable IK bound class={character} mesh={outfit} wrists={_rig.Hand[0]}/{_rig.Hand[1]}");
         ReportRegistration(mesh, tree);
-        _registeredLimbs[0] = VerifyLimb(tree, instances, ticks, 106, LeftLimbName, "L");
-        _registeredLimbs[1] = VerifyLimb(tree, instances, ticks, 163, RightLimbName, "R");
+        _registeredLimbs[0] = VerifyLimb(tree, instances, ticks, _rig.Hand[0], LeftLimbName, "L");
+        _registeredLimbs[1] = VerifyLimb(tree, instances, ticks, _rig.Hand[1], RightLimbName, "R");
         Array.Clear(_registeredShoulders);
         int spine = mesh.MatchRefBone(new FName(TorsoRootBone));
         int pelvis = mesh.MatchRefBone(PelvisBone);
@@ -716,7 +784,7 @@ public sealed class ArmIkProbe : Script
         for (int i = 0; i < instances.Count; i++)
         {
             var instance = instances[i];
-            int side = instance.MainBone == 103 ? 0 : instance.MainBone == 160 ? 1 : -1;
+            int side = instance.MainBone == _rig.Clavicle[0] ? 0 : instance.MainBone == _rig.Clavicle[1] ? 1 : -1;
             bool torso = spine >= 0 && instance.MainBone == spine;
             bool hips = pelvis >= 0 && instance.MainBone == pelvis;
             if ((!torso && !hips && side < 0) || instance.Control is not SkelControlSingleBone shoulder || shoulder.Outer != tree ||
@@ -794,7 +862,7 @@ public sealed class ArmIkProbe : Script
 
     private string? _lastLowPoseLog;
 
-    private void ApplyCrouchTorsoRaise(BmSDK.BmScript.RPawnPlayerBm pawn, SkeletalMeshComponent mesh,
+    private void ApplyCrouchTorsoRaise(RPawnPlayerAnim pawn, SkeletalMeshComponent mesh,
         SkelControlSingleBone torso, long now, int tick, bool isRailing, bool isPerched)
     {
         if (_readFirstPersonLevel != null && _readFirstPersonLevel() != 1)
@@ -907,7 +975,7 @@ public sealed class ArmIkProbe : Script
             // and crouch-near-wall cover turns) are cancelled as well as actor yaw.
             var poses = mesh.SpaceBases;
             if (_standingSpine is Quaternion standing && hasCompRot &&
-                poses.Stride == 32 && poses.Count == 473 && poses.Count <= poses.Capacity &&
+                poses.Stride == 32 && _rig.Fits(poses.Count) && poses.Count <= poses.Capacity &&
                 _chestSpineIndex >= 0 && _chestSpineIndex < poses.Count &&
                 TryReadPose(poses[_chestSpineIndex], out var spineRotation))
             {
@@ -1149,9 +1217,10 @@ public sealed class ArmIkProbe : Script
         return cameraHeading + MathF.CopySign(allowedLag, lag);
     }
 
-    private static bool IsShallowDescent(RPawnPlayer pawn) =>
-        pawn.Physics == Actor.EPhysics.PHYS_Falling && pawn.CurrentSpecialMove == null &&
-        pawn.Velocity.Z is <= 0f and >= -250f;
+    private static bool IsFreeFall(RPawnPlayer pawn, RSpecialMoveInstance? move) =>
+        pawn.Physics == Actor.EPhysics.PHYS_Falling && (move is null or RSpecialMoveInstance_Falling) &&
+        !pawn.IsGrappling && !pawn.IsLineLaunching && !pawn.bGliding &&
+        pawn.CombatMove == null && pawn.RemovingCombatMove == null && !MotionCombat.IsAerialVaulting;
 
     private static Rotator TorsoLeanRotation(Vector3 lean, Quaternion inverseComponent, float torsoLength,
         Rotator yawOnly, ref Quaternion applied)
@@ -1202,10 +1271,11 @@ public sealed class ArmIkProbe : Script
         if (_readTorsoAnchor == null || _registeredTorso is not { IsValid: true } torso)
             return;
         var controller = Game.GetPlayerController(0);
-        if (controller.Pawn is not BmSDK.BmScript.RPawnPlayerBm pawn || !pawn.IsValid ||
-            pawn.Health <= 0 || controller.bCinematicMode ||
-            pawn.bGliding || pawn.Mesh is not { IsValid: true } mesh ||
-            !mesh.bEnableSkeletalMeshSkelControls || mesh.Animations != _verifiedTree || torso.Outer != _verifiedTree)
+        var traversal = controller.Pawn as RPawnPlayer;
+        if (controller.Pawn is not RPawnPlayerAnim pawn || !pawn.IsValid ||
+            pawn.Health <= 0 || controller.bCinematicMode || (traversal != null && RoomscaleScript.IsFollowingLanding(traversal)) ||
+            traversal?.bGliding == true || pawn.Mesh is not { IsValid: true } mesh ||
+            !mesh.bEnableSkeletalMeshSkelControls || (pawn.Ptr != _verifiedPawn || mesh != _verifiedMesh || mesh.SkeletalMesh != _verifiedAsset || mesh.Animations != _verifiedTree) || torso.Outer != _verifiedTree)
         {
             ReleaseTorso();
             return;
@@ -1227,17 +1297,18 @@ public sealed class ArmIkProbe : Script
                 _grappleTorsoReleaseAt = testNow;
         }
 
-        if (pawn.IsGrappling && !grapple)
+        if (traversal?.IsGrappling == true && !grapple)
         {
             ReleaseTorso();
             return;
         }
 
-        bool isHanging = pawn.IsHangingFromGarg() || pawn.GoingToHangFromVantagePoint || pawn.ClimbingBackToVantagePoint;
+        bool isHanging = traversal != null && (traversal.IsHangingFromGarg() || traversal.GoingToHangFromVantagePoint || traversal.ClimbingBackToVantagePoint);
         bool isRailing = controller is RPlayerController rpc && rpc.IsRailingMode();
         bool isPerched = controller is RPlayerController ppc && ppc.CurrentHidePoint != null && !isHanging;
         bool isCrouched = pawn.bIsCrouched || (controller is RPlayerController cpc && cpc.bForceCrouch);
-        bool lowPose = isCrouched || isPerched || isRailing;
+        bool manualLadder = ManualLadder.ControlsPawn(pawn);
+        bool lowPose = !manualLadder && (isCrouched || isPerched || isRailing);
         if (_railTorsoWasActive && !isRailing)
         {
             _railTorsoWasActive = false;
@@ -1258,8 +1329,11 @@ public sealed class ArmIkProbe : Script
                pawn.CombatMove != null)
             : (pawn.Physics is not (Actor.EPhysics.PHYS_Walking or Actor.EPhysics.PHYS_Falling) &&
                !(pawn.Physics == Actor.EPhysics.PHYS_Flying && MotionCombat.IsAerialVaulting));
-        if (!grapple && ((!GadgetPoseOverride.KeepIkActive && (blockedPhysics || pawn.CurrentSpecialMove != null)) ||
-            (GadgetPoseOverride.KeepIkActive && pawn.CurrentSpecialMove is { } torsoMove &&
+        var torsoMove = pawn.CurrentSpecialMove;
+        bool freeFallTorso = traversal != null && IsFreeFall(traversal, torsoMove);
+        if (!grapple && !freeFallTorso &&
+            ((!GadgetPoseOverride.KeepIkActive && ((!manualLadder && blockedPhysics) || torsoMove != null)) ||
+            (GadgetPoseOverride.KeepIkActive && torsoMove != null &&
                 !GadgetPoseOverride.IsGadgetSpecialMove(torsoMove))))
         {
             if (HoldTorsoWhileRailExitSettles(torso, testNow)) return;
@@ -1365,7 +1439,7 @@ public sealed class ArmIkProbe : Script
         if (_torsoPoseTick == tick) return;
         var poses = mesh.SpaceBases;
         var component = mesh.LocalToWorldBoneAtom;
-        if (poses.Stride != 32 || poses.Count != 473 || poses.Count > poses.Capacity ||
+        if (poses.Stride != 32 || !_rig.Fits(poses.Count) || poses.Count > poses.Capacity ||
             _torsoSpineIndex < 0 || _torsoSpineIndex >= poses.Count ||
             _chestSpineIndex < 0 || _chestSpineIndex >= poses.Count ||
             !TryReadPose(component, out var rotation) || !IsFinite(target) || !float.IsFinite(heading) ||
@@ -1385,10 +1459,10 @@ public sealed class ArmIkProbe : Script
         }
         float poseHeading = MathF.Atan2(meshForward.Y, meshForward.X);
         Vector3 velocity = pawn.Velocity;
-        bool keepIkHold = grapple || GadgetPoseOverride.KeepIkBodyHold || MotionCombat.IsStabilizingBody;
+        bool keepIkHold = grapple || manualLadder || GadgetPoseOverride.KeepIkBodyHold || MotionCombat.IsStabilizingBody;
         bool walking = pawn.Physics == Actor.EPhysics.PHYS_Walking;
         bool falling = pawn.Physics == Actor.EPhysics.PHYS_Falling;
-        bool shallowDrop = IsShallowDescent(pawn);
+        bool shallowDrop = freeFallTorso && pawn.Velocity.Z is <= 0f and >= -250f;
         // Use the live anchor heading directly while grounded/falling/vaulting, and always
         // keep the first-person torso aligned with the headset's facing direction (within
         // +-35 deg natural neck range, or locked directly while stabilizing after a vault)
@@ -1424,7 +1498,7 @@ public sealed class ArmIkProbe : Script
         {
             // The rail pelvis rotates about the hip, while the walking solver
             // applies rotation at the spine. Carry the difference in origins.
-            Vector3 pelvis = poses[1].Translation;
+            Vector3 pelvis = poses[_rig.Pelvis].Translation;
             Vector3 unrotatedSpine = pelvis + Vector3.Transform(spine - pelvis, Quaternion.Conjugate(railPelvisRotation));
             removedRailShift = spine - unrotatedSpine;
             spine = unrotatedSpine;
@@ -1439,6 +1513,11 @@ public sealed class ArmIkProbe : Script
         }
 
         float sampledChestHeight = WorldPosition(poses[_chestSpineIndex], component, rotation).Z;
+        if (!manualLadder && walking && !pawn.bIsCrouched && !grapple && pawn.CurrentSpecialMove == null)
+        {
+            _ladderChestMesh = mesh.Ptr;
+            _ladderStandingChest = sampledChestHeight - component.Translation.Z;
+        }
         if (_standingSpine == null && !grapple && pawn.Physics == Actor.EPhysics.PHYS_Walking &&
             velocity.LengthSquared() < 100f)
         {
@@ -1448,7 +1527,7 @@ public sealed class ArmIkProbe : Script
             for (int side = 0; side < 2; side++)
             {
                 Vector3 previous = _armBindings[side]?.ClavicleShift ?? default;
-                Vector3 upperArm = poses[side == 0 ? 104 : 161].Translation - previous;
+                Vector3 upperArm = poses[_rig.Upper[side]].Translation - previous;
                 _standingShoulderHeight[side] = (component.Translation + Vector3.Transform(upperArm * component.Scale, rotation)).Z -
                     sampledChestHeight;
             }
@@ -1474,7 +1553,7 @@ public sealed class ArmIkProbe : Script
         float locomotionWeight = walking || shallowDrop
             ? targetWeight + MathF.Max(0f, _locomotionUpperBodyWeight - targetWeight) * decay : 0f;
         if (locomotionWeight < .001f) locomotionWeight = 0f;
-        if (keepIkHold)
+        if (keepIkHold || (freeFallTorso && !shallowDrop))
         {
             applied = Quaternion.Normalize(difference);
             rotator = QuantizeTorsoRotation(ref applied);
@@ -1522,16 +1601,32 @@ public sealed class ArmIkProbe : Script
             _footPlantWeight = 0f;
             _backwardHipShift = default;
         }
-        if (grapple && _readTorsoLean?.Invoke(out var grappleLean) == 1 && IsFinite(grappleLean))
+        if ((grapple || freeFallTorso) && _readTorsoLean?.Invoke(out var airborneLean) == 1 && IsFinite(airborneLean))
         {
-            lean = new Vector3(grappleLean.X, grappleLean.Y, 0f);
+            lean = new Vector3(airborneLean.X, airborneLean.Y, 0f);
             lean *= 30f / MathF.Max(30f, lean.Length());
             float torsoLength = MathF.Max(20f, chestFromSpine.Length() * component.Scale);
             rotator = TorsoLeanRotation(lean, inverse, torsoLength, rotator, ref applied);
         }
+        if (manualLadder && _ladderChestMesh == mesh.Ptr &&
+            _registeredPelvis is { IsValid: true } && _registeredFeet[0] is { IsValid: true } &&
+            _registeredFeet[1] is { IsValid: true })
+        {
+            // Recover the standing mesh-relative chest height through the
+            // pelvis, whose translation reaches the torso and both shoulders.
+            // worldChest already excludes the previous torso and pelvis shifts.
+            float nativeChest = worldChest.Z - component.Translation.Z;
+            hips.Z = Math.Clamp(_ladderStandingChest - nativeChest, 0f, 110f);
+            if (hips.Z > 10f && testNow >= _nextLadderPelvisLog)
+            {
+                _nextLadderPelvisLog = testNow + 500;
+                BmSDK.Framework.Debug.Log($"AKVR ladder pelvis: standing={_ladderStandingChest:F1} native={nativeChest:F1} lift={hips.Z:F1}");
+            }
+        }
         lean.Z = hips.Z;
+        if (manualLadder) lean.Z = 0f; // The pelvis already provides this displacement.
         float footWeight = _footPlantWeight * (_backwardHipShift!=Vector3.Zero && _crouchDrop<=.1f ? 1f : SmoothCrouchWeight(_crouchDrop / 7f));
-        if (BatmanGestureAnimation.ClaimsLegs(pawn))
+        if (!manualLadder && pawn is RPawnPlayer gesturePawn && BatmanGestureAnimation.ClaimsLegs(gesturePawn))
         {
             hips = Vector3.Zero;
             footWeight = 0f;
@@ -1584,7 +1679,7 @@ public sealed class ArmIkProbe : Script
         }
         if (_torsoTrace != null && testNow < _torsoTraceUntil)
         {
-            Vector3 pelvis = poses[1].Translation;
+            Vector3 pelvis = poses[_rig.Pelvis].Translation;
             Vector3 sampledSpine = poses[_torsoSpineIndex].Translation;
             Vector3 sampledChest = poses[_chestSpineIndex].Translation;
             _torsoTrace.AppendLine(FormattableString.Invariant(
@@ -1839,44 +1934,56 @@ public sealed class ArmIkProbe : Script
             ReleaseArms("arm reference changed");
             _armVehicle = vehicleId;
         }
-        var pawn = (seated ? vehicle!.Driver : controller.Pawn) as BmSDK.BmScript.RPawnPlayerBm;
+        var pawn = (seated ? vehicle!.Driver : controller.Pawn) as RPawnPlayerAnim;
+        var traversal = pawn as RPawnPlayer;
+        if (!seated && traversal is { IsValid: true } && RoomscaleScript.IsFollowingLanding(traversal))
+        {
+            _landingArmsToResume = 3u;
+            ReleaseArms("native landing recovery");
+            return;
+        }
         bool ladderIk = !seated && _readLadderGrip != null && pawn is { IsValid: true } &&
-            (_manualLadder.OwnsHold(controller, pawn) || ManualLadder.IsHanging(controller, pawn));
+            pawn is BmSDK.BmGame.RPawnPlayer ladderPawn &&
+            (_manualLadder.OwnsHold(controller, ladderPawn) || ManualLadder.IsHanging(controller, ladderPawn));
         bool nativeCrouch = !seated && pawn is { IsValid: true } && HandFingerRig.IsFreeCrouch(controller, pawn);
         int grapplePhase = !seated && pawn is { IsValid: true } ? _readGrappleArmPhase?.Invoke(pawn.Ptr) ?? 0 : 0;
-        bool grapplePull = grapplePhase == 1 || (grapplePhase == 0 && !seated && pawn is { IsValid: true } &&
-            (pawn.IsGrappling || pawn.CurrentSpecialMove is RSpecialMoveInstance_FireGrapple or RSpecialMoveInstance_VantageGrapple) &&
+        bool grapplePull = grapplePhase == 1 || (grapplePhase == 0 && !seated && traversal is { IsValid: true } &&
+            (traversal.IsGrappling || traversal.CurrentSpecialMove is RSpecialMoveInstance_FireGrapple or RSpecialMoveInstance_VantageGrapple) &&
             _readFirstPersonLevel?.Invoke() == 1);
         bool grappleIk = grapplePull || grapplePhase == 2 ||
             (!seated && pawn is { IsValid: true } && HeadsetGaze.TracksGrappleBody(pawn.Ptr));
-        bool keepGadgetIk = !seated && pawn is { IsValid: true } && GadgetPoseOverride.KeepIkActive &&
-            !pawn.IsGrappling && !pawn.bGliding && !pawn.GoingToHangFromVantagePoint &&
-            !pawn.ClimbingBackToVantagePoint && !pawn.bClimbingToShimmy && !pawn.IsHangingFromGarg() &&
-            (pawn.CurrentSpecialMove is not { } km || GadgetPoseOverride.IsGadgetSpecialMove(km));
-        bool glideIk = !seated && pawn is { IsValid: true } && pawn.bGliding &&
-            !pawn.IsLineLaunching && !controller.bInGlideKickPose;
-        bool inAir = !seated && pawn is { IsValid: true } &&
-            (pawn.Physics == Actor.EPhysics.PHYS_Falling || MotionCombat.IsAerialVaulting);
-        if (inAir) _airborneSmoothUntil = now + 350;
+        bool keepGadgetIk = !seated && traversal is { IsValid: true } && GadgetPoseOverride.KeepIkActive &&
+            !traversal.IsGrappling && !traversal.bGliding && !traversal.GoingToHangFromVantagePoint &&
+            !traversal.ClimbingBackToVantagePoint && !traversal.bClimbingToShimmy && !traversal.IsHangingFromGarg() &&
+            (traversal.CurrentSpecialMove is not { } km || GadgetPoseOverride.IsGadgetSpecialMove(km));
+        bool glideIk = !seated && traversal is { IsValid: true } && traversal.bGliding &&
+            !traversal.IsLineLaunching && !controller.bInGlideKickPose;
+        bool falling = !seated && pawn is { IsValid: true } && pawn.Physics == Actor.EPhysics.PHYS_Falling;
+        bool freeFallIk = falling && traversal != null && IsFreeFall(traversal, traversal.CurrentSpecialMove);
+        bool inAir = falling || (!seated && pawn is { IsValid: true } && MotionCombat.IsAerialVaulting);
+        // Only hold the 350ms post-air smoothing tail for true PHYS_Falling drops; an Aerial Vault lands
+        // directly in PHYS_Walking with a -24cm landing crouch where 30ms arm lag feels like reprojection.
+        if (falling) _airborneSmoothUntil = now + 350;
+        else if (MotionCombat.IsAerialVaulting) _airborneSmoothUntil = 0;
         _airborneSmooth = inAir || (!seated && now < _airborneSmoothUntil);
         if (pawn == null || !pawn.IsValid || pawn.Health <= 0 || controller.bCinematicMode ||
             // GADGETKEEPIK: per-gadget choice between keeping tracked IK arms (even during PHYS_Custom special moves)
             // or handing off to the native trigger animation.
-            (!seated && !ladderIk && !grappleIk && !keepGadgetIk && !glideIk && !MotionCombat.IsAerialVaulting && ((!nativeCrouch && pawn.Physics != Actor.EPhysics.PHYS_Walking) ||
+            (!seated && !ladderIk && !grappleIk && !keepGadgetIk && !glideIk && !freeFallIk && !MotionCombat.IsAerialVaulting && ((!nativeCrouch && pawn.Physics != Actor.EPhysics.PHYS_Walking) ||
                 pawn.CurrentSpecialMove != null)) ||
             pawn.Mesh is not { } mesh || !mesh.IsValid || !mesh.bEnableSkeletalMeshSkelControls ||
-            mesh.Animations is not AnimTree tree || tree != _verifiedTree)
+            mesh.Animations is not AnimTree tree || (pawn.Ptr != _verifiedPawn || tree != _verifiedTree || mesh != _verifiedMesh || mesh.SkeletalMesh != _verifiedAsset))
         {
             _batmobileHandles.ResetCockpitInputs();
-            ReleaseArms("Batman mesh unavailable", waitForLadderRig: ladderIk &&
+            ReleaseArms("player mesh unavailable", waitForLadderRig: ladderIk &&
                 pawn is { Health: > 0, CurrentSpecialMove: null } && !controller.bCinematicMode);
-            if (logStatus) BmSDK.Framework.Debug.Log("AKVR arm IK waiting for a registered Batman mesh");
+            if (logStatus) BmSDK.Framework.Debug.Log("AKVR arm IK waiting for a registered player mesh");
             return;
         }
 
         var poses = mesh.SpaceBases;
         var component = mesh.LocalToWorldBoneAtom;
-        if (poses.Stride != 32 || poses.Count != 473 || poses.Count > poses.Capacity ||
+        if (poses.Stride != 32 || !_rig.Fits(poses.Count) || poses.Count > poses.Capacity ||
             !TryReadPose(component, out var rotation))
         {
             _batmobileHandles.ResetCockpitInputs();
@@ -1884,7 +1991,7 @@ public sealed class ArmIkProbe : Script
             return;
         }
 
-        Vector3 head = WorldPosition(poses[7], component, rotation);
+        Vector3 head = WorldPosition(poses[_rig.Head], component, rotation);
         if (!IsFinite(head))
         {
             _batmobileHandles.ResetCockpitInputs();
@@ -1992,26 +2099,27 @@ public sealed class ArmIkProbe : Script
         }
         else _batmobileHandles.ResetCockpitInputs();
         uint ladderHands = 0;
-        if (!seated && _readLadderGrip != null)
+        uint ladderRails = 0;
+        if (!seated && _readLadderGrip != null && pawn is BmSDK.BmGame.RPawnPlayer climbingPawn)
         {
-            _manualLadder.Update(controller, pawn, _readLadderGrip, grips, gripValid, now);
+            _manualLadder.Update(controller, climbingPawn, _readLadderGrip, grips, gripValid, now);
             for (int side = 0; side < 2; side++)
             {
                 if (!_manualLadder.HasGrip(side)) continue;
                 ladderHands |= 1u << side;
-                _manualLadder.ApplyGrip(side, now, ref grips[side]);
+                if (_manualLadder.IsRailGrip(side)) ladderRails |= 1u << side;
             }
         }
         bool handPhysicsAllowed = !seated && !ladderIk && !grappleIk && !keepGadgetIk && !GadgetPoseOverride.GadgetInUse() &&
             pawn.Physics != Actor.EPhysics.PHYS_Falling && !MotionCombat.IsAerialVaulting &&
             pawn.CurrentSpecialMove == null && pawn.CombatMove == null && pawn.RemovingCombatMove == null &&
-            !pawn.IsGrappling && !pawn.bGliding && !pawn.GoingToHangFromVantagePoint &&
-            !pawn.ClimbingBackToVantagePoint && !pawn.bClimbingToShimmy && !pawn.IsHangingFromGarg();
+            traversal?.IsGrappling != true && traversal?.bGliding != true && traversal?.GoingToHangFromVantagePoint != true &&
+            traversal?.ClimbingBackToVantagePoint != true && traversal?.bClimbingToShimmy != true && traversal?.IsHangingFromGarg() != true;
         if (handPhysicsAllowed)
         {
             _characterContact.RefreshCapsules(pawn);
             _handContact.SetCharacterCapsules(_characterContact.Capsules);
-            _handContact.BeginFrame(pawn, poses, component, rotation, now);
+            _handContact.BeginFrame(pawn, _rig, poses, component, rotation, now);
         }
         else
         {
@@ -2037,9 +2145,9 @@ public sealed class ArmIkProbe : Script
                 // A late camera sample or a brief one-hand dropout can miss a
                 // tick. Keep the target only within the same tracking generation.
                 bool canHoldGrip = grappleIk ||
-                    ((pawn.Physics == Actor.EPhysics.PHYS_Walking || IsShallowDescent(pawn) || glideIk) &&
-                     controller.CurrentHidePoint == null && !pawn.IsGrappling && !pawn.IsLineLaunching &&
-                     (!pawn.bGliding || glideIk) && pawn.CombatMove == null && pawn.RemovingCombatMove == null);
+                    ((pawn.Physics == Actor.EPhysics.PHYS_Walking || freeFallIk || glideIk) &&
+                     controller.CurrentHidePoint == null && traversal?.IsGrappling != true && traversal?.IsLineLaunching != true &&
+                     (traversal?.bGliding != true || glideIk) && pawn.CombatMove == null && pawn.RemovingCombatMove == null);
                 if (viewUnavailable[side] && canHoldGrip &&
                     _armBindings[side] is { CameraAnchored: true, ComponentTargets: true } binding &&
                     binding.Tree == tree && now - binding.LastTick is >= 0 and <= 45 &&
@@ -2061,10 +2169,10 @@ public sealed class ArmIkProbe : Script
                 continue;
             }
 
-            int upper = side == 0 ? 104 : 161;
+            int upper = _rig.Upper[side];
             Vector3 shoulder = WorldPosition(poses[upper], component, rotation);
-            Vector3 elbow = WorldPosition(poses[upper + 1], component, rotation);
-            var wristPose = poses[upper + 2];
+            Vector3 elbow = WorldPosition(poses[_rig.Elbow[side]], component, rotation);
+            var wristPose = poses[_rig.Hand[side]];
             Vector3 wrist = WorldPosition(wristPose, component, rotation);
             if (!IsFinite(shoulder) || !IsFinite(elbow) || !IsFinite(wrist) || !TryReadPose(wristPose, out var wristRotation))
             {
@@ -2072,7 +2180,7 @@ public sealed class ArmIkProbe : Script
                 continue;
             }
 
-            Vector3 clavicle = WorldPosition(poses[upper - 1], component, rotation);
+            Vector3 clavicle = WorldPosition(poses[_rig.Clavicle[side]], component, rotation);
             UpdateArm(side, mesh, tree, poses, component, rotation, head, clavicle, shoulder, elbow, wrist,
                 wristRotation, in grip, componentTargets[side], now, handPhysicsAllowed ? pawn : null, glideIk, grapplePhase == 2);
         }
@@ -2090,7 +2198,7 @@ public sealed class ArmIkProbe : Script
             Span<Vector3> handPositions = [lh.ConstrainedPos, rh.ConstrainedPos];
             Span<Quaternion> handRotations = [lh.ConstrainedRot, rh.ConstrainedRot];
 
-            Vector3 pelvisWorld = WorldPosition(poses[2], component, rotation);
+            Vector3 pelvisWorld = WorldPosition(poses[_rig.Spine], component, rotation);
             Span<float> gripValues = [_fingerRig.LastGrip(0), _fingerRig.LastGrip(1)];
             Span<bool> propEligible =
             [
@@ -2119,7 +2227,7 @@ public sealed class ArmIkProbe : Script
         {
             _fingerRig.Update(controller, pawn, mesh, seated ? vehicle : null, _batmobileHandles,
                 gestureHands, 3u, now,
-                handPhysicsAllowed ? _handContact : null, ladderHands);
+                handPhysicsAllowed ? _handContact : null, ladderHands, ladderRails, _manualLadder);
         }
         catch (Exception error)
         {
@@ -2136,6 +2244,8 @@ public sealed class ArmIkProbe : Script
 
     private unsafe void ResolveHudRig(nint module)
     {
+        nint bind = GetProcAddress(module, "akvr_bind_playable_arm_bones");
+        if (bind != 0) _bindArmBones = Marshal.GetDelegateForFunctionPointer<BindArmBones>(bind);
         nint requested = GetProcAddress(module, "akvr_hud_attachment_bones_requested");
         nint publish = GetProcAddress(module, "akvr_hud_attachment_publish_rig");
         if (requested == 0 || publish == 0) return;
@@ -2153,10 +2263,10 @@ public sealed class ArmIkProbe : Script
         for (int side = 0; side < 2; ++side)
         {
             if (side == 0 ? !left : !right) continue;
-            int upper = side == 0 ? 104 : 161;
+            int upper = _rig.Upper[side];
             for (int bone = 0; bone < 3; ++bone)
             {
-                var atom = poses[upper + bone];
+                var atom = poses[bone == 0 ? upper : bone == 1 ? _rig.Elbow[side] : _rig.Hand[side]];
                 if (!TryReadPose(atom, out var localRotation)) continue;
                 var position = WorldPosition(atom, component, componentRotation);
                 if (!IsFinite(position)) continue;
@@ -2194,7 +2304,7 @@ public sealed class ArmIkProbe : Script
     private void UpdateArm(int side, SkeletalMeshComponent mesh, AnimTree tree, TArray<GameObject.FBoneAtom> poses,
         GameObject.FBoneAtom component, Quaternion rotation, Vector3 head,
         Vector3 clavicle, Vector3 shoulder, Vector3 elbow, Vector3 wrist, Quaternion wristRotation, in GripPose grip,
-        bool componentTargets, long now, BmSDK.BmScript.RPawnPlayerBm? contactPawn = null, bool glideIk = false, bool grappleLanding = false)
+        bool componentTargets, long now, RPawnPlayerAnim? contactPawn = null, bool glideIk = false, bool grappleLanding = false)
     {
         Quaternion inverse = Quaternion.Conjugate(rotation);
         Quaternion localGripRotation = Quaternion.Normalize(inverse * grip.Rotation);
@@ -2222,33 +2332,50 @@ public sealed class ArmIkProbe : Script
             float lowerLength = Vector3.Distance(elbow, wrist);
             var boneAxis = limb.BoneAxis;
             bool invertBoneAxis = limb.bInvertBoneAxis;
-            int upperIndex = side == 0 ? 104 : 161;
-            if (TryGetLimbAxis(poses[upperIndex], poses[upperIndex + 1], poses[upperIndex + 2],
+            int upperIndex = _rig.Upper[side];
+            if (TryGetLimbAxis(poses[upperIndex], poses[_rig.Elbow[side]], poses[_rig.Hand[side]],
                 out var measuredAxis, out bool measuredInvert))
             {
                 boneAxis = measuredAxis;
                 invertBoneAxis = measuredInvert;
             }
             bool calibrated = _publishLimbPose != null && grip.Span > 0 && grip.GripForearm > 0 && grip.UnitsPerMeter > 0;
-            Quaternion gripToWrist = Quaternion.Normalize(Quaternion.Conjugate(localGripRotation) * wristRotation);
-            Vector3 wristDorsalAxis = default;
-            bool rotationCalibrated = calibrated && grip.HasNeutralGrip != 0 &&
-                TryCalibrateWristRotation(side, mesh, poses, wristRotation, grip.NeutralGrip,
-                    grip.HasNeutralGrip == 2, out gripToWrist, out wristDorsalAxis);
-            if (!rotationCalibrated)
-                gripToWrist = Quaternion.Normalize(Quaternion.Conjugate(localGripRotation) * wristRotation);
-            float wristOffset = calibrated ? grip.WristOffset * grip.UnitsPerMeter : 5f;
+            bool onFootGrip = cameraAnchored && _armVehicle == 0 && !glideIk;
+            var calibrationKey = new WristCalibrationKey(tree.Ptr, grip.HasNeutralGrip, grip.NeutralGrip,
+                grip.Span, grip.GripForearm, grip.WristOffset, grip.UnitsPerMeter);
+            WristCalibration wristCalibration;
+            bool reused = onFootGrip && _onFootWristCalibration[side] is { } previousCalibration &&
+                previousCalibration.Key == calibrationKey;
+            if (reused)
+            {
+                wristCalibration = _onFootWristCalibration[side]!.Value;
+            }
+            else
+            {
+                Quaternion gripToWrist = Quaternion.Identity;
+                Vector3 wristDorsalAxis = default;
+                bool rotationCalibrated = calibrated && grip.HasNeutralGrip != 0 &&
+                    TryCalibrateWristRotation(side, mesh, poses, wristRotation, grip.NeutralGrip,
+                        grip.HasNeutralGrip == 2, out gripToWrist, out wristDorsalAxis);
+                if (!rotationCalibrated)
+                    gripToWrist = Quaternion.Normalize(Quaternion.Conjugate(localGripRotation) * wristRotation);
+                float wristOffset = calibrated ? grip.WristOffset * grip.UnitsPerMeter : 5f;
+                Vector3 gripToWristPosition = rotationCalibrated
+                    ? Vector3.Transform((grip.HasNeutralGrip == 2 ? -Vector3.UnitX :
+                        side == 0 ? Vector3.UnitY : -Vector3.UnitY) * wristOffset, Quaternion.Conjugate(grip.NeutralGrip))
+                    : Vector3.Transform(Vector3.Normalize(elbow - wrist) * wristOffset, Quaternion.Conjugate(grip.Rotation));
+                wristCalibration = new WristCalibration(calibrationKey, gripToWristPosition, gripToWrist,
+                    wristDorsalAxis, rotationCalibrated);
+            }
+            bool resumeLanding = onFootGrip && (_landingArmsToResume & (1u << side)) != 0;
             binding = new ArmBinding
             {
                 Tree = tree, Limb = limb, Generation = grip.Generation, CameraAnchored = cameraAnchored,
                 ComponentTargets = componentTargets, GlideMode = glideIk,
                 GripOrigin = localGrip, LocalGrip = localGrip, WristOrigin = Vector3.Transform(wrist - head, inverse),
-                GripToWristPosition = rotationCalibrated
-                    ? Vector3.Transform((grip.HasNeutralGrip == 2 ? -Vector3.UnitX :
-                        side == 0 ? Vector3.UnitY : -Vector3.UnitY) * wristOffset, Quaternion.Conjugate(grip.NeutralGrip))
-                    : Vector3.Transform(Vector3.Normalize(elbow - wrist) * wristOffset, Quaternion.Conjugate(grip.Rotation)),
-                GripToWrist = gripToWrist,
-                WristDorsalAxis = wristDorsalAxis,
+                GripToWristPosition = wristCalibration.Position,
+                GripToWrist = wristCalibration.Rotation,
+                WristDorsalAxis = wristCalibration.DorsalAxis,
                 NeutralGrip = localGripRotation, StartWrist = wristRotation, LastWrist = wristRotation,
                 PoleOffset = cameraAnchored ? new Vector3(-10f, side == 0 ? -12f : 12f, -24f) * component.Scale
                     : Vector3.Transform(pole - shoulder, inverse),
@@ -2262,12 +2389,14 @@ public sealed class ArmIkProbe : Script
                 OriginalBoneAxis = limb.BoneAxis, OriginalInvertBoneAxis = limb.bInvertBoneAxis,
                 LastTarget = componentTargets ? ComponentPosition(wrist, component, inverse) : wrist,
                 LastPole = componentTargets ? ComponentPosition(pole, component, inverse) : pole,
-                StartTick = now, LastTick = now, NextLog = now + 500,
+                StartTick = resumeLanding && reused ? now - 250 : now, LastTick = now, NextLog = now + 500,
             };
             if (!IsFinite(binding.WristOrigin) || !IsFinite(binding.GripToWristPosition) || binding.MaxReach <= binding.MinReach)
                 return;
 
             _armBindings[side] = binding;
+            if (onFootGrip) _onFootWristCalibration[side] = wristCalibration;
+            if (resumeLanding) _landingArmsToResume &= ~(1u << side);
             var space = componentTargets ? SkelControlBase.EBoneControlSpace.BCS_ComponentSpace :
                 SkelControlBase.EBoneControlSpace.BCS_WorldSpace;
             limb.EffectorLocationSpace = space;
@@ -2281,7 +2410,7 @@ public sealed class ArmIkProbe : Script
             limb.bAllowStretching = false;
             int poseHook = PublishPose(side, mesh, binding, component, inverse);
             BmSDK.Framework.Debug.Log($"AKVR arm IK active: side={side} wrist={wrist} grip={grip.Position} cameraAnchored={cameraAnchored} " +
-                $"poseHook={poseHook} rotationCalibrated={rotationCalibrated} upperLength={upperLength} lowerLength={lowerLength} " +
+                $"poseHook={poseHook} rotationCalibrated={wristCalibration.RotationCalibrated} preservedCalibration={reused} landingResume={resumeLanding} upperLength={upperLength} lowerLength={lowerLength} " +
                 $"maxReach={binding.MaxReach} clavicle={binding.Clavicle != null} boneAxis={boneAxis} inverted={invertBoneAxis} componentTargets={componentTargets}");
             return;
         }
@@ -2322,11 +2451,22 @@ public sealed class ArmIkProbe : Script
         Vector3 desired = cameraAnchored
             ? grip.Position + Vector3.Transform(binding.GripToWristPosition, grip.Rotation)
             : head + Vector3.Transform(binding.WristOrigin + binding.LocalGrip - binding.GripOrigin, rotation);
+        Quaternion desiredWrist = Quaternion.Normalize(localGripRotation * binding.GripToWrist);
+        var correction = _corrections[side];
+        if (correction.WristCm != Vector3.Zero)
+            desired += Vector3.Transform(correction.WristCm * component.Scale, rotation * desiredWrist);
+        if (_wristTrim[side] != Quaternion.Identity)
+            desiredWrist = Quaternion.Normalize(desiredWrist * _wristTrim[side]);
         Vector3 start = head + Vector3.Transform(binding.WristOrigin, rotation);
         float attachMs = grappleLanding ? 90f : 250f;
         desired = Vector3.Lerp(start, desired, Math.Clamp((now - binding.StartTick) / attachMs, 0f, 1f));
-        Quaternion desiredWrist = Quaternion.Normalize(localGripRotation * binding.GripToWrist);
-        float sideBend = _armVehicle == 0 ? _readWristSideBend?.Invoke((uint)side) ?? 0f : 0f;
+        Quaternion worldGripWrist = Quaternion.Normalize(rotation * desiredWrist);
+        bool ladderWrist = _manualLadder.ApplyWristGrip(side, now, _fingerRig.PalmFacingLocal(side),
+            _fingerRig.PalmForwardLocal(side), _fingerRig.PalmCenterLocal(side) * component.Scale,
+            ref desired, ref worldGripWrist);
+        if (ladderWrist)
+            desiredWrist = Quaternion.Normalize(inverse * worldGripWrist);
+        float sideBend = _armVehicle == 0 && !ladderWrist ? _readWristSideBend?.Invoke((uint)side) ?? 0f : 0f;
         if (sideBend != 0f)
         {
             // A wrist-local palm normal keeps the bend in the plane of the hand as it rolls.
@@ -2397,7 +2537,7 @@ public sealed class ArmIkProbe : Script
             // zone, move with the hand until the clavicle travel limit.
             // Keep clavicle shift tight during glide so the shoulder socket stays
             // sealed and does not pull into the first-person near plane.
-            float maxClavicle = (glideIk ? 3f : 18f) * component.Scale;
+            float maxClavicle = Math.Clamp((glideIk ? 3f : 18f) + correction.ShoulderCm, 0f, 60f) * component.Scale;
             float lead = 6f * component.Scale;
             float excess = requestedReach - binding.MaxReach;
             float onset = Math.Clamp((excess + lead) / lead, 0f, 1f);
@@ -2432,7 +2572,7 @@ public sealed class ArmIkProbe : Script
             float orientationError = MathF.Acos(Math.Clamp(MathF.Abs(Quaternion.Dot(wristRotation, binding.LastWrist)), 0f, 1f)) * 114.59156f;
             Vector3 shoulderInBody = Vector3.Transform(shoulder - component.Translation, inverse) / component.Scale;
             float wristError = binding.ComponentTargets
-                ? Vector3.Distance(poses[side == 0 ? 106 : 163].Translation, binding.LastTarget) * component.Scale
+                ? Vector3.Distance(poses[_rig.Hand[side]].Translation, binding.LastTarget) * component.Scale
                 : Vector3.Distance(wrist, binding.LastTarget);
             BmSDK.Framework.Debug.Log($"AKVR arm IK pose: side={side} wristError={wristError} " +
                 $"rotationErrorDeg={orientationError} requestedReach={requestedReach} maxReach={binding.MaxReach} " +
@@ -2530,7 +2670,7 @@ public sealed class ArmIkProbe : Script
         return false;
     }
 
-    private static bool TryCalibrateWristRotation(int side, SkeletalMeshComponent mesh, TArray<GameObject.FBoneAtom> poses,
+    private bool TryCalibrateWristRotation(int side, SkeletalMeshComponent mesh, TArray<GameObject.FBoneAtom> poses,
         Quaternion wristRotation, Quaternion capturedGrip, bool forwardPose, out Quaternion gripToWrist,
         out Vector3 wristDorsalAxis)
     {
@@ -2541,7 +2681,7 @@ public sealed class ArmIkProbe : Script
         int middle = mesh.MatchRefBone(new FName($"Bip01_{name}_Finger2"));
         if (thumb < 0 || thumb >= poses.Count || middle < 0 || middle >= poses.Count)
             return false;
-        Vector3 origin = poses[side == 0 ? 106 : 163].Translation;
+        Vector3 origin = poses[_rig.Hand[side]].Translation;
         Vector3 fingers = poses[middle].Translation - origin;
         Vector3 thumbDirection = poses[thumb].Translation - origin;
         if (!IsFinite(fingers) || !IsFinite(thumbDirection) || fingers.LengthSquared() < 1f)
@@ -2799,9 +2939,9 @@ public sealed class ArmIkProbe : Script
             Array.Clear(_stopArmRelease);
         }
         var controller = Game.GetPlayerController(0);
-        if (controller.Pawn is not BmSDK.BmScript.RPawnPlayerBm { IsValid: true } pawn ||
-            pawn.Mesh is not { IsValid: true } mesh || mesh.Animations != _verifiedTree ||
-            mesh.SpaceBases.Count <= 163 || pawn.bIsCrouched || pawn.CurrentSpecialMove != null)
+        if (controller.Pawn is not RPawnPlayer { IsValid: true } pawn ||
+            pawn.Mesh is not { IsValid: true } mesh || (pawn.Ptr != _verifiedPawn || mesh != _verifiedMesh || mesh.SkeletalMesh != _verifiedAsset || mesh.Animations != _verifiedTree) ||
+            !_rig.Fits(mesh.SpaceBases.Count) || pawn.bIsCrouched || pawn.CurrentSpecialMove != null)
             return;
         Vector3 velocity = pawn.Velocity;
         float speedSquared = velocity.X * velocity.X + velocity.Y * velocity.Y;
@@ -2816,8 +2956,8 @@ public sealed class ArmIkProbe : Script
         var poses = mesh.SpaceBases;
         var root = pawn.Location;
         var component = mesh.LocalToWorldBoneAtom;
-        var left = poses[106].Translation;
-        var right = poses[163].Translation;
+        var left = poses[_rig.Hand[0]].Translation;
+        var right = poses[_rig.Hand[1]].Translation;
         var leftTarget = _armBindings[0]?.LastTarget ?? default;
         var rightTarget = _armBindings[1]?.LastTarget ?? default;
         var leftEye = _trackingGrips[0].CameraCenter;
@@ -2826,9 +2966,9 @@ public sealed class ArmIkProbe : Script
         if (TryReadPose(component, out var meshRotation))
         {
             if (_armBindings[0]?.CameraAnchored == true)
-                leftInView = WorldPosition(poses[106], component, meshRotation) - leftEye;
+                leftInView = WorldPosition(poses[_rig.Hand[0]], component, meshRotation) - leftEye;
             if (_armBindings[1]?.CameraAnchored == true)
-                rightInView = WorldPosition(poses[163], component, meshRotation) - rightEye;
+                rightInView = WorldPosition(poses[_rig.Hand[1]], component, meshRotation) - rightEye;
         }
         _stopSamples[_stopTraceCount++ % _stopSamples.Length] = FormattableString.Invariant(
             $"{now},{mesh.TickTag},{pawn.Physics},{MathF.Sqrt(speedSquared):R},{root.X:R},{root.Y:R},{root.Z:R},{controller.Rotation.Yaw:R},{pawn.Rotation.Yaw:R},{mesh.GetRotation().Yaw:R},{_torsoYaw:R},{_torsoShift.X:R},{_torsoShift.Y:R},{_torsoShift.Z:R},{_pelvisShift.X:R},{_pelvisShift.Y:R},{_pelvisShift.Z:R},{_footPlantWeight:R},{left.X:R},{left.Y:R},{left.Z:R},{right.X:R},{right.Y:R},{right.Z:R},{leftTarget.X:R},{leftTarget.Y:R},{leftTarget.Z:R},{rightTarget.X:R},{rightTarget.Y:R},{rightTarget.Z:R},{_armBindings[0] != null},{_armBindings[1] != null},{_stopArmRelease[0]},{_stopArmRelease[1]},{component.Translation.Z:R},{leftEye.Z:R},{leftInView.X:R},{leftInView.Y:R},{leftInView.Z:R},{rightInView.X:R},{rightInView.Y:R},{rightInView.Z:R},{_readStepRebases?.Invoke(0) ?? 0},{_readStepRebases?.Invoke(1) ?? 0}");
@@ -2883,13 +3023,14 @@ public sealed class ArmIkProbe : Script
         }
         try {
             var controller=Game.GetPlayerController(0);
-            var pawn=controller.Pawn as RPawnPlayer;
+            var pawn=controller.Pawn as RPawnPlayerAnim;
             if(pawn==null || !pawn.IsValid || controller.bCinematicMode || pawn.Health<=0 || (pawn.Physics!=Actor.EPhysics.PHYS_Walking && !MotionCombat.IsAerialVaulting) || pawn.CurrentSpecialMove!=null) { _report!(0); return; }
             var mesh=pawn.Mesh;
             if(mesh==null || !mesh.IsValid || mesh.IsClassDefaultObject) { _report!(0); return; }
-            if(_mesh!=mesh || !_mesh.IsValid || _runtimeTree!=mesh.Animations) {
+            if(_mesh!=mesh || !_mesh.IsValid || _runtimeTree!=mesh.Animations || _inventoryAsset!=mesh.SkeletalMesh) {
                 if(Environment.TickCount64<_nextInventory) { _report!(0); return; }
                 _nextInventory=Environment.TickCount64+1000;
+                _inventoryAsset = mesh.SkeletalMesh;
                 Inventory(mesh);
             }
             _report!(_mask);

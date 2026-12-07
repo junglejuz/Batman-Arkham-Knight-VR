@@ -30,6 +30,7 @@ bool akvr_gadget_hand_target(float point[3], float& meters);
 // controller's aim ray in hand mode, along the head's forward in headset mode (headPos / headForward, tracking space).
 bool akvr_gadget_reticle_point(const float headPos[3], const float headForward[3], float point[3]);
 bool akvr_batarang_focus_point(const float head[3], const float forward[3], float point[3], bool& locked);
+bool akvr_batarang_focus_active();
 
 std::string akvr_gadget_current_name();
 int akvr_gadget_mode(const std::string& gadget);
@@ -37,6 +38,7 @@ void akvr_gadget_mode_set(const std::string& gadget, int mode);
 std::vector<std::pair<std::string, int>> akvr_gadget_modes();   // every gadget seen or saved, with its mode
 
 std::string akvr_gadget_aim_serialize();          // "Class:1,Class:0" for akvr_settings.ini (gadget_aim=)
+void akvr_clear_character_gadget_modes();
 void akvr_gadget_aim_parse(const char* value);
 
 // GADGETKEEPIK: per-gadget trigger behavior: 0 = native animation, 1 = keep tracked IK arms & first-person body.

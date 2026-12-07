@@ -117,7 +117,12 @@ internal sealed class HandPosePreset
 public sealed unsafe class HandPoseTuning : Script
 {
     private const uint NativeMode = 1, PreviewMode = 2, Waiting = 1;
-    private static readonly string Folder = HandPoseFiles.DirectoryFor(Path.GetDirectoryName(Environment.ProcessPath)!);
+    private static readonly string BatmanFolder = HandPoseFiles.DirectoryFor(Path.GetDirectoryName(Environment.ProcessPath)!);
+    private static string Folder = BatmanFolder;
+    private int _family;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void ExchangeFamily(float* degrees, uint captured, out Editor outgoing);
+    private ExchangeFamily? _exchange;
     private static readonly uint[] Revisions = new uint[HandPoseLibrary.GestureCount];
     private static readonly uint[] ClearRevisions = new uint[HandPoseLibrary.GestureCount];
     private static HandPoseLibrary _library = new();
@@ -126,6 +131,18 @@ public sealed unsafe class HandPoseTuning : Script
     private static bool _dirty;
     private HandPosePreset? _clipboard;
     private int _clipboardFinger = -1;
+    private sealed class SavedClipboard
+    {
+        public SavedClipboard() { }
+        public int Finger { get; set; }
+        public HandPosePreset? Pose { get; set; }
+    }
+    private delegate* unmanaged<uint,uint,void> _clipboardState;
+    private void PublishClipboard()
+    {
+        if (_clipboardState != null) _clipboardState(_clipboard == null ? 0u : _clipboardFinger < 0 ? 1u : 2u,
+            (uint)Math.Max(0, _clipboardFinger));
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Editor
@@ -157,6 +174,19 @@ public sealed unsafe class HandPoseTuning : Script
     private ReportCaptured? _captured;
     private CompleteClipboard? _completeClipboard;
     private long _nextResolve;
+    private readonly Dictionary<string, HandPoseLibrary> _pendingSaves = new();
+
+    private void RetryPending()
+    {
+        foreach (var entry in _pendingSaves.ToArray())
+        {
+            try { HandPoseFiles.Write(entry.Key, "poses.json", entry.Value); _pendingSaves.Remove(entry.Key); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { BmSDK.Framework.Debug.Log("AKVR pending hand poses: " + error.Message); }
+        }
+    }
+
+    private long _retryAfter;
 
     internal static bool NativeAnimation => (_editor.Mode & NativeMode) != 0;
     internal static int PreviewGesture => (_editor.Mode & (NativeMode | PreviewMode)) == PreviewMode ? (int)_editor.Gesture : -1;
@@ -177,6 +207,16 @@ public sealed unsafe class HandPoseTuning : Script
             var captured = GetProcAddress(module, "akvr_hand_tuner_captured");
             var clipboard = GetProcAddress(module, "akvr_hand_tuner_clipboard");
             if (read == 0 || load == 0 || report == 0 || captured == 0 || clipboard == 0) continue;
+            _clipboardState = (delegate* unmanaged<uint,uint,void>)GetProcAddress(module, "akvr_hand_tuner_clipboard_state");
+            var saved = HandPoseFiles.Read<SavedClipboard>(BatmanFolder, "clipboard.json");
+            if (saved is { Finger: >= -1 and < 5, Pose: { Valid: true, BaseGestures: not null } })
+            {
+                _clipboard = saved.Pose;
+                _clipboardFinger = saved.Finger;
+            }
+            PublishClipboard();
+            var exchange = GetProcAddress(module, "akvr_hand_tuner_family");
+            if (exchange != 0) _exchange = Marshal.GetDelegateForFunctionPointer<ExchangeFamily>(exchange);
             _read = Marshal.GetDelegateForFunctionPointer<ReadEditor>(read);
             _report = Marshal.GetDelegateForFunctionPointer<ReportCapture>(report);
             _captured = Marshal.GetDelegateForFunctionPointer<ReportCaptured>(captured);
@@ -199,24 +239,40 @@ public sealed unsafe class HandPoseTuning : Script
     public override void OnTick()
     {
         long now = Environment.TickCount64;
+        if (_pendingSaves.Count != 0 && now >= _retryAfter) { RetryPending(); _retryAfter = now + 2000; }
         if (_read == null) Resolve(now);
         if (_read == null) return;
         _read(out var editor);
         _editor = editor;
-        for (int gesture = 0; gesture < HandPoseLibrary.GestureCount; ++gesture)
+        ApplyEdits(editor,now);
+        if (_family != AKVRRoomscale.PlayableCharacterProfile.Family && _exchange != null)
         {
-            bool clear = editor.ClearRevisions[gesture] != ClearRevisions[gesture];
-            if (!clear && editor.Revisions[gesture] == Revisions[gesture]) continue;
-            Revisions[gesture] = editor.Revisions[gesture];
-            ClearRevisions[gesture] = editor.ClearRevisions[gesture];
-            var pose = _library.Presets[gesture] ??= new HandPosePreset();
-            if (clear) { pose.Capture = null; pose.BaseGestures = null; pose.CaptureFingers = 31; }
-            new ReadOnlySpan<float>(editor.Degrees + gesture * 45, 45).CopyTo(pose.Degrees);
-            if (!pose.HasBase && pose.Degrees.All(angle => angle == 0)) _library.Presets[gesture] = null;
-            HasPresets = _library.Presets.Any(preset => preset != null);
-            _dirty = true;
-            _saveDue = now + 250;
-            if (clear) _captured?.Invoke(CustomBaseMask());
+            if (editor.ClipboardAction != 0) HandleClipboard(editor, now);
+            if (_dirty && !Save()) return;
+            int next = AKVRRoomscale.PlayableCharacterProfile.Family;
+            string folder = next == 0 ? BatmanFolder : Path.Combine(BatmanFolder, AKVRRoomscale.PlayableCharacterProfile.Names[next]);
+            var incoming = _pendingSaves.Remove(folder, out var pending) ? pending : HandPoseLibrary.Load(File.Exists(Path.Combine(folder, "poses.json")) ? folder : BatmanFolder);
+            var angles = new float[HandPoseLibrary.GestureCount * 45];
+            uint bases = 0;
+            for (int g = 0; g < incoming.Presets.Length; ++g)
+                if (incoming.Presets[g] is { } preset)
+                {
+                    preset.Degrees.CopyTo(angles,g * 45);
+                    if (preset.HasBase) bases |= 1u << g;
+                }
+            fixed (float* buffer = angles) _exchange(buffer,bases,out editor);
+            ApplyEdits(editor,now);
+            if (_dirty && !Save()) _pendingSaves[Folder] = _library;
+            _dirty = pending != null;
+            _family = next;
+            Folder = folder;
+            _library = incoming;
+            PublishClipboard();
+            Array.Clear(Revisions);
+            Array.Clear(ClearRevisions);
+            _read(out _editor);
+            HasPresets = incoming.Presets.Any(p => p != null);
+            return;
         }
         if (editor.ClipboardAction != 0) HandleClipboard(editor, now);
         if (_dirty && now >= _saveDue) Save();
@@ -243,15 +299,37 @@ public sealed unsafe class HandPoseTuning : Script
         BmSDK.Framework.Debug.Log($"AKVR hand pose tuner: captured gesture {editor.CaptureGesture} from hand {editor.CaptureHand}");
     }
 
+    private void ApplyEdits(Editor editor,long now)
+    {
+        for (int gesture = 0; gesture < HandPoseLibrary.GestureCount; ++gesture)
+        {
+            bool clear = editor.ClearRevisions[gesture] != ClearRevisions[gesture];
+            if (!clear && editor.Revisions[gesture] == Revisions[gesture]) continue;
+            Revisions[gesture] = editor.Revisions[gesture];
+            ClearRevisions[gesture] = editor.ClearRevisions[gesture];
+            var pose = _library.Presets[gesture] ??= new HandPosePreset();
+            if (clear) { pose.Capture = null; pose.BaseGestures = null; pose.CaptureFingers = 31; }
+            new ReadOnlySpan<float>(editor.Degrees + gesture * 45, 45).CopyTo(pose.Degrees);
+            if (!pose.HasBase && pose.Degrees.All(angle => angle == 0)) _library.Presets[gesture] = null;
+            HasPresets = _library.Presets.Any(preset => preset != null);
+            _dirty = true;
+            _saveDue = now + 250;
+            if (clear) _captured?.Invoke(CustomBaseMask());
+        }
+    }
+
     private void HandleClipboard(Editor editor, long now)
     {
         int gesture = (int)editor.ClipboardGesture;
-        if (gesture is < 0 or > 7) return;
+        if (gesture is < 0 or >= HandPoseLibrary.GestureCount) return;
         float[]? angles = null;
         if (editor.ClipboardAction is 1 or 2)
         {
             _clipboard = (_library.Presets[gesture] ?? new HandPosePreset()).Copy(gesture);
             _clipboardFinger = editor.ClipboardAction == 2 ? (int)editor.ClipboardFinger : -1;
+            try { HandPoseFiles.Write(BatmanFolder, "clipboard.json", new SavedClipboard { Finger = _clipboardFinger, Pose = _clipboard }); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { BmSDK.Framework.Debug.Log("AKVR hand clipboard: " + e.Message); }
         }
         else if (editor.ClipboardAction == 3 && _clipboard != null)
         {
@@ -292,5 +370,5 @@ public sealed unsafe class HandPoseTuning : Script
         }
     }
 
-    public override void OnUnload() { if (_dirty) Save(); _editor = default; }
+    public override void OnUnload() { RetryPending(); if (_dirty) Save(); _editor = default; }
 }

@@ -46,7 +46,7 @@ public sealed unsafe class WristHologram : Script
         if (_instance == this) _instance = null;
     }
 
-    internal static bool OpenSelection(RPlayerController pc, RPawnPlayerBm pawn, int hand)
+    internal static bool OpenSelection(RPlayerController pc, RPawnPlayer pawn, int hand)
     {
         if (_instance is not { } self || self._selectingHand >= 0 || IsMenuOpen(pc) ||
             pc.GauntletProjector is { IsValid: true } live && NativeProjectionActive(live)) return false;
@@ -61,7 +61,7 @@ public sealed unsafe class WristHologram : Script
         catch (Exception e) { self.Fail(e); return false; }
     }
 
-    internal static bool UpdateSelection(RPawnPlayerBm pawn, int side, float x, float y)
+    internal static bool UpdateSelection(RPawnPlayer pawn, int side, float x, float y)
     {
         var self = _instance;
         if (self?._selectingHand != side || self._panel is not { } panel || !panel.CanSelect(pawn)) return false;
@@ -77,7 +77,7 @@ public sealed unsafe class WristHologram : Script
         return chosen;
     }
 
-    internal static void ToggleMission(RPlayerController pc, RPawnPlayerBm pawn, int hand, ForearmMissionMode mode)
+    internal static void ToggleMission(RPlayerController pc, RPawnPlayer pawn, int hand, ForearmMissionMode mode)
     {
         if (_instance is not { } self || SelectionActive || IsMenuOpen(pc) ||
             pc.GauntletProjector is { IsValid: true } live && NativeProjectionActive(live))
@@ -95,17 +95,17 @@ public sealed unsafe class WristHologram : Script
         catch (Exception error) { self.Fail(error); }
     }
 
-    internal static RPawnPlayerBm? ResolveWearer(RPlayerController controller, out bool seated)
+    internal static RPawnPlayer? ResolveWearer(RPlayerController controller, out bool seated)
     {
         seated = false;
         if (controller.Pawn is RVehicleBatmobileBase { IsValid: true, bRemoteDrive: false,
-            Driver: RPawnPlayerBm { IsValid: true, Health: > 0, bDeleteMe: false } driver } &&
+            Driver: RPawnPlayer { IsValid: true, Health: > 0, bDeleteMe: false } driver } &&
             BatmobileHandles.Active is { CockpitViewActive: true })
         {
             seated = true;
             return driver;
         }
-        return controller.Pawn as RPawnPlayerBm is
+        return controller.Pawn as RPawnPlayer is
             { IsValid: true, Health: > 0, DrivenVehicle: null, bDeleteMe: false } pawn ? pawn : null;
     }
 
@@ -315,7 +315,7 @@ public sealed class WristHologramPause(Action update) : ScriptComponent<RPlayerC
 internal sealed class ForearmWheelPanel : IDisposable
 {
     private readonly RPlayerController _controller;
-    private readonly RPawnPlayerBm _pawn;
+    private readonly RPawnPlayer _pawn;
     private readonly nint _possession;
     private readonly RInventoryGadget?[] _slots = new RInventoryGadget?[12];
     private RGauntletProjector? _projector;
@@ -343,14 +343,14 @@ internal sealed class ForearmWheelPanel : IDisposable
     private const float WheelProjectionFadeSeconds = 2f;
     internal static bool IsPrivateMovie(RGFxMovieRadialGadgetSelect movie) => movie.Outer is RGauntletProjector;
     internal RInventoryGadget? Chosen => _selected >= 0 ? _slots[_selected] : null;
-    private ForearmWheelPanel(RPlayerController controller, RPawnPlayerBm pawn)
+    private ForearmWheelPanel(RPlayerController controller, RPawnPlayer pawn)
     {
         _controller = controller;
         _pawn = pawn;
         _possession = controller.Pawn?.Ptr ?? 0;
     }
 
-    internal static ForearmWheelPanel Open(RPlayerController controller, RPawnPlayerBm pawn, int hand,
+    internal static ForearmWheelPanel Open(RPlayerController controller, RPawnPlayer pawn, int hand,
         ForearmMissionMode? mission = null, string? wheel = null)
     {
         var panel = new ForearmWheelPanel(controller, pawn);
@@ -601,7 +601,7 @@ internal sealed class ForearmWheelPanel : IDisposable
         if (!any) throw new InvalidOperationException("no assignable gadgets");
     }
 
-    internal bool CanSelect(RPawnPlayerBm pawn) => pawn.Ptr == _pawn.Ptr && _controller.IsValid &&
+    internal bool CanSelect(RPawnPlayer pawn) => pawn.Ptr == _pawn.Ptr && _controller.IsValid &&
         _controller.Pawn?.Ptr == _possession &&
         !_controller.bCinematicMode && !_controller.IsPaused() && !_controller.IsLoadingScreenVisible() &&
         _controller.BackScreenMovie is not { IsValid: true, bMovieIsOpen: true } &&

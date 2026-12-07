@@ -654,8 +654,8 @@
       "deferOthers": false
     },
     "BatclawPull": {
-      "reaction": "RDmgType_BeatDown",
-      "koReaction": "RDmgType_BeatDown",
+      "reaction": "RDmgType_ShockedStumble",
+      "koReaction": "RDmgType_ShockedStumble",
       "targetBone": "Auto",
       "startAnimation": "",
       "animation": {
@@ -663,8 +663,7 @@
         "mirror": false,
         "start": 0,
         "end": 1.15,
-        "turn": 0,
-        "inPlace": true
+        "turn": -15
       },
       "endAnimation": "",
       "animationToLeft": "",
@@ -697,7 +696,9 @@
         "mirror": false,
         "start": 0,
         "end": 0,
-        "turn": 0,
+        "turn": -28,
+        "offsetX": 8,
+        "offsetY": -16,
         "inPlace": true
       },
       "endAnimation": "",
@@ -711,7 +712,7 @@
       "impulseVertical": 0,
       "liftHeight": 0,
       "floatMs": 1450,
-      "slowMo": 0.55,
+      "slowMo": 0.26,
       "flipPitch": 0,
       "flipRoll": 0,
       "flipMs": 220,
@@ -731,15 +732,17 @@
         "mirror": false,
         "start": 0,
         "end": 0,
-        "turn": 0
+        "turn": -28,
+        "offsetX": 8,
+        "offsetY": -16
       },
       "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
       "damage": 18,
-      "pushPower": 180,
+      "pushPower": 120,
       "sideThrow": 0,
-      "liftPower": -480,
+      "liftPower": -520,
       "impulseHorizontal": 580,
       "impulseVertical": 180,
       "liftHeight": 0,

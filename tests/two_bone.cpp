@@ -32,14 +32,14 @@ static void verify(const akvr::ik::Chain& source,const akvr::ik::Solution& resul
 int main() {
     using namespace akvr::ik;
     CHECK(close(step_effector_delta(0.f, 1.f, {0,0,0,1}), {}));
-    CHECK(close(step_effector_delta(4.49f, 1.f, {0,0,0,1}), {0,0,-4.49f}));
-    CHECK(close(step_effector_delta(-6.f, 2.f, {0,0,0,1}), {0,0,3}));
-    CHECK(close(step_effector_delta(16.49f, 1.f, {0,0,0,1}), {0,0,-16.49f}));
-    CHECK(close(step_effector_delta(-16.49f, 1.f, {0,0,0,1}), {0,0,16.49f}));
-    CHECK(close(step_effector_delta(24.f, 1.f, {0,0,0,1}), {0,0,-24.f}));
+    CHECK(close(step_effector_delta(4.49f, 1.f, {0,0,0,1}), {0,0,-4.49f * .78f}));
+    CHECK(close(step_effector_delta(-6.f, 2.f, {0,0,0,1}), {0,0,3.f * .78f}));
+    CHECK(close(step_effector_delta(16.49f, 1.f, {0,0,0,1}), {0,0,-16.49f * .78f}));
+    CHECK(close(step_effector_delta(-16.49f, 1.f, {0,0,0,1}), {0,0,16.49f * .78f}));
+    CHECK(close(step_effector_delta(24.f, 1.f, {0,0,0,1}), {0,0,-24.f * .78f}));
     CHECK(close(step_effector_delta(25.f, 1.f, {0,0,0,1}), {}));
     const Quat tilt{0,.38268343f,0,.92387953f};
-    CHECK(close(rotate(tilt,step_effector_delta(6.f,1.f,tilt)), {0,0,-6}));
+    CHECK(close(rotate(tilt,step_effector_delta(6.f,1.f,tilt)), {0,0,-6.f * .78f}));
     const Chain chain{{0,0,0},{1,0,0},{1,1,0}};
     Solution result{};
     CHECK(solve_two_bone(chain,{1,0,1},{0,0,0,2},{0,1,0},result));

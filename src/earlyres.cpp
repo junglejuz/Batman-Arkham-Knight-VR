@@ -4932,7 +4932,10 @@ namespace
 
         hud_attachments::RouteKey keys[hud_attachments::slot_count];
         const int routes = hud_attachments::route_keys(keys);
-        const bool isolateReticle = !isolateBattle && akvr_gadget_reticle_active();
+        const bool gadgetReticleActive = akvr_gadget_reticle_active();
+        const bool replaceBatarangReticle = !isolateBattle && !akvr_gadget_native_reticle_only() &&
+            (akvr_batarang_focus_active() || (gadgetReticleActive && akvr_batarang_reticle()));
+        const bool isolateReticle = !isolateBattle && (gadgetReticleActive || replaceBatarangReticle);
         if (!routes && !isolateReticle && !isolateBattle) { g_origHalDraw(hal, rangePtr, r2d); return; }
 
         struct NodeRoute { uintptr_t node; int slot; int req; };
@@ -5012,7 +5015,7 @@ namespace
                 uintptr_t tmp[48];
                 if (node_children(M.node, tmp, 48) < 48)
                 {
-                    map[mapN++] = { M.node, hud_attachments::kGadgetReticleSlot, 1 };
+                    map[mapN++] = { M.node, hud_attachments::kGadgetReticleSlot, replaceBatarangReticle ? 2 : 1 };
                     continue;
                 }
             }
