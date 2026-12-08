@@ -94,6 +94,11 @@ void akvr_forearm_icons_skin_upload(uintptr_t mesh, const void* bones, int boneC
 float akvr_combat_units_per_meter();
 bool akvr_batarang_reticle();
 bool akvr_gadget_native_reticle_only();
+// Measured native Batarang reticle half-width (radians-ish, per metre of distance), kept in akvr_settings.ini so the
+// first equip of a session starts at the right size. 0 = never measured.
+float akvr_batarang_native_half_width();
+void akvr_batarang_native_half_width_set(float halfWidth, bool measured);   // measured: request a settings save
+bool akvr_batarang_native_half_width_save_take();
 
 // GADGETAIMING 2026-11-20 ("why hold left trigger when we use the holsters?"): the gadget script reports every tick
 // whether a gadget is aimed (the game's own aim flags), however the aim was started - LT, the holster draw or the

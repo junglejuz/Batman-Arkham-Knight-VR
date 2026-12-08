@@ -31,6 +31,20 @@ static void verify(const akvr::ik::Chain& source,const akvr::ik::Solution& resul
 }
 int main() {
     using namespace akvr::ik;
+    const auto planted = planted_effector_delta({10, 3, 84}, {16, -1, 51}, 2.f, {0,0,0,1});
+    CHECK(close(planted, {-3, 2, 16.5f}));
+    CHECK(close(planted_effector_delta({0,0,0}, {0,0,101}, 1.f, {0,0,0,1}), {}));
+    const Vec3 anchor{75, 21, 2929};
+    const Vec3 evaluationRoot{11, 30, 2841}, settledRoot{17, 28, 2866};
+    const Quat ladderRotation{0, 0, .70710678f, .70710678f};
+    const Vec3 meshOffset{5, 7, -42};
+    const Vec3 evaluationOrigin = evaluationRoot + rotate(ladderRotation, meshOffset * 1.25f);
+    const Vec3 ladderCorrection = held_world_effector_delta(
+        evaluationOrigin, meshOffset, 1.25f, ladderRotation, settledRoot);
+    CHECK(close(ladderCorrection, {-6, 2, -25}));
+    CHECK(close(anchor + ladderCorrection + (settledRoot - evaluationRoot), anchor));
+    CHECK(close(held_world_effector_delta(evaluationOrigin, meshOffset, 1.25f, ladderRotation, evaluationRoot), {}));
+    CHECK(close(held_world_effector_delta(evaluationOrigin, meshOffset, 1.25f, ladderRotation, {11, 30, 3100}), {}));
     CHECK(close(step_effector_delta(0.f, 1.f, {0,0,0,1}), {}));
     CHECK(close(step_effector_delta(4.49f, 1.f, {0,0,0,1}), {0,0,-4.49f * .78f}));
     CHECK(close(step_effector_delta(-6.f, 2.f, {0,0,0,1}), {0,0,3.f * .78f}));

@@ -367,6 +367,11 @@ public sealed unsafe class BatarangHandThrow : Script
                 Reset();
                 return;
             }
+            if (EnemyGrabHandler.IsPlayerGrabbed || DualTakedownGrab.IsActive)
+            {
+                Reset();
+                return;
+            }
             pc.GetPlayerViewPoint(out _, out Rotator view);
             if (_variantThrow != null && now >= _variantThrowUntil)
                 Unequip("variant launch finished", false);

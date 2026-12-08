@@ -153,6 +153,7 @@ internal sealed class LadderLegPose
         if (rungs.Length < 2 || _direction == 0) return;
         var matrix = hold.LadderToWorld;
         int direction = travel * _direction >= 0f ? _direction : -_direction;
+        Vector3 toeLiftAxis = Vector3.Normalize(Vector3.Cross(-hold.LadderOutward, Vector3.UnitZ));
         for (int side = 0; side < 2; side++)
         {
             if (!_footReady[side] || _footTargets[side] is not { IsValid: true } limb ||
@@ -165,8 +166,10 @@ internal sealed class LadderLegPose
             // the two knees when both feet are on neighboring rungs.
             var kneePole = (step.Ankle + new Vector3(hold.LadderSide * (side == 0 ? -8f : 8f), -hold.LadderSide * 39f, 28f));
             limb.JointTargetLocation = Vector3.Transform(kneePole, matrix);
-            boot.BoneRotation = GadgetPoseOverride.ToRotator(_plantedRotation[side]);
-            _bootWeight[side] = step.Planted;
+            float toeLift = (1f - step.Planted) * (10f * MathF.PI / 180f);
+            Quaternion bootRotation = Quaternion.CreateFromAxisAngle(toeLiftAxis, toeLift) * _plantedRotation[side];
+            boot.BoneRotation = GadgetPoseOverride.ToRotator(bootRotation);
+            _bootWeight[side] = float.Lerp(.7f, 1f, step.Planted);
         }
     }
 

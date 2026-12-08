@@ -581,7 +581,7 @@ void publish_image_quads(akvr::AtomicSnapshot<ImageQuads<Size>>& destination,
 
 extern "C" __declspec(dllexport) void akvr_publish_combat_cues_v2(const float* vertices, unsigned count)
 {
-    publish_image_quads(counterCues, vertices, count, 63);
+    publish_image_quads(counterCues, vertices, count, 69);
 }
 
 extern "C" __declspec(dllexport) void akvr_publish_forearm_icons(const float* vertices, unsigned count)
@@ -706,6 +706,22 @@ extern "C" __declspec(dllexport) void akvr_batarang_chest_cue_v2(
     // x/y/z are the chest offset from the pawn root sampled by the script.
     chestCue.publish({{x, y, z}, yaw, units, pawn ? GetTickCount64() : 0, pawn});
 }
+
+namespace {
+    std::atomic<float> nativeBatarangHalfWidth{0.f};
+    std::atomic<bool> nativeBatarangHalfWidthDirty{false};
+}
+
+float akvr_batarang_native_half_width() { return nativeBatarangHalfWidth.load(std::memory_order_relaxed); }
+
+void akvr_batarang_native_half_width_set(float halfWidth, bool measured)
+{
+    if (!std::isfinite(halfWidth) || halfWidth < .003f || halfWidth > .3f) return;
+    const float old = nativeBatarangHalfWidth.exchange(halfWidth, std::memory_order_relaxed);
+    if (measured && std::fabs(halfWidth - old) > old * .02f) nativeBatarangHalfWidthDirty.store(true);
+}
+
+bool akvr_batarang_native_half_width_save_take() { return nativeBatarangHalfWidthDirty.exchange(false); }
 
 namespace { akvr::AtomicSnapshot<BatarangEmblemTuning> emblemTuning; }
 

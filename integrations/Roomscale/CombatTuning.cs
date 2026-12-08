@@ -11,12 +11,25 @@ namespace AKVRRoomscale;
 // Edit akvr_combat_tuning.json beside BatmanAK.exe while the game runs; it is re-read every 500 ms.
 internal sealed class CombatTuningValues
 {
+    // Glide kick distances in Knight units (100 per metre), speed in units/second.
+    public float KickApproachShort = 0, KickApproachAbove = 0;
+    public float KickStandardShort = 75, KickStandardAbove = 50;
+    public float KickSteepShort = 50, KickSteepAbove = 125;
+    public float KickDropShort = 25, KickDropAbove = 150;
+    public float KickApproachRight = 0, KickStandardRight = 0, KickSteepRight = 0, KickDropRight = 0;
+    public float KickPrepareRange = 1500, KickImpactRange = 250, KickHomingSpeed = 1500;
+    public float KickContactPhase = .5f, KickTimeline = 0;
     // Swing acceptance (PunchDetector: speed 1.0, travel 0.15, cooldown 0.50 s).
     public float FistGrip = 0.50f;
     public float PunchMinSpeed = 2.00f;       // m/s at completion. Real punches log 3-6 m/s; slow pushes 1-1.7 m/s
     public float PunchMinTravel = 0.15f;      // m, straight-line travel from the guard position
-    public float SwingMinSpeed = 2.00f;       // m/s along the arrow direction
+    public float SwingMinSpeed = 2.00f;       // m/s peak hand speed reached during the arrow swing
     public float SwingMinTravel = 0.15f;      // m along the arrow direction
+    public float SwingAlongMinSpeed = 1.20f;  // m/s the hand must still carry along the arrow when the travel completes
+    // Hit indicator location (combo prompts only). Distances in metres.
+    public float IndicatorLocationTolerance = 0.40f; // full swings must pass this close to the indicator as seen from the eye (0 = ignore location)
+    public float IndicatorPassRadius = 0.22f;        // a fist path through this radius of the indicator is a slide-through hit
+    public float PassThroughMinTravel = 0.07f;       // m of travel in the prompt's direction a slide-through still needs
     public float HandCooldownSeconds = 0.50f; // per hand, after a committed strike
     public float BeatdownMinSpeed = 1.80f;    // beatdown punches: slightly lower, they come fast and short
     public float BeatdownMinTravel = 0.15f;
@@ -25,6 +38,8 @@ internal sealed class CombatTuningValues
     // Combo rhythm (IsGoodPunch minimum time 0.31 s normal, 0.08 s beatdown).
     public float MinMoveSeconds = 0.31f;
     public float BeatdownMinMoveSeconds = 0.08f;
+    public float BeatdownTotalHits = 8f;       // Cape-Stun Beatdown punches after opener (Shadow: 8 = 4 fill + 4..1)
+    public float BeatdownCountdownStart = 4f;  // Remaining hits where filled ring reveals 4->3->2->1 countdown
 
     // Contact: the hit lands when the fist decelerates, not the frame the swing is recognised.
     public float ContactDecelRatio = 0.55f;   // contact once speed falls below this share of the stroke's peak
@@ -53,6 +68,17 @@ internal sealed class CombatTuningValues
     public float HapticKoFade = 0.35f;
     public float HapticCounterSeconds = 0.50f;
     public float HapticCounterFade = 0.20f;
+
+    // Ground Takedown (Shadow build 350961 BsAI_GroundTakedown_04).
+    public float GroundKnockdownStunSeconds = 4.80f;        // Usable stunned-on-floor window after eligible knockdowns
+    public float GroundTakedownMinSpeed = 1.35f;            // Named Shadow ground-specific hand-speed literal (m/s)
+    public float GroundTakedownMinTravel = 0.11f;           // Minimum punch travel (m) toward downed enemy
+    public float GroundTakedownMultiMinMoveSeconds = 0.16f; // Minimum cadence between accepted ground follow-up hits
+    public float GroundTakedownHammerMinSpeed = 1.35f;      // Downward hammer speed threshold per hand (m/s)
+    public float GroundTakedownHammerMinTravel = 0.12f;     // Downward hammer travel threshold per hand (m)
+    public float GroundTakedownHammerPairWindowMs = 380f;   // Tunable pairing tolerance between L & R hammer finishes
+    public float GroundTakedownStepTimeoutMs = 2600f;       // Extended timeout per step before clean release
+    public float GroundTakedownCrouchDropCm = 66f;          // Floor-level kneeling crouch framing right over enemy chest & face
 }
 
 internal enum ImpactKind { Regular, Critical, Knockout, Counter }
@@ -135,7 +161,7 @@ internal static class CombatTuning
                 continue;
             }
             if (property.Value.ValueKind != JsonValueKind.Number || !property.Value.TryGetSingle(out float number) ||
-                !float.IsFinite(number) || number < 0f)
+                !float.IsFinite(number) || (number < 0f && field.Name is not ("KickApproachRight" or "KickStandardRight" or "KickSteepRight" or "KickDropRight")))
             {
                 warnings.Add($"{property.Name} must be a non-negative number");
                 continue;

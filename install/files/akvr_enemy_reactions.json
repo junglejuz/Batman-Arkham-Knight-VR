@@ -141,7 +141,7 @@
       "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
-      "damage": 2.5,
+      "damage": 2,
       "pushPower": 0,
       "sideThrow": 0,
       "liftPower": 0,
@@ -161,15 +161,55 @@
       "adaptiveEnabled": true,
       "reactionVariants": [
         {
-          "phase": "Knockout",
+          "phase": "FollowUp",
           "side": "Any",
           "zone": "Any",
           "choice": {
-            "clip": "AKVR_Shadow_BsAi_KDwn_StraightBack",
+            "clip": "AKVR_Shadow_BsAi_Combo_BeatDown_Chest",
             "mirror": false,
             "start": 0,
             "end": 0,
-            "turn": 0
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "FollowUp",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_Combo_BeatDown_Head",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "FollowUp",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_020_ChestPunch",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
+          }
+        },
+        {
+          "phase": "FollowUp",
+          "side": "Any",
+          "zone": "Any",
+          "choice": {
+            "clip": "AKVR_Shadow_BsAi_030_Gutpunch",
+            "mirror": false,
+            "start": 0,
+            "end": 0,
+            "turn": 0,
+            "inPlace": true
           }
         },
         {
@@ -177,7 +217,7 @@
           "side": "Any",
           "zone": "Any",
           "choice": {
-            "clip": "AKVR_Shadow_BsAi_Combo_4Hit_02_Knockout",
+            "clip": "AKVR_Shadow_BsAi_KDwn_StraightBack",
             "mirror": false,
             "start": 0,
             "end": 0,
@@ -192,16 +232,16 @@
       "targetBone": "Auto",
       "startAnimation": "",
       "animation": {
-        "clip": "Beatdown_Strike_End_05",
+        "clip": "AKVR_Shadow_BsAi_KDwn_StraightBack",
         "mirror": false,
-        "start": 0.55,
+        "start": 0,
         "end": 0,
         "turn": 0
       },
       "endAnimation": "",
       "animationToLeft": "",
       "animationToRight": "",
-      "damage": 9,
+      "damage": 12,
       "pushPower": 340,
       "sideThrow": 0,
       "liftPower": 110,
@@ -229,21 +269,7 @@
             "mirror": false,
             "start": 0,
             "end": 0,
-            "turn": 0,
-            "inPlace": true
-          }
-        },
-        {
-          "phase": "Knockout",
-          "side": "Any",
-          "zone": "Any",
-          "choice": {
-            "clip": "AKVR_Shadow_BsAi_Combo_4Hit_02_Knockout",
-            "mirror": false,
-            "start": 0,
-            "end": 0,
-            "turn": 0,
-            "inPlace": true
+            "turn": 0
           }
         },
         {
@@ -255,8 +281,7 @@
             "mirror": false,
             "start": 0,
             "end": 0,
-            "turn": 0,
-            "inPlace": true
+            "turn": 0
           }
         }
       ]
@@ -754,12 +779,10 @@
       "animation": {
         "clip": "AKVR_Shadow_BsAi_Batclaw_Followup_010_PunchTo",
         "mirror": false,
-        "start": 0,
+        "start": 0.14,
         "end": 0,
-        "turn": -28,
-        "offsetX": 8,
-        "offsetY": -16,
-        "inPlace": true
+        "turn": -22,
+        "offsetY": -10
       },
       "endAnimation": "",
       "animationToLeft": "",
@@ -772,7 +795,7 @@
       "impulseVertical": 0,
       "liftHeight": 0,
       "floatMs": 1450,
-      "slowMo": 0.26,
+      "slowMo": 0.2,
       "flipPitch": 0,
       "flipRoll": 0,
       "flipMs": 220,
@@ -792,9 +815,8 @@
         "mirror": false,
         "start": 0,
         "end": 0,
-        "turn": -28,
-        "offsetX": 8,
-        "offsetY": -16
+        "turn": -22,
+        "offsetY": -10
       },
       "endAnimation": "",
       "animationToLeft": "",

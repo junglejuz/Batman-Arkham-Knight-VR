@@ -43,7 +43,11 @@ public sealed class PauseMenuObserver : Script
                 Debug.Log("AKVR pause observer: unsupported executable");
                 return;
             }
-            if (overrideEnabled) _packagedMenu = PackagedPauseMenu.Load(directory);
+            if (overrideEnabled)
+            {
+                _packagedMenu = PackagedPauseMenu.Load(directory);
+                if (_packagedMenu != null) TakedownHighlight.Load(directory);
+            }
         }
         catch (IOException)
         {
@@ -58,10 +62,15 @@ public sealed class PauseMenuObserver : Script
 
     public override void OnEnterGame() => Detach();
 
-    public override void OnUnload() => Detach();
+    public override void OnUnload()
+    {
+        TakedownHighlight.Unload();
+        Detach();
+    }
 
     private void Detach()
     {
+        TakedownHighlight.Restore();
         if (_controller is { IsValid: true } && _pausedTick != null)
             _controller.DetachScriptComponent(_pausedTick);
         _controller = null;
@@ -82,6 +91,8 @@ public sealed class PauseMenuObserver : Script
             _pausedTick = new ObservePausedController(Observe);
             controller.AttachScriptComponent(_pausedTick);
         }
+        if (_packagedMenu != null && controller.Pawn is RPawnPlayer player)
+            TakedownHighlight.Update(player);
         Observe(controller);
     }
 

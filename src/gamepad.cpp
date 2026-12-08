@@ -265,6 +265,7 @@ extern "C" __declspec(dllexport) const char* akvr_pad_route()
 
 void akvr_gamepad_set_menu(bool on) { g_menu = on; }
 bool akvr_gamepad_menu()            { return g_menu; }
+extern "C" __declspec(dllexport) int akvr_ladder_tuning_menu() { return g_menu ? 1 : 0; }
 
 void akvr_gamepad_poll_menu()
 {

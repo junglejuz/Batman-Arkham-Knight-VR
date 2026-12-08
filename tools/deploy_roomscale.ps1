@@ -23,7 +23,7 @@ foreach ($export in 'akvr_forearm_settings','akvr_forearm_beam_enabled','akvr_fo
     if (-not (Test-ModExport $dll $export)) { throw "The forearm wheel requires $export. Rebuild the combined runtime." }
 }
 if (Test-ModExport $dll 'akvr_forearm_map_active') { throw 'The combined runtime still contains the paused forearm map. Rebuild it before deployment.' }
-foreach ($export in 'akvr_script_camera_finalize','akvr_roomscale_api_version','akvr_roomscale_prepare','akvr_roomscale_complete','akvr_roomscale_helper_report','akvr_body_follow_query','akvr_body_follow_observe','akvr_arm_ik_evaluate','akvr_direct_head_pose_read_v1','akvr_batmobile_battle_camera','akvr_batmobile_battle_ray','akvr_batmobile_battle_depth','akvr_batmobile_battle_hit','akvr_arm_ik_read_battle_switch_grip','akvr_batmobile_cockpit_driver') {
+foreach ($export in 'akvr_glide_kick_input','akvr_script_camera_finalize','akvr_roomscale_api_version','akvr_roomscale_prepare','akvr_roomscale_complete','akvr_roomscale_helper_report','akvr_body_follow_query','akvr_body_follow_observe','akvr_arm_ik_evaluate','akvr_direct_head_pose_read_v1','akvr_batmobile_battle_camera','akvr_batmobile_battle_ray','akvr_batmobile_battle_depth','akvr_batmobile_battle_hit','akvr_arm_ik_read_battle_switch_grip','akvr_batmobile_cockpit_driver','akvr_combat_crouch_drop_v1') {
     if (-not (Test-ModExport $dll $export)) { throw "Built payload lacks $export; run tools/validate_input.ps1 first." }
 }
 $updates = @(
@@ -68,6 +68,13 @@ $updates = @(
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CounterIndicators.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CounterIndicators.cs'); Name='CounterIndicators.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\FreeflowContact.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\FreeflowContact.cs'); Name='FreeflowContact.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\ShadowEnemyAi.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ShadowEnemyAi.cs'); Name='ShadowEnemyAi.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyGrabHandler.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyGrabHandler.cs'); Name='EnemyGrabHandler.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\DualTakedownMath.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\DualTakedownMath.cs'); Name='DualTakedownMath.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\DualTakedownGrab.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\DualTakedownGrab.cs'); Name='DualTakedownGrab.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\GroundTakedownMath.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\GroundTakedownMath.cs'); Name='GroundTakedownMath.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\GroundTakedownController.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\GroundTakedownController.cs'); Name='GroundTakedownController.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\EnemyGlideKick.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\EnemyGlideKick.cs'); Name='EnemyGlideKick.cs' },
+    @{ Source=(Join-Path $repo 'integrations\Roomscale\BatmanGestureAnimation.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\BatmanGestureAnimation.cs'); Name='BatmanGestureAnimation.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\MotionCombat.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\MotionCombat.cs'); Name='MotionCombat.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\CombatTuning.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\CombatTuning.cs'); Name='CombatTuning.cs' },
     @{ Source=(Join-Path $repo 'integrations\Roomscale\ImpactFeedback.cs'); Target=(Join-Path $GameRoot 'BmGame\Scripts\AKVRRoomscale\ImpactFeedback.cs'); Name='ImpactFeedback.cs' },
@@ -94,6 +101,18 @@ if (Test-Path -LiteralPath $hudAssetsDir -PathType Container) {
         $updates += @{ Source=$asset.FullName; Target=(Join-Path $bin "akvr_assets\hud\$($asset.Name)"); Name="hud-$($asset.Name)" }
     }
 }
+$enemyClipsDir = Join-Path $repo 'install\files\akvr_imported_enemy_clips'
+if (Test-Path -LiteralPath $enemyClipsDir -PathType Container) {
+    foreach ($clip in Get-ChildItem -LiteralPath $enemyClipsDir -Filter 'AKVR_Shadow_BsAi_GT_*.json' -File) {
+        $updates += @{ Source=$clip.FullName; Target=(Join-Path $bin "akvr_imported_enemy_clips\$($clip.Name)"); Name="enemyclip-$($clip.Name)" }
+    }
+}
+$batmanClipsDir = Join-Path $repo 'install\files\akvr_batman_gesture_clips'
+if (Test-Path -LiteralPath $batmanClipsDir -PathType Container) {
+    foreach ($clip in Get-ChildItem -LiteralPath $batmanClipsDir -File | Where-Object { $_.Name -eq 'CH_Btmn_010_GroundTakedownPose.json' -or $_.Name -like 'CH_Btmn_GlideKick_*.json' }) {
+        $updates += @{ Source=$clip.FullName; Target=(Join-Path $bin "akvr_batman_gesture_clips\$($clip.Name)"); Name="batmanclip-$($clip.Name)" }
+    }
+}
 if (!$hasLegacyBatmobile) {
     foreach ($name in 'BatmobileCamera.cs','BatmobileCameraState.cs') {
         $updates += @{ Source=(Join-Path $repo "integrations\Roomscale\$name"); Target=(Join-Path $GameRoot "BmGame\Scripts\AKVRRoomscale\$name"); Name=$name }
@@ -106,9 +125,13 @@ if ($ArmRegistrationPayload) {
     }
     $updates += @{ Source=$ArmRegistrationPayload; Target=(Join-Path $bin 'plugins\AkvrArmRegistration.asi'); Name='AkvrArmRegistration.asi' }
 }
+# The tuner writes live player settings. Install its defaults only when the tune is missing.
+if (Test-Path -LiteralPath (Join-Path $bin 'akvr_combat_tuning.json') -PathType Leaf) {
+    $updates = @($updates | Where-Object { $_.Name -ne 'akvr_combat_tuning.json' })
+}
 $preserved = @{}
 foreach ($relative in 'Binaries\Win64\dinput8.dll','Binaries\Win64\XINPUT9_1_0.dll','Binaries\Win64\openvr_api.dll',
-    'Binaries\Win64\akvr_settings.ini','Binaries\Win64\akvr_batmobile_handles.txt','Binaries\Win64\sdk','Binaries\Win64\plugins','BmGame\Scripts','BmGame\Mods') {
+    'Binaries\Win64\akvr_settings.ini','Binaries\Win64\akvr_combat_tuning.json','Binaries\Win64\akvr_batmobile_handles.txt','Binaries\Win64\sdk','Binaries\Win64\plugins','BmGame\Scripts','BmGame\Mods') {
     $path = Join-Path $GameRoot $relative
     if (-not (Test-Path -LiteralPath $path)) { continue }
     $files = if (Test-Path -LiteralPath $path -PathType Container) { Get-ChildItem -LiteralPath $path -File -Recurse } else { Get-Item -LiteralPath $path }

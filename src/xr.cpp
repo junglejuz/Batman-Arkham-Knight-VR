@@ -3172,7 +3172,7 @@ static void prepare_forearm_icon_views() {
 }
 
 static ID3D11ShaderResourceView *combat_cue_srv(unsigned kind) {
-  static constexpr unsigned kCombatCueCount = 64;
+  static constexpr unsigned kCombatCueCount = 70;
   static ID3D11ShaderResourceView *views[kCombatCueCount]{};
   if (kind >= kCombatCueCount) return nullptr;
   auto &view = views[kind];
@@ -3212,6 +3212,12 @@ static ID3D11ShaderResourceView *combat_cue_srv(unsigned kind) {
     L"punch_ring_anim.png",
     L"batclaw_cable.png",
     L"batclaw_pull_arrow.png",
+    L"grab_break_arc.png",
+    L"dual_grab_border.png",
+    L"dual_grab_hand.png",
+    L"dual_lift_up.png",
+    L"beatdown_ring.png",
+    L"beatdown_fill.png",
   };
   if (auto *loaded = load_hud_png(L"combat", kCueFiles[kind])) {
     view = loaded;
@@ -3228,9 +3234,12 @@ static ID3D11ShaderResourceView *combat_cue_srv(unsigned kind) {
       if (kind == 0 || kind == 9 || kind == 10) {
         if (dy < 3.f && fabsf(dx) > 2.5f)
           line = fminf(fabsf(radius - 19.f), fabsf(radius - 13.f));
-      } else if (kind == 1 || kind == 6 || kind == 11) {
+      } else if (kind == 1 || kind == 6 || kind == 11 || kind == 68) {
         line = fabsf(radius - 16.f);
         if (kind == 6 && radius < 6.f) line = 0.f;
+        if (kind == 68) line = fminf(line, fabsf(radius - 9.f));
+      } else if (kind == 69) {
+        line = radius <= 18.f ? 0.f : 99.f;
       } else if (kind == 2 || kind == 3) {
         const float sweep = (kind == 2 ? -dx : dx) + fabsf(dy) * .75f;
         if (fabsf(dy) < 16.f) line = fminf(fabsf(sweep - 10.f), fabsf(sweep + 2.f));
@@ -3406,6 +3415,13 @@ static constexpr float kGadgetReticleOuterRadius = .94f;
 // Chest draws may have no native aiming widget to sample.
 static constexpr float kBatarangUnmeasuredHalfWidth = .0262f;
 
+// Arkham Shadow Batarang reticle (tools/bake_shadow_reticle.py): static wings+ring, plus a braces layer that
+// swings about the centre (Shadow's _BracesRot). Timings measured from a Shadow capture.
+static constexpr float kShadowReticleInkWidth = 1.f;   // wing tips touch the texture edges
+static constexpr float kShadowBracesAngleDeg = 21.f;   // hold pose, each side of rest
+static constexpr float kShadowBracesHoldSec = 2.f;
+static constexpr float kShadowBracesSwingSec = 1.2f;
+
 static ID3D11ShaderResourceView *batarang_indicator_srv(bool chest) {
   static ID3D11ShaderResourceView *views[2]{};
   auto &srv = views[chest ? 1 : 0];
@@ -3473,6 +3489,30 @@ static ID3D11ShaderResourceView *batarang_indicator_srv(bool chest) {
     texture->Release();
   }
   return srv;
+}
+
+// Both layers or neither; null keeps the procedural Batarang art.
+static ID3D11ShaderResourceView *shadow_reticle_srv(bool braces) {
+  static ID3D11Device *loadedDevice = nullptr;
+  static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> views[2];
+  if (g_device && loadedDevice != g_device) {
+    loadedDevice = g_device;
+    views[0].Attach(load_hud_png(L"combat", L"reticle_batarang_base.png"));
+    views[1].Attach(load_hud_png(L"combat", L"reticle_batarang_braces.png"));
+  }
+  if (!views[0] || !views[1]) return nullptr;
+  return views[braces ? 1 : 0].Get();
+}
+
+// Hold at +angle, eased swing to -angle, hold, swing back; starts on the first hold pose.
+static float shadow_braces_angle(ULONGLONG elapsedMs) {
+  constexpr float half = kShadowBracesHoldSec + kShadowBracesSwingSec;
+  const float t = std::fmod(float(elapsedMs) * .001f, 2.f * half);
+  const float local = t < half ? t : t - half;
+  float s = std::clamp((local - kShadowBracesHoldSec) / kShadowBracesSwingSec, 0.f, 1.f);
+  s = s * s * (3.f - 2.f * s);
+  const float from = t < half ? 1.f : -1.f;
+  return from * (1.f - 2.f * s) * kShadowBracesAngleDeg * 3.14159265f / 180.f;
 }
 
 void draw_batarang_emblem_preview(const BatarangEmblemTuning& tuning) {
@@ -4020,9 +4060,16 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   static float drawnBatarangHalfWidth = kBatarangUnmeasuredHalfWidth;
   static bool batarangWasDrawn = false;
   const bool batarangDrawn = haveBatarangFocus || (stockBatarang && akvr_gadget_reticle_active());
-  if (batarangDrawn && !batarangWasDrawn)
-    drawnBatarangHalfWidth = nativeBatarangHalfWidth > 0.f ? nativeBatarangHalfWidth : kBatarangUnmeasuredHalfWidth;
+  static ULONGLONG batarangShownMs = 0;
+  if (batarangDrawn && !batarangWasDrawn) {
+    // This session's measurement, else the one saved in akvr_settings.ini, else the fallback.
+    const float savedHalfWidth = akvr_batarang_native_half_width();
+    drawnBatarangHalfWidth = nativeBatarangHalfWidth > 0.f ? nativeBatarangHalfWidth :
+        savedHalfWidth > 0.f ? savedHalfWidth : kBatarangUnmeasuredHalfWidth;
+    batarangShownMs = GetTickCount64();
+  }
   batarangWasDrawn = batarangDrawn;
+  ID3D11ShaderResourceView *const shadowBase = shadow_reticle_srv(false);
   bool nativeReticleAtHit = false;   // GADGETRETICLE3: the game's gadget reticle hangs at the hit point (no ring then)
   using ReadPairVpFn = int (*)(float *); static ReadPairVpFn s_pairVp = nullptr;
   if (!cut && !trFull && !keyNow) {
@@ -4079,6 +4126,9 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         const float hudDistance = std::clamp(std::hypot(C.x-reticleHead[0], C.y-reticleHead[1],
             C.z-reticleHead[2]), .3f, 20.f);
         nativeBatarangHalfWidth = hw * extent.x / hudDistance;
+        // The first equip latched the saved size or the fallback before this sample existed; adopt it now and keep it.
+        if (batarangDrawn) drawnBatarangHalfWidth = nativeBatarangHalfWidth;
+        akvr_batarang_native_half_width_set(nativeBatarangHalfWidth, true);
         attachment_render::diag_log("native Batarang reticle extent=%.5f x %.5f, projected half-width=%.5f",
             extent.x, extent.y, nativeBatarangHalfWidth);
       }
@@ -4086,7 +4136,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     // Once the custom art is ready, the Batarang owns its overlay through native capture fades.
     const bool replaceBatarangSheet = !depthAvailable &&
         (batarangDrawn || (stockBatarang && halIsolatedReticle)) &&
-        batarang_indicator_srv(false);
+        (shadowBase || batarang_indicator_srv(false));
     if (!replaceBatarangSheet)
       aimSRV = nativeAimSheet ? s_aSRV : (depthAvailable ? gadget_reticle_srv() : nullptr);
     if (aimSRV) {
@@ -4283,6 +4333,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
   // GADGETRETICLE3: our own circle reticle at the aim ray's hit point (kept for chest Batarang; gadgets with native
   // reticles use only their native reticle in slot 63 without alternating with the circle).
   ID3D11ShaderResourceView *retSRV = nullptr; XrVector3f retCorner[4];
+  ID3D11ShaderResourceView *braceSRV = nullptr; XrVector3f braceCorner[4];
   const bool genericReticle = !nativeGadgetReticleOnly && !stockBatarang && !nativeReticleAtHit &&
       akvr_gadget_reticle_active() && akvr_gadget_wants_circle_reticle();
   if (!cut && !trFull && !keyNow && (batarangDrawn || genericReticle)) {
@@ -4317,15 +4368,31 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
         if (rl < 1e-3f) { right = quat_rotate(headPose.orientation, XrVector3f{1, 0, 0}); rl = 1.0f; }
         right = {right.x / rl, right.y / rl, right.z / rl};
         const XrVector3f up{right.y * to.z - right.z * to.y, right.z * to.x - right.x * to.z, right.x * to.y - right.y * to.x};
-        retSRV = batarangDrawn ? batarang_indicator_srv(false) : gadget_reticle_srv();
+        const bool shadowArt = batarangDrawn && shadowBase;
+        retSRV = shadowArt ? shadowBase : batarangDrawn ? batarang_indicator_srv(false) : gadget_reticle_srv();
         // Native width sets one uniform scale. The artwork keeps its authored aspect ratio.
         const float r = displayDist * (batarangDrawn
-            ? drawnBatarangHalfWidth / batarangReticleInkWidth : kGadgetReticleHalfAngle);
-        const XrVector3f Rr{right.x * r, right.y * r, right.z * r}, Ur{-up.x * r, -up.y * r, -up.z * r};
+            ? drawnBatarangHalfWidth / (shadowArt ? kShadowReticleInkWidth : batarangReticleInkWidth)
+            : kGadgetReticleHalfAngle);
+        // Corner 0 is uv (0,0); the Shadow PNGs store their top row first, so their texture-up is world up.
+        const float ru = shadowArt ? r : -r;
+        const XrVector3f Rr{right.x * r, right.y * r, right.z * r}, Ur{up.x * ru, up.y * ru, up.z * ru};
         retCorner[0] = {P.x - Rr.x + Ur.x, P.y - Rr.y + Ur.y, P.z - Rr.z + Ur.z};
         retCorner[1] = {P.x + Rr.x + Ur.x, P.y + Rr.y + Ur.y, P.z + Rr.z + Ur.z};
         retCorner[2] = {P.x - Rr.x - Ur.x, P.y - Rr.y - Ur.y, P.z - Rr.z - Ur.z};
         retCorner[3] = {P.x + Rr.x - Ur.x, P.y + Rr.y - Ur.y, P.z + Rr.z - Ur.z};
+        if (shadowArt) {
+          // Braces: same quad, turned about the view axis (positive = left brace raised, clockwise as seen).
+          braceSRV = shadow_reticle_srv(true);
+          const float a = shadow_braces_angle(GetTickCount64() - batarangShownMs);
+          const float ca = cosf(a), sa = sinf(a);
+          const XrVector3f Rb{Rr.x * ca - Ur.x * sa, Rr.y * ca - Ur.y * sa, Rr.z * ca - Ur.z * sa};
+          const XrVector3f Ub{Ur.x * ca + Rr.x * sa, Ur.y * ca + Rr.y * sa, Ur.z * ca + Rr.z * sa};
+          braceCorner[0] = {P.x - Rb.x + Ub.x, P.y - Rb.y + Ub.y, P.z - Rb.z + Ub.z};
+          braceCorner[1] = {P.x + Rb.x + Ub.x, P.y + Rb.y + Ub.y, P.z + Rb.z + Ub.z};
+          braceCorner[2] = {P.x - Rb.x - Ub.x, P.y - Rb.y - Ub.y, P.z - Rb.z - Ub.z};
+          braceCorner[3] = {P.x + Rb.x - Ub.x, P.y + Rb.y - Ub.y, P.z + Rb.z - Ub.z};
+        }
       }
     }
   }
@@ -4494,6 +4561,7 @@ bool hud_in_eyes_body(ID3D11Texture2D *sbs, const XrPosef &headPose) {
     };
     // The reticle uses stereo disparity for distance and stays visible over hands like native aim HUD.
     if (drawCue(retSRV, retCorner)) InterlockedIncrement(&g_gadgetReticleDraws);
+    if (braceSRV) drawCue(braceSRV, braceCorner);
     if (drawCue(stowSRV, stowCorner)) InterlockedIncrement(&g_gadgetStowDraws);
     if (seatWarning && drawCue(seatWarning,seatWarningCorner)) akvr_batmobile_recenter_warning_drawn();
     for (unsigned i = 0; i < combatCount; ++i) {

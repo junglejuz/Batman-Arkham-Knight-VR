@@ -63,6 +63,8 @@ package rs.ui
       
       internal var _Offset:uint = 10;
       
+      internal var _LastPerspState:int = -1;
+      
       public var _bDisableNavigation:Boolean = false;
       
       public function Menu()
@@ -701,6 +703,84 @@ package rs.ui
          }
       }
       
+      internal function SyncTeamTakedownRow() : void
+      {
+         var _loc1_:ListItem = getChildByName("PERSPECTIVE") as ListItem;
+         var _loc2_:ListItem = getChildByName("TEAM TAKEDOWN CAMERA") as ListItem;
+         if(_loc1_ == null || _loc2_ == null)
+         {
+            return;
+         }
+         if(_loc1_._State == this._LastPerspState)
+         {
+            return;
+         }
+         this._LastPerspState = _loc1_._State;
+         var _loc3_:Boolean = _loc1_._State == 1;
+         var _loc4_:MovieClip = this._FocusIndex >= 0 && this._FocusIndex < this._MenuItems.length ? this._MenuItems[this._FocusIndex] : null;
+         var _loc5_:MovieClip = this._PrevFocusIndex >= 0 && this._PrevFocusIndex < this._MenuItems.length ? this._MenuItems[this._PrevFocusIndex] : null;
+         var _loc6_:int = this._MenuItems.indexOf(_loc2_);
+         if(_loc3_)
+         {
+            _loc2_.alpha = 1;
+            _loc2_.Disabled = false;
+            _loc2_._ItemText.text = _loc2_._Names[_loc2_._State];
+            _loc2_._LeftClicker.visible = _loc2_._State > 0;
+            _loc2_._RightClicker.visible = _loc2_._State < _loc2_._Names.length - 1;
+            if(_loc6_ < 0)
+            {
+               var _loc7_:int = this._MenuItems.indexOf(_loc1_);
+               if(_loc7_ >= 0)
+               {
+                  this._MenuItems.splice(_loc7_ + 1,0,_loc2_);
+               }
+               else
+               {
+                  this._MenuItems.push(_loc2_);
+               }
+            }
+         }
+         else
+         {
+            if(_loc4_ == _loc2_)
+            {
+               _loc2_.Contents.gotoAndStop("up");
+               _loc2_.Update(false);
+               _loc4_ = _loc1_;
+            }
+            if(_loc5_ == _loc2_)
+            {
+               _loc5_ = _loc1_;
+            }
+            _loc2_.alpha = 0.5;
+            _loc2_.Disabled = true;
+            _loc2_._ItemText.text = "3rd Person";
+            _loc2_._LeftClicker.visible = false;
+            _loc2_._RightClicker.visible = false;
+            if(_loc6_ >= 0)
+            {
+               this._MenuItems.splice(_loc6_,1);
+            }
+         }
+         if(_loc4_ != null)
+         {
+            var _loc8_:int = this._MenuItems.indexOf(_loc4_);
+            if(_loc8_ >= 0)
+            {
+               this._FocusIndex = _loc8_;
+               this._LastFocusUID = _loc4_.GetUID();
+            }
+         }
+         if(_loc5_ != null)
+         {
+            var _loc9_:int = this._MenuItems.indexOf(_loc5_);
+            if(_loc9_ >= 0)
+            {
+               this._PrevFocusIndex = _loc9_;
+            }
+         }
+      }
+      
       public function OnEnterFrame(param1:Event) : *
       {
          if(!this._AllMenuItems.length)
@@ -720,16 +800,21 @@ package rs.ui
             this.AddListItem(32012,"PICTURE SHARPENING (LIVE)",">Off<,>10%<,>20%<,>30%<,>40%<,>50%<,>60%<,>70%<,>80%<,>90%<,>100%<",false,"");
             this.AddListItem(32009,"TEXTURE SHARPNESS (LIVE)",">Off<,>Full<,>Mild<",false,"");
             this.AddListItem(32010,"PERSPECTIVE",">3rd Person<,>1st Person<",false,"");
+            this.AddListItem(32014,"TEAM TAKEDOWN CAMERA",">1st Person<,>3rd Person<",false,"");
+            this.AddListItem(32015,"SHOW BLUE TAKEDOWN HIGHLIGHT",">Off<,>On<",false,"");
             this.AddSlider(32013,"HAND SMOOTHING",1,true,false,"");
             this.AddListItem(32011,"CPU PHYSX (RESTART)",">Off<,>On<",false,"");
-            this.AddButton(32014,"MOVEMENT VIGNETTE",false,false,true,"");
+            this.AddButton(32018,"MOVEMENT VIGNETTE",false,false,true,"");
             this.SetButtonExponent("MOVEMENT VIGNETTE","Coming Later","");
-            this.AddButton(32015,"SNAP TURN",false,false,true,"");
+            this.AddButton(32019,"SNAP TURN",false,false,true,"");
             this.SetButtonExponent("SNAP TURN","Coming Later","");
+            this._LastPerspState = -1;
+            this.SyncTeamTakedownRow();
             this.SetupIntro();
             this.SetInitialFocus();
             ExternalInterface.call("XI_Set",32000,"AKVR",1);
          }
+         this.SyncTeamTakedownRow();
          if(this._PrevFocusIndex != this._FocusIndex)
          {
             if(this._PrevFocusIndex >= 0)

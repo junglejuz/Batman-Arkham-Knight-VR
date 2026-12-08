@@ -10,7 +10,7 @@ namespace {
 struct CameraAnchor { akvr::ik::Vec3 position; uint32_t valid; };
 struct Frame { akvr::ik::Target hands[2]; uint32_t generation; CameraAnchor camera; float units, baseYaw;
     akvr::ik::FingerPose fingers[2]; unsigned fingerMask; uint32_t fingerEpoch;
-    float ladderHeight[2], ladderSqueeze[2]; unsigned ladderMask; };
+    akvr::ik::Vec3 ladderPosition[2]; float ladderSqueeze[2]; unsigned ladderMask; };
 struct ViewSample { akvr::ik::ArmView view; uint64_t tick; uint32_t generation; };
 struct CockpitSample { akvr::ik::CockpitArmView view; uint64_t tick; uint32_t generation; };
 akvr::AtomicSnapshot<CockpitSample> cockpitView;
@@ -33,6 +33,42 @@ std::atomic<float> upperRoll[2]{};
 std::atomic<uint32_t> generation{0};
 std::atomic<unsigned> rigMask{0},solves{0},clamps{0};
 std::atomic<uint64_t> helperTick{0};
+akvr::AtomicSnapshot<akvr::ik::DualHoldTuning> dualHoldTuning;
+std::atomic<bool> dualHoldTuningSet{false};
+}
+akvr::ik::DualHoldTuning akvr_dual_hold_tuning_get() {
+    akvr::ik::DualHoldTuning out{};
+    if (!dualHoldTuningSet.load(std::memory_order_acquire)) return out;
+    dualHoldTuning.read(out);
+    return out;
+}
+void akvr_dual_hold_tuning_set(const akvr::ik::DualHoldTuning& value) {
+    akvr::ik::DualHoldTuning clamped = value;
+    auto clampVec = [](float v[3], float limit) {
+        for (int i = 0; i < 3; ++i)
+            v[i] = std::isfinite(v[i]) ? std::clamp(v[i], -limit, limit) : 0.f;
+    };
+    clampVec(clamped.overallPos, 40.f);
+    clampVec(clamped.overallRot, 120.f);
+    for (int side = 0; side < 2; ++side) {
+        clampVec(clamped.handPos[side], 30.f);
+        clampVec(clamped.handRot[side], 90.f);
+    }
+    clamped.standoffCm = std::isfinite(clamped.standoffCm)
+        ? std::clamp(clamped.standoffCm, 50.f, 115.f) : 74.f;
+    dualHoldTuning.publish(clamped);
+    dualHoldTuningSet.store(true, std::memory_order_release);
+}
+extern "C" __declspec(dllexport) void akvr_dual_hold_tuning_read(float* out19) {
+    if (!out19) return;
+    const auto t = akvr_dual_hold_tuning_get();
+    for (int i = 0; i < 3; ++i) out19[i] = t.overallPos[i];
+    for (int i = 0; i < 3; ++i) out19[3 + i] = t.overallRot[i];
+    for (int i = 0; i < 3; ++i) out19[6 + i] = t.handPos[0][i];
+    for (int i = 0; i < 3; ++i) out19[9 + i] = t.handRot[0][i];
+    for (int i = 0; i < 3; ++i) out19[12 + i] = t.handPos[1][i];
+    for (int i = 0; i < 3; ++i) out19[15 + i] = t.handRot[1][i];
+    out19[18] = t.standoffCm;
 }
 bool akvr_arm_ik_enabled() { return enabled.load(); }
 void akvr_arm_ik_enable(bool value) {
@@ -45,12 +81,19 @@ bool akvr_hand_gestures_enabled() { return handGestures.load(); }
 extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v4(akvr::hand_tuner::EditorV4* editor) {
     if (editor) *editor = akvr::hand_tuner::legacy_editor(akvr::hand_tuner::read());
 }
-extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v5(akvr::hand_tuner::Editor* editor) {
+extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v5(akvr::hand_tuner::EditorV5* editor) {
+    if (editor) *editor = akvr::hand_tuner::v5_editor(akvr::hand_tuner::read());
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_read_v6(akvr::hand_tuner::Editor* editor) {
     if (editor) *editor = akvr::hand_tuner::read();
 }
 extern "C" __declspec(dllexport) void akvr_ladder_palm_offset(
     unsigned surface, unsigned hand, akvr::hand_tuner::PalmOffset* offset) {
     if (offset) *offset = akvr::hand_tuner::palm_offset(surface, hand);
+}
+extern "C" __declspec(dllexport) void akvr_ladder_palm_angles(
+    unsigned surface, unsigned hand, akvr::hand_tuner::PalmOffset* angles) {
+    if (angles) *angles = akvr::hand_tuner::palm_offset(surface, hand, true);
 }
 extern "C" __declspec(dllexport) void akvr_hand_tuner_clipboard(
     unsigned request, unsigned status, unsigned gesture, const float* degrees, unsigned customBases) {
@@ -83,6 +126,12 @@ extern "C" __declspec(dllexport) void akvr_hand_tuner_family(const float* angles
             angles, captured, akvr::hand_tuner::legacyGestures));
 }
 extern "C" __declspec(dllexport) void akvr_hand_tuner_family_v5(const float* angles, unsigned captured,
+    akvr::hand_tuner::EditorV5* outgoing) {
+    if (angles && outgoing)
+        *outgoing = akvr::hand_tuner::v5_editor(exchange_hand_tuner_family(
+            angles, captured, akvr::hand_tuner::v5Gestures));
+}
+extern "C" __declspec(dllexport) void akvr_hand_tuner_family_v6(const float* angles, unsigned captured,
     akvr::hand_tuner::Editor* outgoing) {
     if (angles && outgoing)
         *outgoing = exchange_hand_tuner_family(angles, captured, akvr::hand_tuner::gestures);
@@ -236,15 +285,18 @@ void akvr_arm_ik_publish(const akvr::input::InputSnapshot& in,const XrSpaceLocat
     }
     f.units = units;
     f.baseYaw = base;
+    const auto ladderBasis = akvr::roomscale::Basis::from(ref, 0.f, units);
     if (cameraCenter && akvr::ik::finite(*cameraCenter)) f.camera = {*cameraCenter, 1};
     if(allowed&&in.ready&&in.focused) for(unsigned side=0;side<2;++side) {
         auto& target=f.hands[side]; target.sequence=in.sequence; target.sampleTime=in.time; target.tick=GetTickCount64();
         akvr::ik::make_target(head,in.hands[side].grip,ref,base,units,target);
         const auto& hand = in.hands[side];
         if (target.flags && hand.squeeze.active && std::isfinite(hand.squeeze.value)) {
-            f.ladderHeight[side] = hand.grip.value.position.y * units;
+            const auto& raw = hand.grip.value.position;
+            const auto planar = ladderBasis.world({raw.x, raw.z});
+            f.ladderPosition[side] = {planar.x, planar.z, raw.y * units};
             f.ladderSqueeze[side] = hand.squeeze.value;
-            if (std::isfinite(f.ladderHeight[side])) f.ladderMask |= 1u << side;
+            if (akvr::ik::finite(f.ladderPosition[side])) f.ladderMask |= 1u << side;
         }
         if (gesturesAllowed && gestures[side].sample(in.hands[side], f.fingers[side]) && target.flags)
             f.fingerMask |= 1u << side;
@@ -258,7 +310,22 @@ extern "C" __declspec(dllexport) int akvr_read_ladder_grip(unsigned side, float*
         f.generation != generation.load() || !(f.ladderMask & (1u << side))) return 0;
     const auto now = GetTickCount64(), tick = f.hands[side].tick;
     if (now < tick || now - tick > 100) return 0;
-    *height = f.ladderHeight[side];
+    *height = f.ladderPosition[side].z;
+    *squeeze = f.ladderSqueeze[side];
+    *epoch = f.generation;
+    return 1;
+}
+extern "C" __declspec(dllexport) int akvr_read_ladder_grip_v2(unsigned side, akvr::ik::Vec3* position,
+    float* squeeze, uint32_t* epoch, float* heading) {
+    Frame f{};
+    if (!position || !squeeze || !epoch || !heading || side > 1 || !drive.load() || !frame.read(f) ||
+        f.generation != generation.load() || !(f.ladderMask & (1u << side))) return 0;
+    const auto now = GetTickCount64(), tick = f.hands[side].tick;
+    if (now < tick || now - tick > 100) return 0;
+    ViewSample view{};
+    *heading = armView.read(view) && view.generation == f.generation &&
+        now >= view.tick && now - view.tick <= 100 ? view.view.heading : NAN;
+    *position = f.ladderPosition[side];
     *squeeze = f.ladderSqueeze[side];
     *epoch = f.generation;
     return 1;

@@ -186,6 +186,8 @@ void           akvr_projvr_diag2(float& origH, float& origV, float& postH, float
 // FIRSTPERSON 2026-10-11 (camera.cpp): the camera at Batman's head, like Batman City
 void        akvr_fp_set(bool on);
 bool        akvr_fp();
+void        akvr_dual_takedown_third_person_set(bool on);
+bool        akvr_dual_takedown_third_person();
 bool        akvr_fp_active();          // applied at the last camera update (Batman on foot, not a menu)
 bool        akvr_fp_level_view();      // fresh, ordinary first-person gameplay
 long        akvr_gadget_hand_frames();  // GADGETAIM: read-backs aimed at the hand ray

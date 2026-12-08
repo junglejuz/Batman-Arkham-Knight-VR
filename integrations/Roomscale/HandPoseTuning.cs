@@ -31,14 +31,14 @@ internal sealed class HandPoseLibrary
 {
     public HandPoseLibrary() { }
     public const int Version = 1;
-    internal const int GestureCount = 11, SmokeBomb = 8, LadderRung = 9, LadderRail = 10;
+    internal const int GestureCount = 12, SmokeBomb = 8, LadderRung = 9, LadderRail = 10, EnemyHold = 11;
     public int Format { get; set; } = Version;
     public HandPosePreset?[] Presets { get; set; } = new HandPosePreset?[GestureCount];
 
     internal static HandPoseLibrary Load(string directory)
     {
         var library = HandPoseFiles.Read<HandPoseLibrary>(directory, "poses.json");
-        if (library?.Format != Version || library.Presets?.Length is not (8 or 9 or GestureCount)) return new();
+        if (library?.Format != Version || library.Presets?.Length is not (8 or 9 or 11 or GestureCount)) return new();
         if (library.Presets.Length < GestureCount)
         {
             var upgraded = new HandPosePreset?[GestureCount];
@@ -198,13 +198,13 @@ public sealed unsafe class HandPoseTuning : Script
 
     private void Resolve(long now)
     {
-        if (now < _nextResolve || sizeof(Editor) != 2120) return;
+        if (now < _nextResolve || sizeof(Editor) != 2308) return;
         _nextResolve = now + 1000;
         foreach (string name in new[] { "dinput8Hooked.dll", "dinput8.dll", "version.dll" })
         {
             var module = GetModuleHandleW(name);
             if (module == 0) continue;
-            var read = GetProcAddress(module, "akvr_hand_tuner_read_v5");
+            var read = GetProcAddress(module, "akvr_hand_tuner_read_v6");
             var load = GetProcAddress(module, "akvr_hand_tuner_load");
             var report = GetProcAddress(module, "akvr_hand_tuner_result");
             var captured = GetProcAddress(module, "akvr_hand_tuner_captured");
@@ -218,7 +218,7 @@ public sealed unsafe class HandPoseTuning : Script
                 _clipboardFinger = saved.Finger;
             }
             PublishClipboard();
-            var exchange = GetProcAddress(module, "akvr_hand_tuner_family_v5");
+            var exchange = GetProcAddress(module, "akvr_hand_tuner_family_v6");
             if (exchange != 0) _exchange = Marshal.GetDelegateForFunctionPointer<ExchangeFamily>(exchange);
             _read = Marshal.GetDelegateForFunctionPointer<ReadEditor>(read);
             _report = Marshal.GetDelegateForFunctionPointer<ReportCapture>(report);

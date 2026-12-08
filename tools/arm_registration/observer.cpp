@@ -91,7 +91,7 @@ struct FingerFrame {
     std::array<FingerSlot, 256> slots;
     FingerOwners owners;
     uint64_t tick;
-    unsigned mask, slotCount;
+    unsigned mask, slotCount, ladderMask;
 };
 static_assert(sizeof(FingerRotation) == 12 && sizeof(FingerSlot) == 16 && sizeof(FingerOwners) == 56);
 FingerFrame fingerFrame{};
@@ -116,8 +116,19 @@ struct OrientationTarget {
     uint64_t binding;
     float meshZ = NAN;
     akvr::ik::Quat meshRot{};
-    bool hasMeshRot = false;
+    bool hasMeshRot = false, hasMeshOrigin = false;
+    akvr::ik::Vec3 meshOrigin{};
+    uintptr_t pawn = 0;
+    akvr::ik::Vec3 pawnOrigin{};
+    uintptr_t ladderPawn = 0;
+    akvr::ik::Vec3 ladderMeshOffset{};
 };
+struct LadderRoot {
+    uintptr_t pawn;
+    akvr::ik::Vec3 settled;
+    uint64_t time;
+};
+LadderRoot ladderRoot{}; // guarded by orientationLock
 std::array<OrientationTarget, 2> orientations{};
 std::array<std::atomic<unsigned>, 2> stepRebases{};
 uint64_t nextOrientationBinding = 0;  // guarded by orientationLock
@@ -209,7 +220,7 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
     bool adjusted = false;
     akvr::ik::Vec3 originalTarget{}, correctedTarget{};
     akvr::ik::Quat desiredWrist = target.pose.orientation;
-    const bool wantsRebase = std::isfinite(target.meshZ) || target.hasMeshRot;
+    const bool wantsRebase = std::isfinite(target.meshZ) || target.hasMeshRot || target.hasMeshOrigin;
     const bool locked = wantsRebase && now - target.time <= 45 &&
         TryAcquireSRWLockExclusive(&orientationLock);
     if (locked && orientations[side].time == target.time &&
@@ -234,13 +245,49 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
                     }
                 }
             }
-            if (std::isfinite(target.meshZ)) {
-                const auto correction = akvr::ik::step_effector_delta(body.position.z - target.meshZ, body.scale, body.rotation);
-                correctedTarget = correctedTarget + correction;
+            if (target.hasMeshOrigin) {
+                auto origin = body.position;
+                if (target.pawn) {
+                    // Remove animation motion relative to the pawn while carrying
+                    // the wrist along with the pawn's actual cable travel.
+                    const auto owner = read<uintptr_t>(mesh, 108);
+                    origin = owner == target.pawn
+                        ? origin - read<akvr::ik::Vec3>(reinterpret_cast<const void*>(owner), 196) + target.pawnOrigin
+                        : target.meshOrigin;
+                }
+                correctedTarget = correctedTarget +
+                    akvr::ik::planted_effector_delta(target.meshOrigin, origin, body.scale, body.rotation);
             }
+            else if (std::isfinite(target.meshZ))
+                correctedTarget = correctedTarget +
+                    akvr::ik::step_effector_delta(body.position.z - target.meshZ, body.scale, body.rotation);
             adjusted = std::memcmp(&originalTarget, &correctedTarget, sizeof(originalTarget)) != 0;
             if (adjusted) std::memcpy(effector, &correctedTarget, sizeof(correctedTarget));
         }
+    }
+    // UE3 evaluates the world effector against the input mesh. Near the
+    // ladder base the camera pass restores the settled root after that solve.
+    if (locked && target.hasMeshOrigin && !target.pawn && target.hasMeshRot &&
+        orientations[side].time == target.time && orientations[side].binding == target.binding &&
+        read<uint8_t>(control, 260) == 0) {
+        const auto body = read<BoneAtom>(mesh, 2320);
+        if (target.ladderPawn && ladderRoot.pawn == target.ladderPawn &&
+            now >= ladderRoot.time && now - ladderRoot.time <= 180 &&
+            read<uintptr_t>(mesh, 108) == target.ladderPawn) {
+            originalTarget = read<akvr::ik::Vec3>(control, 248);
+            if (std::memcmp(&originalTarget, &target.pose.target, sizeof(originalTarget)) == 0) {
+                correctedTarget = originalTarget + akvr::ik::held_world_effector_delta(
+                    body.position, target.ladderMeshOffset, body.scale, body.rotation, ladderRoot.settled);
+                adjusted = std::memcmp(&originalTarget, &correctedTarget, sizeof(originalTarget)) != 0;
+                if (adjusted) std::memcpy(effector, &correctedTarget, sizeof(correctedTarget));
+            }
+        }
+        akvr::ik::Quat live{}, delta{}, rebased{};
+        if (akvr::ik::unit(body.rotation, live) &&
+            akvr::ik::unit(akvr::ik::multiply({-live.x, -live.y, -live.z, live.w}, target.meshRot), delta) &&
+            std::fabs(delta.w) > 0.707f &&
+            akvr::ik::unit(akvr::ik::multiply(delta, desiredWrist), rebased))
+            desiredWrist = rebased;
     }
     originalLimb(control, bone, mesh, output);
     if (adjusted && std::memcmp(effector, &correctedTarget, sizeof(correctedTarget)) == 0)
@@ -276,7 +323,7 @@ void orientLimb(void* control, int bone, void* mesh, BoneOutput* output) {
 
 // BmSDK field offsets for the executable fingerprint checked by install().
 bool fingerHasTraversalFlags = false; // Protected by fingerLock.
-bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
+bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame, bool ladderGrip) {
     __try {
         const auto& owners = frame.owners;
         const auto* pawn = reinterpret_cast<const void*>(owners.pawn);
@@ -286,8 +333,13 @@ bool fingerOwnersStillFree(const void* mesh, const FingerFrame& frame) {
             read<uintptr_t>(controller, 668) != (owners.vehicle ? owners.vehicle : owners.pawn) ||
             read<uintptr_t>(pawn, 156) != owners.world || (!hold && read<uintptr_t>(pawn, 2768) != owners.move) ||
             read<uintptr_t>(pawn, 2680) != owners.combatMove || read<int32_t>(pawn, 1144) <= 0 ||
-            read<uintptr_t>(reinterpret_cast<const void*>(owners.world), 1396) ||
+            (!ladderGrip && read<uintptr_t>(reinterpret_cast<const void*>(owners.world), 1396)) ||
             (read<uint32_t>(controller, 1328) & 65536)) return false;
+        // A held ladder hand can use its published curl through the mount,
+        // traversal flags and menu pause. A new move still invalidates it.
+        if (ladderGrip)
+            return !owners.vehicle && !owners.move && !owners.combatMove &&
+                !read<uintptr_t>(pawn, 2768);
         // Batarang / gadget aim and gadget-button flags: the game's hand belongs to the gadget, unless the gadget script
         // is holding the gadget with its own finger pose (GADGETHOLD).
         if (!owners.vehicle && !hold &&
@@ -337,8 +389,10 @@ bool applyFingerPose(void* control, int bone, void* mesh, BoneOutput* output) {
         const auto now = GetTickCount64();
         const unsigned side = i / 15;
         float currentInput[3]{};
+        const bool ladderGrip = (fingerFrame.ladderMask & (1u << side)) != 0;
         if (!(fingerFrame.mask & (1u << side)) || now < fingerFrame.tick || now - fingerFrame.tick > 100 ||
-            !readFingerInput || readFingerInput(side, currentInput) != 1 || !fingerOwnersStillFree(mesh, fingerFrame)) break;
+            (!ladderGrip && (!readFingerInput || readFingerInput(side, currentInput) != 1)) ||
+            !fingerOwnersStillFree(mesh, fingerFrame, ladderGrip)) break;
         auto* flags = static_cast<std::byte*>(control) + flagsOffset;
         auto* rotation = static_cast<std::byte*>(control) + rotationOffset;
         const auto previous = read<uint32_t>(control, flagsOffset);
@@ -540,8 +594,9 @@ extern "C" __declspec(dllexport) void akvr_finger_gadget_hold(int on) {
     gadgetHoldTick.store(on ? GetTickCount64() : 0, std::memory_order_relaxed);
 }
 
-extern "C" __declspec(dllexport) int akvr_finger_pose_publish(uintptr_t mesh, unsigned mask,
-    const FingerRotation* rotations, const FingerOwners* owners, const FingerSlot* slots, unsigned count) {
+extern "C" __declspec(dllexport) int akvr_finger_pose_publish_v2(uintptr_t mesh, unsigned mask,
+    const FingerRotation* rotations, const FingerOwners* owners, const FingerSlot* slots, unsigned count,
+    unsigned ladderMask) {
     if (!mesh || mask > 3 || callbackThread.load(std::memory_order_acquire) != GetCurrentThreadId() ||
         (mask && (!rotations || !owners || !owners->pawn || !owners->controller || !owners->world || !owners->tree ||
             count > fingerFrame.slots.size() || (count && !slots)))) return 0;
@@ -549,6 +604,7 @@ extern "C" __declspec(dllexport) int akvr_finger_pose_publish(uintptr_t mesh, un
     const bool bound = mesh == fingerMesh.load(std::memory_order_relaxed);
     if (bound) {
         fingerFrame.mask = mask;
+        fingerFrame.ladderMask = ladderMask & mask;
         if (mask) {
             std::memcpy(fingerFrame.rotations.data(), rotations, sizeof(fingerFrame.rotations));
             if (count) std::memcpy(fingerFrame.slots.data(), slots, count * sizeof(FingerSlot));
@@ -561,10 +617,18 @@ extern "C" __declspec(dllexport) int akvr_finger_pose_publish(uintptr_t mesh, un
     return bound ? 1 : 0;
 }
 
+extern "C" __declspec(dllexport) int akvr_finger_pose_publish(uintptr_t mesh, unsigned mask,
+    const FingerRotation* rotations, const FingerOwners* owners, const FingerSlot* slots, unsigned count) {
+    return akvr_finger_pose_publish_v2(mesh, mask, rotations, owners, slots, count, 0);
+}
+
 extern "C" __declspec(dllexport) void akvr_finger_pose_release(uintptr_t mesh, unsigned mask) {
     if (callbackThread.load(std::memory_order_acquire) != GetCurrentThreadId()) return;
     AcquireSRWLockExclusive(&fingerLock);
-    if (mesh == fingerMesh.load(std::memory_order_relaxed)) fingerFrame.mask &= ~mask;
+    if (mesh == fingerMesh.load(std::memory_order_relaxed)) {
+        fingerFrame.mask &= ~mask;
+        fingerFrame.ladderMask &= ~mask;
+    }
     ReleaseSRWLockExclusive(&fingerLock);
 }
 
@@ -577,9 +641,10 @@ extern "C" __declspec(dllexport) int akvr_finger_evaluation_counts(uintptr_t mes
     return 1;
 }
 
-extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v3(
+static int publishCalibratedPose(
     unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose,
-    float meshZ, const akvr::ik::Quat* meshRot) {
+    float meshZ, const akvr::ik::Quat* meshRot, const akvr::ik::Vec3* meshOrigin, uintptr_t pawn = 0,
+    uintptr_t ladderPawn = 0, const akvr::ik::Vec3* ladderMeshOffset = nullptr) {
     if (side >= orientations.size() || !orientationReady.load())
         return 0;
     if ((mesh || control) && (!mesh || !control || !pose))
@@ -595,8 +660,24 @@ extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v3(
         next.control = control;
         next.time = GetTickCount64();
         next.meshZ = meshZ;
+        if (meshOrigin && akvr::ik::finite(*meshOrigin)) {
+            next.hasMeshOrigin = true;
+            next.meshOrigin = *meshOrigin;
+            if (pawn && read<uintptr_t>(reinterpret_cast<const void*>(mesh), 108) == pawn) {
+                const auto root = read<akvr::ik::Vec3>(reinterpret_cast<const void*>(pawn), 196);
+                if (akvr::ik::finite(root)) {
+                    next.pawn = pawn;
+                    next.pawnOrigin = root;
+                }
+            }
+            if (pawn && !next.pawn) next.hasMeshOrigin = false;
+        }
         if (meshRot && akvr::ik::unit(*meshRot, next.meshRot))
             next.hasMeshRot = true;
+        if (ladderPawn && ladderMeshOffset && akvr::ik::finite(*ladderMeshOffset)) {
+            next.ladderPawn = ladderPawn;
+            next.ladderMeshOffset = *ladderMeshOffset;
+        }
     }
     AcquireSRWLockExclusive(&orientationLock);
     if (next.mesh) {
@@ -604,13 +685,48 @@ extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v3(
         next.binding = next.mesh == previous.mesh && next.control == previous.control &&
             next.time >= previous.time && next.time - previous.time <= 100
             ? previous.binding : ++nextOrientationBinding;
-        if (std::isfinite(next.meshZ) || next.hasMeshRot)
-            std::memcpy(reinterpret_cast<std::byte*>(control) + 248, &next.pose.target, sizeof(next.pose.target));
+        if (std::isfinite(next.meshZ) || next.hasMeshRot || next.hasMeshOrigin)
+            if (!next.ladderPawn && read<uint8_t>(reinterpret_cast<const void*>(control), 260) == 2)
+                std::memcpy(reinterpret_cast<std::byte*>(control) + 248, &next.pose.target, sizeof(next.pose.target));
     }
     orientations[side] = next;
     orientedControls[side].store(next.control, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&orientationLock);
     return 1;
+}
+
+extern "C" __declspec(dllexport) void akvr_arm_ladder_root_observe(
+    uintptr_t pawn, const akvr::ik::Vec3* settled) {
+    if (pawn && (!settled || !akvr::ik::finite(*settled))) return;
+    AcquireSRWLockExclusive(&orientationLock);
+    ladderRoot = pawn ? LadderRoot{pawn, *settled, GetTickCount64()} : LadderRoot{};
+    ReleaseSRWLockExclusive(&orientationLock);
+}
+
+extern "C" __declspec(dllexport) int akvr_arm_ladder_pose_publish(
+    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose,
+    const akvr::ik::Vec3* meshOrigin, const akvr::ik::Quat* meshRot, uintptr_t pawn,
+    const akvr::ik::Vec3* meshOffset) {
+    if (!pawn || !meshOffset || !akvr::ik::finite(*meshOffset)) return 0;
+    return publishCalibratedPose(side, mesh, control, pose, NAN, meshRot, meshOrigin, 0, pawn, meshOffset);
+}
+
+extern "C" __declspec(dllexport) int akvr_arm_grapple_pose_publish(
+    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose,
+    const akvr::ik::Vec3* meshOrigin, const akvr::ik::Quat* meshRot, uintptr_t pawn) {
+    return publishCalibratedPose(side, mesh, control, pose, NAN, meshRot, meshOrigin, pawn);
+}
+
+extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v4(
+    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose,
+    const akvr::ik::Vec3* meshOrigin, const akvr::ik::Quat* meshRot) {
+    return publishCalibratedPose(side, mesh, control, pose, NAN, meshRot, meshOrigin);
+}
+
+extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v3(
+    unsigned side, uintptr_t mesh, uintptr_t control, const akvr::ik::CalibratedLimbPose* pose,
+    float meshZ, const akvr::ik::Quat* meshRot) {
+    return publishCalibratedPose(side, mesh, control, pose, meshZ, meshRot, nullptr);
 }
 
 extern "C" __declspec(dllexport) int akvr_arm_calibrated_pose_publish_v2(

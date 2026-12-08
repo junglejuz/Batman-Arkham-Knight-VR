@@ -57,6 +57,13 @@ public:
         gadgetCycleTick_[hand].store(tick);
         return (physicalTriggers_.load() & (1u << hand)) != 0;
     }
+    // Sample physical Y before its game-facing mapping. A tap survives one script tick.
+    unsigned glide_kick_input(bool targeting, uint64_t tick) {
+        kickContext_.store(targeting ? tick : 0);
+        const auto pressed = kickPress_.exchange(0);
+        return (kickSequence_.load() << 2) | (targeting && pressed && tick >= pressed && tick - pressed < 150 ? 1u : 0u) |
+            (targeting && kickHeld_.load() ? 2u : 0u);
+    }
     void request_batmobile(uint64_t tick) { forearmBatmobile_.store(tick); }
     void suspend() { interruption_.fetch_add(1); usable_.store(false); forearmBatmobile_.store(0); }
     // GADGETWHEEL (docs/GADGET_HOLSTERS.md step 6): the gadget wheel held from a holster. The game pauses while the
@@ -99,6 +106,13 @@ public:
         unsigned promptButtons = 0;
         const bool usable = snapshot.ready && snapshot.focused;
         const auto interruption = interruption_.load();
+        if (!usable || menuMode || interruption != publishedInterruption_) {
+            kickHeld_.store(false);
+            kickPress_.store(0);
+            kickContext_.store(0);
+            kickOwnsY_ = false;
+            yWasDown_ = true; // require release after a lost controller sample
+        }
         if (interruption != publishedInterruption_) {
             cape_.interrupt();
             capeGrab_.interrupt();
@@ -133,6 +147,18 @@ public:
             // climb / menu select) and GRAPPLE (RB). Keep both bits in every context.
             for (unsigned i = A; i <= Y; ++i)
                 if (buttons[i]->active && buttons[i]->value) pad.wButtons |= faceMasks_[i];
+            const bool yDown = l.secondary.active && l.secondary.value;
+            const auto context = kickContext_.load();
+            if (!yDown) kickOwnsY_ = false;
+            if (yDown && !yWasDown_ && !menuMode && !batmobileBattle && onFoot &&
+                context && tick >= context && tick - context < 200) {
+                kickOwnsY_ = true;
+                kickSequence_.fetch_add(1);
+                kickPress_.store(tick);
+            }
+            yWasDown_ = yDown;
+            kickHeld_.store(kickOwnsY_ && yDown);
+            if (kickOwnsY_) pad.wButtons &= ~XINPUT_GAMEPAD_Y;
             if (!batmobileBattle && !combatBlockGrapple_.load(std::memory_order_relaxed) &&
                 buttons[grapnel_.physical]->active && buttons[grapnel_.physical]->value)
                 pad.wButtons |= grapnel_.gameButton;
@@ -147,10 +173,17 @@ public:
                 runToggle_ = false;   // never carry a sprint latch into a menu
                 runIdleSince_ = 0;
             } else {
-                if (leftClick && !leftClickWas_) { runToggle_ = !runToggle_; runIdleSince_ = 0; }
                 const float mx = l.stick.active && std::isfinite(l.stick.value.x) ? l.stick.value.x : 0.f;
                 const float my = l.stick.active && std::isfinite(l.stick.value.y) ? l.stick.value.y : 0.f;
                 const bool moving = mx*mx + my*my >= 0.09f;   // |stick| >= 0.3
+                // On foot, left-stick click in a lateral, rear, or neutral direction triggers a
+                // Shadow dodge instead of sprint; clear any sprint latch so Batman never sprints
+                // sideways out of a dash or feeds a double-tap A floor roll.
+                const bool dodgeDirectionClick = onFoot && (my <= std::fabs(mx) || my < 0.30f);
+                if (leftClick && !leftClickWas_) {
+                    runToggle_ = dodgeDirectionClick ? false : !runToggle_;
+                    runIdleSince_ = 0;
+                }
                 if (!runToggle_ || moving) runIdleSince_ = 0;
                 else if (!runIdleSince_ || tick < runIdleSince_) runIdleSince_ = tick ? tick : 1;
                 else if (tick - runIdleSince_ >= 250) { runToggle_ = false; runIdleSince_ = 0; }
@@ -509,6 +542,10 @@ private:
     uint64_t publishedInterruption_ = 0;
     CapeGlide cape_;
     CapeGrabInput capeGrab_;
+    std::atomic<uint64_t> kickContext_{0}, kickPress_{0};
+    std::atomic<unsigned> kickSequence_{0};
+    std::atomic<bool> kickHeld_{false};
+    bool yWasDown_ = false, kickOwnsY_ = false;
     OnFootControls onFootControls_;
     bool xWasBatmobile_ = false;
     std::atomic<uint64_t> batmobileListener_{0}, batmobileHold_{0}, forearmBatmobile_{0};

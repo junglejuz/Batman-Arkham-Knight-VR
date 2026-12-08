@@ -9,27 +9,42 @@ constexpr float pi = 3.14159265358979323846f;
 constexpr float to_rad = 2.0f * pi / 65536.0f;
 struct Vec { float x, y, z; };
 struct Rot { int32_t pitch, yaw, roll; };
+struct GameplayRotation {
+    Rot stock{}, tracked{};
+    void publish(Rot& actual, Rot centerEye) {
+        stock = actual;
+        tracked = actual = centerEye;
+    }
+    void restore(Rot& actual) const {
+        if (actual.pitch == tracked.pitch && actual.yaw == tracked.yaw && actual.roll == tracked.roll)
+            actual = stock;
+    }
+};
 struct Pose { Vec position; Rot rotation; };
 struct Head { float yaw, pitch, roll; Vec lean; }; // lean: forward/right/up in world units
 struct GrappleTraversal {
-    uint64_t lastPull = 0, stableSince = 0;
-    bool sawAscent = false, landing = false;
+    uint32_t shot = 0;
+    uint64_t acceptedAt = 0, lastPull = 0;
 
-    // 0 is ordinary camera ownership, 1 is the pull, 2 is landing.
-    int update(uint64_t now, bool pulling, bool crossing, bool airborne, float verticalSpeed) {
-        if (pulling) {
+    // 0 ordinary, 1 pull, 2 arrival, 3 accepted windup.
+    int update(uint64_t now, uint32_t accepted, bool active, bool traction,
+        bool arriving, bool settled) {
+        if (accepted && accepted != shot) {
+            shot = accepted;
+            acceptedAt = now;
+            lastPull = 0;
+        }
+        if (active && (traction || lastPull)) {
             lastPull = now;
-            if (verticalSpeed > 150.f) sawAscent = true;
+            acceptedAt = 0;
+            return 1;
         }
-        if (!lastPull || now - lastPull > 5000) { *this = {}; return 0; }
-        if (crossing || !pulling || (sawAscent && verticalSpeed < 100.f))
-            landing = true;
-        if (pulling || crossing || airborne) stableSince = 0;
-        else {
-            if (!stableSince) stableSince = now;
-            if (now - stableSince >= 220) { *this = {}; return 0; }
-        }
-        return landing ? 2 : 1;
+        if (lastPull && now - lastPull < 800 && (arriving || !settled))
+            return 2;
+        lastPull = 0;
+        if (acceptedAt && now - acceptedAt < 1600) return 3;
+        acceptedAt = 0;
+        return 0;
     }
 };
 struct GrappleHeading {
@@ -42,7 +57,7 @@ struct GrappleHeading {
             lastPress = press;
             // Camera steering can start before the pawn moves or reports a pull.
             if (recentView && press && now - press < 100)
-                windupUntil = now + 1600;
+                windupUntil = now + 180;
         }
         if (grappling && (recentView || now < windupUntil || now < holdUntil)) {
             // Consume the wind-up without sampling the animation's new yaw.
@@ -66,7 +81,16 @@ struct ViewYaw {
         previous = input;
         return heading;
     }
+    int32_t apply_turn(uint32_t delta) {
+        heading = static_cast<uint16_t>(heading + delta);
+        previous = heading;
+        return heading;
+    }
 };
+inline int32_t physical_turn_units(float residualDegrees) {
+    return std::isfinite(residualDegrees)
+        ? static_cast<int32_t>(std::lround(std::remainder(residualDegrees, 360.f) * (65536.f / 360.f))) : 0;
+}
 inline Rot on_foot_rotation(int32_t yaw, const Head& head) {
     constexpr float limit = 89.0f * pi / 180.0f;
     const float pitch = head.pitch < -limit ? limit : (head.pitch > limit ? -limit : -head.pitch);
@@ -77,6 +101,17 @@ inline Rot on_foot_rotation(int32_t yaw, const Head& head) {
 struct Basis { Vec forward, right, up; };
 inline Vec add(Vec a, Vec b) { return {a.x+b.x, a.y+b.y, a.z+b.z}; }
 inline Vec scale(Vec a, float b) { return {a.x*b, a.y*b, a.z*b}; }
+inline bool grapple_tracks_body(int phase, bool mantle) {
+    return phase == 1 || phase == 3 || (phase == 2 && mantle);
+}
+inline bool uses_rail_grapple_transition(int phase) {
+    return phase == 3 || phase == 1; // accepted fire animation or cable pull
+}
+inline Vec rail_grapple_offset(Vec rail, Vec shoulder, uint64_t elapsed) {
+    const float t = elapsed >= 120 ? 1.0f : static_cast<float>(elapsed) / 120.0f;
+    const float weight = t * t * (3.0f - 2.0f * t);
+    return add(scale(rail, 1.0f - weight), scale(shoulder, weight));
+}
 inline float dot(Vec a, Vec b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
 inline Vec cross(Vec a, Vec b) { return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x}; }
 inline Basis basis(float yaw, float pitch, float roll) {

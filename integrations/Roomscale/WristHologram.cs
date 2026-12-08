@@ -81,7 +81,11 @@ public sealed unsafe class WristHologram : Script
     {
         if (_instance is not { } self || SelectionActive || IsMenuOpen(pc) ||
             pc.GauntletProjector is { IsValid: true } live && NativeProjectionActive(live))
+        {
+            if (pc.Pawn is RVehicleBatmobileBase)
+                Log($"cockpit {mode} request blocked by an active menu or projector");
             return;
+        }
 
         bool closing = self._mission == (mode, hand);
         self.Close();
@@ -317,6 +321,7 @@ internal sealed class ForearmWheelPanel : IDisposable
     private readonly RPlayerController _controller;
     private readonly RPawnPlayer _pawn;
     private readonly nint _possession;
+    private readonly bool _cockpit;
     private readonly RInventoryGadget?[] _slots = new RInventoryGadget?[12];
     private RGauntletProjector? _projector;
     private RGFxMovie? _movie;
@@ -347,7 +352,9 @@ internal sealed class ForearmWheelPanel : IDisposable
     {
         _controller = controller;
         _pawn = pawn;
-        _possession = controller.Pawn?.Ptr ?? 0;
+        var possessed = controller.Pawn;
+        _possession = possessed?.Ptr ?? 0;
+        _cockpit = possessed is RVehicleBatmobileBase { IsValid: true, bRemoteDrive: false };
     }
 
     internal static ForearmWheelPanel Open(RPlayerController controller, RPawnPlayer pawn, int hand,
@@ -370,7 +377,14 @@ internal sealed class ForearmWheelPanel : IDisposable
             throw new InvalidOperationException("projector archetype, radial movie, or local pawn unavailable");
         var stockBone = new FName("Bip01_Point_Gauntlet_Screen");
         var bone = hand == 1 ? stockBone : new FName("Bip01_L_Forearm");
-        if (skeleton.MatchRefBone(bone) < 0 || skeleton.MatchRefBone(stockBone) < 0)
+        var attachBone = stockBone;
+        bool forearmFallback = _cockpit && skeleton.MatchRefBone(stockBone) < 0;
+        if (forearmFallback)
+        {
+            attachBone = new FName("Bip01_R_Forearm");
+            if (hand == 1) bone = attachBone;
+        }
+        if (skeleton.MatchRefBone(bone) < 0 || skeleton.MatchRefBone(attachBone) < 0)
             throw new InvalidOperationException($"missing projector attachment {bone}");
 
         var p = new RGauntletProjector(_controller, Template: template);
@@ -407,11 +421,24 @@ internal sealed class ForearmWheelPanel : IDisposable
         _player = player;
         _previousProjection = player.IsGauntletProjectionEnabled;
         _initialized = true;
-        p._InitializeHologram(movie, skeleton, stockBone, new FName("None"));
-        if (!skeleton.IsComponentAttached(p.ScreenHologramMesh) || !skeleton.IsComponentAttached(p.ScreenHologramMovieMesh))
-            throw new InvalidOperationException("native projector did not attach both meshes");
-        Mount(p, skeleton, stockBone, bone, hand);
+        p._InitializeHologram(movie, skeleton, attachBone, new FName("None"));
+        if (_cockpit && (!skeleton.IsComponentAttached(p.ScreenHologramMesh, attachBone) ||
+                         !skeleton.IsComponentAttached(p.ScreenHologramMovieMesh, attachBone)))
+            AttachCockpitProjector(p, skeleton, attachBone);
+        if (!HasPanelMeshes(p, skeleton))
+            throw new InvalidOperationException($"native projector could not attach both meshes to {attachBone} (cockpit={_cockpit})");
+        Mount(p, skeleton, attachBone, bone, hand, forearmFallback);
+        if (_cockpit && (!skeleton.IsComponentAttached(p.ScreenHologramMesh, bone) ||
+                        !skeleton.IsComponentAttached(p.ScreenHologramMovieMesh, bone)))
+            throw new InvalidOperationException($"cockpit projector did not reach final arm bone {bone}");
         PrepareNativeRay(p, template, target, parameter);
+        if (_cockpit)
+        {
+            ShowInCockpit(p.ScreenHologram);
+            ShowInCockpit(p.ScreenHologramMovieMesh);
+            ShowInCockpit(p.ScreenHologramMesh);
+            player.IsGauntletProjectionEnabled = true;
+        }
         p.HologramMovieMaterial.SetScalarParameterValue(new FName("SecondaryScalar"), 0f);
         p.HologramMovieMaterial.SetScalarParameterValue(new FName("OpaqueLevel"), 0f);
         if (movie is RGFxMovieMissionWheel missionMovie)
@@ -445,7 +472,44 @@ internal sealed class ForearmWheelPanel : IDisposable
         _lastTime = _worldTimeAtOpen = _pawn.WorldInfo.TimeSeconds;
         BmSDK.Framework.Debug.Log($"AKVR forearm native projector attached to {bone}, " +
             $"{(mission.HasValue ? mission.Value.ToString() : $"{_count} gadget slots")}, " +
-            $"movie={swf.GetPathName()}, ray={p.ScreenHologramMesh.StaticMesh?.GetPathName()}, target={target.Ptr:X}");
+            $"movie={swf.GetPathName()}, ray={p.ScreenHologramMesh.StaticMesh?.GetPathName()}, target={target.Ptr:X}, " +
+            $"cockpit={_cockpit}, forearmFallback={forearmFallback}");
+    }
+
+    private static bool HasPanelMeshes(RGauntletProjector p, SkeletalMeshComponent skeleton) =>
+        skeleton.IsComponentAttached(p.ScreenHologramMesh) &&
+        skeleton.IsComponentAttached(p.ScreenHologramMovieMesh);
+
+    private static void AttachCockpitProjector(RGauntletProjector p, SkeletalMeshComponent skeleton, FName bone)
+    {
+        // Stock chooses a vehicle mount while the controller possesses the car.
+        // Bind the private projection to the same driver skeleton used by the touch launcher.
+        void AttachToDriver(ActorComponent? component)
+        {
+            if (component is not { IsValid: true }) return;
+            if (skeleton.IsComponentAttached(component, bone)) return;
+            component.DetachFromAny();
+            skeleton.AttachComponent(component, bone, Vector3.Zero, default, Vector3.One);
+        }
+
+        AttachToDriver(p.ScreenHologram);
+        AttachToDriver(p.ScreenHologramMesh);
+        AttachToDriver(p.ScreenHologramMovieMesh);
+        AttachToDriver(p.ScreenLight);
+        AttachToDriver(p.XrayHighlightMaskMesh);
+        AttachToDriver(p.XrayWorldMaskMesh);
+        BmSDK.Framework.Debug.Log($"AKVR cockpit projector: bound private components to driver bone {bone}, " +
+            $"screen={skeleton.IsComponentAttached(p.ScreenHologramMovieMesh, bone)}, " +
+            $"ray={skeleton.IsComponentAttached(p.ScreenHologramMesh, bone)}");
+    }
+
+    private static void ShowInCockpit(PrimitiveComponent component)
+    {
+        component.SetOnlyOwnerSee(false);
+        component.SetOwnerNoSee(false);
+        component.bIgnoreHiddenActorsMembership = true;
+        component.SetIgnoreOwnerHidden(true);
+        component.SetHidden(false);
     }
 
     private void PrepareNativeRay(RGauntletProjector p, RGauntletProjector template, TextureRenderTarget2D target, FName movieTexture)
@@ -477,7 +541,8 @@ internal sealed class ForearmWheelPanel : IDisposable
         return (T)GameObject.ConstructObject(original.Class, owner, Template: original);
     }
 
-    private void Mount(RGauntletProjector p, SkeletalMeshComponent skeleton, FName stockBone, FName mountBone, int hand)
+    private void Mount(RGauntletProjector p, SkeletalMeshComponent skeleton, FName stockBone, FName mountBone,
+        int hand, bool forearmFallback)
     {
         var rightBone = new FName("Bip01_R_Forearm");
         if (skeleton.MatchRefBone(rightBone) < 0) throw new InvalidOperationException("missing right forearm reference");
@@ -490,7 +555,8 @@ internal sealed class ForearmWheelPanel : IDisposable
         }
 
         _hand = hand;
-        var leftOffset = new Vector3(_rightMountPosition.X, _rightMountPosition.Y, -_rightMountPosition.Z);
+        var rightOffset = forearmFallback ? new Vector3(18f, 0f, 6f) : _rightMountPosition;
+        var leftOffset = new Vector3(rightOffset.X, rightOffset.Y, -rightOffset.Z);
         var q = _rightMountRotation;
         var leftFacing = new Quaternion(-q.X, -q.Y, q.Z, q.W);
         var leftScreenTurn = Quaternion.Identity;
@@ -511,6 +577,7 @@ internal sealed class ForearmWheelPanel : IDisposable
                     origin = leftOffset + Vector3.Transform(origin, leftFacing);
                     orientation = leftFacing * orientation;
                 }
+                else if (forearmFallback) origin += rightOffset;
                 if (component.Ptr == p.ScreenHologramMovieMesh.Ptr)
                 {
                     var center = ScreenMeshCenter * (scale == Vector3.Zero ? Vector3.One : scale);
@@ -530,7 +597,7 @@ internal sealed class ForearmWheelPanel : IDisposable
                     orientation = leftScreenTurn * orientation;
                 }
                 _panelMounts.Add(component.Ptr, new PanelMount(origin, orientation));
-                if (hand == 0)
+                if (hand == 0 || forearmFallback)
                 {
                     skeleton.DetachComponent(component);
                     skeleton.AttachComponent(component, mountBone, origin, GadgetPoseOverride.ToRotator(orientation), scale);
@@ -617,6 +684,8 @@ internal sealed class ForearmWheelPanel : IDisposable
         _lastTime = time;
         if (_pawn.Mesh is { IsValid: true } skeleton) UpdatePanelTransform(skeleton);
         var projector = _projector!;
+        if (_cockpit && _player is { IsValid: true, IsGauntletProjectionEnabled: false } player)
+            player.IsGauntletProjectionEnabled = true;
         if (delta > 0) projector.PlayerTick(delta);
         if (projector.ScreenHologramMesh is { IsValid: true } ray)
         {

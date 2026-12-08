@@ -69,9 +69,11 @@ public:
             valid_hand(input.hands[0]) && valid_hand(input.hands[1]);
         const bool triggersHeld = tracked && leftTrigger && rightTrigger;
         const bool wasFlying = phase_ == Phase::Gliding || phase_ == Phase::Diving;
+        if (!wasFlying) diveArmed_ = triggersHeld && arms_raised(input, frame, false);
         if (wasFlying && triggersHeld) {
             if (gliding || eligible) {
-                const bool diving = dive_pose(input, frame, phase_ == Phase::Diving);
+                if (arms_raised(input, frame, false)) diveArmed_ = true;
+                const bool diving = diveArmed_ && dive_pose(input, frame, phase_ == Phase::Diving);
                 if (diving) {
                     phase_ = Phase::Diving;
                     pullUpUntil_ = 0;
@@ -94,7 +96,7 @@ public:
         }
 
         const bool holdingPose = gliding || phase_ == Phase::Ready || phase_ == Phase::Starting;
-        const bool posed = triggersHeld && arms_raised(input, frame, holdingPose);
+        const bool posed = triggersHeld && (eligible || edgeLaunch || gliding || arms_raised(input, frame, holdingPose));
 
         if (!posed) {
             phase_ = Phase::Idle;
@@ -209,5 +211,6 @@ private:
     uint64_t lastTick_ = 0, deadline_ = 0, pullUpUntil_ = 0;
     float pullUpStrength_ = 0.f;
     bool wasPitchingDown_ = false;
+    bool diveArmed_ = false;
 };
 }

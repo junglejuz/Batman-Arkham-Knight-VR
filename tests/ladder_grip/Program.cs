@@ -7,6 +7,10 @@ CheckBottomExit();
 CheckRailGripAndLegPhase();
 CheckFootSteps();
 CheckShoulderSupport();
+CheckLateralTravel();
+CheckBottomMount();
+CheckPalmFirstContact();
+CheckLadderTuning();
 Console.WriteLine("Manual ladder grip tests passed.");
 
 static void Check(bool condition)
@@ -111,6 +115,98 @@ static void CheckFootSteps()
     Check(MathF.Abs(At(120, first: 5, direction: -1).Ankle.Z -
         (rungs[3].Start.Z + rungs[3].Radius + boot.Z)) < .001f);
     Check(At(1000).Ankle.Z <= rungs[^1].Start.Z + rungs[^1].Radius + boot.Z);
+}
+
+static void CheckLadderTuning()
+{
+    var motion = new LadderGripMotion();
+    Vector3 anchor = new(0, 0, 20);
+    LadderGripMotion.Rung[] rungs = [new(new(-25, 0, 20), new(25, 0, 20), 4)];
+    motion.BeginGrip(0, anchor, new(10, 30, 100), rungs[0]);
+    motion.InterruptTracking(); // Open menu with a held contact.
+    var left = new LadderGripMotion.Hand(true, true, anchor, new(100, 200, 400));
+    var right = left;
+    LadderGripMotion.Frame Tick() => motion.Update(left, right, rungs, Vector3.UnitZ, 1, 4, .02f,
+        (_, _, _) => true, acrossInTrackingSpace: Vector3.UnitX);
+    var first = Tick();
+    Check(first.Travel == 0 && first.SideTravel == 0 && motion.TryGetAnchor(0, out var held) && held == anchor);
+    Check(!motion.TryGetAnchor(1, out _)); // A menu squeeze does not grab another rung.
+    left = left with { TrackingPosition = new(94, 200, 392) };
+    var next = Tick();
+    Check(next.Travel == 8 && next.SideTravel == 6);
+    motion.InterruptTracking();
+    left = left with { Squeezed = false };
+    Check(Tick().ReleasedLastGrip);
+
+    Quaternion tuned = LadderGripMotion.TuneWrist(Quaternion.Identity, Vector3.UnitZ, Vector3.UnitX, new(0, 0, 30));
+    Check(Vector3.DistanceSquared(Vector3.Transform(Vector3.UnitX, tuned), Vector3.UnitX) < .0001f);
+    Check(Vector3.DistanceSquared(Vector3.Transform(Vector3.UnitZ, tuned), Vector3.UnitZ) > .01f);
+}
+
+static void CheckPalmFirstContact()
+{
+    var rung = new LadderGripMotion.Rung(new(-25, 0, 150), new(25, 0, 150), 2);
+    var rail = new LadderGripMotion.Rung(new(30, 0, 0), new(30, 0, 160), 3, 5, true);
+    Check(LadderGripMotion.AlignContactAlong(rung, new(4, 0, 150), new(0, 17, 149)) == new Vector3(0, 0, 150));
+    Check(LadderGripMotion.AlignContactAlong(rail, new(30, 0, 120), new(24, 8, 90)) == new Vector3(30, 0, 108));
+    Check(LadderGripMotion.AlignContactAlong(rail, new(30, 0, 155), new(24, 8, 180)) == new Vector3(30, 0, 160));
+    Vector3 palm = new(24, 6, 120);
+    Vector3 center = new(6, 1, -2);
+    Vector3 normal = Vector3.UnitY;
+    Vector3 fingers = Vector3.UnitX;
+    var entry = Quaternion.Identity;
+    var reverse = LadderGripMotion.RailWristRotation(entry, normal, fingers, -normal);
+    Check(MathF.Abs(Quaternion.Dot(reverse, entry)) >= MathF.Cos(65f * MathF.PI / 360f) - .0001f);
+    Check(Vector3.Dot(Vector3.Transform(fingers, reverse), fingers) > 0f);
+    Check(LadderGripMotion.RailWristRotation(entry, normal, fingers, normal) == entry);
+
+    foreach (float weight in new[] { 0f, .5f, 1f })
+    {
+        var orientation = Quaternion.Slerp(entry, reverse, weight);
+        Vector3 wrist = LadderGripMotion.WristAtPalm(palm, center, orientation);
+        Check(Vector3.DistanceSquared(wrist + Vector3.Transform(center, orientation), palm) < .000001f);
+    }
+}
+
+static void CheckBottomMount()
+{
+    Check(LadderGripMotion.BottomMountOffset(new(12, 45, 90), 48, 1) == Vector3.Zero);
+    Check(LadderGripMotion.BottomMountOffset(new(50, 72, 90), 48, 1) == new Vector3(0, -12, 0));
+    Check(LadderGripMotion.BottomMountOffset(new(-50, -72, 90), 48, -1) == new Vector3(0, 12, 0));
+    Check(LadderGripMotion.BottomMountBlend(1f, 0f, 0f) == 0f);
+    Check(LadderGripMotion.BottomMountBlend(1f, 6f, 0f) == .5f);
+    Check(LadderGripMotion.BottomMountBlend(1f, 4f, .5f) == .5f);
+    Check(LadderGripMotion.BottomMountBlend(1f, 12f, .5f) == 1f);
+}
+
+static void CheckLateralTravel()
+{
+    var motion = new LadderGripMotion();
+    Vector3 rungPoint = new(0, 0, 20);
+    LadderGripMotion.Rung[] rungs = [new(new(-25, 0, 20), new(25, 0, 20), 4)];
+    motion.BeginGrip(0, rungPoint, new(100, 100, 100), rungs[0]);
+    var left = new LadderGripMotion.Hand(true, true, rungPoint, new(94, 90, 92));
+    var right = new LadderGripMotion.Hand(true, false, rungPoint, new(222, 185, 222));
+    LadderGripMotion.Frame Tick(LadderGripMotion.Hand l, LadderGripMotion.Hand r) =>
+        motion.Update(l, r, rungs, Vector3.UnitZ, 1, 4, .02f, (_, _, _) => true, 0, Vector3.UnitX, Vector3.UnitY);
+    var frame = Tick(left, right);
+    Check(frame.Travel == 8 && frame.SideTravel == 6 && frame.DepthTravel == 10);
+    Check(Tick(left, right).SideTravel == 0);
+    right = right with { Squeezed = true };
+    Check(Tick(left, right).SideTravel == 0);
+    right = right with { TrackingPosition = new(226, 188, 220) };
+    frame = Tick(left, right);
+    Check(frame.Travel == 2 && frame.SideTravel == -4 && frame.DepthTravel == -3);
+    Check(Tick(left, right with { Tracked = false }).SideTravel == 0);
+    Check(Tick(left, right with { TrackingPosition = new(460, 500, 712) }).SideTravel == 0);
+    Check(Tick(left, right with { Squeezed = false }).SideTravel == 0);
+    Check(LadderGripMotion.SideStep(39, 6) == 3);
+    Check(LadderGripMotion.SideStep(-39, -6) == -3);
+    Check(LadderGripMotion.PlanarStep(50, -9, 46, 78) == -4);
+    Check(LadderGripMotion.PlanarStep(72, 9, 46, 78) == 6);
+    Check(LadderGripMotion.PlanarStep(80, -4, 46, 78) == -4);
+    Check(LadderGripMotion.PlanarStep(80, 4, 46, 78) == 0);
+    Check(LadderGripMotion.SideStep(0, -6) == -6);
 }
 
 static void CheckShoulderSupport()

@@ -11,13 +11,21 @@ internal readonly record struct ComboPromptStep(
     StrikeZone NextZone = StrikeZone.Chest,
     bool HasPreviewSecond = false,
     StrikeZone SecondZone = StrikeZone.Chest,
-    bool RequireZoneHand = false);
+    bool RequireZoneHand = false,
+    int FlurryTotal = 0,
+    int FlurryCountdownStart = 0);
 
 internal static class FreeflowContact
 {
     // Arkham Shadow HUD Beatdown/Sequential timings (COMBAT_GAMEPLAY_HANDOFF.md): show = 0.125s, hit-pulse = 0.10s
     internal const float PromptShowMs = 125f;
     internal const float HitPulseMs = 100f;
+    // Arkham Shadow Cape-Stun Beatdown: 8 rapid punches (4 fill-up punches -> 4 -> 3 -> 2 -> 1 -> explosive finisher)
+    internal const int DefaultBeatdownHits = 8;
+    internal const int DefaultBeatdownCountdownStart = 4;
+    internal const float BeatdownFillMinScale = 0.20f;
+    internal const float BeatdownFillMaxScale = 0.96f;
+    internal const float BeatdownFillAnimMs = 110f;
 
     internal static bool SweepsBody(Vector3 from, Vector3 to, Vector3 center, float radius, float halfHeight)
     {
@@ -70,14 +78,18 @@ internal static class FreeflowContact
 
     internal const int PatternCount = 10;
 
-    // Full 10-pattern Arkham Shadow combo library + Cape Stun 5-hit Beatdown Flurry.
+    // Full 10-pattern Arkham Shadow combo library + Cape Stun 8-hit Beatdown Flurry (4 fill-up + 4->3->2->1 countdown).
     // Every directional arrow finisher is reachable on phase 1 (or after a 3-circle chain) before focus drops on throw.
-    internal static ComboPromptStep NextComboStep(int comboStep, int lastHand, bool enemyStunned, int pattern = 0)
+    internal static ComboPromptStep NextComboStep(int comboStep, int lastHand, bool enemyStunned, int pattern = 0,
+        int beatdownHits = DefaultBeatdownHits, int beatdownCountdownStart = DefaultBeatdownCountdownStart)
     {
         if (enemyStunned)
         {
-            int rem = 5 - ((comboStep - 1) % 5);
-            return new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: rem);
+            int total = Math.Clamp(beatdownHits, 5, 12);
+            int countdown = Math.Clamp(beatdownCountdownStart, 1, Math.Min(5, total));
+            int rem = total - ((comboStep - 1) % total);
+            return new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest,
+                FlurryRemaining: rem, FlurryTotal: total, FlurryCountdownStart: countdown);
         }
 
         int phase = ((comboStep - 1) % 4 + 4) % 4;
@@ -103,9 +115,9 @@ internal static class FreeflowContact
             // Pattern 2: Regular 3-Hit Countdown Sequence (3 -> 2 -> 1 -> Explosive Finisher) — no stun needed!
             2 => phase switch
             {
-                0 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 3),
-                1 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 2),
-                2 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 1),
+                0 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 3, FlurryTotal: 3, FlurryCountdownStart: 3),
+                1 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 2, FlurryTotal: 3, FlurryCountdownStart: 3),
+                2 => new ComboPromptStep(StrikePrompt.Flurry, StrikeZone.Chest, FlurryRemaining: 1, FlurryTotal: 3, FlurryCountdownStart: 3),
                 _ => new ComboPromptStep(StrikePrompt.DiagDownLeft, StrikeZone.Head),
             },
             // Pattern 3: 3-Hit Alternating Circle Chain (Left -> Right -> Head) with dual preview rings -> Uppercut (^^)
@@ -212,14 +224,45 @@ internal static class FreeflowContact
         return 1f + 0.22f * MathF.Sin(t * MathF.PI);
     }
 
+    // Center golden fill disc scale for Cape-Stun Beatdown: starts as a tight dot (0.20) and fills
+    // progressively with each punch until reaching full interior glow (0.96) as the 4->3->2->1 countdown appears.
+    internal static float BeatdownFillTargetScale(ComboPromptStep step)
+    {
+        if (step.Prompt != StrikePrompt.Flurry || step.FlurryTotal <= 0 ||
+            step.FlurryCountdownStart <= 0 || step.FlurryTotal <= step.FlurryCountdownStart)
+            return 0f;
+        int fillSteps = step.FlurryTotal - step.FlurryCountdownStart;
+        int hitsDone = Math.Clamp(step.FlurryTotal - step.FlurryRemaining, 0, fillSteps);
+        float progress = hitsDone / (float)fillSteps;
+        return BeatdownFillMinScale + (BeatdownFillMaxScale - BeatdownFillMinScale) * progress;
+    }
+
+    // Smooth 110ms ease-out + subtle punch overshoot as the Beatdown center fill expands on each hit.
+    internal static float BeatdownFillAnimatedScale(float fromScale, float toScale, long elapsedMs)
+    {
+        if (elapsedMs <= 0) return fromScale;
+        if (elapsedMs >= BeatdownFillAnimMs) return toScale;
+        float t = elapsedMs / BeatdownFillAnimMs;
+        float inv = 1f - t;
+        float eased = 1f - inv * inv * inv;
+        float pop = toScale > fromScale + 0.01f ? 0.055f * MathF.Sin(t * MathF.PI) : 0f;
+        return Math.Clamp(fromScale + (toScale - fromScale) * eased + pop, 0f, BeatdownFillMaxScale + 0.04f);
+    }
+
+    // Arkham Shadow 1-to-1 DodgeMovement & CapeEvade timings:
+    // 7.2 m/s initial speed, -13 m/s^2 decel -> 0.554s travel (~199.4 uu), 0.65s movement lock,
+    // 0.85s body/arm animation duration (matching Shadow 0.83s clip), 0.60s evade i-frame window, 400ms cooldown.
     internal const float StickDodgeSeconds = 0.65f;
+    internal const float StickDodgeAnimSeconds = 0.85f;
+    internal const float StickDodgeEvadeWindowSeconds = 0.60f;
+    internal const long StickDodgeCooldownMs = 400;
 
     internal static float StickDodgeDistance(float seconds)
     {
         const float speed = 720f;
         const float deceleration = 1300f;
-        float movingTime = Math.Clamp(seconds,0f,speed/deceleration);
-        return speed*movingTime - 0.5f*deceleration*movingTime*movingTime;
+        float movingTime = Math.Clamp(seconds, 0f, speed / deceleration);
+        return speed * movingTime - 0.5f * deceleration * movingTime * movingTime;
     }
 
     internal static bool ReachedVaultContact(Vector3 player, Vector3 enemy, Vector3 ramp, Vector3 direction)
@@ -233,8 +276,8 @@ internal static class FreeflowContact
             remaining.LengthSquared() <= 24f*24f;
     }
 
-    internal const long RedirectApproachMs = 290;
-    internal const long RedirectAirMs = 2200;
+    internal const long RedirectApproachMs = 350;
+    internal const long RedirectAirMs = 2280;
     internal const long RedirectLandingMs = 440;
     internal const float RedirectDescentStart = 0.78f;
     internal const float RedirectPeakLiftUu = 212f;
@@ -244,20 +287,21 @@ internal static class FreeflowContact
     internal static (float Travel, float Lift, float Turn, float Descent) SampleRedirectAir(float t)
     {
         t = Math.Clamp(t, 0f, 1f);
-        // Brief ~75ms boot-plant push-off (0..0.035) so the foot on the enemy's chest reads clearly,
-        // then fast vault-over followed by a smooth slow backward drift during plateau hover.
-        float vaultPhase = Ease(Math.Clamp((t - 0.035f) / 0.235f, 0f, 1f));
-        float driftPhase = Ease(Math.Clamp((t - 0.16f) / 0.84f, 0f, 1f));
-        float travel = 0.64f * vaultPhase + 0.36f * driftPhase;
+        // 0..7.5% (~170ms): visible boot-plant & physical impulse on the enemy's chest before launching over.
+        // 7.5..30%: fast launch up and over the enemy, followed by smooth backward drift during plateau hover.
+        float plantCreep = 0.04f * Ease(Math.Clamp(t / 0.075f, 0f, 1f));
+        float vaultPhase = Ease(Math.Clamp((t - 0.070f) / 0.230f, 0f, 1f));
+        float driftPhase = Ease(Math.Clamp((t - 0.190f) / 0.810f, 0f, 1f));
+        float travel = plantCreep + 0.62f * vaultPhase + 0.34f * driftPhase;
 
-        // Steep rise to fixed plateau height (0..21%), level hover (21..78%), clean descent (78..100%).
-        const float riseEnd = 0.21f;
-        float rise = Ease(Math.Clamp(t / riseEnd, 0f, 1f));
+        // Gentle 28uu push-off lift during boot plant, then steep launch to 212uu plateau (24..78%), clean descent (78..100%).
+        float plantPush = 28f * Ease(Math.Clamp(t / 0.075f, 0f, 1f));
+        float launchRise = (RedirectPeakLiftUu - 28f) * Ease(Math.Clamp((t - 0.065f) / 0.175f, 0f, 1f));
         float descent = Ease(Math.Clamp((t - RedirectDescentStart) / (1f - RedirectDescentStart), 0f, 1f));
-        float lift = RedirectPeakLiftUu * (rise - descent);
+        float lift = (plantPush + launchRise) * (1f - descent);
 
-        // Fast 180-degree mid-air turn completing right as Batman reaches plateau hover (~150..460ms).
-        float turn = Ease(Math.Clamp((t - 0.07f) / 0.14f, 0f, 1f));
+        // Fast 180-degree mid-air turn starting right after boot impulse and finishing as plateau hover begins.
+        float turn = Ease(Math.Clamp((t - 0.095f) / 0.145f, 0f, 1f));
         return (travel, lift, turn, descent);
     }
 

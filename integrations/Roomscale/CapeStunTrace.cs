@@ -87,7 +87,9 @@ public sealed unsafe class CapeStunTrace : Script
         controller is { IsValid: true, bCinematicMode: false, bCapeStunDisabled: false } &&
         pawn is { IsValid: true, Health: > 0, Physics: Actor.EPhysics.PHYS_Walking, DrivenVehicle: null,
             bCanDoStun: true, CurrentSpecialMove: null, CombatMove: null, RemovingCombatMove: null } &&
-        !GadgetPoseOverride.GadgetInUse();
+        !GadgetPoseOverride.GadgetInUse() &&
+        !EnemyGrabHandler.IsPlayerGrabbed &&
+        !DualTakedownGrab.IsActive;
 
     [Redirect(typeof(RPlayerControllerCombat), nameof(RPlayerControllerCombat.DoCapeStun))]
     private static void DoCapeStun(RPlayerControllerCombat self)

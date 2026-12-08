@@ -92,13 +92,25 @@ Check(FreeflowContact.NextComboStep(2, 0, false, 1).Prompt == StrikePrompt.DiagU
 Check(FreeflowContact.NextComboStep(1, 0, false, 2) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 3 }, "Pattern 2 step 1 flurry 3");
 Check(FreeflowContact.NextComboStep(2, 1, false, 2) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 2 }, "Pattern 2 step 2 flurry 2");
 Check(FreeflowContact.NextComboStep(3, 0, false, 2) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 1 }, "Pattern 2 step 3 flurry 1");
-// Cape Stun Beatdown: exclusive 5 -> 4 -> 3 -> 2 -> 1 countdown + 0.10s hit-pulse bounce
+// Cape Stun Beatdown: 8-hit sequence (4 fill-up punches -> 4 -> 3 -> 2 -> 1 countdown -> explosive finisher)
 Check(FreeflowContact.BeatdownHitPulse(50) > 1.15f, "Beatdown 0.10s hit-pulse bounces outward");
 // Pattern 3: Multi-Zone Sequential Chain with dual preview rings
 Check(FreeflowContact.NextComboStep(1, 0, false, 3) is { Zone: StrikeZone.LeftChest, HasPreviewNext: true, NextZone: StrikeZone.RightChest, HasPreviewSecond: true, SecondZone: StrikeZone.Head }, "Pattern 3 dual preview ring");
-// Cape Stun Beatdown: 5 -> 4 -> 3 -> 2 -> 1
-Check(FreeflowContact.NextComboStep(1, 0, true) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 5 }, "Stun beatdown starts at 5");
-Check(FreeflowContact.NextComboStep(5, 0, true) is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 1 }, "Stun beatdown ends at 1");
+// Cape Stun Beatdown: 8 -> 7 -> 6 -> 5 (center fill-up) -> 4 -> 3 -> 2 -> 1 (countdown)
+var bdStart = FreeflowContact.NextComboStep(1, 0, true);
+var bdFill2 = FreeflowContact.NextComboStep(3, 0, true);
+var bdCount4 = FreeflowContact.NextComboStep(5, 0, true);
+var bdEnd = FreeflowContact.NextComboStep(8, 0, true);
+Check(bdStart is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 8, FlurryTotal: 8, FlurryCountdownStart: 4 }, "Stun beatdown starts at 8 hits (4 fill + 4 countdown)");
+Check(bdCount4 is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 4, FlurryTotal: 8, FlurryCountdownStart: 4 }, "Stun beatdown enters 4..1 countdown after 4 fill punches");
+Check(bdEnd is { Prompt: StrikePrompt.Flurry, FlurryRemaining: 1, FlurryTotal: 8, FlurryCountdownStart: 4 }, "Stun beatdown ends at 1");
+float fill0 = FreeflowContact.BeatdownFillTargetScale(bdStart);
+float fill2 = FreeflowContact.BeatdownFillTargetScale(bdFill2);
+float fill4 = FreeflowContact.BeatdownFillTargetScale(bdCount4);
+Check(fill0 < fill2 && fill2 < fill4 && MathF.Abs(fill4 - FreeflowContact.BeatdownFillMaxScale) < 0.001f, "Beatdown center fill grows monotonically to full glow at countdown");
+Check(FreeflowContact.BeatdownFillAnimatedScale(fill0, fill2, 0) == fill0 &&
+      FreeflowContact.BeatdownFillAnimatedScale(fill0, fill2, 200) == fill2, "Beatdown fill animation interpolates cleanly");
+Check(FreeflowContact.BeatdownFillTargetScale(FreeflowContact.NextComboStep(1, 0, false, 2)) == 0f, "Regular 3-hit countdown has no beatdown fill-up phase");
 Check(FreeflowContact.PromptScale(0) < FreeflowContact.PromptScale(150), "Prompt pops in over 150ms");
 
 // 5. 1-to-1 Arkham Shadow RE Handoff checks (placement.md & gesture-spec.md)
@@ -130,6 +142,123 @@ for (int prev = 0; prev < 6; ++prev)
     Check(!hookHand.TryMatchDirectionalArrow(130, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _), "A 14 cm hook is shorter than the 15 cm Shadow swing and must NOT trigger yet");
     hookHand.Sample(160, 1, new(0.33f, -0.08f, 0f), 0.95f, 0.8f, swing: true);
     Check(hookHand.TryMatchDirectionalArrow(160, StrikePrompt.SwingRight, Vector3.UnitX, out _, out _), "Full leftward swing MUST trigger << (SwingRight) after wind-up");
+}
+
+// 6b. Arrow swings are judged over the whole stroke. Each entry is the hand velocity (m/s) for one 10 ms frame.
+{
+    static bool Swing(StrikePrompt prompt, params Vector3[] velocities)
+    {
+        CombatHandMotion hand = default;
+        Vector3 pos = new(0.25f, 0f, 0f);
+        long t = 10;
+        hand.Sample(t, 1, pos, 0.95f, 0.8f, swing: true);
+        bool matched = false;
+        foreach (var v in velocities)
+        {
+            t += 10;
+            pos += v * 0.010f;
+            hand.Sample(t, 1, pos, 0.95f, 0.8f, swing: true);
+            matched |= hand.TryMatchDirectionalArrow(t, prompt, Vector3.UnitX, out _, out _);
+        }
+        return matched;
+    }
+    static Vector3[] Repeat(Vector3 v, int frames) { var a = new Vector3[frames]; Array.Fill(a, v); return a; }
+
+    // Uppercut that peaks at ~2.6 m/s and is slowing (~1.4 m/s) when it passes 15 cm: the old one-frame rule missed it.
+    Check(Swing(StrikePrompt.Uppercut,
+        new(0, 0, 1.0f), new(0, 0, 2.0f), new(0, 0, 2.6f), new(0, 0, 2.6f), new(0, 0, 2.4f),
+        new(0, 0, 2.0f), new(0, 0, 1.6f), new(0, 0, 1.4f), new(0, 0, 1.3f)), "Slowing full uppercut MUST trigger ^^");
+    // Same uppercut thrown forward-and-up (typical real arc) still counts.
+    Check(Swing(StrikePrompt.Uppercut,
+        new(1.0f, 0, 1.0f), new(1.5f, 0, 2.0f), new(1.5f, 0, 2.6f), new(1.2f, 0, 2.6f), new(1.0f, 0, 2.4f),
+        new(0.8f, 0, 2.0f), new(0.6f, 0, 1.6f), new(0.5f, 0, 1.4f), new(0.4f, 0, 1.3f)), "Forward-up uppercut MUST trigger ^^");
+    // Diagonal down-left (thrown by the right hand) at an honest speed.
+    Check(Swing(StrikePrompt.DiagDownLeft, Repeat(new(0.3f, -1.9f, -1.9f), 9)), "Diagonal swipe MUST trigger the diagonal arrow");
+    Check(!Swing(StrikePrompt.Uppercut, Repeat(new(0, 0, 0.6f), 50)), "Slow 30 cm push must NOT trigger");
+    Check(!Swing(StrikePrompt.Uppercut, Repeat(new(0, 0, 3.0f), 3)), "9 cm flick must NOT trigger");
+    Check(!Swing(StrikePrompt.Uppercut, Repeat(new(0, 3.0f, 0.2f), 8)), "Sideways hook must NOT satisfy an uppercut");
+    // Fast downward wind-up followed by a slow lift: the wind-up speed must not count toward the lift's weight.
+    var windUp = Repeat(new(0, 0, -3.0f), 5);
+    var slowLift = Repeat(new(0, 0, 1.3f), 16);
+    Check(!Swing(StrikePrompt.Uppercut, [.. windUp, .. slowLift]), "Fast wind-up + slow lift must NOT trigger ^^");
+    Console.WriteLine("Passed whole-stroke arrow swing checks");
+
+    // Indicator location + slide-through. Swing2 forwards the location/pass flags to the matcher.
+    static bool Swing2(StrikePrompt prompt, bool locationOk, bool passThrough, params Vector3[] velocities)
+    {
+        CombatHandMotion hand = default;
+        Vector3 pos = new(0.25f, 0f, 0f);
+        long t = 10;
+        hand.Sample(t, 1, pos, 0.95f, 0.8f, swing: true);
+        bool matched = false;
+        foreach (var v in velocities)
+        {
+            t += 10;
+            pos += v * 0.010f;
+            hand.Sample(t, 1, pos, 0.95f, 0.8f, swing: true);
+            matched |= hand.TryMatchDirectionalArrow(t, prompt, Vector3.UnitX, out _, out _, locationOk, passThrough);
+        }
+        return matched;
+    }
+    var fullLeft = Repeat(new(0, -3.0f, 0), 8);     // 24 cm << swipe at 3 m/s
+    var shortLeft = Repeat(new(0, -1.6f, 0), 6);    // 9.6 cm, 1.6 m/s: too light for a full swing
+    Check(Swing2(StrikePrompt.SwingRight, true, false, fullLeft), "Full << swipe near the indicator MUST trigger");
+    Check(!Swing2(StrikePrompt.SwingRight, false, false, fullLeft), "Full << swipe far from the indicator must NOT trigger");
+    Check(!Swing2(StrikePrompt.SwingRight, true, false, shortLeft), "Short light swipe without passing through must NOT trigger");
+    Check(Swing2(StrikePrompt.SwingRight, false, true, shortLeft), "Short swipe that slides through the indicator MUST trigger");
+    Check(!Swing2(StrikePrompt.SwingLeft, true, true, fullLeft), "<< motion through a >> indicator must NOT trigger (wrong direction)");
+    Check(!Swing2(StrikePrompt.Uppercut, true, true, fullLeft), "Sideways slide through an ^^ indicator must NOT trigger");
+
+    // Circle slide-through: a forward drive through the circle lands even if shorter than a full punch.
+    {
+        CombatHandMotion circle = default;
+        Vector3 p = new(0.25f, 0f, 0f);
+        long ct = 10;
+        circle.Sample(ct, 1, p, 0.95f, 0.8f);
+        bool hitFar = false, hitPass = false;
+        for (int i = 0; i < 6; ++i) // 9 cm forward at 1.5 m/s
+        {
+            ct += 10; p += new Vector3(1.5f, 0, 0) * 0.010f;
+            circle.Sample(ct, 1, p, 0.95f, 0.8f);
+            hitFar |= circle.TryMatchDirectCircleHit(ct, Vector3.UnitX, out _, out _, locationOk: true, passThrough: false);
+        }
+        Check(!hitFar, "Short slow jab not through the circle must NOT trigger");
+        CombatHandMotion circle2 = default;
+        p = new(0.25f, 0f, 0f); ct = 10;
+        circle2.Sample(ct, 1, p, 0.95f, 0.8f);
+        for (int i = 0; i < 6; ++i)
+        {
+            ct += 10; p += new Vector3(1.5f, 0, 0) * 0.010f;
+            circle2.Sample(ct, 1, p, 0.95f, 0.8f);
+            hitPass |= circle2.TryMatchDirectCircleHit(ct, Vector3.UnitX, out _, out _, locationOk: true, passThrough: true);
+        }
+        Check(hitPass, "Forward slide through the circle MUST trigger");
+    }
+
+    // Geometry: path through the indicator and perceived error from the eye.
+    Vector3 eyeP = Vector3.Zero, ind = new(60f, 0f, 0f);
+    Check(CombatHandMotion.PathDistanceToIndicator(ind, new(55f, -20f, 0f), new(55f, 20f, 0f)) < 6f, "Segment crossing the indicator");
+    Check(CombatHandMotion.PathDistanceToIndicator(ind, new(55f, 30f, 0f), new(55f, 50f, 0f)) > 25f, "Segment beside the indicator");
+    Check(CombatHandMotion.PerceivedIndicatorError(eyeP, ind, new(30f, 0f, 1f), new(30f, 0f, 1f)) < 3f, "Fist in front of the indicator looks on it");
+    Check(CombatHandMotion.PerceivedIndicatorError(eyeP, ind, new(30f, 30f, 0f), new(30f, 30f, 0f)) > 40f, "Fist well to the side looks off it");
+    // Slash line: a long diagonal swipe whose ends are far from the arrow still crosses it on screen.
+    Check(CombatHandMotion.PerceivedIndicatorError(eyeP, ind, new(30f, 25f, -20f), new(30f, -25f, 20f)) < 2f, "Diagonal slash across the arrow reads as on it");
+    Check(CombatHandMotion.PerceivedIndicatorError(eyeP, ind, new(30f, 25f, 25f), new(30f, -25f, 25f)) > 40f, "Slash well above the arrow reads as off it");
+    Console.WriteLine("Passed indicator location and slide-through checks");
+
+    // Reaction side: the knockback must travel toward the side the arrow points.
+    static float FinalDeg(float lat, float back, float turn) => MathF.Atan2(lat, back) * 180f / MathF.PI + turn;
+    float upLeft = EnemyReactionConfig.SidedTurn(51.2f, 223.4f, 21f, -1);   // Cross_01_KO, DiagUpLeft (the video bug)
+    Check(FinalDeg(51.2f, 223.4f, upLeft) <= -EnemyReactionConfig.MinSideTravelDeg, "DiagUpLeft throws the enemy to Batman's left");
+    float upRight = EnemyReactionConfig.SidedTurn(51.2f, 223.4f, -21f, 1);
+    Check(FinalDeg(51.2f, 223.4f, upRight) >= EnemyReactionConfig.MinSideTravelDeg, "DiagUpRight throws the enemy to Batman's right");
+    float downRight = EnemyReactionConfig.SidedTurn(26.3f, 44.4f, -66f, 1);  // Hammer_KO, DiagDownRight
+    Check(FinalDeg(26.3f, 44.4f, downRight) >= EnemyReactionConfig.MinSideTravelDeg, "DiagDownRight throws the enemy to Batman's right");
+    Check(EnemyReactionConfig.SidedTurn(94.5f, 270.2f, 0f, 1) == 0f, "A clip already going the right way keeps its tuned turn");
+    Check(EnemyReactionConfig.SidedTurn(51.2f, 223.4f, 21f, 0) == 21f, "Non-directional gestures keep their tuned turn");
+    Check(EnemyReactionConfig.TravelSideFor("SwingLeft") == 1 && EnemyReactionConfig.TravelSideFor("SwingRight") == -1 &&
+        EnemyReactionConfig.TravelSideFor("DiagUpLeft") == -1 && EnemyReactionConfig.TravelSideFor("Uppercut") == 0, "Gesture travel sides");
+    Console.WriteLine("Passed reaction side checks");
 }
 
 // 7. Beatdown: same Shadow PunchDetector (>= 15 cm at >= 1.0 m/s), no time cooldown, strictly 1 hit per punch

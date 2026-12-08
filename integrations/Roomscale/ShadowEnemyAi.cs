@@ -73,6 +73,13 @@ public sealed unsafe class ShadowEnemyAi : Script
     // 0x1F55550 waits 0.16 s before integrating hand travel for either attacker.
     internal static bool SampleMovement(long now) => exchange.First == 0 || now >= movementStartsAt || !Enabled;
     internal static bool IsDefended(nint pawn) => exchange.IsDefended(pawn) && Enabled;
+    internal static Func<nint, bool>? IsEnemyHeld { get; set; }
+    internal static Func<bool>? IsPlayerHoldingEnemy { get; set; }
+    internal static Func<nint, bool>? IsEnemyGrounded { get; set; }
+    internal static Func<bool>? IsPlayerGroundTakedown { get; set; }
+    private static bool Held(nint pawn) => pawn != 0 &&
+        (IsEnemyHeld?.Invoke(pawn) == true || IsEnemyGrounded?.Invoke(pawn) == true);
+    private static bool PlayerHolding() => IsPlayerHoldingEnemy?.Invoke() == true || IsPlayerGroundTakedown?.Invoke() == true;
     private static bool draining, spawning, checkingFormation;
     private static RPawnVillain? candidate1, candidate2;
     private static float probeTime = -1;
@@ -171,6 +178,9 @@ public sealed unsafe class ShadowEnemyAi : Script
     [Redirect(typeof(RBMBehaviour_Combat), nameof(RBMBehaviour_Combat.AttackTargetPawn))]
     private static bool Attack(RBMBehaviour_Combat self)
     {
+        if (self.Villain is { IsValid: true } held &&
+            (Held(held.Ptr) || (PlayerHolding() && held.GetTargetPawn() is RPawnPlayerCombat)))
+            return false;
         if (!Enabled || self.Villain is not { IsValid: true } pawn ||
             !Applies(pawn, pawn.GetTargetPawn()) || CanStartSolo(pawn, player!.WorldInfo.TimeSeconds))
             return self.AttackTargetPawn();
@@ -183,6 +193,9 @@ public sealed unsafe class ShadowEnemyAi : Script
     [Redirect(typeof(RBMBehaviour_Combat), nameof(RBMBehaviour_Combat.AttackTargetPawnWithClass))]
     private static bool AttackWithClass(RBMBehaviour_Combat self, Class AttackMoveClass)
     {
+        if (self.Villain is { IsValid: true } held &&
+            (Held(held.Ptr) || (PlayerHolding() && held.GetTargetPawn() is RPawnPlayerCombat)))
+            return false;
         if (Enabled && Melee(AttackMoveClass?.DefaultObject) &&
             self.Villain is { IsValid: true } pawn && Applies(pawn, pawn.GetTargetPawn()) &&
             !CanStartSolo(pawn, player!.WorldInfo.TimeSeconds)) return false;
@@ -225,6 +238,9 @@ public sealed unsafe class ShadowEnemyAi : Script
     [Redirect(typeof(RPawnVillain), nameof(RPawnVillain.SpawnMove))]
     private static void Spawn(RPawnVillain self, Class MoveClass)
     {
+        if ((Held(self.Ptr) || (PlayerHolding() && self.GetTargetPawn() is RPawnPlayerCombat)) &&
+            MoveClass?.DefaultObject is RCombatMove_VillainAttack or RCombatMove_VillainSimultaneousAttack)
+            return;
         if (!Enabled || !Melee(MoveClass?.DefaultObject) || !Applies(self, self.GetTargetPawn()))
         {
             self.SpawnMove(MoveClass);
@@ -247,6 +263,7 @@ public sealed unsafe class ShadowEnemyAi : Script
     }
     private static bool PairCandidate(RPawnVillain pawn)
     {
+        if (Held(pawn.Ptr) || PlayerHolding()) return false;
         var type = pawn.GetSimultaneousCounterBehaviourType();
         if (type is not (RPawnCombat.SimultaneousCounterBehaviourType.SCBT_Thug or
             RPawnCombat.SimultaneousCounterBehaviourType.SCBT_ThugPipe)) return false;

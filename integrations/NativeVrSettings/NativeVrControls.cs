@@ -13,7 +13,9 @@ public sealed class NativeVrControls : ScriptComponent<RGFxMovieUI_PauseOptionsG
     private const int Ready = 32000;
     private const int FirstSetting = 32001;
     private const int HandSmoothing = 12;
-    private const int SettingCount = HandSmoothing + 1;
+    private const int DualTakedownCamera = 13;
+    private const int BlueHighlight = 14;
+    private const int SettingCount = BlueHighlight + 1;
     private const int FirstSliderReadout = 32020;
     private const int FirstSlider = 1;
     private readonly int[] _initial = new int[SettingCount];
@@ -72,16 +74,17 @@ public sealed class NativeVrControls : ScriptComponent<RGFxMovieUI_PauseOptionsG
     {
         if (id == Ready)
         {
-            if (_get == null || _get(HandSmoothing) < 0) return 0;
+            if (_get == null || _get(DualTakedownCamera) < 0) return 0;
             _acceptEdits = false;
             Array.Fill(_sliderEdits, -1);
-            for (int i = 0; i < SettingCount; ++i) _initial[i] = _get(i);
+            for (int i = 0; i < SettingCount; ++i) _initial[i] = i == BlueHighlight ? TakedownHighlight.Setting : _get(i);
             return 1;
         }
         int slider = id - FirstSliderReadout;
         if (slider >= 0 && slider < 3)
             return _readSlider?.Invoke(slider + FirstSlider, _sliderEdits[slider]) ?? -1;
         int setting = id - FirstSetting;
+        if (setting == BlueHighlight) return TakedownHighlight.Setting;
         return setting >= 0 && setting < SettingCount
             ? Math.Max(0, _get?.Invoke(setting) ?? 0) : Owner.XI_Get(id, type);
     }
@@ -109,6 +112,12 @@ public sealed class NativeVrControls : ScriptComponent<RGFxMovieUI_PauseOptionsG
         }
         // The native slider sends its opening value once while constructing its handle.
         if (!_acceptEdits) return;
+
+        if (setting == BlueHighlight)
+        {
+            TakedownHighlight.SetEnabled(value == 1);
+            return;
+        }
 
         int slider = setting == HandSmoothing ? 3 : setting - FirstSlider;
         if (setting == HandSmoothing || slider is >= 0 and < 3)

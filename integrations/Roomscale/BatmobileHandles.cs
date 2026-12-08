@@ -33,7 +33,7 @@ internal sealed class BatmobileHandles
     private const float HandleTravel = 6f;
     private readonly float[] _handleLift = new float[WheelSlot];
     private long _lastHandleUpdate;
-    private const float Mk2WheelLock = MathF.PI / 6f;
+    private const float Mk2WheelLock = MathF.PI / 3f;
     private const float StockSteeringDeadzone = .30f; // XboxTypeS_LeftX -> aStrafe in BmInput.ini
     private const string Mk2Mesh = "Batmobile_MK2_Mesh.Mesh.Batmobile_MK2_Skin";
     private enum Stage { None, Right, ConfirmRight, Left, ConfirmLeft, Switch, ConfirmSwitch, Roof, ConfirmRoof }
@@ -111,6 +111,7 @@ internal sealed class BatmobileHandles
     private string? _battleSource;
     private readonly float[] _wheelReference = new float[2];
     private int _wheelHands;
+    private bool _wheelSampleLost;
     private float _wheelAngle, _wheelBase;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -925,6 +926,7 @@ internal sealed class BatmobileHandles
         var center = (wheel.Left.Position + wheel.Right.Position) * .5f;
         var lateral = wheel.Right.Position - wheel.Left.Position;
         lateral.X = 0;
+        if (lateral.LengthSquared() < 1e-6f) { StopWheel(); return; }
         lateral = Vector3.Normalize(lateral);
         var up = Vector3.Cross(Vector3.UnitX, lateral);
         Span<float> angle = stackalloc float[2];
@@ -932,21 +934,26 @@ internal sealed class BatmobileHandles
         for (int hand = 0; hand < 2; hand++)
         {
             if (!holding[hand]) continue;
-            var radial = _live[hand].Position - center;
+            // With both grips attached, the line between the hands tracks rim
+            // rotation even when both controllers shift relative to the seat.
+            bool paired = syncedWheel && hands == 3;
+            var radial = _live[hand].Position - (paired ? _live[1 - hand].Position : center);
             float x = Vector3.Dot(radial, lateral), y = Vector3.Dot(radial, up);
-            float minimum = .05f * scales[hand];
+            float minimum = (paired ? .10f : .05f) * scales[hand];
             if (x * x + y * y < minimum * minimum)
             {
                 // Keep the last command while a hand crosses the wheel center.
+                if (syncedWheel) { _wheelSampleLost = true; _wheelHands = hands; }
                 PublishWheel(hands, syncedWheel);
                 return;
             }
             angle[hand] = -MathF.Atan2(y, x);
         }
-        if (hands != _wheelHands)
+        if (hands != _wheelHands || _wheelSampleLost)
         {
             _wheelReference[0] = angle[0];
             _wheelReference[1] = angle[1];
+            _wheelSampleLost = false;
             _wheelBase = _wheelAngle;
             _wheelHands = hands;
         }

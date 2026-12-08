@@ -30,6 +30,9 @@ internal sealed class HandFingerRig
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private unsafe delegate int Publish(nint mesh, uint mask, Rotator* rotations, in Owners owners, AnimationSlot* slots, uint count);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate int PublishV2(nint mesh, uint mask, Rotator* rotations, in Owners owners,
+        AnimationSlot* slots, uint count, uint ladderMask);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void ReleaseNative(nint mesh, uint mask);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern nint GetModuleHandleW(string name);
@@ -48,11 +51,14 @@ internal sealed class HandFingerRig
         public Vector3 SegVec;
     }
 
+    private PublishV2? _publishV2;
+
     private readonly Joint[,] _joints = new Joint[2, Joints];
     private readonly Vector3[] _palmFacingLocal = new Vector3[2];
     private readonly Vector3[] _palmForwardLocal = new Vector3[2];
     private readonly float[] _smokePoseBlend = new float[2];
     private uint _smokePoseReported;
+    private uint _customLadderPoseReported;
     private readonly AKVRRoomscale.FingerSurfaceSolver _surfaceSolver = new();
     private readonly int[] _fingerContactEpoch = new int[2];
     private readonly AKVRRoomscale.HandPhysicsGeometry.Capsule[] _ladderFingerSurface = new AKVRRoomscale.HandPhysicsGeometry.Capsule[1];
@@ -238,6 +244,8 @@ internal sealed class HandFingerRig
         }
         _bind = bind;
         _publish = Marshal.GetDelegateForFunctionPointer<Publish>(publish);
+        var publishV2 = GetProcAddress(module, "akvr_finger_pose_publish_v2");
+        _publishV2 = publishV2 == 0 ? null : Marshal.GetDelegateForFunctionPointer<PublishV2>(publishV2);
         _release = Marshal.GetDelegateForFunctionPointer<ReleaseNative>(release);
         _mesh = mesh;
         _tree = tree;
@@ -273,6 +281,7 @@ internal sealed class HandFingerRig
     internal void Release(int side)
     {
         _freeSince[side] = _lastPose[side] = 0;
+        _customLadderPoseReported &= ~(1u << side);
         _surfaceSolver.Reset(side);
         uint bit = 1u << side;
         if ((_armed & bit) == 0) return;
@@ -294,6 +303,7 @@ internal sealed class HandFingerRig
         _bind = null;
         if (Active == this) Active = null;
         _publish = null;
+        _publishV2 = null;
         _release = null;
         _mesh = null;
         _tree = null;
@@ -334,7 +344,7 @@ internal sealed class HandFingerRig
             return;
         }
 
-        if (HandPoseTuning.NativeAnimation)
+        if (HandPoseTuning.NativeAnimation && ladderHands == 0)
         {
             contactSolver?.ResetFingerProbes(0);
             contactSolver?.ResetFingerProbes(1);
@@ -361,20 +371,24 @@ internal sealed class HandFingerRig
                 _sideHandleWeights[side] = AdvanceSideHandleWeight(
                     _sideHandleWeights[side], cockpit.IsHoldingSideHandle(side), elapsed);
         }
-        uint candidates = tracked & free & _boundHands & ~OccupiedHands(pawn, mesh, now);
+        uint enemyHoldHands = vehicle == null && AKVRRoomscale.DualTakedownGrab.IsHoldingEnemy ? 3u : 0u;
+        uint forcedHands = ladderHands | (HandPoseTuning.NativeAnimation ? 0u : enemyHoldHands);
+        uint candidates = tracked & free & ~OccupiedHands(pawn, mesh, now);
+        if (HandPoseTuning.NativeAnimation) candidates = 0;
+        candidates = (candidates | forcedHands) & _boundHands;
         uint samples = 0;
         Span<Pose> targets = stackalloc Pose[2];
         targets.Clear();
         for (uint side = 0; side < 2; ++side)
             if (_read(side, out targets[(int)side]) == 1) samples |= 1u << (int)side;
-        candidates &= samples | ladderHands;
+        candidates &= samples | forcedHands;
         string? owner = null;
         if (candidates != 0)
         {
             _gadget = controller.GetCurrentGadget();
             RefreshAnimationSlots(mesh, pawn);
             owner = NativeHandOwner();
-            if (owner != null) candidates &= ladderHands;
+            if (owner != null) candidates &= forcedHands;
             if (candidates != 0 && !_calibrated) _calibrated = Calibrate(mesh.SpaceBases);
         }
         Rotator* rotations = stackalloc Rotator[2 * Joints];
@@ -390,7 +404,7 @@ internal sealed class HandFingerRig
                     (side == 0 ? HoldLeft : HoldRight))
                     contactSolver.ResetFingerProbes(side);
         }
-        uint smokePoseApplied = 0;
+        uint smokePoseApplied = 0, customLadderPoses = 0;
         for (int side = 0; side < 2; ++side)
         {
             uint bit = 1u << side;
@@ -412,13 +426,21 @@ internal sealed class HandFingerRig
             if (holdingSmoke) smokePoseApplied |= bit;
             bool nativeHold = side == 1 ? HoldRight : HoldLeft;
             var target = posePreset >= 0 ? Corner(posePreset) : nativeHold && !holdingSmoke ? Corner(7) : targets[side];
-            bool ladderGrip = (ladderHands & bit) != 0 && preview < 0;
+            bool ladderGrip = (ladderHands & bit) != 0;
+            bool enemyHoldGrip = !ladderGrip && (enemyHoldHands & bit) != 0;
             if (ladderGrip)
             {
                 posePreset = (ladderRails & bit) != 0 ? HandPoseLibrary.LadderRail : HandPoseLibrary.LadderRung;
                 target = Corner(posePreset);
             }
+            else if (preview < 0 && enemyHoldGrip)
+            {
+                posePreset = HandPoseLibrary.EnemyHold;
+                target = Corner(posePreset);
+            }
             float t = previous == 0 ? 1 : 1 - MathF.Exp(-Math.Clamp(now - previous, 0, 100) / 45f);
+            bool customLadderPose = ladderGrip && HandPoseTuning.Presets[posePreset] != null;
+            if (customLadderPose) customLadderPoses |= bit;
             ref var pose = ref _poses[side];
             pose.Grip = Lerp(pose.Grip, target.Grip, t);
             pose.Index = Lerp(pose.Index, target.Index, t);
@@ -442,7 +464,9 @@ internal sealed class HandFingerRig
 
             contactBends.Clear();
             bool hasContactBends = false;
-            if (ladderGrip && ladder?.TryFingerContact(side, out var gripWrist, out var gripRotation, out var bar) == true)
+            // The default pose conforms to the bar. A saved pose owns its
+            // finger joints so the contact solver cannot replace the authored curl.
+            if (ladderGrip && !customLadderPose && ladder?.TryFingerContact(side, out var gripWrist, out var gripRotation, out var bar) == true)
             {
                 _ladderFingerSurface[0] = bar;
                 var input = BuildFingerInput(side, pose, baseRots, gripWrist, gripRotation, true,
@@ -496,13 +520,20 @@ internal sealed class HandFingerRig
                 Tree = _tree?.Ptr ?? 0, CombatMove = pawn.CombatMove?.Ptr ?? 0,
             };
             fixed (AnimationSlot* slots = _workerSlots)
-                if (_publish(mesh.Ptr, _armed, rotations, in owners, slots, (uint)_workerSlots.Length) != 1)
+                if ((_publishV2 != null
+                    ? _publishV2(mesh.Ptr, _armed, rotations, in owners, slots, (uint)_workerSlots.Length, ladderHands)
+                    : _publish(mesh.Ptr, _armed, rotations, in owners, slots, (uint)_workerSlots.Length)) != 1)
                 {
-                    smokePoseApplied = 0;
+                    smokePoseApplied = customLadderPoses = 0;
                     Release(0);
                     Release(1);
                 }
         }
+        uint startedLadderPoses = customLadderPoses & ~_customLadderPoseReported;
+        _customLadderPoseReported = customLadderPoses;
+        for (int side = 0; side < 2; side++)
+            if ((startedLadderPoses & (1u << side)) != 0)
+                BmSDK.Framework.Debug.Log($"AKVR ladder fingers: side={side} custom={((ladderRails & (1u << side)) != 0 ? "rail" : "rung")}");
         uint startedSmoke = smokePoseApplied & ~_smokePoseReported;
         uint releasedSmoke = _smokePoseReported & ~smokePoseApplied;
         _smokePoseReported = smokePoseApplied;
@@ -561,9 +592,13 @@ internal sealed class HandFingerRig
             _pawn is not { IsValid: true } pawn || pawn.Health <= 0 || pawn.Mesh != _mesh ||
             _mesh?.Animations != _tree || pawn.WorldInfo is not { IsValid: true, Pauser: null }) return "pawn or world";
         bool keepGadgetIk = _vehicle == null && AKVRRoomscale.GadgetPoseOverride.KeepIkActive;
+        // The seated cockpit view hands over when Batman reaches the seat; fingers follow at the same moment
+        // instead of waiting for the boarding move's cockpit flag or the transition camera to finish.
+        bool cockpitView = _vehicle != null && AKVRRoomscale.BatmobileCamera.IsCockpitView(_vehicle.Ptr);
         if (pawn.CurrentSpecialMove is { } move &&
             !(keepGadgetIk && AKVRRoomscale.GadgetPoseOverride.IsGadgetSpecialMove(move)) &&
-            (_vehicle == null || move is not RSpecialMoveInstance_DriveCar { bSwitchedControl: true, bInCockpit: true }))
+            (_vehicle == null || !(cockpitView && move is RSpecialMoveInstance_DriveCar) &&
+                move is not RSpecialMoveInstance_DriveCar { bSwitchedControl: true, bInCockpit: true }))
             return "special move";
         // GADGETFP: gadgets no longer hand the fingers back to the game. Their aim pose plays in an animation slot, so the
         // custom-animation checks below are skipped while one is in use.
@@ -582,7 +617,7 @@ internal sealed class HandFingerRig
             (_cockpit?.UsesCockpitBattle(_vehicle.Ptr, pawn.Ptr) != true &&
                 (_vehicle.ArmouredMode || _vehicle.bBattleModeControlled || controller.bAimingBatmobile ||
                  controller.bShowingBatmobileAim ||
-                 controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor })) ||
+                 (!cockpitView && controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor }))) ||
             _cockpit is not { ExitPending: false, ExteriorBattle: false }) return "Batmobile";
 
         // Steering, throttle and brake may drive authored animation slots, but the seated
@@ -820,6 +855,7 @@ internal sealed class HandFingerRig
         HandPoseLibrary.SmokeBomb => new Pose { Index = .32f, Thumb = .55f, Grip = .64f },
         HandPoseLibrary.LadderRail => new Pose { Grip = .76f, Index = .72f, Thumb = .88f },
         HandPoseLibrary.LadderRung => new Pose { Grip = .86f, Index = .82f, Thumb = .70f },
+        HandPoseLibrary.EnemyHold => new Pose { Grip = .84f, Index = .78f, Thumb = .55f },
         _ => new Pose
         {
             Index = (mask & 1) != 0 ? 1 : 0,

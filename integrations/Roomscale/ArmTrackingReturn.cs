@@ -4,7 +4,8 @@ using System.Numerics;
 namespace AKVRRoomscale;
 
 // One binding owns one return. All captured points are in skeletal mesh space.
-internal struct ArmTrackingReturn(long started, Vector3 wrist, Quaternion rotation, Vector3 pole, Vector3 shoulder)
+internal struct ArmTrackingReturn(long started, Vector3 wrist, Quaternion rotation, Vector3 pole, Vector3 shoulder,
+    bool grappleArrival = false)
 {
     private float durationMs;
     private float previousPoleAngle;
@@ -18,7 +19,8 @@ internal struct ArmTrackingReturn(long started, Vector3 wrist, Quaternion rotati
             float distance = Vector3.Distance(wrist, destination) / reach;
             float dot = Math.Clamp(MathF.Abs(Quaternion.Dot(rotation, orientation)), 0f, 1f);
             float angle = MathF.Acos(dot) * (3f / MathF.PI); // Half angle relative to 60 degrees.
-            durationMs = 45f + 105f * Math.Clamp(MathF.Max(distance, angle), 0f, 1f);
+            float demand = Math.Clamp(MathF.Max(distance, angle), 0f, 1f);
+            durationMs = grappleArrival ? 35f + 55f * demand : 45f + 105f * demand;
         }
         float t = Math.Clamp((now - started) / durationMs, 0f, 1f);
         t += 0.5f * t * (1f - t);

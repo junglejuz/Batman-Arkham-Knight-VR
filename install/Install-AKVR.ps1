@@ -436,9 +436,22 @@ Say '   Uninstall-AKVR.bat put in the game folder' 'Green'
 # Tuned presets, custom emblem/cape art, gadget holds, hand poses, and Batmobile handle offsets.
 # Copied only if absent so a player's own tweaks are preserved on re-install.
 $presetCopied = 0; $presetKept = 0
-foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_cockpit_art.txt', 'akvr_enemy_reactions.json', 'akvr_combat_tuning.json',
-                 'akvr_motion_combat.enabled', 'akvr_imported_pose_preview.enabled', 'akn\cape_shape.json', 'akn\cape_stun_preview.enable',
-                 'akn\forearm_offsets.json', 'akn\hand-poses\gadget_holds.json', 'akn\hand-poses\gadget_aim_axis.json', 'akn\hand-poses\poses.json') {
+$presetList = @(
+    'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_cockpit_art.txt', 'akvr_enemy_reactions.json',
+    'akvr_combat_tuning.json', 'akvr_ladder_legs.bin', 'akvr_shadow_cape_guides.json',
+    'akvr_motion_combat.enabled', 'akvr_imported_pose_preview.enabled',
+    'akn\cape_shape.json', 'akn\cape_stun_preview.enable', 'akn\forearm_offsets.json'
+)
+foreach ($charIni in Get-ChildItem -LiteralPath $files -Filter 'akvr_character_*.ini' -File -ErrorAction SilentlyContinue) {
+    $presetList += $charIni.Name
+}
+$hpSrc = Join-Path $files 'akn\hand-poses'
+if (Test-Path -LiteralPath $hpSrc -PathType Container) {
+    foreach ($hp in Get-ChildItem -LiteralPath $hpSrc -Recurse -File) {
+        $presetList += ('akn\hand-poses\' + $hp.FullName.Substring($hpSrc.Length).TrimStart('\', '/'))
+    }
+}
+foreach ($rel in ($presetList | Select-Object -Unique)) {
     $srcPreset = Join-Path $files $rel
     if (-not (Test-Path -LiteralPath $srcPreset)) { continue }
     $dstPreset = Join-Path $GameDir $rel
@@ -449,6 +462,19 @@ foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_co
 }
 if ($presetCopied -or $presetKept) {
     Say "   tuned presets & art: $presetCopied installed, $presetKept existing kept" 'Green'
+}
+
+# Dash audio cues: always updated to match this release.
+$dashAudioSrcDir = Join-Path $files 'akvr_dash_audio'
+if (Test-Path -LiteralPath $dashAudioSrcDir -PathType Container) {
+    $dashAudioDstDir = Join-Path $GameDir 'akvr_dash_audio'
+    New-Item -ItemType Directory -Force -Path $dashAudioDstDir | Out-Null
+    $audioCount = 0
+    foreach ($af in Get-ChildItem -LiteralPath $dashAudioSrcDir -File) {
+        Copy-Item -LiteralPath $af.FullName -Destination (Join-Path $dashAudioDstDir $af.Name) -Force
+        $audioCount++
+    }
+    if ($audioCount) { Say "   dash audio installed ($audioCount file(s) in akvr_dash_audio)" 'Green' }
 }
 
 # Custom imported enemy reaction animation clips: always updated to match this release.

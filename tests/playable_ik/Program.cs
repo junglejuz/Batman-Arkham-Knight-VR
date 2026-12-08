@@ -121,4 +121,12 @@ var displayed = left.BlendTarget(moving);
 var rebound = new ArmTrackingReturn(1075, displayed, halfway, nativePole, Vector3.Zero);
 Check(rebound.Advance(1075, far, turn, 40) == 0 && rebound.BlendTarget(far) == displayed,
     "reacquire from the interrupted pose");
+var grappleReturn = new ArmTrackingReturn(2000, origin, Quaternion.Identity, nativePole, Vector3.Zero,
+    grappleArrival: true);
+Check(grappleReturn.Advance(2000, far, turn, 40) == 0 && grappleReturn.BlendTarget(far) == origin,
+    "grapple return starts at the displayed pose");
+Check(grappleReturn.Advance(2045, moving, turn, 40) > .68f, "grapple return responds during the first half");
+Check(grappleReturn.Advance(2090, moving, turn, 40) == 1 &&
+    grappleReturn.BlendTarget(moving) == moving && grappleReturn.BlendRotation(turn) == turn,
+    "large grapple correction finishes within 90ms");
 Console.WriteLine("Per-arm native-to-tracked return checks passed.");

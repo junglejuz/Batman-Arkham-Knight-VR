@@ -113,7 +113,8 @@ extern "C" __declspec(dllexport) int akvr_cape_launch_ready(void* pawn)
 {
     const auto gesture = current_cape_gesture();
     return pawn && gesture.pawn == reinterpret_cast<uintptr_t>(pawn) &&
-        gesture.phase == static_cast<int>(akvr::input::CapeGlide::Phase::Ready);
+        (gesture.phase == static_cast<int>(akvr::input::CapeGlide::Phase::Ready) ||
+         gesture.phase == static_cast<int>(akvr::input::CapeGlide::Phase::Starting));
 }
 extern "C" __declspec(dllexport) void akvr_cape_grab_offer(void* pawn, unsigned eligible, unsigned nearby)
 {
@@ -414,6 +415,10 @@ extern "C" __declspec(dllexport) int akvr_batmobile_remote_hold() {
 }
 extern "C" __declspec(dllexport) int akvr_gadget_physical_trigger(unsigned hand) {
     return pad.enabled() && pad.take_gadget_cycle_trigger(hand, GetTickCount64());
+}
+
+extern "C" __declspec(dllexport) unsigned akvr_glide_kick_input(int targeting) {
+    return pad.enabled() ? pad.glide_kick_input(targeting != 0, GetTickCount64()) : 0;
 }
 
 extern "C" __declspec(dllexport) int akvr_gameplay_prompt_button(int action)

@@ -1061,6 +1061,7 @@ namespace
         VrDlss, VrDlssModel, VrSharpness, VrPerspective, VrPhysxCpu,
         VrPictureSharpen,   // SHARPEN: pause-menu row, 0-10 = 0-100 %, live
         VrHandSmoothing,
+        VrDualTakedownCamera,
         VrSettingCount
     };
     constexpr int PictureReferenceHeight = 2860;
@@ -1184,6 +1185,7 @@ namespace
             case VrPhysxCpu: if (save_native_setting("physxcpu", value)) akvr_physx_cpu_set(value != 0); break;
             case VrHandSmoothing: g_handSmoothing = value; persist = true; break;
             case VrPictureSharpen: akvr_xr_sharpen_set(value / 10.0f); persist = true; break;   // SHARPEN: next frame; saved as sharpen=
+            case VrDualTakedownCamera: akvr_dual_takedown_third_person_set(value != 0); persist = true; break;
             }
         }
         const ULONGLONG now = GetTickCount64();
@@ -1209,7 +1211,8 @@ namespace
             native_slider(fov, 0.65f, 1.0f),
             LONG(width), LONG(height), LONG(akvr_dlss_mode()), LONG(g_dlssModelSetting),
             LONG(g_textureSharpnessSetting), akvr_fp() ? 1L : 0L, akvr_physx_cpu() ? 1L : 0L,
-            lroundf(akvr_xr_sharpen() * 10.0f), g_handSmoothing
+            lroundf(akvr_xr_sharpen() * 10.0f), g_handSmoothing,
+            akvr_dual_takedown_third_person() ? 1L : 0L
         };
         for (int i = 0; i < VrSettingCount; ++i) InterlockedExchange(&g_nativeSettingsValues[i], values[i]);
         InterlockedExchange(&g_nativeSettingsAvailable, 1);
@@ -1257,7 +1260,19 @@ namespace
             for (unsigned hand = 0; hand < 2; ++hand) {
                 const auto offset = akvr::hand_tuner::palm_offset(surface, hand);
                 append("ladder_palm_cm_%u_%u=%.2f,%.2f,%.2f\n", surface, hand, offset[0], offset[1], offset[2]);
+                const auto angles = akvr::hand_tuner::palm_offset(surface, hand, true);
+                append("ladder_palm_deg_%u_%u=%.2f,%.2f,%.2f\n", surface, hand, angles[0], angles[1], angles[2]);
             }
+        {
+            const auto dh = akvr_dual_hold_tuning_get();
+            append("dual_hold_standoff_cm=%.1f\n", dh.standoffCm);
+            append("dual_hold_overall_cm=%.2f,%.2f,%.2f\n", dh.overallPos[0], dh.overallPos[1], dh.overallPos[2]);
+            append("dual_hold_overall_deg=%.2f,%.2f,%.2f\n", dh.overallRot[0], dh.overallRot[1], dh.overallRot[2]);
+            for (unsigned hand = 0; hand < 2; ++hand) {
+                append("dual_hold_hand_cm_%u=%.2f,%.2f,%.2f\n", hand, dh.handPos[hand][0], dh.handPos[hand][1], dh.handPos[hand][2]);
+                append("dual_hold_hand_deg_%u=%.2f,%.2f,%.2f\n", hand, dh.handRot[hand][0], dh.handRot[hand][1], dh.handRot[hand][2]);
+            }
+        }
         append("fp_side_cm=%.1f\n", akvr_fp_side());
         append( "fp_forward_cm=%.1f\n", akvr_fp_fwd());
         append( "fp_up_cm=%.1f\n", akvr_fp_up());
@@ -1345,6 +1360,37 @@ namespace
             akvr::hand_tuner::PalmOffset palm{};
             if (sscanf(line, "ladder_palm_cm_%u_%u=%f,%f,%f", &surface, &hand, &palm[0], &palm[1], &palm[2]) == 5)
                 akvr::hand_tuner::set_palm_offset(surface, hand, palm);
+            if (sscanf(line, "ladder_palm_deg_%u_%u=%f,%f,%f", &surface, &hand, &palm[0], &palm[1], &palm[2]) == 5)
+                akvr::hand_tuner::set_palm_offset(surface, hand, palm, true);
+            {
+                float d0, d1, d2;
+                unsigned dhand;
+                if (sscanf(line, "dual_hold_standoff_cm=%f", &d0) == 1) {
+                    auto dh = akvr_dual_hold_tuning_get();
+                    dh.standoffCm = d0;
+                    akvr_dual_hold_tuning_set(dh);
+                }
+                if (sscanf(line, "dual_hold_overall_cm=%f,%f,%f", &d0, &d1, &d2) == 3) {
+                    auto dh = akvr_dual_hold_tuning_get();
+                    dh.overallPos[0] = d0; dh.overallPos[1] = d1; dh.overallPos[2] = d2;
+                    akvr_dual_hold_tuning_set(dh);
+                }
+                if (sscanf(line, "dual_hold_overall_deg=%f,%f,%f", &d0, &d1, &d2) == 3) {
+                    auto dh = akvr_dual_hold_tuning_get();
+                    dh.overallRot[0] = d0; dh.overallRot[1] = d1; dh.overallRot[2] = d2;
+                    akvr_dual_hold_tuning_set(dh);
+                }
+                if (sscanf(line, "dual_hold_hand_cm_%u=%f,%f,%f", &dhand, &d0, &d1, &d2) == 4 && dhand < 2) {
+                    auto dh = akvr_dual_hold_tuning_get();
+                    dh.handPos[dhand][0] = d0; dh.handPos[dhand][1] = d1; dh.handPos[dhand][2] = d2;
+                    akvr_dual_hold_tuning_set(dh);
+                }
+                if (sscanf(line, "dual_hold_hand_deg_%u=%f,%f,%f", &dhand, &d0, &d1, &d2) == 4 && dhand < 2) {
+                    auto dh = akvr_dual_hold_tuning_get();
+                    dh.handRot[dhand][0] = d0; dh.handRot[dhand][1] = d1; dh.handRot[dhand][2] = d2;
+                    akvr_dual_hold_tuning_set(dh);
+                }
+            }
             float leftBend, rightBend;
             if (sscanf(line, "wrist_side_bend_deg=%f,%f", &leftBend, &rightBend) == 2) {
                 akvr_wrist_side_bend_set(0, leftBend);
@@ -1422,8 +1468,10 @@ namespace
         else if (!save_character(old,current)) return;
         akvr_clear_character_gadget_modes();
         for (unsigned surface = 0; surface < 2; ++surface)
-            for (unsigned hand = 0; hand < 2; ++hand)
+            for (unsigned hand = 0; hand < 2; ++hand) {
                 akvr::hand_tuner::set_palm_offset(surface, hand, {});
+                akvr::hand_tuner::set_palm_offset(surface, hand, {}, true);
+            }
         apply_character_text(batmanSettings);
         if (next) {
             if (auto* f = _wfopen(family_file(next).c_str(),L"rb")) {
@@ -1562,6 +1610,7 @@ namespace
         fprintf(f, "desktop_mirror=%d\ndesktop_mirror_rate=%d\n", g_desktopMirror ? 1 : 0, g_desktopMirrorRate);
         fprintf(f, "posepredict=%d\n", akvr_xr_pose_predict());   // POSEPREDICT
         fprintf(f, "shadow_enemy_ai=%ld\n", akvr_shadow_enemy_ai() ? 1L : 0L);
+        fprintf(f, "dual_takedown_tp=%d\n", akvr_dual_takedown_third_person() ? 1 : 0);
         fprintf(f, "hand_smoothing=%ld\n", g_handSmoothing);
         fprintf(f, "sharpen=%.2f\n", akvr_xr_sharpen());   // SHARPEN
         fprintf(f, "rtprio=%d\n", akvr_xr_rt_prio());   // RTPRIO
@@ -1595,6 +1644,8 @@ namespace
                 g_batmobileSeatCm[0].load(),g_batmobileSeatCm[1].load(),g_batmobileSeatCm[2].load());
         fprintf(f, "fp_hide_head=%d\n", g_fpHideHead ? 1 : 0);
         fprintf(f, "gadget_reticle_parts=%s\n", akvr_gadget_reticle_keys());   // GADGETRETICLE6 (gadget_reticle= held noise)
+        if (akvr_batarang_native_half_width() > 0.f)
+            fprintf(f, "batarang_reticle_half_width=%.5f\n", akvr_batarang_native_half_width());
         const auto emblem = akvr_batarang_emblem_tuning();
         fprintf(f, "batarang_emblem=%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f\n",
                 emblem.width, emblem.height, emblem.thickness, emblem.pitch, emblem.yaw, emblem.roll,
@@ -1673,6 +1724,7 @@ namespace
             if (sscanf(line, "monorender=%d", &iv) == 1) g_monoRendering = iv != 0;
             if (!strncmp(line, "stereo=recon", 12)) g_afwSet = 2;   // RECON (written after afw=, so it wins)
             if (sscanf(line, "first_person=%d", &iv) == 1) akvr_fp_set(iv != 0);   // FIRSTPERSON
+            if (sscanf(line, "dual_takedown_tp=%d", &iv) == 1) akvr_dual_takedown_third_person_set(iv != 0);
             if (sscanf(line, "batmobile_hide_roof=%d", &iv) == 1) InterlockedExchange(&g_batmobileHideRoof, iv != 0 ? 1 : 0);
             if (sscanf(line, "batmobile_auto_recenter=%d", &iv) == 1) akvr_batmobile_recenter_enabled_set(iv != 0);
             if (sscanf(line, "batmobile_auto_hide_roof=%d", &iv) == 1) InterlockedExchange(&g_batmobileAutoHideRoof, iv != 0 ? 1 : 0);
@@ -1691,6 +1743,9 @@ namespace
             apply_character_line(line);
             if (sscanf(line, "fp_hide_head=%d", &iv) == 1) g_fpHideHead = iv != 0;
             if (!strncmp(line, "gadget_reticle_parts=", 21)) akvr_gadget_reticle_keys_set(line + 21);   // GADGETRETICLE6
+            float batarangHalfWidth = 0.f;
+            if (sscanf(line, "batarang_reticle_half_width=%f", &batarangHalfWidth) == 1)
+                akvr_batarang_native_half_width_set(batarangHalfWidth, false);
             BatarangEmblemTuning emblem;
             if (sscanf(line, "batarang_emblem=%f,%f,%f,%f,%f,%f,%f,%f,%f", &emblem.width, &emblem.height,
                        &emblem.thickness, &emblem.pitch, &emblem.yaw, &emblem.roll, &emblem.forward, &emblem.up,
@@ -2311,6 +2366,7 @@ namespace
         if (akvr_arm_calibration_saved()) settings_save();
         akvr_gadget_reticle_learn_tick();   // GADGETRETICLE3: from Present, not inside the HUD tick (which can return early)
         if (akvr_gadget_reticle_learned_take()) settings_save();   // GADGETRETICLE2: an automatic learn is kept
+        if (akvr_batarang_native_half_width_save_take()) settings_save();   // first-equip Batarang reticle size
         if (akvr_holster_save_take()) settings_save();   // GADGETHOLSTERS: a script assignment is kept
         if (!g_showOverlay) akvr::hand_tuner::close_preview();
 
@@ -3146,6 +3202,11 @@ namespace
                             settings_save();
                         }
                         if (g_fpHideHead && ImGui::Button("Capture head draws")) akn_command("cowltrace");
+                    }
+                    bool tpDualTakedown = akvr_dual_takedown_third_person();
+                    if (ImGui::Checkbox("Third-person camera for Dual / Team takedowns", &tpDualTakedown)) {
+                        akvr_dual_takedown_third_person_set(tpDualTakedown);
+                        settings_save();
                     }
                     if (ImGui::TreeNode("Gadgets"))
                     {   // GADGETPOSE / GADGETAIM
@@ -4179,7 +4240,7 @@ namespace
                     const std::lock_guard lock(mutex);
                     static constexpr const char* names[] = {"Relaxed", "Index curled", "Thumb resting",
                         "Index and thumb curled", "Point (thumb out)", "Thumbs up", "Point (thumb in)", "Fist", "Smoke bomb hold",
-                        "Ladder rung grip", "Ladder rail grip"};
+                        "Ladder rung grip", "Ladder rail grip", "Enemy hold grip"};
                     static_assert(IM_ARRAYSIZE(names) == akvr::hand_tuner::gestures);
                     static constexpr const char* hands[] = {"Left", "Right"};
                     static constexpr const char* fingers[] = {"Thumb", "Index", "Middle", "Ring", "Little"};
@@ -4279,18 +4340,67 @@ namespace
                 static int surface = 0, hand = 0;
                 static constexpr const char* surfaces[] = {"Rung", "Side rail"};
                 static constexpr const char* hands[] = {"Left", "Right"};
+                ImGui::TextWrapped("Grip the ladder before opening this menu to tune your held pose. Hold the grip again before closing to resume climbing.");
                 ImGui::Combo("Surface", &surface, surfaces, IM_ARRAYSIZE(surfaces));
                 ImGui::Combo("Hand", &hand, hands, IM_ARRAYSIZE(hands));
                 auto offset = palm_offset(surface, hand);
+                auto angles = palm_offset(surface, hand, true);
                 bool changed = SliderStep("Across (cm)", &offset[0], -palmOffsetLimit, palmOffsetLimit, "%.1f");
                 changed |= SliderStep("Away from ladder (cm)", &offset[1], -palmOffsetLimit, palmOffsetLimit, "%.1f");
                 changed |= SliderStep("Up (cm)", &offset[2], -palmOffsetLimit, palmOffsetLimit, "%.1f");
-                if (ImGui::Button("Reset ladder hand offset")) {
+                changed |= SliderStep("Wrist bend (deg)", &angles[0], -palmAngleLimit, palmAngleLimit, "%.1f");
+                changed |= SliderStep("Wrist swivel (deg)", &angles[1], -palmAngleLimit, palmAngleLimit, "%.1f");
+                changed |= SliderStep("Wrist roll (deg)", &angles[2], -palmAngleLimit, palmAngleLimit, "%.1f");
+                if (ImGui::Button("Reset this ladder grip")) {
                     offset = {};
+                    angles = {};
                     changed = true;
                 }
                 if (changed) {
                     set_palm_offset(surface, hand, offset);
+                    set_palm_offset(surface, hand, angles, true);
+                    settings_save();
+                }
+                ImGui::TreePop();
+            }
+            if (ImGui::TreeNode("Dual takedown shoulder hold")) {
+                static int dualHand = 0;
+                static constexpr const char* dualHands[] = {"Left hand", "Right hand"};
+                bool tpDualHold = akvr_dual_takedown_third_person();
+                if (ImGui::Checkbox("Use native third-person camera during takedown##dual_tp_cam", &tpDualHold)) {
+                    akvr_dual_takedown_third_person_set(tpDualHold);
+                    settings_save();
+                }
+                ImGui::TextWrapped("Grab an enemy for a Dual/Batmobile Takedown, then press F8 to freeze the hold pose and tune hand placement live.");
+                auto dh = akvr_dual_hold_tuning_get();
+                bool changed = SliderStep("Standoff distance (cm)", &dh.standoffCm, 50.f, 115.f, "%.1f");
+                ImGui::Separator();
+                ImGui::TextUnformatted("Overall hand offset (both hands)");
+                changed |= SliderStep("Overall toward Batman (cm)", &dh.overallPos[0], -30.f, 30.f, "%.1f");
+                changed |= SliderStep("Overall outward (cm)", &dh.overallPos[1], -30.f, 30.f, "%.1f");
+                changed |= SliderStep("Overall up (cm)", &dh.overallPos[2], -30.f, 30.f, "%.1f");
+                changed |= SliderStep("Overall wrist bend (deg)", &dh.overallRot[0], -90.f, 90.f, "%.1f");
+                changed |= SliderStep("Overall wrist swivel (deg)", &dh.overallRot[1], -90.f, 90.f, "%.1f");
+                changed |= SliderStep("Overall wrist roll (deg)", &dh.overallRot[2], -90.f, 90.f, "%.1f");
+                ImGui::Separator();
+                ImGui::Combo("Per-hand fine offset", &dualHand, dualHands, IM_ARRAYSIZE(dualHands));
+                changed |= SliderStep("Hand toward Batman (cm)", &dh.handPos[dualHand][0], -25.f, 25.f, "%.1f");
+                changed |= SliderStep("Hand outward (cm)", &dh.handPos[dualHand][1], -25.f, 25.f, "%.1f");
+                changed |= SliderStep("Hand up (cm)", &dh.handPos[dualHand][2], -25.f, 25.f, "%.1f");
+                changed |= SliderStep("Hand wrist bend (deg)", &dh.handRot[dualHand][0], -90.f, 90.f, "%.1f");
+                changed |= SliderStep("Hand wrist swivel (deg)", &dh.handRot[dualHand][1], -90.f, 90.f, "%.1f");
+                changed |= SliderStep("Hand wrist roll (deg)", &dh.handRot[dualHand][2], -90.f, 90.f, "%.1f");
+                if (ImGui::Button("Reset this hand")) {
+                    for (int i = 0; i < 3; ++i) { dh.handPos[dualHand][i] = 0.f; dh.handRot[dualHand][i] = 0.f; }
+                    changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Reset all dual hold offsets")) {
+                    dh = akvr::ik::DualHoldTuning{};
+                    changed = true;
+                }
+                if (changed) {
+                    akvr_dual_hold_tuning_set(dh);
                     settings_save();
                 }
                 ImGui::TreePop();
@@ -6436,7 +6546,7 @@ extern "C" __declspec(dllexport) int akvr_native_settings_slider_readout(int set
 
 extern "C" __declspec(dllexport) int akvr_native_settings_request(int setting, int value)
 {
-    constexpr int maximums[VrSettingCount] = {3, 100, 100, 100, -1, -1, 5, 4, 2, 1, 1, 10, 100};
+    constexpr int maximums[VrSettingCount] = {3, 100, 100, 100, -1, -1, 5, 4, 2, 1, 1, 10, 100, 1};
     if (setting < 0 || setting >= VrSettingCount || value < 0 || value > maximums[setting] ||
         !InterlockedCompareExchange(&g_nativeSettingsAvailable, 0, 0)) return 0;
     InterlockedExchange(&g_nativeSettingsRequests[setting], value + 1);

@@ -17,6 +17,9 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
     private static readonly Vector3 Mk2Seat = new(90.5f, 0, 69.5f);
     private RVehicleBatmobileBase? _car;
     private RPawnPlayerBm? _driver;
+    private static nint _cockpitCar;
+    // True once the seated first-person cockpit view is drawn for this car (boarding has handed over).
+    internal static bool IsCockpitView(nint car) => car != 0 && _cockpitCar == car;
     private Vector3 _seat;
     private Vector3 _entryEye;
     private nint _entryCar, _entryDriver;
@@ -94,7 +97,10 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
 
         // Possession transfers while the boarding animation is still running.
         bool cockpitBattle = BatmobileHandles.Active?.UsesCockpitBattle(car.Ptr, batman.Ptr) == true;
-        bool waitingForSeat = !seated || (transition && !cockpitBattle);
+        // The transition camera keeps blending after Batman owns the seat. Hand over to the
+        // cockpit (and tracked hands) once possession moved and the boarding eye reached the seat.
+        bool inSeat = seated && sameTransition && _entrySeatBlend >= 1f;
+        bool waitingForSeat = !seated || (transition && !cockpitBattle && !inSeat);
         if (departure || (waitingForSeat && (BatmobileCameraState.IsBatmobileAnimation(batman, car, false) ||
             (transition && sameTransition))))
         {
@@ -208,6 +214,7 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
         if (!float.IsFinite(_seat.LengthSquared()) || _seat.LengthSquared() > 400f * 400f) return false;
         _settled = fromEntry && _entrySeatBlend < 1f ? 0f : SettleTime;
         _car = car;
+        _cockpitCar = car.Ptr;
         _driver = driver;
         _driverHidden = driver.bHidden;
         _driverTemporary = driver.bIsTemporarilyHidden;
@@ -326,6 +333,7 @@ public sealed class BatmobileCamera : ScriptComponent<R3rdPersonCamera>
         foreach (var mesh in _meshes) mesh.Restore();
         _meshes.Clear();
         _car = null;
+        _cockpitCar = 0;
         _driver = null;
     }
 

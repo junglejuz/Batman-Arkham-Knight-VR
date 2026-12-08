@@ -156,7 +156,7 @@ public sealed class WorldIndicatorCapture : Script
             stream.WriteLine("# sticks: left movement intent, right stick; flags low byte=movement state, bit 8=right sample present");
             stream.WriteLine("# grapple_marker: anchor, pawn position; flags=icon visible");
             stream.WriteLine("# grapple_cone, grapple_query and grapple_prerender: original position/angles, then effective position/angles");
-            stream.WriteLine("# grapple_hud: native HUD X,Y,Depth; attack: enemy, above-head anchor; flags=cue+1 and bit 8=native attacking FX active");
+            stream.WriteLine("# grapple_hud: native HUD X,Y,Depth; attack: enemy, above-head anchor, HMD forward, ActualCamera forward, controller forward. Flags: low byte=cue+1, bit 8=attacking FX requested, 9=HeadPSC exists, 10=active, 11=hidden in game.");
             stream.WriteLine("# punch: impact position; flags=critical/KO/throw. Native billboard draw matrices and native-only cone arguments are outside this capture.");
             stream.WriteLine("tick_ms,camera_write,kind,actor_hex,flags,ax,ay,az,bx,by,bz,cx,cy,cz,dx,dy,dz,ex,ey,ez");
             for (int i = 0; i < written; i++)

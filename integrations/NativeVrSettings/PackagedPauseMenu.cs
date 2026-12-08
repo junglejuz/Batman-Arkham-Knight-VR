@@ -12,8 +12,8 @@ namespace AKVRNativeSettings;
 internal sealed class PackagedPauseMenu(byte[] blankMovie)
 {
     private const string RootHash = "A157D8F42816541FCEBCF118C6A468679B04204E04D4398C7F0E40DA9A02307D";
-    private const string SettingsMovieHash = "F98EA5D740D406734D117DD257D04276C5D07E9E606B81E01D7F13A698C4D689";
-    private const long SettingsMovieBytes = 30508;
+    private const string SettingsMovieHash = "D6D7CF96D73889D2C5EC2099468F27AC24906DD778C306DB03DA5B1AB323ABD4";
+    private const long SettingsMovieBytes = 31034;
     private const string GameOptionsHash = "106EC43FC95C362AF66D16660A0F95C9C710419C8F65DB28FF4A387FCBE40F88";
     private const int VrSettingsButton = 31001;
     private const int GameOptionsButton = 3;

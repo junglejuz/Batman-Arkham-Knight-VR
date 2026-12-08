@@ -26,6 +26,26 @@ inline Vec3 step_effector_delta(float elevation, float scale, Quat component) no
     return vertical + twice * rotation.w + cross(axis, twice);
 }
 
+inline Vec3 planted_effector_delta(Vec3 authoredOrigin, Vec3 liveOrigin, float scale, Quat component) noexcept {
+    const Vec3 delta = authoredOrigin - liveOrigin;
+    Quat rotation{};
+    if (!finite(delta) || dot(delta, delta) > 100.f * 100.f ||
+        !std::isfinite(scale) || scale < .25f || scale > 4.f || !unit(component, rotation))
+        return {};
+    return rotate({-rotation.x, -rotation.y, -rotation.z, rotation.w}, delta * (1.f / scale));
+}
+
+inline Vec3 held_world_effector_delta(Vec3 meshOrigin, Vec3 meshOffset, float scale,
+                                     Quat component, Vec3 settledPawnRoot) noexcept {
+    Quat rotation{};
+    if (!std::isfinite(scale) || scale < .25f || scale > 4.f || !unit(component, rotation))
+        return {};
+    const Vec3 evaluateRoot = meshOrigin - rotate(rotation, meshOffset * scale);
+    const Vec3 delta = evaluateRoot - settledPawnRoot;
+    // Bound mismatches from stale or discontinuous transforms.
+    return finite(delta) && dot(delta, delta) <= 160.f * 160.f ? delta : Vec3{};
+}
+
 inline bool roll_segment(Vec3 segment, float degrees, Quat& rotation) noexcept {
     Vec3 axis{};
     if (!std::isfinite(degrees) || degrees == 0.f || !unit(segment, axis)) return false;

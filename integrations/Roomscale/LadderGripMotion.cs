@@ -9,7 +9,7 @@ internal sealed class LadderGripMotion
 {
     internal readonly record struct Rung(Vector3 Start, Vector3 End, float Radius, float DepthRadius = 0, bool IsRail = false);
     internal readonly record struct Hand(bool Tracked, bool Squeezed, Vector3 Palm, Vector3 TrackingPosition);
-    internal readonly record struct Frame(float Travel, bool ReleasedLastGrip, float MountBlend);
+    internal readonly record struct Frame(float Travel, bool ReleasedLastGrip, float MountBlend, float SideTravel = 0f, float DepthTravel = 0f);
 
     internal const float MountBlendSeconds = 0.14f;
     internal const float PullGain = 1f;
@@ -62,6 +62,22 @@ internal sealed class LadderGripMotion
         new(Math.Clamp(offset.X, rung.Start.X + 4f, rung.End.X - 4f),
             rung.Start.Y + offset.Y, rung.Start.Z + rung.Radius + offset.Z);
 
+    internal static Vector3 BottomMountOffset(Vector3 local, float standOff, float side)
+    {
+        float inward = Math.Clamp(MathF.Abs(local.Y) - standOff, 0f, 12f);
+        return new Vector3(0f, -side * inward, 0f);
+    }
+
+    internal static float BottomMountBlend(float timedBlend, float acceptedClimb, float previousBlend) =>
+        MathF.Max(previousBlend, MathF.Min(timedBlend, Math.Clamp(acceptedClimb / 12f, 0f, 1f)));
+
+    internal const float SideLimit = 28f;
+    internal static float SideStep(float position, float pull) => PlanarStep(position, pull, -42f, 42f);
+
+    internal static float PlanarStep(float position, float pull, float minimum, float maximum) =>
+        Math.Clamp(position + Math.Clamp(pull, -12f, 12f), Math.Min(minimum, position), Math.Max(maximum, position))
+        - position;
+
     internal static Vector3 ShoulderSupport(Vector3 reach, float armLength)
     {
         Vector3 horizontal = new(reach.X, reach.Y, 0f);
@@ -103,6 +119,8 @@ internal sealed class LadderGripMotion
             Target = Math.Clamp(Target + pull * PullGain, minimum, Math.Max(top, Start));
             return Math.Clamp(Target - current, -12, 12);
         }
+
+        public void Rebase(float actual) => Target = actual;
 
         public void Accept(float current, float requested, float actual)
         {
@@ -193,10 +211,22 @@ internal sealed class LadderGripMotion
         _mountElapsed = 0;
     }
 
+    public void InterruptTracking()
+    {
+        for (int side = 0; side < _hands.Length; side++)
+        {
+            ref var grip = ref _hands[side];
+            grip.TrackingInterrupted = true;
+            grip.WasSqueezed = true;
+            grip.MissingSeconds = 0;
+            grip.ReachSeconds = 0;
+        }
+    }
+
     // canReach may test the world segment for occlusion and native eligibility.
     public Frame Update(in Hand left, in Hand right, ReadOnlySpan<Rung> rungs,
         Vector3 upInTrackingSpace, float unitsPerTrackingUnit, float contactSlop, float deltaSeconds,
-        Func<int, Vector3, Vector3, bool> canReach, float extraDepth = 0)
+        Func<int, Vector3, Vector3, bool> canReach, float extraDepth = 0, Vector3 acrossInTrackingSpace = default, Vector3 outwardInTrackingSpace = default)
     {
         int previousDriver = _driver;
         float elapsed = float.IsFinite(deltaSeconds) ? Math.Max(deltaSeconds, 0) : 0;
@@ -225,11 +255,12 @@ internal sealed class LadderGripMotion
         // so slowing the mount animation cannot swallow the first pull.
         t = _mountElapsed / MountBlendSeconds;
         float mountBlend = t * t * (3 - 2 * t);
-        float travel = _driver == previousDriver && !active.TrackingInterrupted
-            ? -Vector3.Dot(delta, upInTrackingSpace) * unitsPerTrackingUnit
-            : 0;
+        bool continuous = _driver == previousDriver && !active.TrackingInterrupted;
+        float travel = continuous ? -Vector3.Dot(delta, upInTrackingSpace) * unitsPerTrackingUnit : 0f;
+        float sideTravel = continuous ? -Vector3.Dot(delta, acrossInTrackingSpace) * unitsPerTrackingUnit : 0f;
         active.TrackingInterrupted = false;
-        return new Frame(travel, false, mountBlend);
+        float depthTravel = continuous ? -Vector3.Dot(delta, outwardInTrackingSpace) * unitsPerTrackingUnit : 0f;
+        return new Frame(travel, false, mountBlend, sideTravel, depthTravel);
     }
 
     private void UpdateHand(int side, in Hand hand, ReadOnlySpan<Rung> rungs, float contactSlop, float extraDepth,
@@ -316,6 +347,51 @@ internal sealed class LadderGripMotion
         rotation = Quaternion.Normalize(world * Quaternion.Conjugate(local));
         return true;
     }
+
+    internal static Vector3 AlignContactAlong(Rung surface, Vector3 grabbed, Vector3 displayedPalm)
+    {
+        Vector3 segment = surface.End - surface.Start;
+        float length = segment.Length();
+        if (!(length > .01f) || !IsFinite(displayedPalm)) return grabbed;
+        Vector3 axis = segment / length;
+        float at = Vector3.Dot(grabbed - surface.Start, axis);
+        float adjust = Math.Clamp(Vector3.Dot(displayedPalm - grabbed, axis), -12f, 12f);
+        return surface.Start + axis * Math.Clamp(at + adjust, 0f, length);
+    }
+
+    internal static Quaternion RailWristRotation(Quaternion entry, Vector3 localNormal,
+        Vector3 localForward, Vector3 towardRail)
+    {
+        // Swing the palm toward the contact without rolling the fingers to a
+        // chosen side of a vertical bar. Both thumb orientations are valid.
+        Vector3 normal = Vector3.Normalize(Vector3.Transform(localNormal, entry));
+        float dot = Math.Clamp(Vector3.Dot(normal, towardRail), -1f, 1f);
+        Vector3 axis = Vector3.Cross(normal, towardRail);
+        if (axis.LengthSquared() < .0001f)
+        {
+            if (dot > 0f) return entry;
+            Vector3 forward = Vector3.Transform(localForward, entry);
+            axis = Vector3.Cross(normal, forward);
+            if (axis.LengthSquared() < .0001f) return entry;
+        }
+        const float maxSwing = 65f * (MathF.PI / 180f);
+        return Quaternion.Normalize(Quaternion.CreateFromAxisAngle(Vector3.Normalize(axis),
+            MathF.Min(MathF.Acos(dot), maxSwing)) * entry);
+    }
+
+    internal static Quaternion TuneWrist(Quaternion pose, Vector3 palmNormal, Vector3 fingers, Vector3 degrees)
+    {
+        if (degrees == Vector3.Zero || !TryPalmBasis(palmNormal, fingers, out var basis)) return pose;
+        const float radians = MathF.PI / 180f;
+        // In the hand basis, X is finger-forward and Z is the palm normal.
+        Quaternion correction = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, degrees.Y * radians) *
+            Quaternion.CreateFromAxisAngle(Vector3.UnitY, degrees.X * radians) *
+            Quaternion.CreateFromAxisAngle(Vector3.UnitX, degrees.Z * radians);
+        return Quaternion.Normalize(pose * basis * correction * Quaternion.Conjugate(basis));
+    }
+
+    internal static Vector3 WristAtPalm(Vector3 palm, Vector3 palmCenterLocal, Quaternion rotation) =>
+        palm - Vector3.Transform(palmCenterLocal, rotation);
 
     private static bool TryPalmBasis(Vector3 normal, Vector3 forward, out Quaternion basis)
     {

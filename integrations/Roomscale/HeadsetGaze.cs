@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -50,8 +51,7 @@ public sealed class HeadsetGaze : Script
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int GrappleBodyActive(nint pawn);
     private static GrappleBodyActive? _grappleBodyActive, _railExitActive;
-    internal static bool TracksGrappleBody(nint pawn) => _grappleBodyActive?.Invoke(pawn) == 1;
-    private static readonly DirectHeadTracking _direct = new();
+    internal static bool TracksGrappleBody(nint pawn) => _grappleBodyActive?.Invoke(pawn) == 1;    private static readonly DirectHeadTracking _direct = new();
     private static RPlayerController? _controller;
     private static RPawnPlayer? _pawn;
     private static RPawnPlayer? _lookOwner;
@@ -59,13 +59,26 @@ public sealed class HeadsetGaze : Script
     private delegate ulong ReadGrapnelPress();
     private static ReadGrapnelPress? _readGrapnelPress;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void AcceptGrapnel(nint pawn, uint shot, int sourceRail);
+    private static AcceptGrapnel? _acceptGrapnel;
+    private static uint _grapnelShot;
+    private static nint _acceptedGrapnelPawn;
+    private static long _acceptedGrapnelAt;
+    private static bool _acceptedGrapnelFromRail;
+    internal static uint GrapnelShot => _grapnelShot;
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern int ReadProcessMemory(nint process, nint address, [Out] byte[] buffer,
+        nuint size, out nuint bytesRead);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int ReadFirstPerson();
     private static ReadFirstPerson? _firstPerson;
     private static ReadFirstPerson? _firstPersonHead;
-    private static ulong _lastGrapnelPress;
-    private static bool _shotActive;
-    private static long _shotSelectedAt, _pendingGrapnelAt;
-    [ThreadStatic] private static RGrappleGun? _firingGrapnel;
+    private static nint _grapnelRailPawn;
+    private static long _grapnelRailAt;
+    private static nint _lastGrapnelFirstPersonPawn;
+    private static long _lastGrapnelFirstPersonAt;
+    private static bool _reportedNativeGrapnel;
     [ThreadStatic] private static Gaze? _grapnelQueryView;
     private static RGrappleGun? _hookedGun;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -110,6 +123,9 @@ public sealed class HeadsetGaze : Script
             var press = GetProcAddress(module, "akvr_fp_grapple_press_tick");
             if (press != IntPtr.Zero)
                 _readGrapnelPress = Marshal.GetDelegateForFunctionPointer<ReadGrapnelPress>(press);
+            var accepted = GetProcAddress(module, "akvr_fp_grapple_accepted");
+            if (accepted != IntPtr.Zero)
+                _acceptGrapnel = Marshal.GetDelegateForFunctionPointer<AcceptGrapnel>(accepted);
             var grappleBody = GetProcAddress(module, "akvr_fp_grapple_body_active");
             if (grappleBody != IntPtr.Zero)
                 _grappleBodyActive = Marshal.GetDelegateForFunctionPointer<GrappleBodyActive>(grappleBody);
@@ -188,9 +204,18 @@ public sealed class HeadsetGaze : Script
                     visible ? captureGun.DesiredGrappleIconPos : default, _pawn!.Location);
             }
         }
-        bool grapple = localPawn && TracksGrappleBody(_pawn!.Ptr);
-        if (localPawn && (grapple || _firstPerson?.Invoke() == 1 || _shotActive))
-            ObserveGrapnel(_pawn!);
+        bool grapple = localPawn && (TracksGrappleBody(_pawn!.Ptr) ||
+            ((_firstPerson?.Invoke() == 1 || _firstPersonHead?.Invoke() == 1) && RoomscaleScript.IsGrappleMantle(_pawn!)));
+        if (localPawn && (_firstPerson?.Invoke() == 1 || _firstPersonHead?.Invoke() == 1 || grapple))
+        {
+            _lastGrapnelFirstPersonPawn = _pawn!.Ptr;
+            _lastGrapnelFirstPersonAt = Environment.TickCount64;
+        }
+        if (localPawn && _controller.IsRailingMode())
+        {
+            _grapnelRailPawn = _pawn!.Ptr;
+            _grapnelRailAt = Environment.TickCount64;
+        }
         if (options == 0 || gaze.Generation == 0)
         {
             ReleaseLook();
@@ -201,7 +226,7 @@ public sealed class HeadsetGaze : Script
         bool direct = (options & DirectHead) != 0;
         grapple &= direct;
         bool railExit = direct && localPawn && _railExitActive?.Invoke(_pawn!.Ptr) == 1;
-        if ((!grapple && !railExit && !Eligible(_pawn,direct)) || _pawn?.Mesh is not { IsValid: true } mesh)
+        if ((!grapple && !railExit && !(direct && EnemyGlideKick.Owns(_pawn)) && !Eligible(_pawn,direct)) || _pawn?.Mesh is not { IsValid: true } mesh)
         {
             ReleaseLook();
             _direct.Release();
@@ -317,6 +342,11 @@ public sealed class HeadsetGaze : Script
         BindGrapple(null);
         _controller = null;
         _pawn = null;
+        _lastGrapnelFirstPersonPawn = 0;
+        _lastGrapnelFirstPersonAt = 0;
+        _acceptedGrapnelPawn = 0;
+        _acceptedGrapnelAt = 0;
+        _acceptedGrapnelFromRail = false;
     }
 
     private static void BindGrapple(RGrappleGun? gun)
@@ -327,178 +357,187 @@ public sealed class HeadsetGaze : Script
         if (_hookedGun == gun) return;
         if (_hookedGun is { IsValid: true } old) old.DetachScriptComponents<HeadsetGrapple>();
         _hookedGun = gun;
-        _shotActive = false;
-        _pendingGrapnelAt = 0;
+        _grapnelRailPawn = 0;
+        _grapnelRailAt = 0;
         _updateCalls = _findCalls = _replacedCalls = 0;
         if (gun != null) gun.AttachScriptComponent<HeadsetGrapple>();
     }
 
-    private static void ObserveGrapnel(RPawnPlayer pawn)
+    private static bool SawSourceRail(RPawnPlayer pawn) =>
+        _grapnelRailPawn == pawn.Ptr && Environment.TickCount64 - _grapnelRailAt is >= 0 and < 300;
+
+    internal static bool AcceptedRailGrapnel(RPawnPlayer pawn) =>
+        _acceptedGrapnelFromRail && _acceptedGrapnelPawn == pawn.Ptr &&
+        Environment.TickCount64 - _acceptedGrapnelAt is >= 0 and < 1600;
+
+    internal static bool IsStartingGrapnelFromRail(RPawnPlayer pawn) =>
+        (SawSourceRail(pawn) || AcceptedRailGrapnel(pawn)) && IsTrackedGrapnelLaunch(pawn);
+
+    internal static bool OwnsRailGrapnel(RPawnPlayer pawn) =>
+        IsTrackedGrapnelLaunch(pawn) || TracksGrappleBody(pawn.Ptr) ||
+        RoomscaleScript.IsReturningFromGrapple(pawn);
+
+    [Redirect(typeof(RSpecialMoveInstance_FireGrapple), nameof(RSpecialMoveInstance_FireGrapple.TriggerSpecialMove))]
+    private static unsafe void TriggerNativeGrapnel(RSpecialMoveInstance_FireGrapple move,
+        REnvironmentCheckTicker.FEnvironmentSpecialMoveLocator location)
     {
-        if (pawn.GrappleGun is not { IsValid: true } gun) return;
-        long now = Environment.TickCount64;
-        ulong press = _readGrapnelPress?.Invoke() ?? 0;
-        bool pressBegan = press != _lastGrapnelPress && press != 0 &&
-            (ulong)now >= press && (ulong)now - press < 100;
-        _lastGrapnelPress = press;
-        if (pressBegan || (gun.bPreFire && !_shotActive && _pendingGrapnelAt == 0))
-            _pendingGrapnelAt = now;
-        if (now - _pendingGrapnelAt > 1600) _pendingGrapnelAt = 0;
-
-        if (pawn.IsGrappling || pawn.IsLineLaunching)
+        if (move.PlayerPawn is not { IsValid: true, GrappleGun: { IsValid: true } gun } pawn ||
+            _pawn?.Ptr != pawn.Ptr || !IsGrapnelTransition(gun))
         {
-            if (_shotActive && gun.IsGadgetAttachedToHand() && AttachGrapnel(gun) &&
-                gun.Projectile is { IsValid: true } rope)
-                rope.AttachToBoneName = GrapnelSocket();
-        }
-        else if (!gun.bPreFire && now - _shotSelectedAt > 1600)
-            _shotActive = false;
-    }
-
-    private static FName GrapnelSocket() => new("Gundummy");
-
-    private static bool AttachGrapnel(RGrappleGun gun)
-    {
-        if (_pawn?.Mesh is not { IsValid: true } mesh) return false;
-        var socket = GrapnelSocket();
-        if (mesh.MatchRefBone(socket) < 0) return false;
-        if (!gun.IsGadgetAttachedToHand() || gun.CurrEquippedBoneName != socket)
-            AttachGrapnelWithoutMirroring(gun, socket, gun.AttachToHand);
-
-        // Native AttachToHand can leave components on the old weapon bone
-        // when a second shot reuses the already equipped grapnel.
-        bool mainAttached = MoveGrapnelPart(mesh, gun.Mesh, socket);
-        if (mainAttached)
-        {
-            MoveGrapnelPart(mesh, gun.Mesh2, socket);
-            gun.CurrEquippedBoneName = socket;
-        }
-        return mainAttached || gun.CurrEquippedBoneName == socket;
-    }
-
-    private static bool MoveGrapnelPart(SkeletalMeshComponent mesh, SkeletalMeshComponent? part, FName socket)
-    {
-        if (part is not { IsValid: true }) return false;
-        var attachments = mesh.Attachments;
-        for (int i = 0; i < attachments.Count; ++i)
-        {
-            var attachment = attachments[i];
-            if (attachment.Component?.Ptr != part.Ptr) continue;
-            if (attachment.BoneName == socket) return true;
-            var leftHand = new FName("Bip01_L_Hand");
-            if (attachment.BoneName != new FName("Gundummy02") &&
-                attachment.BoneName != leftHand && !mesh.BoneIsChildOf(attachment.BoneName, leftHand))
-                return false;
-            var location = attachment.RelativeLocation;
-            var rotation = attachment.RelativeRotation;
-            var scale = attachment.RelativeScale;
-            mesh.DetachComponent(part);
-            mesh.AttachComponent(part, socket, location, rotation, scale == Vector3.Zero ? Vector3.One : scale);
-            return true;
-        }
-        return false;
-    }
-
-    internal static bool TryGetGrapnelAttachBone(RInventoryGadget gadget, out FName socket)
-    {
-        socket = default;
-        if (_firingGrapnel != null && _firingGrapnel.Ptr == gadget.Ptr)
-        {
-            socket = GrapnelSocket();
-            return true;
-        }
-        if (_hookedGun is not { IsValid: true } gun || gun.Ptr != gadget.Ptr ||
-            _pawn is not { Mesh: { IsValid: true } mesh } pawn)
-            return false;
-
-        bool preparing = gun.bPreFire && _pendingGrapnelAt != 0 &&
-            Environment.TickCount64 - _pendingGrapnelAt <= 1600;
-        bool traversing = _shotActive && (pawn.IsGrappling || pawn.IsLineLaunching);
-        socket = GrapnelSocket();
-        return (IsPlayerGrapple(gun) || preparing || traversing) && mesh.MatchRefBone(socket) >= 0;
-    }
-
-    internal static void AttachGrapnelWithoutMirroring(RInventoryGadget gun, FName socket, Action<FName> attach)
-    {
-        // CalculateEquipBoneName applies pose mirroring after resolving CustomBone.
-        bool canMirror = gun.bGadgetCanBeMirrored;
-        gun.bGadgetCanBeMirrored = false;
-        try
-        {
-            attach(socket);
-        }
-        finally
-        {
-            if (gun.IsValid) gun.bGadgetCanBeMirrored = canMirror;
-        }
-    }
-
-    internal static void FireGrapnel(RGrappleGun gun, Vector3 target)
-    {
-        if (_pawn is not { IsValid: true, Health: > 0 } pawn || pawn.GrappleGun != gun ||
-            _controller is not { IsValid: true, bCinematicMode: false } || _controller.Pawn != pawn ||
-            (!IsPlayerGrapple(gun) && _pendingGrapnelAt == 0))
-        {
-            gun.FireProjectile(target);
+            move.TriggerSpecialMove(location);
             return;
         }
 
-        _shotActive = true;
-        _pendingGrapnelAt = 0;
-        _shotSelectedAt = Environment.TickCount64;
-        var previousGun = _firingGrapnel;
-        bool attached = AttachGrapnel(gun);
-        _firingGrapnel = attached ? gun : null;
+        bool sourceRail = SawSourceRail(pawn) || _controller?.IsRailingMode() == true;
+        byte* branch = FindNativeGrapnelBranch();
+        if (branch == null)
+        {
+            if (!_reportedNativeGrapnel)
+            {
+                _reportedNativeGrapnel = true;
+                Debug.Log("AKVR native grapple: bounded stock bytecode signature rejected.");
+            }
+            move.TriggerSpecialMove(location);
+            NoticeAcceptedGrapnel(move, pawn, gun, sourceRail);
+            return;
+        }
+
+        // Both jump opcodes use the same destination. The stock else block
+        // assigns true (EX_True, 0x27). Make that one assignment false so
+        // the native pose, attachment and projectile all use the right side.
+        byte* mirrorLiteral = branch + 54;
+        *mirrorLiteral = 0x28;
+        *branch = 0x06;
         try
         {
-            gun.FireProjectile(target);
-            if (gun.IsGadgetAttachedToHand())
-                attached = AttachGrapnel(gun);
-            if (attached && gun.Projectile is { IsValid: true } projectile)
-            {
-                // Stock can reuse the rope projectile between shots.
-                projectile.AttachToBoneName = GrapnelSocket();
-                Debug.Log($"AKVR grapnel shot: equipped={gun.CurrEquippedBoneName} rope={projectile.AttachToBoneName}");
-            }
+            move.TriggerSpecialMove(location);
         }
         finally
         {
-            _firingGrapnel = previousGun;
+            *branch = 0x07;
+            *mirrorLiteral = 0x27;
         }
+        NoticeAcceptedGrapnel(move, pawn, gun, sourceRail);
+        GadgetPoseOverride.Seen("Grapnel.NativeTrigger", $"shot={_grapnelShot} mirrored={move.Mirrored} running={move.bRunning}");
     }
 
-    [Redirect(typeof(RProjectileWithRope), nameof(RProjectileWithRope.Initialise))]
-    private static void InitialiseGrapnelRope(RProjectileWithRope rope, FName bone, bool socket)
+    private static void NoticeAcceptedGrapnel(RSpecialMoveInstance_FireGrapple move, RPawnPlayer pawn,
+        RGrappleGun gun, bool sourceRail)
     {
-        if (_firingGrapnel is { } gun && gun.Projectile == rope)
+        if (!move.IsValid || !pawn.IsValid || !gun.IsValid ||
+            !(pawn.IsGrappling || pawn.CurrentSpecialMove == move || gun.bPreFire))
+            return;
+        if (++_grapnelShot == 0) ++_grapnelShot;
+        _acceptedGrapnelPawn = pawn.Ptr;
+        _acceptedGrapnelAt = Environment.TickCount64;
+        _acceptedGrapnelFromRail = sourceRail;
+        _acceptGrapnel?.Invoke(pawn.Ptr, _grapnelShot, sourceRail ? 1 : 0);
+        WorldIndicatorCapture.Record("grapple_accept", pawn.Ptr, _grapnelShot, pawn.Location, pawn.Velocity,
+            new Vector3(sourceRail ? 1 : 0, move.Mirrored ? 1 : 0, move.bRunning ? 1 : 0));
+    }
+
+    private static unsafe byte* FindNativeGrapnelBranch()
+    {
+        // CallFunction loads FFrame.Code from UFunction+0x6c. The verified
+        // unmirrored branch ends at 0x478 in the loaded eight-byte layout.
+        const int stockBranch = 0x441;
+        const int stockWindow = 0x479;
+        try
         {
-            bone = GrapnelSocket();
-            socket = false;
+            var function = GameObject.StaticFindObjectChecked<Function>(Function.StaticClass(), null,
+                "BmGame.RSpecialMoveInstance_FireGrapple.TriggerSpecialMove", true);
+            nint code = Marshal.ReadIntPtr(function.Ptr, 0x6c);
+            if (code == 0) return null;
+            var bytes = new byte[stockWindow];
+            if (ReadProcessMemory(-1, code, bytes, stockWindow, out var read) == 0 || read != stockWindow)
+                return null;
+            return FindNativeGrapnelBranch(bytes) == stockBranch ? (byte*)code + stockBranch : null;
         }
-        rope.Initialise(bone, socket);
+        catch (ArgumentException)
+        {
+            return null;
+        }
     }
 
-    private static readonly FName GrappleStance = new("Grapple");
-
-    internal static bool UsesRightGrapnelPose(RPawnCharacter pawn, FName movementStance)
+    internal static int FindNativeGrapnelBranch(ReadOnlySpan<byte> code)
     {
-        if (_pawn?.Ptr != pawn.Ptr || _pawn.GrappleGun is not { IsValid: true } gun ||
-            !IsPlayerGrapple(gun) || movementStance == FName.None)
+        // Match both assignments to the same property and both jump destinations.
+        // Use the loaded operands directly instead of resolving UProperty names
+        // through StaticFindObject, which can omit inline script properties.
+        int found = -1;
+        for (int width = 4; width <= 8; width += 4)
+        {
+            int setTrue = 5 + width;
+            int compare = setTrue + 3 + width;
+            int zero = compare + 2 + width;
+            int skipElse = zero + 6;
+            int setFalse = skipElse + 3;
+            int branchSize = setFalse + 4 + width;
+            for (int i = 0; i <= code.Length - branchSize && i <= ushort.MaxValue - branchSize; ++i)
+            {
+                var branch = code.Slice(i, branchSize);
+                if (branch[0] != 0x07 || branch[3] != 0x2d || branch[4] != 0x01 ||
+                    !IsBoolAssignment(branch[setTrue..]) || branch[compare] != 0xb0 || branch[compare + 1] != 0x01 ||
+                    branch[zero] != 0x1e || BinaryPrimitives.ReadUInt32LittleEndian(branch[(zero + 1)..]) != 0 ||
+                    branch[zero + 5] != 0x16 || branch[skipElse] != 0x06 ||
+                    !IsBoolAssignment(branch[setFalse..]) || branch[^1] != 0x27)
+                    continue;
+
+                var running = branch.Slice(5, width);
+                var mirrored = branch.Slice(setTrue + 3, width);
+                var yaw = branch.Slice(compare + 2, width);
+                if (BinaryPrimitives.ReadUInt16LittleEndian(branch[1..]) != i + setFalse ||
+                    BinaryPrimitives.ReadUInt16LittleEndian(branch[(skipElse + 1)..]) != i + branchSize ||
+                    !mirrored.SequenceEqual(branch.Slice(setFalse + 3, width)) ||
+                    BinaryPrimitives.ReadUInt32LittleEndian(mirrored) == 0 ||
+                    running.SequenceEqual(mirrored) || yaw.SequenceEqual(mirrored) || running.SequenceEqual(yaw))
+                    continue;
+
+                if (found >= 0) return -1;
+                found = i;
+            }
+        }
+        return found;
+    }
+
+    private static bool IsBoolAssignment(ReadOnlySpan<byte> code) =>
+        code[0] == 0x14 && code[1] == 0x2d && code[2] == 0x01;
+
+    private static bool RecentlyFirstPerson(RPawnPlayer pawn) =>
+        _lastGrapnelFirstPersonPawn == pawn.Ptr &&
+        Environment.TickCount64 - _lastGrapnelFirstPersonAt is >= 0 and <= 250;
+
+    internal static bool IsTrackedGrapnelLaunch(RPawnPlayer pawn)
+    {
+        if (_pawn?.Ptr != pawn.Ptr || pawn.GrappleGun is not { IsValid: true } gun || !IsGrapnelTransition(gun))
             return false;
 
-        if (_pawn.CurrentSpecialMove is RSpecialMoveInstance_FireGrapple { IsValid: true } grapple)
-            return movementStance == GrappleStance || movementStance == grapple.GrappleAimPose;
+        if (pawn.IsGrappling ||
+            pawn.CurrentSpecialMove is RSpecialMoveInstance_FireGrapple or RSpecialMoveInstance_VantageGrapple ||
+            (_acceptedGrapnelPawn == pawn.Ptr && Environment.TickCount64 - _acceptedGrapnelAt is >= 0 and < 180 &&
+             gun.bPreFire))
+            return true;
 
-        // The initial pose can be submitted before the native move is assigned to the pawn.
-        return movementStance == GrappleStance && (gun.bPreFire || pawn is RPawnPlayer { IsGrappling: true } ||
-            (_pendingGrapnelAt != 0 && Environment.TickCount64 - _pendingGrapnelAt <= 1600));
+        // Input can precede the move and the camera classification on a rail launch.
+        if (pawn.CurrentSpecialMove != null && pawn.CurrentSpecialMove is not RSpecialMoveInstance_DiveOverRailing &&
+            (_grapnelRailPawn != pawn.Ptr || Environment.TickCount64 - _grapnelRailAt is < 0 or > 300))
+            return false;
+        ulong now = (ulong)Environment.TickCount64;
+        ulong press = _readGrapnelPress?.Invoke() ?? 0;
+        return press != 0 && now >= press && now - press <= 180;
     }
 
-    private static bool IsPlayerGrapple(RGrappleGun gun) =>
+    private static bool IsLocalGrapnel(RGrappleGun gun) =>
         _controller is { IsValid: true, bCinematicMode: false } controller &&
-        _pawn is { IsValid: true, Health: > 0 } pawn && controller.Pawn == pawn &&
-        pawn.GrappleGun == gun && (_firstPerson?.Invoke() == 1 || _firstPersonHead?.Invoke() == 1 ||
-            TracksGrappleBody(pawn.Ptr));
+        _pawn is { IsValid: true, Health: > 0 } pawn && controller.Pawn == pawn && pawn.GrappleGun == gun;
+
+    private static bool IsPlayerGrapple(RGrappleGun gun) =>
+        IsLocalGrapnel(gun) && (_firstPerson?.Invoke() == 1 || _firstPersonHead?.Invoke() == 1 ||
+            TracksGrappleBody(_pawn!.Ptr));
+
+    private static bool IsGrapnelTransition(RGrappleGun gun) =>
+        IsLocalGrapnel(gun) && (_firstPerson?.Invoke() == 1 || _firstPersonHead?.Invoke() == 1 ||
+            TracksGrappleBody(_pawn!.Ptr) || RecentlyFirstPerson(_pawn!));
 
     [Redirect(typeof(RHudModuleTargets), nameof(RHudModuleTargets.SetFocusDetail))]
     private static void SetWorldFocusDetail(RHudModuleTargets hud)
@@ -739,8 +778,5 @@ public sealed class HeadsetGrapple : ScriptComponent<RGrappleGun>
 
     [ComponentRedirect(nameof(RGrappleGun.PreRender))]
     private void PreRender(Canvas canvas) => HeadsetGaze.RenderGrapple(Owner, canvas);
-
-    [ComponentRedirect(nameof(RGrappleGun.FireProjectile))]
-    private void FireProjectile(Vector3 target) => HeadsetGaze.FireGrapnel(Owner, target);
 
 }

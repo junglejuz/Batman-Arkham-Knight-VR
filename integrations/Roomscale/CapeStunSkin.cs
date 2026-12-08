@@ -15,6 +15,7 @@ internal sealed unsafe class CapeStunSkin
     private static readonly FName[] Hand = { new("Bip01_L_Hand"), new("Bip01_R_Hand") };
     private static readonly FName LeftRoot = new("Bone_Cape_1_00"), RightRoot = new("Bone_Cape_7_00");
     private static CapeStunSkin? armGuide;
+    internal static bool OwnsRenderGuide { get; private set; }
     private delegate* unmanaged<nint, int> bind;
     private delegate* unmanaged<nint, Pose*, void> publish;
     private delegate* unmanaged<Trace*, int> trace;
@@ -111,6 +112,7 @@ internal sealed unsafe class CapeStunSkin
         Vector3? eye, Vector3? look, float yaw, int swipe, float velocity, Action<string> log)
     {
         End();
+        CapeGlideSkin.ReleaseForStun();
         uploads = armSamples = 0;
         maxPhysics = maxUploaded = maxHem = -999f;
         maxSpan = maxAngle = 0f;
@@ -205,6 +207,7 @@ internal sealed unsafe class CapeStunSkin
         Trace prior;
         lastSerial = trace(&prior) != 0 ? prior.serial : 0;
         reported = false;
+        OwnsRenderGuide = true;
         log($"cape procedural sweep asset={source.SkeletalMesh?.GetPathName()} arm={(hasHand ? (direction > 0 ? "left" : "right") : "none")} " +
             $"lead={lead+1} trackedHand={usingHand} headsetView={eye.HasValue} parentPose={source.ParentAnimComponent != null}");
         return true;
@@ -362,6 +365,7 @@ internal sealed unsafe class CapeStunSkin
 
     internal void End()
     {
+        if (modified) OwnsRenderGuide = false;
         if (publish != null) publish(0,null);
         if (armGuide == this) armGuide = null;
         armWeight = 0f;

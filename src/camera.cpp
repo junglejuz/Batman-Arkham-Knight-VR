@@ -1,4 +1,4 @@
-// AKVR — camera capture + control (Milestones 2 & 3)
+// AKVR â€” camera capture + control (Milestones 2 & 3)
 // ------------------------------------------------------------------
 // M2 (read): at the instruction  0F 2E 83 70 05 00 00 (ucomiss xmm0,[rbx+0x570])
 //   RBX == camera base. A hand-built code-cave trampoline stores RBX so we can
@@ -52,7 +52,7 @@ namespace
     const uint8_t kFovPat[11]  = { 0x89,0x83,0x8C,0x05,0x00,0x00,0x48,0x8B,0x5C,0x24,0x30 }; // mov [rbx+0x58C],eax
 
     // Field offsets from camera base
-    // NOTE: yaw/pitch are the reverse of the table's labels — verified in-game
+    // NOTE: yaw/pitch are the reverse of the table's labels â€” verified in-game
     // 2026-07-23: 0x580 = pitch (+ = up), 0x584 = yaw (+ = turn right).
     enum { OFF_X=0x574, OFF_Y=0x578, OFF_Z=0x57C, OFF_PITCH=0x580, OFF_YAW=0x584, OFF_ROLL=0x588, OFF_FOV=0x58C };
     const float ROT2DEG = 360.0f / 65536.0f;
@@ -91,12 +91,12 @@ namespace
     // ---- freeze/thaw other threads and write code safely ----
     // Suspending alone is NOT enough: a suspended thread keeps its instruction
     // pointer, and if that pointer is parked INSIDE the bytes we rewrite, it resumes
-    // mid-instruction of the NEW bytes — the old and new instruction boundaries don't
+    // mid-instruction of the NEW bytes â€” the old and new instruction boundaries don't
     // generally line up. The 5-byte patches got away with it (1 instr <-> 1 instr,
     // only boundary is +0); the 12-byte projection patch (2 instrs <-> jmp+NOPs) does
     // not, and crashed the game with a garbage-address fatal error when toggling VR
     // off (2026-07-25). So: freeze, CHECK every frozen thread's RIP, and if anyone is
-    // inside the target region, thaw, yield, and try again — the region is a dozen
+    // inside the target region, thaw, yield, and try again â€” the region is a dozen
     // bytes out of a whole frame, so a clear attempt comes within a try or two.
     void write_code(void* dst, const void* src, size_t len)
     {
@@ -131,7 +131,7 @@ namespace
                 if (GetThreadContext(frozen[i], &c) && c.Rip > lo && c.Rip < hi) { clear = false; break; }
             }
 
-            // Last attempt: write anyway — a torn patch is a small chance of a crash,
+            // Last attempt: write anyway â€” a torn patch is a small chance of a crash,
             // a silently-skipped patch is guaranteed wrong behaviour with no message.
             if (clear || attempt == 199)
             {
@@ -293,7 +293,7 @@ void akvr_freecam_update()
     float rot  = 90.0f * dt;                       // deg/sec
     float mv   = spd * dt;
 
-    // rotation (arrow keys — unused by in-game movement)
+    // rotation (arrow keys â€” unused by in-game movement)
     if (key(VK_LEFT))  g_fc.yaw   -= rot;
     if (key(VK_RIGHT)) g_fc.yaw   += rot;
     if (key(VK_UP))    g_fc.pitch += rot;
@@ -306,7 +306,7 @@ void akvr_freecam_update()
     float fx = cosf(yr) * cosf(pr), fy = sinf(yr) * cosf(pr), fz = sinf(pr);
     float rx = -sinf(yr),           ry = cosf(yr);   // right vector (sign verified in-game)
 
-    // translation (Numpad — no conflict with WASD)
+    // translation (Numpad â€” no conflict with WASD)
     if (key(VK_NUMPAD8)) { g_fc.x += fx*mv; g_fc.y += fy*mv; g_fc.z += fz*mv; }
     if (key(VK_NUMPAD2)) { g_fc.x -= fx*mv; g_fc.y -= fy*mv; g_fc.z -= fz*mv; }
     if (key(VK_NUMPAD6) || key(VK_OEM_PERIOD)) { g_fc.x += rx*mv; g_fc.y += ry*mv; }  // strafe R (also '.')
@@ -348,7 +348,7 @@ namespace
     uint8_t   g_epiOrig[5]{}, g_epiJmp[5]{};
     bool      g_epiPatched  = false;             // detour written into live code? (write ONCE, never toggle)
     uint8_t*  g_htEnable    = nullptr;           // cave byte: stub runs its body only when this is 1
-    // Rotation: C++ composes base∘head against the base the stub saved, then stores the
+    // Rotation: C++ composes baseâˆ˜head against the base the stub saved, then stores the
     // DIFFERENCE (composed - base) here; the stub adds it to the game's FRESH base.
     // ORBITFIX 2026-09-27: these used to hold the FULL rotator and the stub overwrote
     // with it, so every frame the camera sat at the game's new orbit position but
@@ -371,7 +371,7 @@ namespace
     // heading needs zeroing. Storing the full reference orientation and taking
     // conj(ref)*cur re-expresses the head delta in the reference's own frame, so
     // any pitch you happened to have at recenter time tilts the axes the Euler
-    // extraction reads — a pure yaw then reports a roll component.
+    // extraction reads â€” a pure yaw then reports a roll component.
     float     g_refYawDeg = 0.0f;                            // recenter heading only
     float     g_refPX = 0, g_refPY = 0, g_refPZ = 0;         // recenter reference (meters)
     float     g_htYaw = 0, g_htPitch = 0, g_htRoll = 0;      // applied rot delta (deg, overlay)
@@ -379,16 +379,16 @@ namespace
 
     // Per-axis OpenXR->game rotator sign. yaw is KNOWN opposite (OpenXR
     // +yaw = head-left, game +yaw = turn-right). pitch/roll are in-game
-    // calibration knobs — flip the sign if a head look/tilt goes the wrong way.
+    // calibration knobs â€” flip the sign if a head look/tilt goes the wrong way.
     // Roll IS injected: head tilt must carry through for true 6DOF.
     const float YAW_SIGN   = -1.0f;
     // PITCH flipped +1 -> -1 on 2026-07-25 (in-game: look-up looked down). The
     // compose path pitches by rotating about `right0 = (-sin yaw, cos yaw, 0)`,
     // which for fwd=+X, up=+Z actually points LEFT (fwd x up = -right0), so a
     // positive rotation about it pitches DOWN while OpenXR's +pitch means looking
-    // UP. Roll is unaffected — rotating about `fwd` decomposes 1:1 (checked).
+    // UP. Roll is unaffected â€” rotating about `fwd` decomposes 1:1 (checked).
     const float PITCH_SIGN = -1.0f;
-    const float ROLL_SIGN  = -1.0f;   // Euler roll (Tait-Bryan) — no false roll on yaw+pitch; stereo fixed via -froll eye offset
+    const float ROLL_SIGN  = -1.0f;   // Euler roll (Tait-Bryan) â€” no false roll on yaw+pitch; stereo fixed via -froll eye offset
 
     // World units per real meter (positional lean gain). UE3 default is 1uu=1cm
     // -> 100; but in third-person a true-scale lean reads as tiny against a
@@ -400,13 +400,13 @@ namespace
 
     // Fine-tune TRIM (degrees) on top of the auto Quest-3-locked FOV. The game's
     // render FOV is now forced to the headset's real horizontal FOV every frame
-    // (see akvr_head_update) so it no longer "zooms the game" — this is just an
-    // optional nudge (Home/End), default 0. Render + display share the FOV → 1:1.
+    // (see akvr_head_update) so it no longer "zooms the game" â€” this is just an
+    // optional nudge (Home/End), default 0. Render + display share the FOV â†’ 1:1.
     float g_fovDelta = 0.0f;
     // ZOOMVIG 2026-09-29: the game's OWN FOV this frame (before our lock), read by xr.cpp's zoom
     // vignette - the right-stick-click zoom narrows it, but our lock cancels the magnification.
     volatile float g_gameFov = 0.0f;
-    // CAMRESTORE 2026-10-02 — JJ: getting in/out of the Batmobile the camera "pops"; with head tracking off the game's
+    // CAMRESTORE 2026-10-02 â€” JJ: getting in/out of the Batmobile the camera "pops"; with head tracking off the game's
     // transition plays. F2 23:06 (eight transitions): on each transition's first frame the game's own camera jumped by
     // EXACTLY the head offset of the frame before (e.g. -8.29/-8.82 deg vs -8.28/-8.84) - the game starts the transition
     // from the camera fields as last drawn (head included) and the stub then adds the head again. After every drawn
@@ -414,7 +414,7 @@ namespace
     // the game only ever reads back its own camera.
     bool     g_camRestore = true;
     uint64_t g_restoredFc = ~0ull;     // the finalize whose values were last put back
-    // CAMSMOOTH 2026-10-02 — JJ after CAMRESTORE: getting in is fine now, "but getting out, I definitely do" see a pop.
+    // CAMSMOOTH 2026-10-02 â€” JJ after CAMRESTORE: getting in is fine now, "but getting out, I definitely do" see a pop.
     // F2 23:15: ~0.7 s into each transition the game's OWN camera position jumps ~30 units in one frame (three frames'
     // worth of its path, e.g. steps 12.6 -> 46.2 -> 18.4), frames evenly 18 ms apart (not a hitch); the same jump is in
     // the 22:52 F2 from before CAMRESTORE. On a TV a tiny hitch; next to the car in VR a pop. Called by the finalize
@@ -428,7 +428,7 @@ namespace
     volatile float g_smoothApplied[3] = {};
     volatile LONG g_smoothEvents = 0;
     // (TILTSMOOTH, superseded the same night by SWINGEASE below, which covers its tilt step too)
-    // TILTSMOOTH 2026-10-02 — JJ with CAMSMOOTH: getting out of the Batmobile "still pops". F2 23:23: the position jumps
+    // TILTSMOOTH 2026-10-02 â€” JJ with CAMSMOOTH: getting out of the Batmobile "still pops". F2 23:23: the position jumps
     // are gone; what is left is the game's own camera TILTING 3.3-3.5 deg in one frame (sometimes 1.6 more the next) from
     // a still camera, with no sideways turn, at the start of each get in / get out. In every F2 since 1 Oct a still-camera
     // tilt step of 1.5+ deg with under 0.3 deg of turn happens only there (36 times; never on the stick - its first steps
@@ -447,7 +447,7 @@ namespace
     long g_aimFrames = 0;    // AIMTRIGGER2 diag: frames the head was left in for aiming
     long g_gadgetHandFrames = 0;   // GADGETAIM diag: read-backs aimed at the hand ray
     float wrap180(float a) { while (a > 180.0f) a -= 360.0f; while (a < -180.0f) a += 360.0f; return a; }
-    // SWINGEASE 2026-10-02 — JJ with TILTSMOOTH: "I still notice the pop when getting out of the Batmobile"; and "is this
+    // SWINGEASE 2026-10-02 â€” JJ with TILTSMOOTH: "I still notice the pop when getting out of the Batmobile"; and "is this
     // fix going to be applicable if there are other vehicles in the game or other situations". F2 23:29: no one-frame
     // jumps left; getting out the game swings its camera DOWN ~55 deg in 0.37 s (up to 3.9 deg a frame, ~200 deg/s) and
     // stops dead - deliberate camera work, a whole-world swing in VR. General rule (any vehicle, takedown, scripted move):
@@ -500,7 +500,7 @@ namespace
             g_tiltApplied = corr;
         }
     }
-    // AIMHEAD 2026-10-03 — JJ: "the Batmobile's target reticle for the weapon previously was locked to your face. So that
+    // AIMHEAD 2026-10-03 â€” JJ: "the Batmobile's target reticle for the weapon previously was locked to your face. So that
     // you could use your head for aiming ... it's now locked." CAMRESTORE gave the game its own rotation back after every
     // frame, and the Batmobile's weapon aims along the rotation the game reads back - so the head no longer aimed. The
     // rotation now goes back WITH the head (as before CAMRESTORE); position, FOV and the smoothing still go back to the
@@ -508,7 +508,7 @@ namespace
     // drawn camera (its own rotation jumps by exactly the last frame's head offset, within 0.2 deg) that copy is taken off
     // again, easing out over 1.2 s as the game's move takes over. Replayed on the two pre-CAMRESTORE F2 traces: all 15
     // copies found, the shown jump 5-12 deg -> under 1 deg, no other frames touched.
-    // AIMHEAD2 2026-10-03 — JJ: "the camera pop when exiting the Batmobile is back. It's most noticeable when looking
+    // AIMHEAD2 2026-10-03 â€” JJ: "the camera pop when exiting the Batmobile is back. It's most noticeable when looking
     // down at the vehicle." F2 23:07 (before CAMRESTORE) at 53.71 s: the game copied the head's yaw exactly (-3.25) but
     // its pitch only in part (-7.29 of -9.85: its own move started in the same frame), so the both-axes test missed it
     // and the shown view jumped 7 deg. Looking far down a clamped pitch copy would miss it the same way. Now a copy is
@@ -543,7 +543,7 @@ namespace
         return fabsf(hp[0]) < 0.5f && fabsf(dB[0]) < 0.2f && fabsf(hp[1]) > 1.5f && fabsf(dB[1]) >= 1.5f &&
                sgnf(dB[1]) == sgnf(hp[1]) && fabsf(dB[1]) <= fabsf(hp[1]) + 0.2f;   // (c) straight down / up
     }
-    // COPYHOLD 2026-10-03 — JJ with AIMHEAD2: the get-out pop is "not as bad but still there". F2 00:46: every copy was
+    // COPYHOLD 2026-10-03 â€” JJ with AIMHEAD2: the get-out pop is "not as bad but still there". F2 00:46: every copy was
     // caught (11 in 50 s), but the 1.2 s ease-out assumed the game's own move replaces the copied angle. Getting out
     // looking down at the car it KEEPS it (64.66 s: base pitch held at -62 for 4 s), so the doubled head slid back in,
     // 6-7 deg over 1.2 s. The correction now fades only while the game moves its camera by itself (stick idle):
@@ -588,7 +588,7 @@ namespace
         *(int32_t*)(cam + OFF_PITCH) += (int32_t)(c[1] / ROT2DEG);
         g_copyApplied[0] = c[0]; g_copyApplied[1] = c[1];
     }
-    // DIVEFIX 2026-10-05 — a player: "when diving camera sometimes spazzes out, not all the time" (video: the view
+    // DIVEFIX 2026-10-05 â€” a player: "when diving camera sometimes spazzes out, not all the time" (video: the view
     // flips during a dive from a high tower). The head was composed onto the game's OWN pitch (akvr_head_update, one
     // frame earlier) and handed over as Euler deltas, but the stub adds them to the game's pitch PLUS SWINGEASE's lag
     // (up to ~26 deg in a dive) and the copy fix. Once the game's dive tilt (its limit is -71.4) plus a head looking
@@ -602,7 +602,6 @@ namespace
     float g_exHead[3] = {};          // head yaw / pitch / roll as composed (radians, g_htYaw.. signs)
     int32_t g_exRoomSync = 0;        // roomscale heading sync total matching g_exHead[0]
     std::atomic<int32_t> g_roomSyncTotal{0}, g_roomSyncApplied{0};
-    LARGE_INTEGER g_roomSyncLast = {};
     float g_exQ[4] = {};             // the headset orientation they came from (HUDSTEADY ring)
     float g_exLean[3] = {};          // same pose's forward/right/up lean, in world units
     uint64_t g_scriptFc = ~0ull;     // a script replaced this finalize's base camera
@@ -624,6 +623,13 @@ namespace
     bool  g_fpOn = false, g_fpHeadOn = true;
     std::atomic<bool> g_fpRemoveLocomotionBob{true};
     akvr::body::LocomotionBob g_fpLocomotionBob;
+    struct KickApproachSample { uintptr_t pawn, mesh; ULONGLONG tick; float offset[3]; };
+    akvr::AtomicSnapshot<KickApproachSample> g_fpKickApproach;
+    akvr::body::KickApproachEye g_fpKickApproachEye;
+    akvr::body::KickLandingEye g_fpKickLandingEye;
+    akvr::body::KickHeadRecovery g_fpKickHeadRecovery;
+    ULONGLONG g_fpKickHeadingUntil = 0;
+    float g_fpKickClearanceWeight = 0.f;
     akvr::body::LandingEyeBlend g_fpLandingEye;
     uintptr_t g_fpLandingEyePawn = 0, g_fpLandingEyeMesh = 0;
     uint64_t g_fpLandingEyeTracking = 0;
@@ -634,7 +640,15 @@ namespace
     akvr::AtomicSnapshot<FpTraversal> g_fpTraversal;
     constexpr int kFpManualLadder = 256; // akvr_fp_traversal_observe_v2
     constexpr int kFpHardLanding = 512; // RoomscaleScript.ObserveTraversal
-    struct FpLadderEye { uintptr_t pawn, mesh; uint64_t tracking; float torsoZ, eyeZ; bool valid; };
+    constexpr int kFpGrappleArrival = 1024;
+    constexpr int kFpGrappleMantle = 4096;
+    constexpr int kFpCombatHead = 8192;
+    struct FpLadderEye {
+        uintptr_t pawn, mesh;
+        uint64_t tracking;
+        float centerOffset[3], eyeOffset[3];
+        bool valid;
+    };
     FpLadderEye g_fpLadderEye{};
 
     bool read_fp_manual_ladder(uintptr_t pawn, ULONGLONG now)
@@ -644,8 +658,13 @@ namespace
             now >= sample.tick && now - sample.tick < 200 && (sample.flags & kFpManualLadder);
     }
     struct FpGestureView { uintptr_t pawn; ULONGLONG tick; };
+    struct FpGrabCamera { uintptr_t pawn; ULONGLONG tick; int mode; };
+    struct FpCombatCrouch { uintptr_t pawn; ULONGLONG tick; float dropCm; };
     akvr::AtomicSnapshot<FpGestureView> g_fpGestureView;
     akvr::AtomicSnapshot<FpGestureView> g_fpRedirectLanding;
+    akvr::AtomicSnapshot<FpGrabCamera> g_fpGrabCamera;
+    akvr::AtomicSnapshot<FpCombatCrouch> g_fpCombatCrouch;
+    float g_fpCombatCrouchCm = 0.0f;
 
     bool read_fp_gesture_view(uintptr_t pawn, ULONGLONG now)
     {
@@ -653,6 +672,16 @@ namespace
         return pawn && g_fpGestureView.read(gesture) && gesture.pawn == pawn &&
             gesture.tick && now >= gesture.tick && now - gesture.tick <= 150;
     }
+    int read_fp_grab_camera_mode(uintptr_t pawn, ULONGLONG now)
+    {
+        FpGrabCamera grab{};
+        if (!pawn || !g_fpGrabCamera.read(grab) || grab.pawn != pawn ||
+            !grab.tick || now < grab.tick || now - grab.tick > 200)
+            return 0;
+        return grab.mode;
+    }
+    float g_fpGrabCameraWeight = 0.0f;
+    float g_fpFloorAmbushWeight = 0.0f;
     struct FpRedirectHeading { uintptr_t pawn; ULONGLONG tick; float degrees; };
     akvr::AtomicSnapshot<FpRedirectHeading> g_fpRedirectHeading;
 
@@ -702,11 +731,17 @@ namespace
     }
     struct GrappleArmView { uintptr_t pawn; ULONGLONG tick; int phase; };
     akvr::AtomicSnapshot<GrappleArmView> g_grappleArmView;
+    struct GrappleAccepted { uintptr_t pawn; ULONGLONG tick; uint32_t shot; bool rail; };
+    akvr::AtomicSnapshot<GrappleAccepted> g_grappleAccepted;
     struct GrappleEye {
         uintptr_t pawn = 0;
         ULONGLONG grappleAt = 0, releaseAt = 0;
         late_camera::GrappleTraversal sequence;
-        bool railExitPending = false;
+        bool railExitPending = false, mantle = false;
+        bool sourceRail = false, standingValid = false;
+        uint64_t tracking = 0, railBlendAt = 0;
+        late_camera::Vec standingOffset{}, railDestination{};
+        float standingYaw = 0.f;
         bool sampled = false, boostedGlide = false;
         float offset[3]{};
         bool lowEyeActive = false, yawValid = false;
@@ -718,6 +753,10 @@ namespace
     // glide into 1st-person (hiding head + engaging IK) when fighting begins.
     std::atomic<int> g_fpChallengeDefer{0};
     std::atomic<ULONGLONG> g_fpChallengeDeferTick{0};
+    // Optional third-person camera for Dual / Batmobile Team Takedowns (default false = first-person).
+    std::atomic<bool> g_dualTakedownThirdPerson{false};
+    std::atomic<int> g_fpTakedownDefer{0};
+    std::atomic<ULONGLONG> g_fpTakedownDeferTick{0};
     std::atomic<bool> g_fpHeadHideAllowed{true};
     std::atomic<bool> g_worldResetRequested{false};
     float g_fpBlend = 1.0f;
@@ -727,6 +766,13 @@ namespace
     {
         if (g_fpChallengeDefer.load(std::memory_order_acquire) == 0) return false;
         const ULONGLONG tick = g_fpChallengeDeferTick.load(std::memory_order_acquire);
+        const ULONGLONG now = GetTickCount64();
+        return tick != 0 && now >= tick && (now - tick) < 500;
+    }
+    bool fp_takedown_deferred()
+    {
+        if (g_fpTakedownDefer.load(std::memory_order_acquire) == 0) return false;
+        const ULONGLONG tick = g_fpTakedownDeferTick.load(std::memory_order_acquire);
         const ULONGLONG now = GetTickCount64();
         return tick != 0 && now >= tick && (now - tick) < 500;
     }
@@ -742,7 +788,7 @@ namespace
     akvr::AtomicSnapshot<FpWheelView> g_lastFpWheelView;
     FpWheelView g_heldFpWheelView{}; // Present thread
     std::atomic<bool> g_fpWheelHeld{false};
-    struct FpViewYawSample { uint64_t tick; int32_t yaw; };
+    struct FpViewYawSample { uint64_t tick; int32_t yaw, appliedSync; };
     akvr::AtomicSnapshot<FpViewYawSample> g_fpViewYaw;
     late_camera::ViewYaw g_fpYawAccumulator;
     late_camera::GrappleHeading g_grappleHeading;
@@ -770,10 +816,10 @@ namespace
 
     int32_t camera_view_yaw_at(int32_t syncTotal)
     {
-        int32_t yaw = 0;
-        if (!read_fp_view_yaw(yaw)) return *g_bYaw;
-        const int32_t pending = syncTotal - g_roomSyncApplied.load(std::memory_order_acquire);
-        return static_cast<int32_t>(static_cast<uint32_t>(yaw) + static_cast<uint32_t>(pending));
+        FpViewYawSample sample{};
+        if (!g_fpViewYaw.read(sample) || !sample.tick || GetTickCount64() - sample.tick >= 100) return *g_bYaw;
+        return static_cast<int32_t>(static_cast<uint32_t>(sample.yaw) +
+            static_cast<uint32_t>(syncTotal) - static_cast<uint32_t>(sample.appliedSync));
     }
 
     int32_t camera_view_yaw()
@@ -862,7 +908,7 @@ namespace
     // that the found skeleton has becomes g_fpHead
     const wchar_t* const kFpHeadNames[] = { L"Bip01_Head", L"Bip01-Head", L"Head", L"head", L"b_Head", L"Bip01_Neck", L"Neck" };
     constexpr int kFpHeadN = (int)(sizeof(kFpHeadNames) / sizeof(kFpHeadNames[0]));
-    uint64_t g_fpHeads[kFpHeadN] = {};
+    uint64_t g_fpHeads[kFpHeadN] = {}, g_fpPelvisName = 0;
     int g_fpHeadIdx = 0;
     bool fp_bone(uintptr_t mesh, float out[3]) { return fp_bone_named(mesh, g_fpHead, out); }
     bool fp_origin(uintptr_t mesh, float o[3])
@@ -883,6 +929,8 @@ namespace
             __try { ((FpNameFn)(g_fpExe + 0xF38AE0))(&g_fpHeads[i], kFpHeadNames[i], 0); }
             __except (EXCEPTION_EXECUTE_HANDLER) { g_fpHeads[i] = 0; }
         }
+        __try { ((FpNameFn)(g_fpExe + 0xF38AE0))(&g_fpPelvisName, L"Bip01_Pelvis", 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { g_fpPelvisName = 0; }
         g_fpHead = g_fpHeads[0];
         return g_fpHead != 0;
     }
@@ -972,7 +1020,13 @@ namespace
         if (!fp_init()) return false;
         if (akvr_xr_menu_scene() || akvr_xr_main_menu_detected() || akvr_xr_screen_frozen())
         { strcpy_s(g_fpWhy, "menus and screens stay third person"); g_fpOffOk = false; return false; }
-        const uintptr_t t = fp_view_target();
+        uintptr_t t = fp_view_target();
+        FpTraversal traversal{};
+        uintptr_t possessed = 0;
+        if (t && g_fpTraversal.read(traversal) && (traversal.flags & kFpCombatHead) &&
+            GetTickCount64() - traversal.tick < 100 && fp_rd(g_fpPc + 668, possessed) &&
+            possessed && possessed == traversal.pawn)
+            t = possessed;
         if (!t) { g_fpOffOk = false; return false; }
         const ULONGLONG now = GetTickCount64();
         head[0] = head[1] = head[2] = 0.0f; org[0] = org[1] = org[2] = 0.0f;
@@ -1133,7 +1187,7 @@ namespace
         return false;
     }
 
-    bool fp_on_foot_pawn(float root[3], float& yaw, bool& standing, bool& lowPose, bool& traversal, bool& crouchFraming, bool& smoothSteps, bool& stabilizeLowPose, bool& railingTraversal, bool& grappling, bool& gliding, bool& sliding, int& grapplePhase, bool* landingPose = nullptr)
+    bool fp_on_foot_pawn(float root[3], float& yaw, bool& standing, bool& lowPose, bool& traversal, bool& crouchFraming, bool& smoothSteps, bool& stabilizeLowPose, bool& railingTraversal, bool& grappling, bool& gliding, bool& sliding, int& grapplePhase, bool* landingPose = nullptr, bool* combatHeadPose = nullptr, bool* kickLandingPose = nullptr)
     {
         // Layouts from the BmSDK bindings for the executable checked by fp_init.
         constexpr uintptr_t kClass = 68;
@@ -1192,7 +1246,10 @@ namespace
             const bool observed = g_fpTraversal.read(observation) && observation.pawn == pawn &&
                 observation.tick && now - observation.tick < 100;
             const int actions = observed ? observation.flags : 0;
-            gliding = (traversalFlags & kIsGliding) || (actions & 16);
+            const bool combatHead = (actions & kFpCombatHead) != 0;
+            if (combatHeadPose) *combatHeadPose = combatHead;
+            if (kickLandingPose) *kickLandingPose = (actions & 16384) != 0;
+            gliding = !combatHead && ((traversalFlags & kIsGliding) || (actions & 16));
             sliding = !gliding && (actions & 32);
             if (g_grappleEye.pawn != pawn) {
                 g_grappleEye = {};
@@ -1209,21 +1266,39 @@ namespace
             if (gliding || !rootValid) {
                 g_grappleEye.sequence = {};
                 g_grappleEye.railExitPending = false;
+                g_grappleEye.mantle = false;
                 gliding = gliding && rootValid;
                 return false;
             }
 
             const float* velocity = (const float*)(pawn + kVelocity);
             const bool airborne = physics == kCustom || physics == kFalling || physics == kFlying;
-            grapplePhase = g_grappleEye.sequence.update(now, isGrappling, (actions & (64 | 1)) != 0, airborne, velocity[2]);
+            GrappleAccepted accepted{};
+            const bool newShot = g_grappleAccepted.read(accepted) && accepted.pawn == pawn &&
+                accepted.tick && now >= accepted.tick && now - accepted.tick < 1800 &&
+                accepted.shot != g_grappleEye.sequence.shot;
+            if (newShot) {
+                g_grappleEye.sourceRail = accepted.rail;
+                g_grappleEye.railBlendAt = 0;
+            }
+            const bool traction = airborne && ((traversalFlags & kIsGrappling) || (actions & 4) ||
+                velocity[0]*velocity[0] + velocity[1]*velocity[1] + velocity[2]*velocity[2] > 900.f);
+            const bool arriving = (actions & (64 | kFpGrappleArrival)) != 0;
+            g_grappleEye.mantle = (actions & kFpGrappleMantle) != 0;
+            const bool settled = physics == kWalking && !specialMove && !isGrappling;
+            grapplePhase = g_grappleEye.sequence.update(now, newShot ? accepted.shot : 0,
+                isGrappling, traction, arriving, settled);
+            if (g_grappleEye.mantle) grapplePhase = 2;
             const bool manualLadder = (actions & kFpManualLadder) != 0;
             const bool animatedTraversal = observed && !manualLadder && ((actions & 3) || actions == 0);
             if (grapplePhase && (actions & (1 | 128))) g_grappleEye.railExitPending = true;
-            if (g_grappleEye.railExitPending && physics == kWalking && !specialMove &&
+            if (!grapplePhase && settled && (actions & 1))
+                g_grappleEye.railExitPending = false;
+            if (g_grappleEye.railExitPending && !grapplePhase && physics == kWalking && !specialMove &&
                 !perched && !animatedTraversal && !isGrappling) {
                 // Rail alignment belongs to the native move until ordinary walking resumes.
                 g_grappleEye.railExitPending = false;
-                if (g_grappleHeadingPawn == pawn && g_grappleHeading.lastViewAt) {
+                if (!combatHead && now >= g_fpKickHeadingUntil && g_grappleHeadingPawn == pawn && g_grappleHeading.lastViewAt) {
                     auto& controlYaw = *reinterpret_cast<int32_t*>(pc + kPawnYaw);
                     controlYaw = g_grappleHeading.yaw;
                     g_fpYawAccumulator.heading = static_cast<uint16_t>(controlYaw);
@@ -1240,7 +1315,8 @@ namespace
             const bool railDeparture = (actions & 128) &&
                 (physics == kWalking || physics == kFalling || physics == kFlying);
             const bool groundedGrappleArrival = physics == kWalking && (actions & 64) && !(actions & 128);
-            const bool trackedTraversal = shortLanding || railDeparture || groundedGrappleArrival;
+            const bool trackedTraversal = shortLanding || railDeparture || groundedGrappleArrival ||
+                (actions & kFpGrappleArrival);
             const bool landing = (actions & kFpHardLanding) != 0;
             if (landingPose) *landingPose = landing && !isGrappling;
             const bool poseAttached = !isGrappling && (perched || crouched || animatedTraversal || sliding || landing);
@@ -1250,7 +1326,7 @@ namespace
             const bool trackedCombat = read_fp_gesture_view(pawn, now);
             const bool allowedMove = !specialMove || trackedTraversal || keepGadgetIk || isGrappling || midRedirect ||
                 trackedCombat || fp_gadget_move(specialMove);
-            if (!manualLadder && !isGrappling && !grapplePhase && !poseAttached &&
+            if (!combatHead && !manualLadder && !isGrappling && !grapplePhase && !poseAttached &&
                 ((physics != kWalking && !freeFall && !trackedTraversal && !keepGadgetIk &&
                   !((physics == kFalling || physics == kFlying) &&
                     (midRedirect || trackedCombat || g_fpRemoveLocomotionBob.load()))) ||
@@ -1279,7 +1355,7 @@ namespace
             // Camera target changes can briefly hide the head bone even while
             // the same player pawn is still crossing the ledge.
             const auto recentView = g_fpActiveAt.load();
-            if (g_grappleEye.sampled && g_grappleEye.sequence.lastPull && recentView &&
+            if (g_grappleEye.sampled && (g_grappleEye.sequence.lastPull || g_grappleEye.mantle) && recentView &&
                 GetTickCount64() - recentView < 100 && akvr_xr_head_tracking_generation() &&
                 !akvr_xr_pause_live() && !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected() &&
                 !akvr_xr_screen_frozen() && !akvr_gamepad_menu()) {
@@ -1319,9 +1395,9 @@ namespace
         bool standing = false, lowPose = false, traversal = false, crouchFraming = false, smoothSteps = false, stabilizeLowPose = false, railingTraversal = false, grappling = false, sliding = false;
         const uint64_t tracking = akvr_xr_head_tracking_generation();
         // GADGETFP: on foot is checked first, so a left-trigger gadget aim (g_rbHead) keeps the level view.
-        bool landing = false;
+        bool landing = false, combatHead = false, kickLanding = false;
         const bool onFoot = tracking && (!akvr_xr_pause_live() || ::akvr_radial_wheel_open()) &&
-            fp_on_foot_pawn(root, pawnYaw, standing, lowPose, traversal, crouchFraming, smoothSteps, stabilizeLowPose, railingTraversal, grappling, gliding, sliding, grappleArmPhase, &landing) &&
+            fp_on_foot_pawn(root, pawnYaw, standing, lowPose, traversal, crouchFraming, smoothSteps, stabilizeLowPose, railingTraversal, grappling, gliding, sliding, grappleArmPhase, &landing, &combatHead, &kickLanding) &&
             (grappleArmPhase || (std::fabs(head[0] - root[0]) < 400.0f && std::fabs(head[1] - root[1]) < 400.0f &&
             std::fabs(head[2] - root[2]) < 400.0f));
         const auto traversalNow = GetTickCount64();
@@ -1342,16 +1418,47 @@ namespace
         g_fpGrappling.store(grappling);
         traversal = level && traversal;
         crouchFraming = level && crouchFraming;
+        const int grabMode = level ? read_fp_grab_camera_mode(g_fpActor, traversalNow) : 0;
+        const bool grabCamera = grabMode != 0;
+        constexpr float kGrabYawBlendTau = 0.14f;
+        constexpr float kGrabHeadSmoothTau = 0.065f;
+        constexpr float kGrabExtraFwdCm = 6.0f;
+        constexpr float kFloorAmbushFwdCm = -4.0f;
+        constexpr float kFloorAmbushExtraUpCm = 16.0f;
+        const float grabStepIn = (dt > 0.0f && dt < 0.25f) ? dt / 0.12f : 1.0f;
+        const float grabStepOut = (dt > 0.0f && dt < 0.25f) ? dt / 0.22f : 1.0f;
+        g_fpGrabCameraWeight = grabMode == 1
+            ? (std::min)(1.0f, g_fpGrabCameraWeight + grabStepIn)
+            : (std::max)(0.0f, g_fpGrabCameraWeight - grabStepOut);
+        g_fpFloorAmbushWeight = grabMode == 2
+            ? (std::min)(1.0f, g_fpFloorAmbushWeight + grabStepIn)
+            : (std::max)(0.0f, g_fpFloorAmbushWeight - grabStepOut);
         FpRedirectHeading redirect{};
         const bool redirectOwnsYaw = read_fp_redirect_heading(g_fpActor, redirect);
-        if (level && (!lowPose || redirectOwnsYaw || sliding) && !akvr_gamepad_menu() && !akvr_xr_screen_frozen()) {
+        KickApproachSample kickSample{};
+        const bool kickApproach = level && combatHead && !kickLanding && g_fpKickApproach.read(kickSample) &&
+            kickSample.pawn == g_fpActor && kickSample.mesh == g_fpMesh && traversalNow - kickSample.tick < 100;
+        if (!level || grappling || sliding || grappleArmPhase || grabCamera || redirectOwnsYaw ||
+            akvr_gamepad_menu() || akvr_xr_screen_frozen() || g_fpLandingEyeTracking != tracking ||
+            g_fpLandingEyePawn != g_fpActor || g_fpLandingEyeMesh != g_fpMesh) {
+            g_fpKickHeadRecovery = {};
+            g_fpKickHeadingUntil = 0;
+        } else if (kickApproach) {
+            g_fpKickHeadRecovery = {};
+            g_fpKickHeadingUntil = traversalNow + 400;
+        } else if (g_fpKickHeadRecovery.update(traversalNow,
+            (head[2] - root[2]) * 100.f / (std::max)(1.f, g_posScale), kickLanding)) {
+            g_fpKickHeadingUntil = traversalNow + 150;
+        }
+        const bool kickHeading = traversalNow < g_fpKickHeadingUntil;
+        if (level && (!lowPose || kickHeading || redirectOwnsYaw || sliding || grabCamera) && !akvr_gamepad_menu() && !akvr_xr_screen_frozen()) {
             const auto controllerYaw = *reinterpret_cast<const int32_t*>(g_fpPc + kPawnYaw);
             const bool reset = g_fpYawPawn != g_fpActor || g_fpYawMesh != g_fpMesh ||
-                g_fpYawCamera != camera;
+                (g_fpYawCamera != camera && !kickHeading);
             if (reset) g_fpLocomotionBob.interrupt();
             const int32_t syncTotal = g_roomSyncTotal.load(std::memory_order_acquire);
             const int32_t syncApplied = g_roomSyncApplied.load(std::memory_order_relaxed);
-            const int32_t syncDelta = syncTotal - syncApplied;
+            const auto syncDelta = static_cast<uint32_t>(syncTotal) - static_cast<uint32_t>(syncApplied);
             // Native steering may rotate the controller and view during a
             // reversal. Integrate its yaw delta only for player stick turns.
             const bool nativeTraversalYaw = grappling || sliding;
@@ -1360,13 +1467,11 @@ namespace
                 !nativeTraversalYaw && !redirectOwnsYaw && akvr_gamepad_turn_active());
             if (syncDelta != 0) {
                 g_roomSyncApplied.store(syncTotal, std::memory_order_release);
-                if (!nativeTraversalYaw && !redirectOwnsYaw && !reset && !akvr_gamepad_turn_active()) {
-                    const int32_t nextControllerYaw = static_cast<int32_t>(
-                        static_cast<uint32_t>(controllerYaw) + static_cast<uint32_t>(syncDelta));
-                    *reinterpret_cast<int32_t*>(g_fpPc + kPawnYaw) = nextControllerYaw;
-                    g_fpYawAccumulator.heading = static_cast<uint16_t>(g_fpYawAccumulator.heading + syncDelta);
-                    g_fpYawAccumulator.previous = static_cast<uint16_t>(nextControllerYaw);
-                    yaw = g_fpYawAccumulator.heading;
+                if (!nativeTraversalYaw && !redirectOwnsYaw && !reset) {
+                    // Native combat can leave the controller facing an opponent.
+                    // Align it to the composed heading when transferring a turn.
+                    yaw = g_fpYawAccumulator.apply_turn(syncDelta);
+                    *reinterpret_cast<int32_t*>(g_fpPc + kPawnYaw) = yaw;
                 }
             }
             if (redirectOwnsYaw) {
@@ -1378,17 +1483,27 @@ namespace
                 g_fpYawAccumulator.heading = yaw;
                 g_fpYawAccumulator.previous = yaw;
                 *reinterpret_cast<int32_t*>(g_fpPc + kPawnYaw) = yaw;
+            } else if (grabCamera && !akvr_gamepad_turn_active()) {
+                const auto goal = static_cast<uint16_t>(std::lround(pawnYaw * (32768.0f / 3.14159265358979323846f)));
+                const auto error = static_cast<int16_t>(static_cast<uint16_t>(goal - yaw));
+                const float blend = 1.0f - std::exp(-std::clamp(dt, 0.0f, 0.05f) / kGrabYawBlendTau);
+                const auto step = static_cast<int32_t>(std::lround(error * blend));
+                yaw = static_cast<uint16_t>(yaw + step);
+                g_fpYawAccumulator.heading = yaw;
+                g_fpYawAccumulator.previous = yaw;
+                *reinterpret_cast<int32_t*>(g_fpPc + kPawnYaw) = yaw;
             }
             g_fpYawPawn = g_fpActor;
             g_fpYawMesh = g_fpMesh;
             g_fpYawCamera = camera;
-            g_fpViewYaw.publish({GetTickCount64(), yaw});
+            g_fpViewYaw.publish({GetTickCount64(), yaw, syncTotal});
         } else clear_fp_view_yaw();
         if (level) {
             g_grappleEye.yaw = camera_view_yaw();
             g_grappleEye.yawValid = true;
         }
-        const bool followHead = g_fpHeadOn || (level && (lowPose || grappling));
+        const bool grabHeadActive = grabCamera || g_fpGrabCameraWeight > 0.01f || g_fpFloorAmbushWeight > 0.01f;
+        const bool followHead = combatHead || g_fpHeadOn || (level && (lowPose || grappling || grabHeadActive));
         float off[3] = { head[0] - org[0], head[1] - org[1], head[2] - org[2] };
         for (int i = 0; i < 3; ++i) off[i] = off[i] < -250.0f ? -250.0f : (off[i] > 250.0f ? 250.0f : off[i]);
         if (!followHead) { off[0] = 0.0f; off[1] = 0.0f; }
@@ -1399,11 +1514,13 @@ namespace
         // During low poses (crouch, gargoyle perch, railing), track the animated
         // head tightly so the camera descends with the body instead of lagging above it.
         // During grapple, use slightly stronger smoothing to absorb launch head lunges.
+        // During enemy grabs / floor ambushes, smoothly follow the animated head in 3D.
         const float tau = followHead
-            ? (grappling ? (std::max)(g_fpSmoothS, 0.12f)
-                         : ((level && lowPose) ? (std::min)(g_fpSmoothS, 0.02f) : g_fpSmoothS))
+            ? (grabHeadActive ? kGrabHeadSmoothTau
+                              : (grappling ? (std::max)(g_fpSmoothS, 0.12f)
+                                           : ((level && lowPose) ? (std::min)(g_fpSmoothS, 0.02f) : g_fpSmoothS)))
             : 0.5f;
-        if (traversal || !g_fpOffOk || dt <= 0.0f || dt > 0.5f) { for (int i = 0; i < 3; ++i) g_fpOff[i] = off[i]; g_fpOffOk = true; }
+        if (combatHead || traversal || !g_fpOffOk || dt <= 0.0f || dt > 0.5f) { for (int i = 0; i < 3; ++i) g_fpOff[i] = off[i]; g_fpOffOk = true; }
         else
         {
             const float a = tau > 0.001f ? 1.0f - expf(-dt / tau) : 1.0f;
@@ -1413,7 +1530,7 @@ namespace
         // Keep the face offset on the matched body's axes while following it.
         const float yaw = bodyAnchor ? bodyYaw : baseYaw;
         for (int axis = 0; axis < 3; ++axis) center[axis] = org[axis] + g_fpOff[axis];
-        const bool useStableAnchor = level && g_fpRemoveLocomotionBob.load();
+        const bool useStableAnchor = !combatHead && level && g_fpRemoveLocomotionBob.load();
         if (!useStableAnchor) g_fpLocomotionBob.interrupt();
         float lowPoseYaw = pawnYaw;
         if (level && lowPose) {
@@ -1434,7 +1551,7 @@ namespace
         const float bobYaw = (level && lowPose) ? lowPoseYaw : pawnYaw;
         // Preserve the ordinary pose solver as the destination when releasing the grapple anchor.
         const bool stabilized = useStableAnchor && g_fpLocomotionBob.stabilize(center, root, bobYaw, standing, dt,
-            lowPose || grappling, org[2], smoothSteps, stabilizeLowPose, landing);
+            lowPose || grappling || grabCamera, org[2], smoothSteps, stabilizeLowPose && !grabCamera, landing);
         if (stabilized) {
             // Rebase on the current pawn location when the animation helper
             // reads this sample, even if the pawn moved after the camera pass.
@@ -1453,23 +1570,23 @@ namespace
             g_fpGestureHasOffset = false;
             g_fpGestureWeight = 0.0f;
         }
-        if (landing) g_fpGestureWeight = 0.0f;
+        if (combatHead || landing) g_fpGestureWeight = 0.0f;
         else if (holdGestureOffset && g_fpGestureHasOffset) g_fpGestureWeight = 1.0f;
         else g_fpGestureWeight = (std::max)(0.0f, g_fpGestureWeight - (std::max)(0.0f, dt) / 0.12f);
         if (!manualLadder && g_fpGestureWeight > 0.0f) {
-            // Rotate the captured horizontal offset from capture yaw into current baseYaw so a 180-degree
-            // vault turn never pins the VR camera behind Batman's chest/cape during mid-air dive punches.
+            // Anchor to rendered mesh origin (org) rather than capsule root and rotate into live baseYaw so
+            // high-speed dive frames never desync the mesh ahead of the VR camera (no 1-frame neck/chest clip).
             const float dy = baseYaw - g_fpGestureYaw;
             const float c = cosf(dy), s = sinf(dy);
             const float ox = g_fpGestureOffset[0] * c - g_fpGestureOffset[1] * s;
             const float oy = g_fpGestureOffset[0] * s + g_fpGestureOffset[1] * c;
-            center[0] += (root[0] + ox - center[0]) * g_fpGestureWeight;
-            center[1] += (root[1] + oy - center[1]) * g_fpGestureWeight;
-            center[2] += (root[2] + g_fpGestureOffset[2] - center[2]) * g_fpGestureWeight;
+            center[0] += (org[0] + ox - center[0]) * g_fpGestureWeight;
+            center[1] += (org[1] + oy - center[1]) * g_fpGestureWeight;
+            center[2] += (org[2] + g_fpGestureOffset[2] - center[2]) * g_fpGestureWeight;
         } else {
-            g_fpGestureOffset[0] = center[0] - root[0];
-            g_fpGestureOffset[1] = center[1] - root[1];
-            g_fpGestureOffset[2] = center[2] - root[2];
+            g_fpGestureOffset[0] = center[0] - org[0];
+            g_fpGestureOffset[1] = center[1] - org[1];
+            g_fpGestureOffset[2] = center[2] - org[2];
             g_fpGestureYaw = baseYaw;
         }
         g_fpGestureHasOffset = true;
@@ -1489,21 +1606,50 @@ namespace
             g_fpTorsoAnchor.publish({g_fpMesh, g_fpActor, gestureNow,
                 {c*x+s*y, -s*x+c*y, center[2]-root[2]}});
         }
+        {
+            FpCombatCrouch crouchReq{};
+            float targetDrop = 0.0f;
+            if (!combatHead && !manualLadder && !landing && g_fpCombatCrouch.read(crouchReq) &&
+                crouchReq.pawn == g_fpActor && crouchReq.tick != 0 &&
+                gestureNow >= crouchReq.tick && gestureNow - crouchReq.tick <= 200 &&
+                std::isfinite(crouchReq.dropCm)) {
+                targetDrop = std::clamp(crouchReq.dropCm, -60.0f, 90.0f);
+            }
+            const float tau = (targetDrop < 0.0f || g_fpCombatCrouchCm < 0.0f)
+                ? 0.022f
+                : (targetDrop > g_fpCombatCrouchCm ? 0.075f : 0.14f);
+            const float stepDt = (dt > 0.0f && dt < 0.25f) ? dt : 0.016f;
+            const float alpha = 1.0f - expf(-stepDt / tau);
+            g_fpCombatCrouchCm = combatHead ? 0.0f : g_fpCombatCrouchCm + (targetDrop - g_fpCombatCrouchCm) * alpha;
+            if (fabsf(g_fpCombatCrouchCm) < 0.05f && targetDrop == 0.0f) g_fpCombatCrouchCm = 0.0f;
+            if (fabsf(g_fpCombatCrouchCm) > 0.05f) {
+                center[2] -= g_fpCombatCrouchCm * unitsPerCm;
+                const float x = center[0] - root[0], y = center[1] - root[1];
+                const float c = cosf(pawnYaw), s = sinf(pawnYaw);
+                g_fpTorsoAnchor.publish({g_fpMesh, g_fpActor, gestureNow,
+                    {c*x+s*y, -s*x+c*y, center[2]-root[2]}});
+            }
+        }
         if (g_fpLadderEye.pawn != g_fpActor || g_fpLadderEye.mesh != g_fpMesh ||
             g_fpLadderEye.tracking != tracking)
-            g_fpLadderEye = {g_fpActor, g_fpMesh, tracking, 0.f, 0.f, false};
+            g_fpLadderEye = {g_fpActor, g_fpMesh, tracking, {}, {}, false};
         if (manualLadder)
         {
             if (g_fpLadderEye.valid)
-                center[2] = root[2] + g_fpLadderEye.torsoZ;
+                akvr::body::place_body_offset(center, root, g_fpLadderEye.centerOffset, pawnYaw);
             const float x = center[0] - root[0], y = center[1] - root[1];
             const float c = cosf(pawnYaw), s = sinf(pawnYaw);
             g_fpTorsoAnchor.publish({g_fpMesh, g_fpActor, gestureNow,
                 {c*x+s*y, -s*x+c*y, center[2]-root[2]}});
         }
         const float crouchW = g_fpCrouchBlend.step(crouchFraming, dt);
-        const float fwdCm = g_fpFwdCm + crouchW * g_fpCrouchFwdCm;
-        const float upCm = g_fpUpCm + crouchW * g_fpCrouchUpCm;
+        const float baseFwdCm = g_fpFwdCm + crouchW * g_fpCrouchFwdCm;
+        const float fwdCm = baseFwdCm * (1.0f - g_fpFloorAmbushWeight)
+            + kFloorAmbushFwdCm * g_fpFloorAmbushWeight
+            + g_fpGrabCameraWeight * kGrabExtraFwdCm
+            + std::clamp(g_fpCombatCrouchCm / 48.0f, 0.0f, 1.0f) * 8.0f;
+        const float upCm = g_fpUpCm + crouchW * g_fpCrouchUpCm
+            + g_fpFloorAmbushWeight * kFloorAmbushExtraUpCm;
         const float zero[3] = {};
         float actorYaw = yaw;
         if (!level && g_fpActor) {
@@ -1513,8 +1659,27 @@ namespace
             }
             __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
-        const float eyeYaw = (level && lowPose) ? lowPoseYaw : ((stabilized || traversal || grappling) ? pawnYaw : (!level && g_fpActor ? actorYaw : yaw));
+        const float eyeYaw = (combatHead || grabHeadActive) ? pawnYaw : ((level && lowPose) ? lowPoseYaw : ((stabilized || traversal || grappling) ? pawnYaw : (!level && g_fpActor ? actorYaw : yaw)));
         akvr::body::anchor_eye(eye, center, zero, eyeYaw, fwdCm, upCm, unitsPerCm, g_fpSideCm.load());
+        if (g_grappleEye.tracking != tracking) {
+            g_grappleEye.tracking = tracking;
+            g_grappleEye.standingValid = false;
+        }
+        if (level && standing && !lowPose && !traversal && !grappleArmPhase && !sliding && !manualLadder && !landing) {
+            g_grappleEye.standingOffset = {eye[0] - root[0], eye[1] - root[1], eye[2] - root[2]};
+            g_grappleEye.standingYaw = eyeYaw;
+            g_grappleEye.standingValid = true;
+        }
+        if (g_grappleEye.sourceRail && late_camera::uses_rail_grapple_transition(grappleArmPhase) &&
+            !g_grappleEye.railBlendAt) {
+            float upright[3];
+            akvr::body::anchor_eye(upright, center, zero, eyeYaw, g_fpFwdCm, g_fpUpCm, unitsPerCm, g_fpSideCm.load());
+            g_grappleEye.railDestination = g_grappleEye.standingValid
+                ? late_camera::transform(late_camera::basis(eyeYaw - g_grappleEye.standingYaw, 0, 0),
+                    g_grappleEye.standingOffset)
+                : late_camera::Vec{upright[0] - root[0], upright[1] - root[1], upright[2] - root[2]};
+            g_grappleEye.railBlendAt = traversalNow;
+        }
         // Hold the last untracked eye offset while the gameplay capsule ascends.
         // Lean and stereo separation are applied outside this anchor.
         if (landing) {
@@ -1522,7 +1687,7 @@ namespace
             g_grappleEye.lowEyeActive = false;
             grappleArmPhase = 0;
         }
-        if (grappleArmPhase) {
+        if (late_camera::grapple_tracks_body(grappleArmPhase, g_grappleEye.mantle)) {
             g_grappleEye.grappleAt = traversalNow;
             g_grappleEye.lowEyeActive = false;
             g_grappleEye.releaseAt = 0;
@@ -1567,29 +1732,76 @@ namespace
             if (t >= 1.f) g_grappleEye.lowEyeActive = false;
         }
         if (manualLadder && g_fpLadderEye.valid)
-            eye[2] = root[2] + g_fpLadderEye.eyeZ;
-        else if (level && std::isfinite(eye[2]) && std::isfinite(center[2]))
+            akvr::body::place_body_offset(eye, root, g_fpLadderEye.eyeOffset, pawnYaw);
+        else if (!manualLadder && level && !landing && !sliding && !grappling &&
+            std::isfinite(eye[2]) && std::isfinite(center[2]))
         {
-            // Preserve the last composed camera height before HMD offsets.
-            // Center alone omits crouch framing and traversal/landing blends.
-            g_fpLadderEye.torsoZ = center[2] - root[2];
-            g_fpLadderEye.eyeZ = eye[2] - root[2];
+            // Preserve the composed base eye and torso in capsule space.
+            // The live headset offset is applied later and stays independent.
+            const float c = cosf(pawnYaw), s = sinf(pawnYaw);
+            const auto captureOffset = [&](float (&out)[3], const float* point) {
+                const float x = point[0] - root[0], y = point[1] - root[1];
+                out[0] = c*x+s*y;
+                out[1] = -s*x+c*y;
+                out[2] = point[2]-root[2];
+            };
+            captureOffset(g_fpLadderEye.centerOffset, center);
+            captureOffset(g_fpLadderEye.eyeOffset, eye);
             g_fpLadderEye.valid = true;
         }
         if (g_fpLandingEyePawn != g_fpActor || g_fpLandingEyeMesh != g_fpMesh ||
             g_fpLandingEyeTracking != tracking || !level || gliding || grappling || manualLadder || sliding) {
             g_fpLandingEye.reset();
+            g_fpKickClearanceWeight = 0.f;
+            g_fpKickLandingEye = {};
+            g_fpKickApproachEye = {};
             g_fpLandingEyePawn = g_fpActor;
             g_fpLandingEyeMesh = g_fpMesh;
             g_fpLandingEyeTracking = tracking;
         }
         if (level && !gliding && !grappling && !manualLadder && !sliding)
+        {
             g_fpLandingEye.apply(eye, root, landing, dt);
+            float goal[3];
+            bool anchored = kickApproach &&
+                g_fpPelvisName && fp_bone_named(g_fpMesh, g_fpPelvisName, goal);
+            if (anchored) {
+                for (int i = 0; i < 3; ++i) goal[i] += kickSample.offset[i];
+            }
+            g_fpKickApproachEye.apply(eye, anchored ? goal : nullptr, dt);
+            g_fpKickLandingEye.apply(eye, root, baseYaw, kickLanding, dt);
+            // Leave space ahead of the cowl when the authored legs fold toward the eyes.
+            const float clearanceGoal = anchored || kickLanding ? 1.f : 0.f;
+            g_fpKickClearanceWeight += (clearanceGoal - g_fpKickClearanceWeight) *
+                (1.f - std::exp(-std::clamp(dt, 0.f, .1f) / .075f));
+            if (kickHeading) {
+                // Follow the rendered head through recoil. The approach may frame the
+                // legs lower, but its eye point must stay in front of the face.
+                float face[3];
+                akvr::body::anchor_eye(face, head, zero, baseYaw, g_fpFwdCm, g_fpUpCm, unitsPerCm, g_fpSideCm.load());
+                const float c = std::cos(baseYaw), s = std::sin(baseYaw);
+                if (anchored) {
+                    const float behind = (face[0] - eye[0]) * c + (face[1] - eye[1]) * s;
+                    const float push = (std::max)(0.f, behind - 5.f * unitsPerCm);
+                    eye[0] += c * push;
+                    eye[1] += s * push;
+                    eye[2] = (std::max)(eye[2], face[2] - 5.f * unitsPerCm);
+                } else {
+                    const float weight = akvr::body::smoothstep01((std::min)(1.f,
+                        static_cast<float>(g_fpKickHeadingUntil - traversalNow) / 150.f));
+                    for (int i = 0; i < 3; ++i) eye[i] += (face[i] - eye[i]) * weight;
+                }
+            }
+            const float clearance = g_fpKickClearanceWeight * unitsPerCm;
+            eye[0] += std::cos(baseYaw) * 5.f * clearance;
+            eye[1] += std::sin(baseYaw) * 5.f * clearance;
+            eye[2] += 2.f * clearance;
+        }
         ++g_fpFrames;
         return true;
     }
 
-    void publish_arm_view(const float eye[3])
+    void publish_arm_view(const float eye[3], const late_camera::Vec* sampledRoot = nullptr)
     {
         if (!akvr_engine_stereo() || !akvr_arm_ik_drive_enabled() || !g_fpPc || !g_fpActor) return;
         uintptr_t pawn = 0;
@@ -1597,7 +1809,8 @@ namespace
         akvr::ik::ArmView view{};
         __try {
             const auto* p = reinterpret_cast<const float*>(pawn + kPawnLocation);
-            view.pawnLocation = {p[0], p[1], p[2]};
+            view.pawnLocation = sampledRoot ? akvr::ik::Vec3{sampledRoot->x, sampledRoot->y, sampledRoot->z} :
+                akvr::ik::Vec3{p[0], p[1], p[2]};
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { return; }
         // Match the position the camera epilogue will write after this callback.
@@ -1796,6 +2009,20 @@ namespace
     };
     SRWLOCK g_gameplayViewLock = SRWLOCK_INIT;
     GameplayViewReadback g_gameplayViewReadback;
+    // R3rdPersonCamera.ActualCameraRotation (BmSDK), separate from CameraCache.POV.
+    constexpr uintptr_t kActualCameraRotation = 2020;
+    uintptr_t g_actualViewCamera = 0;
+    late_camera::GameplayRotation g_actualView{};
+
+    void restore_actual_view_locked()
+    {
+        if (!g_actualViewCamera) return;
+        __try {
+            auto& actual = *reinterpret_cast<late_camera::Rot*>(g_actualViewCamera + kActualCameraRotation);
+            g_actualView.restore(actual);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        g_actualViewCamera = 0;
+    }
     struct GameplayViewUpdate { uintptr_t camera = 0; uint64_t tick = 0, finalizeBeforeUpdate = 0; };
     akvr::AtomicSnapshot<GameplayViewUpdate> g_gameplayViewUpdate;
     struct PauseStockView { uintptr_t camera = 0; late_camera::Pose pose{}; };
@@ -1820,6 +2047,7 @@ namespace
     void restore_gameplay_view(uintptr_t camera = 0)
     {
         AcquireSRWLockExclusive(&g_gameplayViewLock);
+        if (!camera || camera == g_actualViewCamera) restore_actual_view_locked();
         restore_gameplay_view_locked(camera);
         ReleaseSRWLockExclusive(&g_gameplayViewLock);
     }
@@ -1829,7 +2057,7 @@ namespace
         const auto now = GetTickCount64();
         GameplayViewUpdate update{};
         uintptr_t pawn = 0, vehicle = 0;
-        return (akvr_gaze_options() & AKVR_GAZE_GRAPPLE) && gaze_camera_eligible() &&
+        return gaze_camera_eligible() && akvr_xr_head_tracking_generation() &&
             akvr_fp_level_view() && !g_fpWheelHeld.load() && !akvr_xr_pause_live() && !native_pause_menu_open() &&
             g_gameplayViewUpdate.read(update) && camera && update.camera == camera &&
             update.tick && now >= update.tick && now - update.tick <= 100 &&
@@ -1902,6 +2130,18 @@ namespace
     {
         smooth_cb_body(cam);
         if (!g_fpActive) { __try { tp_orbit_limit(cam); } __except (EXCEPTION_EXECUTE_HANDLER) {} }   // TPPITCH2: after the smoothing
+        // Publish on the game thread as soon as the center-eye rotation is final.
+        // Indicator updates can run before Present restores the cache for gameplay.
+        if (wants_gameplay_head_view(cam)) {
+            AcquireSRWLockExclusive(&g_gameplayViewLock);
+            restore_actual_view_locked();
+            __try {
+                auto& actual = *reinterpret_cast<late_camera::Rot*>(cam + kActualCameraRotation);
+                g_actualView.publish(actual, *reinterpret_cast<const late_camera::Rot*>(cam + OFF_PITCH));
+                g_actualViewCamera = cam;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            ReleaseSRWLockExclusive(&g_gameplayViewLock);
+        }
         if (g_gazeOptions.load(std::memory_order_relaxed)) publish_gaze(cam);
     }
     void smooth_cb_body(uintptr_t cam)
@@ -1924,9 +2164,15 @@ namespace
                 g_grappleHeadingAt.store(0);
                 g_grappleRailExit.publish({});
                 g_fpLocomotionBob.reset(); g_fpCrouchBlend.reset();
+                g_fpKickHeadRecovery = {};
+                g_fpKickHeadingUntil = 0;
+                g_fpKickClearanceWeight = 0.f;
+                g_fpKickApproachEye = {};
+                g_fpKickLandingEye = {};
                 g_fpLandingEye.reset();
                 g_grappleEye = {};
                 g_grappleArmView.publish({});
+                g_grappleAccepted.publish({});
                 g_fpGlideLevelAt.store(0);
                 g_fpGrappling.store(false); g_fpActive.store(false); g_fpActiveAt.store(0); g_fpLevelAt.store(0);
                 g_fpHeadHideAllowed.store(true);
@@ -1947,10 +2193,11 @@ namespace
                 float e[3];
                 bool level = false, gliding = false;
                 int grappleArmPhase = 0;
-                const bool deferred = fp_challenge_deferred();
+                const bool deferred = fp_challenge_deferred() || fp_takedown_deferred();
                 const bool pullingOut = deferred && g_fpOn && g_fpActive.load() && g_fpBlend > 0.0f;
                 const bool wantEye = (!deferred || pullingOut) && g_fpOn &&
                     !native_pause_menu_open() && !akvr_batarang_remote_camera_active();
+                const bool wasGrappleMantle = g_grappleEye.mantle;
                 const bool haveEye = wantEye && fp_eye(cam, e, p, level, gliding, grappleArmPhase);
                 if (!haveEye) g_grappleEye = {};
                 const auto headingNow = GetTickCount64();
@@ -1966,8 +2213,13 @@ namespace
                     g_grappleCameraOffsetValid = false;
                     g_grappleTorsoMesh = 0;
                 }
+                const bool liveGrapple = late_camera::grapple_tracks_body(grappleArmPhase, g_grappleEye.mantle);
+                const auto grapplePress = akvr_gamepad_grapple_press_tick();
+                if ((grappleArmPhase == 2 || wasGrappleMantle) && !liveGrapple &&
+                    grapplePress == g_grappleHeading.lastPress)
+                    g_grappleHeading.windupUntil = g_grappleHeading.holdUntil = 0;
                 const bool holdGrappleHeading = headingEligible && g_grappleHeading.update(
-                    headingNow, akvr_gamepad_grapple_press_tick(), grappleArmPhase != 0);
+                    headingNow, grapplePress, liveGrapple);
                 const auto grappleRoot = headingEligible
                     ? *reinterpret_cast<const late_camera::Vec*>(controlledPawn + kPawnLocation) : late_camera::Vec{};
                 const bool haveGrappleRoot = headingEligible &&
@@ -1996,7 +2248,7 @@ namespace
                     g_fpYawPawn = g_fpActor;
                     g_fpYawMesh = g_fpMesh;
                     g_fpYawCamera = cam;
-                    g_fpViewYaw.publish({headingNow, g_grappleHeading.yaw});
+                    g_fpViewYaw.publish({headingNow, g_grappleHeading.yaw, g_roomSyncApplied.load()});
                 } else if (headingEligible && level) {
                     g_grappleHeading.observe(headingNow, camera_view_yaw());
                 }
@@ -2041,6 +2293,7 @@ namespace
                             g_fpHeadHideAllowed.store(false, std::memory_order_release);
                             g_fpGrappling.store(false);
                             g_fpLocomotionBob.interrupt();
+                            g_fpYawPawn = 0;
                             clear_fp_view_yaw();
                             g_fpActive = false;
                             g_fpActiveAt.store(0);
@@ -2071,12 +2324,17 @@ namespace
                     g_fpActiveAt.store(GetTickCount64());
                     g_fpLevelAt.store((level && ikReadyNow) ? GetTickCount64() : 0);
                     const auto correction=akvr_roomscale_camera_correction();
+                    const bool trackGrappleArms = headingEligible && (holdGrappleHeading || grappleArmPhase != 0);
                     if (overrideGrapplePose) {
                         // The absolute view ignores the ordinary walk blend.
                         // Its first visible release frame must start at weight zero.
                         g_grappleEye.grappleAt = headingNow;
                         g_grappleEye.releaseAt = 0;
-                        const auto offset = g_grappleCameraOffset;
+                        const auto offset = g_grappleEye.sourceRail && g_grappleEye.railBlendAt &&
+                            headingNow >= g_grappleEye.railBlendAt
+                            ? late_camera::rail_grapple_offset(g_grappleCameraOffset, g_grappleEye.railDestination,
+                                headingNow - g_grappleEye.railBlendAt)
+                            : g_grappleCameraOffset;
                         g_grappleEye.offset[0] = offset.x;
                         g_grappleEye.offset[1] = offset.y;
                         g_grappleEye.offset[2] = offset.z;
@@ -2089,35 +2347,70 @@ namespace
                         // position deltas that the epilogue adds after this callback.
                         late_camera::Pose pose{{e[0], e[1], e[2]}, {}};
                         exact_head(cam, true, &pose);
-                        if (!g_grappleTorsoMesh && g_fpMesh) {
+                        const bool railTransition = g_grappleEye.sourceRail && g_grappleEye.railBlendAt != 0;
+                        if ((!g_grappleTorsoMesh || railTransition) && g_fpMesh) {
                             const float yaw = static_cast<uint16_t>(g_grappleHeading.yaw) * late_camera::to_rad;
                             const float scale = g_posScale / 100.f;
                             const auto eyeBias = late_camera::transform(late_camera::basis(yaw, 0, 0),
                                 {-g_fpFwdCm * scale, -g_fpSideCm.load() * scale, -g_fpUpCm * scale});
-                            g_grappleTorsoOffset = late_camera::add(offset, eyeBias);
+                            // A cached torso on a source rail belongs to the
+                            // perch. Start from the same eye frame as normal
+                            // grapple; the eye blend below moves both together.
+                            g_grappleTorsoOffset = late_camera::add(g_grappleCameraOffset, eyeBias);
                             g_grappleTorsoMesh = g_fpMesh;
                         }
+                        const late_camera::Vec torsoOffset{
+                            g_grappleTorsoOffset.x + offset.x - g_grappleCameraOffset.x,
+                            g_grappleTorsoOffset.y + offset.y - g_grappleCameraOffset.y,
+                            g_grappleTorsoOffset.z + offset.z - g_grappleCameraOffset.z};
                         g_grappleBodyAnchor.publish({g_grappleTorsoMesh, controlledPawn, headingNow,
-                            g_grappleTorsoOffset, g_grappleHeading.yaw});
+                            torsoOffset, g_grappleHeading.yaw});
                         P[0] = pose.position.x - *g_dPosX;
                         P[1] = pose.position.y - *g_dPosY;
                         P[2] = pose.position.z - *g_dPosZ;
                         for (int i = 0; i < 3; ++i) g_smoothApplied[i] = P[i] - p[i];
-                        if (ikReadyNow) publish_arm_view(P);
+                        if (ikReadyNow || trackGrappleArms) publish_arm_view(P, &grappleRoot);
                     } else {
-                        if ((level || levelGlide || holdGrappleHeading) && s >= 0.5f) exact_head(cam, true);
+                        if (level || levelGlide || holdGrappleHeading) {
+                            if (s >= 1.0f) {
+                                exact_head(cam, true);
+                            } else if (s > 0.0f) {
+                                const int32_t tpYaw = *(int32_t*)(cam + OFF_YAW);
+                                const int32_t tpPitch = *(int32_t*)(cam + OFF_PITCH);
+                                const int32_t tpRoll = *(int32_t*)(cam + OFF_ROLL);
+                                exact_head(cam, true);
+                                const int32_t fpYaw = *(int32_t*)(cam + OFF_YAW);
+                                const int32_t fpPitch = *(int32_t*)(cam + OFF_PITCH);
+                                const int32_t fpRoll = *(int32_t*)(cam + OFF_ROLL);
+                                const int32_t bYaw = tpYaw + (int32_t)std::lround((int16_t)(uint16_t)(fpYaw - tpYaw) * s);
+                                const int32_t bPitch = tpPitch + (int32_t)std::lround((int16_t)(uint16_t)(fpPitch - tpPitch) * s);
+                                const int32_t bRoll = tpRoll + (int32_t)std::lround((int16_t)(uint16_t)(fpRoll - tpRoll) * s);
+                                *(int32_t*)(cam + OFF_YAW) = bYaw;
+                                *(int32_t*)(cam + OFF_PITCH) = bPitch;
+                                *(int32_t*)(cam + OFF_ROLL) = bRoll;
+                                if (g_bYaw && g_bPitch && g_bRoll) {
+                                    InterlockedIncrement(&g_exRecSeq);
+                                    g_exRec.y = (int32_t)((uint32_t)bYaw - (uint32_t)*g_bYaw);
+                                    g_exRec.p = (int32_t)((uint32_t)bPitch - (uint32_t)*g_bPitch);
+                                    g_exRec.r = (int32_t)((uint32_t)bRoll - (uint32_t)*g_bRoll);
+                                    InterlockedIncrement(&g_exRecSeq);
+                                }
+                            }
+                        }
                         e[0]-=correction.x; e[1]-=correction.z;
                         for (int i = 0; i < 3; ++i) {
                             const float blended = s < 1.0f ? (p[i] + (e[i] - p[i]) * s) : e[i];
                             P[i] = blended;
                             g_smoothApplied[i] = blended - p[i];
                         }
-                        if (ikReadyNow) publish_arm_view(e);
+                        // A rail launch can still be blending the rendered camera.
+                        // Arm tracking needs the eye actually drawn for that frame.
+                        if (ikReadyNow || trackGrappleArms) publish_arm_view(trackGrappleArms ? P : e);
                     }
                     if (level && ikReadyNow && cam == cam_base() && g_fpPc && g_fpActor)
                         g_lastFpWheelView.publish({cam, g_fpPc, g_fpActor, GetTickCount64(),
                             camera_view_yaw(), {e[0], e[1], e[2]}});
-                    if (ikReadyNow && level && grappleArmPhase)
+                    if ((ikReadyNow || trackGrappleArms) && grappleArmPhase)
                         g_grappleArmView.publish({g_fpActor, GetTickCount64(), grappleArmPhase});
                     g_smHave = false;
                     return;
@@ -2199,7 +2492,7 @@ namespace
     // right vector, in world units. Cancels Arkham's over-the-shoulder framing so you
     // stand where you're looking. 0 = the game's own framing. Positive = move right.
     float g_shoulderUU = 0.0f;
-    // MENUSIDE 2026-10-02 — JJ: on the main menu "the camera is looking straight at Batman, with the menu items on the
+    // MENUSIDE 2026-10-02 â€” JJ: on the main menu "the camera is looking straight at Batman, with the menu items on the
     // left ... move the camera over to the left a bit so that Batman is more to the right and the menu items are a bit
     // more readable". A slide along the camera's right vector while the main menu is detected (negative = left).
     // MENUSIDE2: JJ - "when you move your head right the camera moves towards Batman in a weird motion" and "Batman's
@@ -2208,7 +2501,7 @@ namespace
     float g_menuSideUU = -35.0f;   // MENUSIDE4: JJ - at -80 "Batman is way off to the right now"
     // MENUSIDE3: a small slide left again, now on the fixed direction (MENUSIDE2); MENUSIDE4: -80 -> -35
 
-    // DECOUPLED PITCH — 2026-09-26 (vrframework guide 09 section 7). JJ: correct at
+    // DECOUPLED PITCH â€” 2026-09-26 (vrframework guide 09 section 7). JJ: correct at
     // eye level, but with the camera lowered or raised high, looking left/right also
     // ROLLS. Head yaw turns about the game world's vertical; with the game camera
     // tilted, that axis is tilted relative to the player's real neck, so a pure head
@@ -2216,7 +2509,7 @@ namespace
     // makes the virtual vertical the real one. 0 = level (guide default), 1 = old.
     // Menus (screen mode) always keep the game's framing.
     float g_basePitchKeep = 0.0f;
-    // PITCHUNLINK 2026-09-26 — JJ: "unlink the camera from the pitch so the normal game
+    // PITCHUNLINK 2026-09-26 â€” JJ: "unlink the camera from the pitch so the normal game
     // pitch control works, without the roll as you look left and right" (other mods do
     // it). The roll with the game's tilt kept came from the yaw-axis BLEND below: past
     // 40 deg of camera pitch, head yaw turned about the camera's own tilted up (built for
@@ -2228,7 +2521,7 @@ namespace
     // camera tilted, the head's turn is about the virtual vertical rather than the
     // player's tilted-view axis, so near the steep end the scene sweeps slightly
     // rather than sliding. Pole guard below keeps the total short of straight up/down.
-    // TIPPED (mode 2) 2026-09-26 — JJ, with mode 1: "when the camera is lifted up and
+    // TIPPED (mode 2) 2026-09-26 â€” JJ, with mode 1: "when the camera is lifted up and
     // pitching down, moving your head left and right causes the camera to roll". That is
     // mode 1's cost, now measured by eye: a head yaw about the world vertical, seen by a
     // camera pitched p, is a yaw of w*cos(p) about the view's up PLUS a roll of w*sin(p)
@@ -2241,7 +2534,7 @@ namespace
     //   0 = level (stick moves the camera height only), 1 = tilt, horizon kept level,
     //   2 = tilt, world tipped (head turns slide cleanly).
     int   g_pitchUnlink = 2;               // TILTBOX: default = follows the game camera (ROLLSIGN-fixed)
-    // STICKHEIGHT 2026-09-26 — JJ, mode 0: "no roll, but the pitch feels dead". AK's boom
+    // STICKHEIGHT 2026-09-26 â€” JJ, mode 0: "no roll, but the pitch feels dead". AK's boom
     // already lifts the camera as the stick tilts down (camera traces), but with the view
     // level that lift is easy to miss. Other mods make the stick an obvious height control.
     // Extra lift = -sin(game pitch) x this many metres (at the world scale, via the lean
@@ -2330,11 +2623,11 @@ namespace
         // head_roll to 4 dp across 8192 frames, no leak from head yaw), so any roll JJ
         // still sees has to be the compositor's half: what the layer pose claims versus
         // what the game actually rendered. These are the other two legs of the old
-        // ROLL DIAG triangle — head / game / display.
+        // ROLL DIAG triangle â€” head / game / display.
         float    rawHeadYaw, rawHeadPitch, rawHeadRoll;  // absolute head euler, deg
         float    dispRoll;                                // roll of the submitted layer pose, deg
         // THE LAST BLIND SPOT. Everything above is what we ASK for. These three are what
-        // the camera fields actually HOLD when read back — so if anything re-writes the
+        // the camera fields actually HOLD when read back â€” so if anything re-writes the
         // rotator after our epilogue stub on certain cameras, it shows up here as
         // live_roll disagreeing with final_roll, and nowhere else.
         float    liveYaw, livePitch, liveRoll;
@@ -2385,14 +2678,14 @@ namespace
     }
 
     // RE02: wide-render / centre-crop. Render the 16:9 game frame at a wider
-    // horizontal FOV so the vertical FOV reaches the headset's ~90°, then crop
+    // horizontal FOV so the vertical FOV reaches the headset's ~90Â°, then crop
     // the centre headset-HFOV back out at submit time. Softens horizontally but
     // fills the field of view instead of the 16:9 mail-slot.
     bool  g_wideRender = false;
 
     // Delta rotation via quaternion composition, NOT Euler subtraction. Subtracting
     // two independently-extracted Euler triples (cur - ref) is only valid when
-    // pitch/roll are near zero — 3D rotations don't commute, so as soon as pitch is
+    // pitch/roll are near zero â€” 3D rotations don't commute, so as soon as pitch is
     // non-level (normal head posture) a pure yaw turn bleeds into an apparent roll.
     // Composing the quaternions first and extracting Euler ONCE from the true delta
     // eliminates that crosstalk. (w,x,y,z) Hamilton product; (w) last in the struct
@@ -2408,7 +2701,7 @@ namespace
             a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z
         };
     }
-    // Same formula/convention as xr.cpp's quat_to_euler (must match — this is applied
+    // Same formula/convention as xr.cpp's quat_to_euler (must match â€” this is applied
     // to the delta quaternion here rather than the absolute head orientation there).
     void quat_to_euler_ypr(const Quat& q, float& yaw, float& pitch, float& roll)
     {
@@ -2420,11 +2713,11 @@ namespace
 
     // --- proper rotation composition (fixes yaw-induced roll) --------------------
     // The additive approach (field += head euler) breaks because rotations don't
-    // compose by adding euler components — with any base pitch, a head yaw leaks
+    // compose by adding euler components â€” with any base pitch, a head yaw leaks
     // into roll. Instead we build the game's base orientation and the head offset as
     // real orientations, compose them, and decompose ONCE into the game's rotator.
     // Everything uses the freecam-VERIFIED game basis: forward=(cosY cosP, sinY cosP,
-    // sinP), right=(-sinY, cosY, 0), up = forward×right (= +Z level), roll about fwd.
+    // sinP), right=(-sinY, cosY, 0), up = forwardÃ—right (= +Z level), roll about fwd.
     struct V3 { float x, y, z; };
     inline V3 v_add(V3 a, V3 b) { return { a.x+b.x, a.y+b.y, a.z+b.z }; }
     inline V3 v_scale(V3 a, float s) { return { a.x*s, a.y*s, a.z*s }; }
@@ -2463,8 +2756,8 @@ namespace
     {
         fwd = v_norm(fwd);
 
-        // GIMBAL LOCK — fixed 2026-08-05. JJ: "a couple of cameras during the MENUS
-        // that are looking down at Batman — when you turn your head side to side, the
+        // GIMBAL LOCK â€” fixed 2026-08-05. JJ: "a couple of cameras during the MENUS
+        // that are looking down at Batman â€” when you turn your head side to side, the
         // camera rolls as well. This doesn't happen in game."
         //
         // Taking the heading as atan2(fwd.y, fwd.x) fails when the camera looks nearly
@@ -2473,16 +2766,16 @@ namespace
         // against it swings with it. Turning your head then rolls the world. Gameplay
         // cameras are never that steep, which is exactly why only the menus show it.
         //
-        // The heading is still perfectly well defined there — it is just carried by the
+        // The heading is still perfectly well defined there â€” it is just carried by the
         // RIGHT vector instead of the forward one. So take it from whichever of the two
         // has more to say: compare their HORIZONTAL magnitudes and use the better
         // conditioned one. No magic threshold, and the two agree when roll is ~0, so
         // switching between them cannot pop.
-        // MEASURED AND CORRECTED 2026-08-05 — the first version of this compared the two
+        // MEASURED AND CORRECTED 2026-08-05 â€” the first version of this compared the two
         // HORIZONTAL magnitudes and took whichever was larger. That is far too eager:
         // the forward's horizontal length is cos(elevation), and the right vector is
         // horizontal whenever roll is small, so the test flipped to the right-vector
-        // branch for ANY camera past 45 degrees of pitch — nowhere near the singularity
+        // branch for ANY camera past 45 degrees of pitch â€” nowhere near the singularity
         // it was meant to guard.
         //
         // JJ's own idea caught it: he asked to look around a menu and have the camera
@@ -2686,12 +2979,12 @@ void  akvr_head_convergence_set(float v)
 
 // =============================== projVR ================================
 // Engine-level square: rewrite the game's PROJECTION to the Quest's FOV instead
-// of fighting the render resolution (Mutar / AnvilEngine2VR technique — see the
+// of fighting the render resolution (Mutar / AnvilEngine2VR technique â€” see the
 // projection-aspect memory note & vrframework guide 08). BuildProjectionMatrix
 // (entry 0xDF before the kProjPat spot) writes horizontal scale to out[0] (m00)
 // and vertical to out[5] (m11); their ratio IS the aspect. We MinHook it, let it
 // run, and only on the MAIN 16:9 camera (ratio ~0.5625) overwrite m00/m11 with the
-// headset's per-eye FOV. xr.cpp then presents the whole frame at that FOV — full
+// headset's per-eye FOV. xr.cpp then presents the whole frame at that FOV â€” full
 // square view, no crop, no wasted render. Depth terms are left untouched.
 namespace
 {
@@ -2699,12 +2992,12 @@ namespace
     BuildProjFn oBuildProj = nullptr;
     bool  g_projVR = false;          // rewrite the projection?
     bool  g_projVRHooked = false;
-    volatile float g_pvRatio = 0.0f; // last main-camera aspect (m00/m11) — diag
-    volatile int   g_pvHits  = 0;    // projections rewritten (running) — diag
+    volatile float g_pvRatio = 0.0f; // last main-camera aspect (m00/m11) â€” diag
+    volatile int   g_pvHits  = 0;    // projections rewritten (running) â€” diag
     std::atomic<uint64_t> g_projectionObservations{0}; // independent of rewriting
-    volatile float g_pvOrigFov = 0.0f; // game's ORIGINAL horizontal FOV (deg) — convention check
+    volatile float g_pvOrigFov = 0.0f; // game's ORIGINAL horizontal FOV (deg) â€” convention check
     // 2026-08-08: the horizontal-only readout could not distinguish "the vertical
-    // rewrite never happened" from "it happened and something undid it" — and the
+    // rewrite never happened" from "it happened and something undid it" â€” and the
     // image was stretched vertically by ~1.95x, which is exactly the difference
     // between a 16:9 vertical (27.1 deg half) and the headset's (45 deg half).
     // So record BOTH axes, BEFORE and READ BACK AFTER, plus what we rejected.
@@ -2719,7 +3012,7 @@ namespace
     volatile float g_pvSkipRatio= 0.0f;
 
     // PROJTIGHT: every distinct projection shape the game builds (ratio, HFOV), with
-    // a count, for the status file — so which of them is the radar is a reading.
+    // a count, for the status file â€” so which of them is the radar is a reading.
     struct ProjSeen { float ratio, fov; unsigned n; };
     ProjSeen g_projSeen[12] = {};
     volatile LONG g_projSeenLock = 0;
@@ -2749,12 +3042,12 @@ namespace
                 // Which projection is the main camera? Two facts, both measured:
                 //  1. This engine hard-locks its camera to 16:9 (bConstrainAspectRatio),
                 //     so the main camera builds ratio ~0.5625 EVEN WHEN the frame is
-                //     square — confirmed 2026-07-27 with a forced 3200x3200 buffer.
+                //     square â€” confirmed 2026-07-27 with a forced 3200x3200 buffer.
                 //  2. A frame shape we chose could, in principle, come through as the
                 //     frame's own height/width.
                 // So accept EITHER band. Keying it only to the backbuffer (as it briefly
                 // was) meant that on a square frame nothing matched, projVR silently did
-                // nothing, and the 16:9 render got stretched into the square buffer — the
+                // nothing, and the 16:9 render got stretched into the square buffer â€” the
                 // skew JJ saw. The FOV sanity band keeps shadow/reflection passes out.
                 float ratio = x / y;
                 // PER-EYE, not the whole source: under geo-11 the source spans both
@@ -2762,9 +3055,9 @@ namespace
                 uint32_t bbW = 0, bbH = 0; akvr_xr_eye_image_size(bbW, bbH);
                 float want = (bbW && bbH) ? (float)bbH / (float)bbW : 0.5625f;
                 float fovDeg = 2.0f * atanf(1.0f / x) * (180.0f / 3.14159265f);
-                // PROJTIGHT 2026-09-26 — JJ: the Batmobile radar "blinks on and off,
+                // PROJTIGHT 2026-09-26 â€” JJ: the Batmobile radar "blinks on and off,
                 // randomly, very very quickly". The old band (0.45..0.72) also took
-                // any texture-sized render — a 1024x720 radar view is 0.703 — and
+                // any texture-sized render â€” a 1024x720 radar view is 0.703 â€” and
                 // rewrote it with the headset FOV and the FULLVIEW offset. The main
                 // camera is hard-locked to 16:9 (bConstrainAspectRatio), 0.5625.
                 bool sixteenNine = (ratio > 0.55f && ratio < 0.575f);
@@ -2784,7 +3077,7 @@ namespace
                         float camFov = 0.0f;
                         const uintptr_t cb = cam_base();
                         if (cb) __try { camFov = *(float*)(cb + OFF_FOV); } __except (EXCEPTION_EXECUTE_HANDLER) { camFov = 0.0f; }
-                        // PAUSEFOV 2026-10-03 — JJ: "the pause menu is appearing in a window again". Since CAMRESTORE
+                        // PAUSEFOV 2026-10-03 â€” JJ: "the pause menu is appearing in a window again". Since CAMRESTORE
                         // the camera's FOV field holds the GAME's FOV between frames, while the main view is drawn at
                         // the headset FOV the stub writes (F2 23:29: field 55.9, main view 104.0), so a paused view
                         // never matched and the pause fell back to the window. The headset FOV counts as the camera's.
@@ -2835,7 +3128,7 @@ namespace
 // settings_load() runs on the first frame after ImGui is up; akvr_projvr_install() runs
 // from the camera install path, which can be LATER. The old code did
 // `g_projVR = on && g_projVRHooked`, so a load that arrived first was silently dropped to
-// OFF — and the next settings_save() then wrote that 0 back over the user's file, making
+// OFF â€” and the next settings_save() then wrote that 0 back over the user's file, making
 // the toggle impossible to persist. Remember the wish, apply it when the hook lands.
 static bool g_projVRWanted = false;
 
@@ -2849,7 +3142,7 @@ bool akvr_projvr_install()
     if (MH_CreateHook(target, (void*)&hkBuildProj, (void**)&oBuildProj) != MH_OK) return false;
     if (MH_EnableHook(target) != MH_OK) return false;
     g_projVRHooked = true;
-    // The hook exists now — honour a setting that arrived before it did.
+    // The hook exists now â€” honour a setting that arrived before it did.
     if (g_projVRWanted) { g_projVR = true; akvr_xr_set_projvr(true); }
     return true;
 }
@@ -2858,7 +3151,7 @@ bool akvr_projvr_ok()  { return g_projVRHooked; }
 bool akvr_camera_main_view_live()
 {
     const ULONGLONG now = GetTickCount64();
-    // PAUSEFOV3 2026-10-03 — JJ's pause F2 (01:00:37, "pause test" line): every paused frame builds the player view at
+    // PAUSEFOV3 2026-10-03 â€” JJ's pause F2 (01:00:37, "pause test" line): every paused frame builds the player view at
     // the camera's FOV (0.990@69.5) AND a second frame-shaped view at 75.0, so "nothing else for 0.6 s" never held.
     // The player view being drawn is what matters; another view beside it no longer blocks the pause look.
     return g_projVRHooked && now - g_pvCamTick < 300;
@@ -2903,7 +3196,7 @@ void akvr_projvr_diag(float& ratio, int& hits, float& origFovDeg)
 {
     ratio = g_pvRatio; hits = g_pvHits; origFovDeg = g_pvOrigFov;
 }
-// Both axes, before and after, plus what we rejected — see the note by g_pvOrigVFov.
+// Both axes, before and after, plus what we rejected â€” see the note by g_pvOrigVFov.
 void akvr_projvr_diag2(float& origH, float& origV, float& postH, float& postV,
                        int& skips, float& skipFov, float& skipRatio)
 {
@@ -2913,10 +3206,10 @@ void akvr_projvr_diag2(float& origH, float& origV, float& postH, float& postV,
 }
 
 // =============================== RE02 ==================================
-// True square render — defeat the engine's 16:9 aspect LOCK.
+// True square render â€” defeat the engine's 16:9 aspect LOCK.
 //
 // Found 2026-07-26 by static analysis (BatmanAK.exe). The black band + skew were
-// NOT a viewport-rect problem — the Arkham engine hard-constrains the camera to
+// NOT a viewport-rect problem â€” the Arkham engine hard-constrains the camera to
 // 16:9 in its view-setup, so a square buffer just gets a 16:9 slice letterboxed
 // into it. The function at VA 0x140112dd0 is that constraint. At its top:
 //
@@ -2927,7 +3220,7 @@ void akvr_projvr_diag2(float& origH, float& origV, float& postH, float& postV,
 //   ...           <constrained path: pick 4:3 vs 16:9, letterbox>   (flag ON, today)
 //   0x140112f7e:  <not-constrained path: copy the FULL view rect, no letterbox>
 //
-// The engine ALREADY has an un-constrained path — it copies the full viewport rect
+// The engine ALREADY has an un-constrained path â€” it copies the full viewport rect
 // with no 16:9 selection. It's just gated behind the flag, which ships ON. We force
 // the `je` to an unconditional `jmp`, so the game always takes the un-constrained
 // path and renders at the buffer's true aspect. On a square buffer that's a genuine
@@ -2969,7 +3262,7 @@ bool akvr_vp_square_install()
 
     memcpy(g_vpOrig, (void*)jeAt, sizeof(g_vpOrig));             // 6 bytes: 0F 84 rel32
     uint8_t patch[6];
-    patch[0] = 0xE9;                                             // jmp rel32 — always un-constrained
+    patch[0] = 0xE9;                                             // jmp rel32 â€” always un-constrained
     *(int32_t*)(patch + 1) = (int32_t)(target - (jeAt + 5));
     patch[5] = 0x90;                                             // NOP to fill the 6th byte
     write_code((void*)jeAt, patch, sizeof(patch));
@@ -2998,7 +3291,7 @@ float akvr_head_render_hfov()
     return hfov;
 }
 
-// HUDSTEADY 2026-09-28 — which head pose built the frame the game just finalized. Every
+// HUDSTEADY 2026-09-28 â€” which head pose built the frame the game just finalized. Every
 // delta triple handed to the epilogue stub is kept with the headset orientation it came
 // from. The stub adds the triple to the game's fresh base and saves that base, so after a
 // finalize (camera rotator - saved base) IS the triple that frame used, exactly (compared
@@ -3081,7 +3374,7 @@ bool akvr_head_install()
 
     // Stub: preserve rax+flags. ROTATION = compose/overwrite: for each field, save
     // the game's just-written base into the base slot, then overwrite with our
-    // precomputed FULL rotator (C++ composes full = base∘head off the saved base).
+    // precomputed FULL rotator (C++ composes full = baseâˆ˜head off the saved base).
     // LEAN/FOV = still additive (movss/addss). rbx == cam base at the epilogue.
     //
     // The detour is installed ONCE and left in place; turning VR off no longer
@@ -3167,13 +3460,13 @@ bool akvr_head_install()
 
     g_htInstalled = true;
     // 2026-07-25: convergence patch DISABLED. akvr_proj_install() writes a 12-byte
-    // patch into BuildProjectionMatrix (live game code) — the strongest remaining
+    // patch into BuildProjectionMatrix (live game code) â€” the strongest remaining
     // crash suspect and, per JJ, VR worked before this "convergence thing" existed.
     // Left out entirely; the convergence slider is now a no-op (proj_refresh_jitter
     // early-returns while g_projCave is null). Re-enable only with a safer install.
     // akvr_proj_install();
 
-    // projVR: install the projection-rewrite hook now (dormant — g_projVR defaults
+    // projVR: install the projection-rewrite hook now (dormant â€” g_projVR defaults
     // OFF, so nothing is rewritten until the "square view (projection)" toggle). This
     // is a clean MinHook whole-function detour, NOT the crashy inline convergence patch.
     akvr_projvr_install();
@@ -3182,7 +3475,7 @@ bool akvr_head_install()
 
 namespace {
     // Turn head-tracking on/off. The detour into the stub is written into live game
-    // code exactly ONCE (the first time we enable) and then left there forever —
+    // code exactly ONCE (the first time we enable) and then left there forever â€”
     // rewriting it back out on every VR-exit was the torn-write that popped the
     // "Fatal error!" box. After that first install, on/off is just a data byte the
     // stub reads at its top, which can never tear.
@@ -3201,7 +3494,7 @@ void akvr_head_recenter()
     akvr_arm_ik_recenter();
     float y, p, r, px, py, pz; akvr_xr_head_pose(y, p, r, px, py, pz);
     akvr_xr_head_quat(g_refQx, g_refQy, g_refQz, g_refQw);
-    // Keep the heading only — see g_refYawDeg.
+    // Keep the heading only â€” see g_refYawDeg.
     {
         Quat rq{ g_refQx, g_refQy, g_refQz, g_refQw };
         float ry, rp, rr; quat_to_euler_ypr(rq, ry, rp, rr);
@@ -3211,7 +3504,6 @@ void akvr_head_recenter()
     }
     g_refPX = px; g_refPY = py; g_refPZ = pz;
     g_roomSyncTotal.store(g_roomSyncApplied.load(std::memory_order_acquire), std::memory_order_release);
-    g_roomSyncLast.QuadPart = 0;
     akvr_xr_hud_reanchor();   // HUDWORLD: the room-fixed HUD hangs in front of this new straight ahead
 }
 
@@ -3223,7 +3515,7 @@ void akvr_head_toggle()
         if (!akvr_head_install()) return;
         akvr_head_recenter();
         // Seed FULL + base rotator from the live camera so the first overwrite is a
-        // no-op (head delta is 0 at recenter) — otherwise the stub would snap the
+        // no-op (head delta is 0 at recenter) â€” otherwise the stub would snap the
         // camera to a zero orientation on frame 1.
         CameraView v = akvr_camera_read();
         if (v.valid)
@@ -3244,7 +3536,7 @@ void akvr_head_toggle()
         head_apply(false);
         // Do NOT unpatch the projection hook here. Removing live code was the crash
         // (see write_code) and it isn't needed: with head-tracking off the cave's
-        // offset slot is set to 0 below, which makes the patch a no-op — the game
+        // offset slot is set to 0 below, which makes the patch a no-op â€” the game
         // gets exactly the zero jitter it would have written itself. The patch only
         // comes out at process shutdown.
         if (g_dYaw) { *g_dYaw = *g_dPitch = *g_dRoll = 0; *g_dPosX = *g_dPosY = *g_dPosZ = 0.0f; *g_dFov = 0.0f; if (g_fovAbs) *g_fovAbs = 0; }
@@ -3254,7 +3546,7 @@ void akvr_head_toggle()
 }
 
 namespace {
-    // PAUSELOOK 2026-09-30 — JJ: "the pause screen in Sekiro now stays in full 360 view and places the pause menu
+    // PAUSELOOK 2026-09-30 â€” JJ: "the pause screen in Sekiro now stays in full 360 view and places the pause menu
     // window on top. Can we do that with this one instead of cutting to a scaled down window floating in black
     // space?" AK's pause stops the camera finalize (so the stub never adds the head), but the renderer keeps
     // building the main view every frame (mode trace: proj_hits 2 per frame through the whole pause) from the
@@ -3363,7 +3655,7 @@ void akvr_head_update()
     if (!g_htOn || !g_dYaw) { g_pauseWriting = false; g_exOn = false; return; }
     if (!akvr_xr_session_running())
     {   // pass base through unchanged (FULL rotator = base, so the overwrite is a
-        // no-op) and drop the additive lean/fov — never write 0 rotation or the
+        // no-op) and drop the additive lean/fov â€” never write 0 rotation or the
         // stub would snap the camera to a zero orientation.
         *g_dYaw = *g_dPitch = *g_dRoll = 0;   // ORBITFIX: zero delta = the game's own angle
         *g_dPosX = *g_dPosY = *g_dPosZ = 0.0f; *g_dFov = 0.0f; if (g_fovAbs) *g_fovAbs = 0; g_pauseWriting = false; g_exOn = false; return; }
@@ -3380,18 +3672,18 @@ void akvr_head_update()
     float y, p, r, px, py, pz; akvr_xr_head_pose(y, p, r, px, py, pz);
     float qx, qy, qz, qw; akvr_xr_head_quat(qx, qy, qz, qw);
 
-    // --- rotation: proper composition (base ∘ head), NOT euler add ---------------
+    // --- rotation: proper composition (base âˆ˜ head), NOT euler add ---------------
     // Adding head euler to the game's rotator fields leaks yaw into roll whenever the
     // base is pitched (confirmed in-game). Instead: rebuild the game's pure base
-    // orientation (saved by the stub last finalize), turn it by the head — yaw about
-    // world up, then pitch and roll about the camera's own axes — decompose ONCE,
+    // orientation (saved by the stub last finalize), turn it by the head â€” yaw about
+    // world up, then pitch and roll about the camera's own axes â€” decompose ONCE,
     // and write the FULL rotator.
     float byaw   = (float)(*g_bYaw)   * ROT2DEG * DEG2RAD;
     float bpitch = (float)(*g_bPitch) * ROT2DEG * DEG2RAD;
     float broll  = (float)(*g_bRoll)  * ROT2DEG * DEG2RAD;
     V3 fwd, right, up; build_basis(byaw, bpitch, broll, fwd, right, up);
     float b2yaw, b2pitch, b2roll; decompose_basis(fwd, right, b2yaw, b2pitch, b2roll);   // base reference
-    // DIVEFIX2 2026-10-05 — JJ with DIVEFIX: "the camera still seems to flip out when doing a high dive". F2 23:07:
+    // DIVEFIX2 2026-10-05 â€” JJ with DIVEFIX: "the camera still seems to flip out when doing a high dive". F2 23:07:
     // the game's OWN pitch goes past straight down in a dive (-90.5 .. -93.1; the -71.4 "limit" was only the traces
     // we had), and each crossing is a 175-180 deg one-frame step in the shown view (t 226.27, 272.77, 295.97, 298.06).
     // Past -90 decompose_basis returns the base as (yaw + 180, -89, roll 180); the rigid composition builds the base
@@ -3403,60 +3695,43 @@ void akvr_head_update()
     const bool fpLevel = fpWheel || akvr_fp_level_view() || fp_glide_level() || fp_grapple_heading_live();
 
     // Head offset: strip ONLY the recenter heading (delta = Ry(-refYaw) * cur), which
-    // leaves pitch/roll gravity-absolute — see g_refYawDeg. Note neither plain
+    // leaves pitch/roll gravity-absolute â€” see g_refYawDeg. Note neither plain
     // quaternion order works here: conj(ref)*cur leaks a recentre pitch into yaw, and
     // cur*conj(ref) leaks a recentre yaw into roll. Removing just the heading is the
     // only form that keeps all three axes clean.
     Quat cur{ qx, qy, qz, qw };
-    // ROOMSCALE HEADING SYNC: when physically turning on foot past a 20 deg deadzone,
-    // smoothly turn Controller.Rotation.Yaw toward the HMD while shifting g_refYawDeg
-    // and g_fpYawAccumulator in lockstep. The VR headset view stays 0.000 deg invariant
-    // (no double-rotation), while RGrappleGun, RHudModuleTargets, and MKEYE follow the
-    // player's physical facing.
+    // Transfer the full physical turn into the native heading. Moving the tracking
+    // reference by the same angle keeps the rendered orientation continuous.
     {
-        LARGE_INTEGER qn, qf; QueryPerformanceCounter(&qn); QueryPerformanceFrequency(&qf);
-        float syncDt = g_roomSyncLast.QuadPart
-            ? (float)((double)(qn.QuadPart - g_roomSyncLast.QuadPart) / (double)qf.QuadPart)
-            : 0.0f;
-        g_roomSyncLast = qn;
-        if (syncDt < 0.0f) syncDt = 0.0f;
-        if (syncDt > 0.05f) syncDt = 0.05f;
         int32_t fpYawDummy = 0;
         FpRedirectHeading redirect{};
         const bool syncEligible = fpLevel && !fpWheel && !fp_glide_level() && !fp_grapple_heading_live() && !g_fpGrappling.load() && read_fp_view_yaw(fpYawDummy) &&
             !read_fp_redirect_heading(g_fpActor, redirect) &&
             !akvr_xr_screen_frozen() && !akvr_xr_pause_live() &&
             !akvr_xr_menu_scene() && !akvr_xr_main_menu_detected() &&
-            !akvr_gamepad_menu() && !akvr_gamepad_turn_active() &&
+            !akvr_gamepad_menu() && akvr_xr_head_tracking_generation() &&
             !g_rbHead && !akvr_gadget_aiming_now() && akvr_gamepad_left_trigger_ms() >= 300;
-        if (syncEligible && syncDt > 0.0f) {
+        if (syncEligible) {
             const float preHalf = -g_refYawDeg * DEG2RAD * 0.5f;
             const Quat preInv{ 0.0f, sinf(preHalf), 0.0f, cosf(preHalf) };
             float preY, preP, preR;
             quat_to_euler_ypr(quat_mul(preInv, cur), preY, preP, preR);
             const float rawYawDeg = YAW_SIGN * preY;
-            constexpr float kDeadzoneDeg = 20.0f;
-            if (fabsf(rawYawDeg) > kDeadzoneDeg) {
-                const float excess = rawYawDeg - (rawYawDeg > 0.0f ? kDeadzoneDeg : -kDeadzoneDeg);
-                float stepDeg = excess * (1.0f - expf(-syncDt / 0.12f));
-                if (stepDeg >  4.0f) stepDeg =  4.0f;
-                if (stepDeg < -4.0f) stepDeg = -4.0f;
-                const int32_t stepRot = (int32_t)lroundf(stepDeg / ROT2DEG);
-                if (stepRot != 0) {
-                    const float actualDeg = (float)stepRot * ROT2DEG;
-                    g_refYawDeg += YAW_SIGN * actualDeg;
-                    while (g_refYawDeg >  180.0f) g_refYawDeg -= 360.0f;
-                    while (g_refYawDeg < -180.0f) g_refYawDeg += 360.0f;
-                    DirectHeadReference ref{};
-                    if (g_directHeadReference.read(ref) && ref.recenter) {
-                        const float half = YAW_SIGN * actualDeg * DEG2RAD * 0.5f;
-                        const Quat ry{ 0.0f, sinf(half), 0.0f, cosf(half) };
-                        const Quat oldQ{ ref.rotation[0], ref.rotation[1], ref.rotation[2], ref.rotation[3] };
-                        const Quat newQ = quat_mul(ry, oldQ);
-                        g_directHeadReference.publish({ref.recenter, {newQ.x, newQ.y, newQ.z, newQ.w}});
-                    }
-                    g_roomSyncTotal.fetch_add(stepRot, std::memory_order_release);
+            const auto stepRot = late_camera::physical_turn_units(rawYawDeg);
+            if (stepRot != 0) {
+                const float actualDeg = (float)stepRot * ROT2DEG;
+                g_refYawDeg += YAW_SIGN * actualDeg;
+                while (g_refYawDeg >  180.0f) g_refYawDeg -= 360.0f;
+                while (g_refYawDeg < -180.0f) g_refYawDeg += 360.0f;
+                DirectHeadReference ref{};
+                if (g_directHeadReference.read(ref) && ref.recenter) {
+                    const float half = YAW_SIGN * actualDeg * DEG2RAD * 0.5f;
+                    const Quat ry{ 0.0f, sinf(half), 0.0f, cosf(half) };
+                    const Quat oldQ{ ref.rotation[0], ref.rotation[1], ref.rotation[2], ref.rotation[3] };
+                    const Quat newQ = quat_mul(ry, oldQ);
+                    g_directHeadReference.publish({ref.recenter, {newQ.x, newQ.y, newQ.z, newQ.w}});
                 }
+                g_roomSyncTotal.fetch_add(stepRot, std::memory_order_release);
             }
         }
     }
@@ -3464,7 +3739,7 @@ void akvr_head_update()
     Quat refYawInv{ 0.0f, sinf(refHalf), 0.0f, cosf(refHalf) };   // OpenXR +Y is up
     Quat delta = quat_mul(refYawInv, cur);
     // Euler yaw/pitch/roll of the head delta. Roll here is the Tait-Bryan roll (the LAST
-    // rotation) — it is exactly zero for a pure yaw+pitch, so it does NOT introduce a false
+    // rotation) â€” it is exactly zero for a pure yaw+pitch, so it does NOT introduce a false
     // roll when you look up/down and turn (the swing-twist version did). The stereo-on-roll
     // fix lives on the eye-offset side (built from -froll below), not here.
     float hy, hp, hr; quat_to_euler_ypr(delta, hy, hp, hr);
@@ -3481,12 +3756,12 @@ void akvr_head_update()
     }
     g_htYaw = YAW_SIGN * hy; g_htPitch = PITCH_SIGN * hp; g_htRoll = ROLL_SIGN * hr;   // overlay/diag
 
-    // SCREEN MODE NOW ACTUALLY FREEZES THE CAMERA — 2026-08-05.
+    // SCREEN MODE NOW ACTUALLY FREEZES THE CAMERA â€” 2026-08-05.
     //
     // F2 captures of the save-game screen settled a very long hunt: the 2D menu panel is
     // pixel-identical between a head-left and a head-right shot, while Batman swings
     // across the frame and rotates. A moving 3D scene behind a pinned overlay is what JJ
-    // was reading as "roll", and no correction to the camera maths could ever fix it —
+    // was reading as "roll", and no correction to the camera maths could ever fix it â€”
     // the maths was right (verified 1:1 on all three axes, and the game keeps what we
     // write). The camera simply should not be head-driven on a menu.
     //
@@ -3495,7 +3770,7 @@ void akvr_head_update()
     // reported it "just removes the stereo" and did nothing for the roll. That was a
     // wrong assumption of mine about our own switch, tested twice.
     //
-    // So: in screen mode the head contributes NOTHING to the camera — no rotation, no
+    // So: in screen mode the head contributes NOTHING to the camera â€” no rotation, no
     // lean. The game's own framing is left exactly as it drew it and the picture hangs
     // still in the world for you to look around. The FOV lock below is deliberately left
     // alone, because that is what F11 disturbs and why F11 "zooms in" instead of being a
@@ -3505,21 +3780,21 @@ void akvr_head_update()
     float gy = g_htYaw * DEG2RAD, gp = g_htPitch * DEG2RAD, gr = g_htRoll * DEG2RAD;
     // History kept because it explains why the terms are what they are: head yaw must
     // turn about the real-world vertical (your neck does), and head pitch about the
-    // world-HORIZONTAL right rather than a rolled camera's own right — pitching about a
+    // world-HORIZONTAL right rather than a rolled camera's own right â€” pitching about a
     // tilted right leaked roll into the view on menu cameras ("looking up/down also
     // rotates the head, only on the menu", 2026-07-26). Both properties survive below;
     // what changed is WHAT those rotations are applied to.
     //
-    // REBUILT 2026-08-05 — the menu spin, fixed properly rather than traded away.
+    // REBUILT 2026-08-05 â€” the menu spin, fixed properly rather than traded away.
     //
     // The old construction rotated the ALREADY-PITCHED forward about world up. That is
     // fine while the camera is near level, but a menu camera pitched 60 deg down gets
-    // swept around a CONE, and a cone sweep is image rotation — so turning your head
+    // swept around a CONE, and a cone sweep is image rotation â€” so turning your head
     // spun the picture. Measured: with the head turned but not rolled, the reported roll
     // stayed ~0 (the composition was innocent), yet the view visibly rotated, because the
     // rotation was in the forward vector's path, not in the roll term.
     //
-    // JJ pushed back on "world up vs camera up, pick your poison" and he was right —
+    // JJ pushed back on "world up vs camera up, pick your poison" and he was right â€”
     // that was a false choice. The camera's PITCH is FRAMING, not the player's body
     // orientation: your body stays upright while the camera looks down at Batman. So the
     // head must be composed in a LEVEL frame built from the camera's HEADING alone, and
@@ -3527,7 +3802,7 @@ void akvr_head_update()
     //
     // Head pitch and camera pitch are both rotations about the same horizontal right
     // axis once the heading is settled, so they COMMUTE and simply add. The whole thing
-    // collapses to three scalars — no vector gymnastics, no cone, no axis to choose:
+    // collapses to three scalars â€” no vector gymnastics, no cone, no axis to choose:
     //
     //     heading = base heading + head yaw     (about world up, always level)
     //     pitch   = base pitch   + head pitch   (about the horizontal right)
@@ -3537,7 +3812,7 @@ void akvr_head_update()
     // 60 deg-down camera now PANS across the scene at constant tilt with the horizon
     // level and no spin; and with a near-level camera it is arithmetically what the old
     // path produced, so gameplay is unchanged.
-    // THE YAW AXIS — the real regression, identified 2026-08-05 from JJ's description
+    // THE YAW AXIS â€” the real regression, identified 2026-08-05 from JJ's description
     // "it's Batman looking down at him, and everything around him is black".
     //
     // On 2026-07-25 head yaw was moved from the camera's OWN up axis to the WORLD
@@ -3559,7 +3834,7 @@ void akvr_head_update()
     //   |pitch| >= 60 deg  -> the camera's own up (menus)
     // At t = 0 this reduces EXACTLY to `heading = b2yaw + gy`, because rotating the
     // base forward about the world vertical preserves its elevation and simply adds gy
-    // to the heading — so gameplay is provably unchanged.
+    // to the heading â€” so gameplay is provably unchanged.
     float headingRad, elevRad;
     {
         // Decoupled pitch: the game's tilt kept in gameplay (see g_basePitchKeep).
@@ -3587,17 +3862,17 @@ void akvr_head_update()
         float z = f.z; z = z < -1.0f ? -1.0f : (z > 1.0f ? 1.0f : z);
         elevRad = asinf(z);
     }
-    // MINUS gp is deliberate — the two halves of the codebase disagree on which way
+    // MINUS gp is deliberate â€” the two halves of the codebase disagree on which way
     // pitch counts, and this is where they meet. `g_htPitch` carries PITCH_SIGN = -1,
     // chosen back on 2026-07-25 for the OLD construction: that one pitched by rotating
     // the forward about `cross(WORLD_UP, fwd)`, and a POSITIVE rotation about that axis
     // tips the view DOWN, so the sign had to be inverted to make "look up" look up.
-    // `build_basis`/`decompose_basis` use the opposite and more natural convention —
+    // `build_basis`/`decompose_basis` use the opposite and more natural convention â€”
     // `fwd.z = sin(pitch)`, so positive pitch is UP. Adding gp therefore inverted the
     // head's pitch (JJ, immediately: "head pitch is now reversed"). Subtracting it
     // undoes PITCH_SIGN and lands back in build_basis's convention.
     // Yaw and roll need no such flip: rotating about +Z, and rolling `right0` about
-    // `fwd`, both already match build_basis exactly — which is why ONLY pitch was wrong.
+    // `fwd`, both already match build_basis exactly â€” which is why ONLY pitch was wrong.
     float pitchRad   = elevRad - gp;   // elevRad == b2pitch when the yaw axis is world up
     // Beyond vertical the basis would flip. Clamp instead: a menu camera at -60 plus a
     // 40 deg head-down would otherwise turn the world upside down.
@@ -3611,7 +3886,7 @@ void akvr_head_update()
     // (x = forward, y = right, z = up; exactly what build_basis(0,0,0) gives), carried
     // into the game camera's own frame (heading + pitch, no roll). At zero game pitch
     // this is bit-for-bit the construction above, so level gameplay is unchanged.
-    // ROLLSIGN 2026-09-27 — why mode 2 still rolled for JJ while UEVR's default (the same
+    // ROLLSIGN 2026-09-27 â€” why mode 2 still rolled for JJ while UEVR's default (the same
     // rigid composition) does not: build_basis/decompose_basis roll the OPPOSITE way to UE3's
     // FRotationMatrix (checked numerically: build_basis(y,p,r) == UE(y,p,-r)). Head-only roll
     // hid it (ROLL_SIGN and the written froll cancel), but here roll is CREATED by composing
@@ -3619,7 +3894,7 @@ void akvr_head_update()
     // yaw 12.6 wrote +15.5 deg where UE needed -8.6. Fix: build the head in UE's sense (-gr
     // in our basis), compose, and hand UE the roll back in its sense (-froll). At zero game
     // pitch this is still exactly the level path (froll = gr).
-    // MENUTIPPED 2026-09-30 — JJ: on the title screen, the shot looking down on Batman from above sat "right down
+    // MENUTIPPED 2026-09-30 â€” JJ: on the title screen, the shot looking down on Batman from above sat "right down
     // low, you have to tilt your head down to see it". The live main menu was kept LEVEL (pitchkeep 0) since the
     // full-pitch menu rolled Batman on head turns (GEOSHAPE, 2026-09-26) - before TIPPED and ROLLSIGN made the rigid
     // composition roll-free. With mode 2 the menu now uses it too: the menu camera's framing stays straight ahead,
@@ -3638,7 +3913,7 @@ void akvr_head_update()
     euler_nearest(fyaw, fpitch, froll, b2yaw, b2pitch, b2roll);   // DIVEFIX: no 180 flip in the deltas past straight down
     // DIVEFIX: the head for the stub's callback, which composes it again onto the camera as shown (rigid mode only)
     g_exOn = tipped;
-    // The eye separation must ride the GAME'S ACTUAL rendered right — which comes from the
+    // The eye separation must ride the GAME'S ACTUAL rendered right â€” which comes from the
     // rotator we're about to write (fyaw/fpitch/froll), NOT the pre-decompose `right`.
     // decompose_basis isn't a perfect inverse for roll, so `right` and the game's rendered
     // right diverge at a tilt; offsetting along `right` then adds a vertical component and
@@ -3647,7 +3922,7 @@ void akvr_head_update()
     // Eye-separation axis must match the DISPLAY's roll, which the diagnostic shows is
     // the OPPOSITE sign of the game's rendered roll (head/game +37 vs display -37). Build
     // the eye-offset right with the roll NEGATED so the parallax lines up with where the
-    // compositor actually shows the frame → fuses at a tilt. (froll=0 upright → no change.)
+    // compositor actually shows the frame â†’ fuses at a tilt. (froll=0 upright â†’ no change.)
     V3 gFwd, gRight, gUp; build_basis(fyaw, fpitch, -froll, gFwd, gRight, gUp);
     const float RAD2ROT = 65536.0f / (2.0f * 3.14159265f);
     auto wrapPi = [](float a){ while (a > 3.14159265f) a -= 6.2831853f; while (a < -3.14159265f) a += 6.2831853f; return a; };
@@ -3692,7 +3967,7 @@ void akvr_head_update()
     //
     // Lean maps through the BASE (controller) yaw, NOT the finalized one. The old code
     // read the live 0x584 field, which already contains the head yaw we injected last
-    // frame — so head rotation fed back into position and turning your head slid the
+    // frame â€” so head rotation fed back into position and turning your head slid the
     // camera sideways (reported in-game 2026-07-25 as "positional translation during
     // head yaw"). Your room doesn't rotate when you turn your neck; the boom's heading
     // is what the room hangs off.
@@ -3700,7 +3975,7 @@ void akvr_head_update()
     float cy = cosf(baseYawRad), sy = sinf(baseYawRad);
     // World-unit displacement = head lean (meters * posScale) + AER stereo eye offset.
     // The eye offset shifts the camera left/right along its right vector each frame,
-    // so the left/right renders differ → the two eyes fuse depth.
+    // so the left/right renders differ â†’ the two eyes fuse depth.
     float rightW = rightAmt * g_posScale;
     float fwdW   = fwdAmt   * g_posScale;
     float ox = cy * fwdW - sy * rightW;   // forward.x + right.x
@@ -3730,12 +4005,12 @@ void akvr_head_update()
     }
 
     // The AER eye offset is the ONE thing that does belong on the FINAL view's right
-    // vector — that's the direction your eyes are actually separated along, so it has
+    // vector â€” that's the direction your eyes are actually separated along, so it has
     // to follow the head. (Separate basis from the lean above, deliberately.)
     float eyeUU  = (g_curEye < 0) ? 0.0f                               // native stereo: geo-11 owns the separation, camera stays centered
                  : (g_curEye == 1 ? +1.0f : -1.0f) * g_stereoHalfUU;   // AER: +right eye, -left eye
     // ...and NO separation in screen mode. With the camera frozen, the only thing left
-    // moving between the two eye frames was this lateral shift — and screen mode submits
+    // moving between the two eye frames was this lateral shift â€” and screen mode submits
     // BOTH eyes at the same fixed pose, so the compositor is handed two images taken
     // from different places and told they share a viewpoint. They cannot fuse, which is
     // the double vision JJ reported the moment the camera stopped moving. A flat 2D
@@ -3743,7 +4018,7 @@ void akvr_head_update()
     if (screenFrozen) eyeUU = 0.0f;
     // Separate the eyes along the HEAD'S TRUE right vector (already rolled/pitched into
     // `right`), NOT a yaw-only horizontal axis. Otherwise rolling your head keeps the eye
-    // baseline world-flat while your eyes are tilted → vertical disparity → stereo breaks.
+    // baseline world-flat while your eyes are tilted â†’ vertical disparity â†’ stereo breaks.
     // (When roll=0 this is identical to the old -sin/cos, so gameplay upright is unchanged.)
     ox += gRight.x * eyeUU;
     oy += gRight.y * eyeUU;
@@ -3751,11 +4026,11 @@ void akvr_head_update()
     // --- Shoulder cancel -----------------------------------------------------
     // Arkham frames its third-person camera OFF to one side of the subject (classic
     // over-the-shoulder). On a monitor that reads as style; in VR it reads as your
-    // body standing to one side of where you're looking — JJ 2026-08-04: "my point of
+    // body standing to one side of where you're looking â€” JJ 2026-08-04: "my point of
     // view is not in the centre underneath the Batmobile, I am to the left of it".
     // Cancel it with a constant slide along the camera's own right vector. Not the
     // AER eye offset (that must stay symmetric or stereo breaks) and not the lean
-    // (that's your head) — a third, separate term, tunable because the offset differs
+    // (that's your head) â€” a third, separate term, tunable because the offset differs
     // per camera mode. Positive = move the viewpoint RIGHT.
     // Two more axes on the same idea, added 2026-08-05 on JJ's request: the shoulder
     // slide was only ever the RIGHT axis of a general camera offset. Up and forward
@@ -3765,7 +4040,7 @@ void akvr_head_update()
     //
     // GATED 2026-08-05 on the panel's "camera fix" tick box, on JJ's instruction, so
     // ONE switch reverts every camera change made that day. At zero offsets the two
-    // branches are arithmetically identical, so this should make no difference — which
+    // branches are arithmetically identical, so this should make no difference â€” which
     // is exactly why it is worth being able to prove rather than argue. The OFF branch
     // is the pre-2026-08-05 expression, character for character.
     const float stickLiftUU = (g_pitchUnlink == 0 && g_basePitchKeep < 0.001f && !screenFrozen && !g_fpActive)   // FIRSTPERSON: no lift
@@ -3804,7 +4079,7 @@ void akvr_head_update()
 
     // --- Trace ---------------------------------------------------------------
     // JJ 2026-08-05: "when spinning and letting go of the right stick, the camera
-    // stops slightly FORWARD of where it should — can we log the camera positions of
+    // stops slightly FORWARD of where it should â€” can we log the camera positions of
     // each eye as it spins and where it lands?" Everything that question needs is in
     // scope right here, so record it now rather than reconstruct it later.
     trace_record(eyeUU, ox, oy, *g_dPosZ, fyaw, fpitch, froll);
@@ -3812,7 +4087,7 @@ void akvr_head_update()
     // --- FOV: lock the game's render FOV to the Quest 3's real horizontal FOV ---
     // No more "zoom the game": the headset value drives the render FOV, and the
     // headset layer uses that same FOV, so head motion stays 1:1. We keep the stub
-    // additive — recover the game's own FOV, then add exactly the delta to hit the
+    // additive â€” recover the game's own FOV, then add exactly the delta to hit the
     // target. If the headset FOV isn't known yet, add nothing (leave game default).
     float target = akvr_head_render_hfov();
     // FOVABS: written by the stub, so a sudden FOV change by the game never shows for a frame.
@@ -3842,7 +4117,7 @@ void akvr_head_update()
     {
         __try
         {
-            // AIMTRIGGER 2026-10-03 — JJ on COPYHOLD: still "pops a little" getting out, now more looking straight at
+            // AIMTRIGGER 2026-10-03 â€” JJ on COPYHOLD: still "pops a little" getting out, now more looking straight at
             // the car, "we seem to be going around in circles". F2 01:01: at a steep camera the head reaches the game's
             // rotation as a mix of yaw, pitch AND roll (roll 9.7 -> 19.0 on the copy frame) that changes as the game's
             // camera moves, so a copied head can never be taken off exactly. Root fix: the game gets its own rotation
@@ -4401,7 +4676,7 @@ extern "C" __declspec(dllexport) int akvr_arm_ik_read_calibrated_grip_v4(
 {
     return akvr_engine_stereo() ? akvr_arm_ik_read_view_grip(side, pawn, output) : -1;
 }
-// TARGETUP2 2026-10-02 — JJ: rolling the head, the reticle and the distance marker are "kind of trying to roll but then
+// TARGETUP2 2026-10-02 â€” JJ: rolling the head, the reticle and the distance marker are "kind of trying to roll but then
 // trying to stay upright at the same time". TARGETUP took the world's up from the camera recorded one Present back; the
 // ring is written at Present, AFTER the head update for the NEXT frame, so ring 1 is two head updates older than the
 // frame whose HUD is being drawn - the correction trailed the roll. The live fields (the last finalize = the frame being
@@ -4422,7 +4697,7 @@ bool akvr_camera_base_axes(float fwd[3], float right[3], float up[3])
     ue3_axes(*g_bYaw, *g_bPitch, *g_bRoll, fwd, right, up);
     return true;
 }
-// NEARRAIN3 2026-10-01 — JJ: "previously the rain was attached to head position translation, and now it's attached
+// NEARRAIN3 2026-10-01 â€” JJ: "previously the rain was attached to head position translation, and now it's attached
 // somehow to head rotation while staying mostly hanging in space". The block follows the camera's POSITION, never
 // its rotation: undo only the position offset AKVR adds to the camera (lean, eye height, stick lift, shoulder), as
 // recorded k Presents ago. World units, the same ones the stub adds to the camera fields.
@@ -4444,7 +4719,7 @@ bool akvr_camera_axes_ago(int k, float bf[3], float br[3], float bu[3], float ff
     return true;
 }
 
-// FRAMEPAIR 2026-10-02 — JJ: "Head pose delay of 2 makes the rain go rock solid and stable, and it makes the [reticle]
+// FRAMEPAIR 2026-10-02 â€” JJ: "Head pose delay of 2 makes the rain go rock solid and stable, and it makes the [reticle]
 // and the distance HUD marker go rock solid. The problem with that is that the world becomes jittery." UE3's one-frame
 // thread lag (kept on: 44 -> 84 fps under geo-11): the world is drawn with an older camera than the one the game used
 // for the rain and the HUD markers. The drawn camera (axes + position) recorded k Presents ago.
@@ -4460,13 +4735,13 @@ bool akvr_camera_pose_ago(int k, float f[3], float r[3], float u[3], float pos[3
 
 bool akvr_camera_base_yaw_deg(float& deg)
 {
-    // g_bYaw holds the game's OWN yaw for the frame that just finalized — the stub
-    // saves it a moment before overwriting the field with base∘head, so it carries
+    // g_bYaw holds the game's OWN yaw for the frame that just finalized â€” the stub
+    // saves it a moment before overwriting the field with baseâˆ˜head, so it carries
     // no head rotation at all. That is what yaw folding must use: the compositor
     // already time-warps each eye by its own head delta, and folding the head in
     // again here would rotate the stale eye twice.
     // The stub only writes it while the mod is actually driving the camera, so an
-    // idle slot would be a stale number, not a heading — report "no data" instead.
+    // idle slot would be a stale number, not a heading â€” report "no data" instead.
     if (!g_bYaw || !g_htOn || !g_htEnable || !*g_htEnable) return false;
     deg = (float)camera_view_yaw() * ROT2DEG;
     return true;
@@ -4691,7 +4966,7 @@ void akvr_camera_shutdown()
 {
     // This only runs at process exit. Restoring the original bytes is a courtesy,
     // not a necessity (the process is dying), so if anything faults here we must
-    // NOT let it surface as the game's "Fatal error" box on the way out — swallow it.
+    // NOT let it surface as the game's "Fatal error" box on the way out â€” swallow it.
     __try {
         if (g_installed && g_target)
             write_code((void*)g_target, g_readOrig, sizeof(g_readOrig));
@@ -4730,11 +5005,17 @@ bool  akvr_fp_level_view() {
         !pause_blocks_fp() && !akvr_xr_screen_frozen() && !aim_blocks_fp();   // GADGETFP
 }
 extern "C" __declspec(dllexport) int akvr_fp_tracked_prompts() { return akvr_fp_level_view() ? 1 : 0; }
+extern "C" __declspec(dllexport) void akvr_fp_grapple_accepted(uintptr_t pawn, uint32_t shot, int sourceRail)
+{
+    if (pawn && shot) g_grappleAccepted.publish({pawn, GetTickCount64(), shot, sourceRail != 0});
+}
+
 extern "C" __declspec(dllexport) int akvr_fp_grapple_arm_phase(uintptr_t pawn)
 {
     GrappleArmView sample{};
-    return akvr_fp_level_view() && g_grappleArmView.read(sample) && sample.pawn == pawn &&
-        sample.tick && GetTickCount64() - sample.tick < 100 ? sample.phase : 0;
+    const auto now = GetTickCount64();
+    return akvr_fp_active() && gaze_camera_eligible() && g_grappleArmView.read(sample) && sample.pawn == pawn &&
+        sample.tick && now >= sample.tick && now - sample.tick < 100 ? sample.phase : 0;
 }
 extern "C" __declspec(dllexport) int akvr_fp_head_hide_active()
 {
@@ -4758,11 +5039,35 @@ extern "C" __declspec(dllexport) void akvr_fp_challenge_defer(int defer)
         g_fpChallengeDeferTick.store(0, std::memory_order_release);
     }
 }
+void akvr_dual_takedown_third_person_set(bool on)
+{
+    g_dualTakedownThirdPerson.store(on, std::memory_order_release);
+}
+bool akvr_dual_takedown_third_person()
+{
+    return g_dualTakedownThirdPerson.load(std::memory_order_acquire);
+}
+extern "C" __declspec(dllexport) int akvr_dual_takedown_third_person_enabled()
+{
+    return g_dualTakedownThirdPerson.load(std::memory_order_acquire) ? 1 : 0;
+}
+extern "C" __declspec(dllexport) void akvr_fp_takedown_defer(int defer)
+{
+    if (defer) {
+        g_fpTakedownDeferTick.store(GetTickCount64(), std::memory_order_release);
+        g_fpTakedownDefer.store(1, std::memory_order_release);
+    } else {
+        g_fpTakedownDefer.store(0, std::memory_order_release);
+        g_fpTakedownDeferTick.store(0, std::memory_order_release);
+    }
+}
 extern "C" __declspec(dllexport) void akvr_world_reset()
 {
     restore_gameplay_view();
     g_fpChallengeDefer.store(0, std::memory_order_release);
     g_fpChallengeDeferTick.store(0, std::memory_order_release);
+    g_fpTakedownDefer.store(0, std::memory_order_release);
+    g_fpTakedownDeferTick.store(0, std::memory_order_release);
     g_fpHeadHideAllowed.store(true, std::memory_order_release);
     g_fpTorsoAnchor.publish({});
     g_lastFpWheelView.publish({});
@@ -4922,10 +5227,17 @@ extern "C" __declspec(dllexport) void akvr_gameplay_view_before_update_v1(uintpt
 {
     if (!camera) return;
     AcquireSRWLockExclusive(&g_gameplayViewLock);
+    if (camera == g_actualViewCamera || camera == cam_base()) restore_actual_view_locked();
     restore_gameplay_view_locked(camera);
     if (camera == cam_base())
         g_gameplayViewUpdate.publish({camera, GetTickCount64(), akvr_camera_finalize_count()});
     ReleaseSRWLockExclusive(&g_gameplayViewLock);
+}
+
+extern "C" __declspec(dllexport) void akvr_kick_approach_eye_v1(uintptr_t pawn, uintptr_t mesh, float x, float y, float z)
+{
+    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z))
+        g_fpKickApproach.publish({pawn, mesh, GetTickCount64(), {x,y,z}});
 }
 
 extern "C" __declspec(dllexport) void akvr_combat_gesture_view_v1(uintptr_t pawn)
@@ -4933,9 +5245,25 @@ extern "C" __declspec(dllexport) void akvr_combat_gesture_view_v1(uintptr_t pawn
     g_fpGestureView.publish({pawn, pawn ? GetTickCount64() : 0});
 }
 
+extern "C" __declspec(dllexport) void akvr_fp_grab_camera_v1(uintptr_t pawn)
+{
+    g_fpGrabCamera.publish({pawn, pawn ? GetTickCount64() : 0, pawn ? 1 : 0});
+}
+
+extern "C" __declspec(dllexport) void akvr_fp_grab_camera_v2(uintptr_t pawn, int mode)
+{
+    g_fpGrabCamera.publish({pawn, (pawn && mode > 0) ? GetTickCount64() : 0, pawn ? mode : 0});
+}
+
 extern "C" __declspec(dllexport) void akvr_redirect_landing_v1(uintptr_t pawn)
 {
     g_fpRedirectLanding.publish({pawn, pawn ? GetTickCount64() : 0});
+}
+
+extern "C" __declspec(dllexport) void akvr_combat_crouch_drop_v1(uintptr_t pawn, float dropCm)
+{
+    if (!std::isfinite(dropCm)) dropCm = 0.0f;
+    g_fpCombatCrouch.publish({pawn, (pawn && fabsf(dropCm) > 0.01f) ? GetTickCount64() : 0, std::clamp(dropCm, -60.0f, 90.0f)});
 }
 
 extern "C" __declspec(dllexport) void akvr_redirect_heading_v1(uintptr_t pawn, float degrees)

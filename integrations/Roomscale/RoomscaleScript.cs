@@ -64,9 +64,32 @@ public sealed unsafe class RoomscaleScript : Script
     private FName? _landingHeadBone;
     private static nint _landingPosePawn;
     private static long _landingPoseSampleAt;
+    private const int GrappleArrivalFlag = 1024;
+    private const int GrappleMantleFlag = 4096;
+    private nint _grappleArrivalOwner;
+    private long _lastGrapplePull, _lastGrappleArrival;
+    private static nint _trackedGrappleArrivalPawn;
+    private static long _trackedGrappleArrivalAt;
 
     internal static bool IsFollowingLanding(RPawnPlayer pawn) =>
         _landingPosePawn == pawn.Ptr && Environment.TickCount64 - _landingPoseSampleAt < 100;
+
+    internal static bool IsGrappleMantle(RPawnPlayer pawn)
+    {
+        if (pawn.CurrentSpecialMove is not RSpecialMoveInstance_RelativeAnimMove
+            { Config: { IsValid: true } config })
+            return false;
+        // Grapple_End_Climb_Flat owns the relative move config. Rail arrivals
+        // and ordinary vaults use other configs on the same native move class.
+        var parent = config.Outer;
+        return parent is { IsValid: true } &&
+            parent.Name.ToString().StartsWith("Grapple_End_Climb_", StringComparison.Ordinal) &&
+            parent.Outer?.Name.ToString() == "GrappleGun";
+    }
+
+    internal static bool IsReturningFromGrapple(RPawnPlayer pawn) =>
+        _trackedGrappleArrivalPawn == pawn.Ptr &&
+        Environment.TickCount64 - _trackedGrappleArrivalAt is >= 0 and < 100;
     private FlagReport? _reportFrontend;
     private FlagReport? _reportChallengeDefer;
     private WorldReset? _worldReset;
@@ -459,6 +482,7 @@ public sealed unsafe class RoomscaleScript : Script
         var rail = controller.IsRailingMode();
         Vector3 direction;
         if (rail) {
+            if (HeadsetGaze.OwnsRailGrapnel(pawn)) return;
             direction = controller.GetRailingJumpDirection();
         } else {
             _capeEdgeStatus = "native special move active";
@@ -513,7 +537,7 @@ public sealed unsafe class RoomscaleScript : Script
         if (pawn is not { IsValid: true, Health: > 0 } ||
             controller is not { IsValid: true, bCinematicMode: false } || controller.IsPaused() ||
             _traversalPose != "railing balance" || !controller.IsRailingMode() ||
-            pawn.IsGrappling || pawn.IsLineLaunching || pawn.bGliding || pawn.CombatMove != null ||
+            HeadsetGaze.OwnsRailGrapnel(pawn) || pawn.IsLineLaunching || pawn.bGliding || pawn.CombatMove != null ||
             _capeLaunchPawn == pawn.Ptr || pawn.CurrentSpecialMove is RSpecialMoveInstance_DiveOverRailing ||
             _firstPersonGameplay?.Invoke() != 1)
         {
@@ -568,6 +592,8 @@ public sealed unsafe class RoomscaleScript : Script
         var start = pawn.Location + Vector3.UnitZ * 30f;
         bool clear = pawn.FastTrace(start + direction * 75f, start);
         BmSDK.Framework.Debug.Log($"AKVR rail drop: forward={forward:F2} across={across:F2} clear={clear} move={pawn.CurrentSpecialMove?.GetType().Name ?? "none"}");
+        WorldIndicatorCapture.Record("grapple_rail_drop", pawn.Ptr, HeadsetGaze.GrapnelShot,
+            pawn.Location, pawn.Velocity, direction, new Vector3(clear ? 1 : 0, forward, across));
         if (clear) controller.JumpOffRailing(direction, false);
     }
 
@@ -693,7 +719,8 @@ public sealed unsafe class RoomscaleScript : Script
             var now = Environment.TickCount64;
             if (phase is not (CapePhase.Ready or CapePhase.Starting))
                 _capeLaunchPawn = IntPtr.Zero;
-            if (!pawn.IsLineLaunching && !controller.bInGlideKickPose) {
+            if (!pawn.IsLineLaunching && !EnemyGlideKick.Owns(pawn) && !controller.AttackGlide &&
+                pawn.CurrentSpecialMove is not RSpecialMoveInstance_GlideKick) {
                 bool launchMove = pawn.CurrentSpecialMove is { } move &&
                     (move.GetType().Name.Contains("Eject", StringComparison.OrdinalIgnoreCase) ||
                      move.GetType().Name.Contains("Glide", StringComparison.OrdinalIgnoreCase) ||
@@ -706,9 +733,11 @@ public sealed unsafe class RoomscaleScript : Script
                     mode = CapePawnMode.CanGlide;
                 else if (!pawn.IsGrappling && !controller.bCapeGlideDisabled) {
                     var perch = controller.CurrentHidePoint;
-                    if (controller.IsRailingMode() ||
-                        (perch is RHidePoint_GargoyleBase or RHidePointLedgePerch &&
-                         !pawn.GoingToHangFromVantagePoint && !pawn.ClimbingBackToVantagePoint && !pawn.IsHangingFromGarg()))
+                    if (controller.IsRailingMode()) {
+                        mode = CapePawnMode.CanGlide;
+                        if (phase == CapePhase.Starting) TryCapeEdgeLaunch(controller, pawn, now);
+                    } else if (perch is RHidePoint_GargoyleBase or RHidePointLedgePerch &&
+                         !pawn.GoingToHangFromVantagePoint && !pawn.ClimbingBackToVantagePoint && !pawn.IsHangingFromGarg())
                         mode = CapePawnMode.CanGlide;
                     else if (physics == Actor.EPhysics.PHYS_Walking) {
                         mode = CapePawnMode.CanPrepare;
@@ -744,6 +773,58 @@ public sealed unsafe class RoomscaleScript : Script
     }
 
     private static float AngleDelta(float a,float b) => MathF.IEEERemainder(a-b,360);
+    private bool ObserveGrappleArrival(RPawnPlayer pawn, RPlayerController controller, long now, bool mantle)
+    {
+        if (_grappleArrivalOwner != pawn.Ptr)
+        {
+            _grappleArrivalOwner = pawn.Ptr;
+            _lastGrapplePull = _lastGrappleArrival = 0;
+        }
+        if (pawn.IsLineLaunching || pawn.bGliding || pawn.CombatMove != null ||
+            pawn.RemovingCombatMove != null || ManualLadder.ControlsPawn(pawn))
+        {
+            _lastGrapplePull = _lastGrappleArrival = 0;
+            return false;
+        }
+
+        var move = pawn.CurrentSpecialMove;
+        if (!mantle && (pawn.IsGrappling || move is RSpecialMoveInstance_FireGrapple or RSpecialMoveInstance_VantageGrapple))
+        {
+            _lastGrapplePull = now;
+            _lastGrappleArrival = 0;
+            return false;
+        }
+        bool grounded = pawn.Physics == Actor.EPhysics.PHYS_Walking;
+        bool arriving = mantle;
+        if (move is RSpecialMoveInstance_SwingToVantagePoint swing)
+        {
+            var transition = swing.LandTransition;
+            arriving = transition.Id != RAnimNode_Pose.GetNullTransitionId().Id &&
+                pawn.IsInTransition(transition, RAnimUtil.EFuzziness.FUZZ_Fuzzy);
+        }
+        else if (!arriving && grounded && ((_lastGrapplePull != 0 && now - _lastGrapplePull < 650) ||
+            (_lastGrappleArrival != 0 && now - _lastGrappleArrival < 150)) &&
+            move is RSpecialMoveInstance_RelativeAnimMove)
+        {
+            arriving = controller.IsRailingMode() || controller.CurrentHidePoint != null ||
+                MathF.Abs(pawn.Velocity.Z) < 100f;
+        }
+
+        if (arriving)
+        {
+            if (_lastGrappleArrival == 0 || now - _lastGrappleArrival > 150)
+                BmSDK.Framework.Debug.Log($"AKVR grapple arm return: native arrival {move!.GetType().Name}, physics={pawn.Physics}");
+            _lastGrappleArrival = now;
+            return true;
+        }
+        return grounded && move == null && _lastGrappleArrival != 0 && now - _lastGrappleArrival < 150;
+    }
+
+    private static bool IsTakedownMove(RCombatMove? move) =>
+        move is RCombatMove_BatmanComboTakedown or RCombatMove_BatmanFloorTakedown or
+            RCombatMove_BatmanGroupFloorTakedown or RCombatMove_FailedFloorTakedown ||
+        DualTakedownGrab.IsNativeDualTakedownMove(move);
+
     private bool ObserveTraversal(RPawnPlayer? pawn)
     {
         if(_traversalObserve==null) return false;
@@ -755,7 +836,20 @@ public sealed unsafe class RoomscaleScript : Script
                 if (pawn.IsGrappling) actionFlags |= 4;
                 if (pawn.IsLineLaunching) actionFlags |= 8;
                 if (pawn.bGliding) actionFlags |= 16;
-                if (ObserveHardLanding(pawn, Environment.TickCount64)) actionFlags |= 512;
+                if (EnemyGlideKick.Owns(pawn) || BatmanGestureAnimation.PlayingKickOn(pawn) ||
+                    pawn.CurrentSpecialMove is RSpecialMoveInstance_GlideKick ||
+                    pawn.CurrentStealthTakeDown != null || GroundTakedownController.IsActive || DualTakedownGrab.IsActive ||
+                    IsTakedownMove(pawn.CombatMove) || IsTakedownMove(pawn.RemovingCombatMove))
+                    actionFlags |= 8192; // Follow the animated head through the paired move.
+                long now = Environment.TickCount64;
+                if (EnemyGlideKick.StabilizeLanding(pawn)) actionFlags |= 16384;
+                if (ObserveHardLanding(pawn, now)) actionFlags |= 512;
+                else
+                {
+                    bool mantle = IsGrappleMantle(pawn);
+                    if (ObserveGrappleArrival(pawn, _controller, now, mantle))
+                        actionFlags |= mantle ? GrappleArrivalFlag | GrappleMantleFlag : GrappleArrivalFlag;
+                }
                 if (pawn.CurrentSpecialMove is RSpecialMoveInstance_Slide) actionFlags |= 32;
                 if (pawn.CurrentSpecialMove is RSpecialMoveInstance_DiveOverRailing)
                     actionFlags |= 64 | 128;
@@ -777,6 +871,9 @@ public sealed unsafe class RoomscaleScript : Script
             return false;
         }
         bool landing = (actionFlags & 512) != 0;
+        bool grappleArrival = (actionFlags & GrappleArrivalFlag) != 0;
+        _trackedGrappleArrivalPawn = grappleArrival ? pawn!.Ptr : 0;
+        _trackedGrappleArrivalAt = grappleArrival ? Environment.TickCount64 : 0;
         _landingPosePawn = landing ? pawn!.Ptr : 0;
         _landingPoseSampleAt = landing ? Environment.TickCount64 : 0;
         if (_hardLandingObserved != landing)
