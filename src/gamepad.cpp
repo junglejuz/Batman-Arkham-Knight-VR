@@ -47,9 +47,46 @@ namespace
 
     thread_local bool tl_ourRead = false;   // GAMEROUTE: our own read through the game's route - no blanking, no counting
     void game_read(DWORD idx, XINPUT_STATE* st, DWORD r);
+    // PADMERGE 2026-12-09 (JJ: "he's done it for a motion control version ... but a gamepad should still be able to work as well"):
+    // with "Use OpenXR controllers as gamepad" on, pad 0 used to be ONLY the controllers' pad - a real pad (or Virtual Desktop's
+    // pad) was never read, so it was dead. Now pad 0 = both: buttons of either, the stronger trigger, per stick the one pushed
+    // further; the packet number changes when either changes. Other slots pass through. Setting gamepadmerge=0 = the old exclusive pad.
+    std::atomic<bool> g_padMerge{true};
+    std::atomic<ULONGLONG> g_padMergeRealAt{0};   // last time the real pad added something (status)
+    void merge_into(XINPUT_STATE* st, const XINPUT_STATE& real)
+    {
+        XINPUT_GAMEPAD& m = st->Gamepad; const XINPUT_GAMEPAD& g = real.Gamepad;
+        const bool active = g.wButtons || g.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD || g.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ||
+            abs(g.sThumbLX) > XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE || abs(g.sThumbLY) > XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE ||
+            abs(g.sThumbRX) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE || abs(g.sThumbRY) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE;
+        if (active) g_padMergeRealAt.store(GetTickCount64(), std::memory_order_relaxed);
+        m.wButtons |= g.wButtons;
+        m.bLeftTrigger = (std::max)(m.bLeftTrigger, g.bLeftTrigger);
+        m.bRightTrigger = (std::max)(m.bRightTrigger, g.bRightTrigger);
+        auto mag = [](SHORT x, SHORT y) { return (double)x * x + (double)y * y; };
+        if (mag(g.sThumbLX, g.sThumbLY) > mag(m.sThumbLX, m.sThumbLY)) { m.sThumbLX = g.sThumbLX; m.sThumbLY = g.sThumbLY; }
+        if (mag(g.sThumbRX, g.sThumbRY) > mag(m.sThumbRX, m.sThumbRY)) { m.sThumbRX = g.sThumbRX; m.sThumbRY = g.sThumbRY; }
+        // a packet number that changes whenever either source changes (the game may skip reads with an unchanged packet)
+        static thread_local DWORD s_m = 0, s_g = 0, s_out = 1;
+        if (st->dwPacketNumber != s_m || real.dwPacketNumber != s_g) { s_m = st->dwPacketNumber; s_g = real.dwPacketNumber; ++s_out; }
+        st->dwPacketNumber = (st->dwPacketNumber & 0xF0000000u) | (s_out & 0x0FFFFFFFu);
+    }
+    // the game's read of pad idx with the controllers' pad on: the controllers' pad, plus the real pad below us on slot 0
+    template <class Next> DWORD motion_read(DWORD idx, XINPUT_STATE* st, Next next)
+    {
+        if (!g_padMerge.load(std::memory_order_relaxed)) return akvr_gameplay_read(idx, st);
+        if (idx != 0) return next ? next(idx, st) : ERROR_DEVICE_NOT_CONNECTED;   // the controllers' pad is slot 0 only
+        const DWORD r = akvr_gameplay_read(0, st);
+        XINPUT_STATE real{};
+        // the read below us as RAW (tl_ourRead): the hook on Windows' XInput sits under the game's import wrap; without this it would
+        // merge the controllers' pad in a second time
+        tl_ourRead = true; const DWORD rr = (st && next) ? next(0, &real) : ERROR_DEVICE_NOT_CONNECTED; tl_ourRead = false;
+        if (rr == ERROR_SUCCESS) merge_into(st, real);
+        return r;
+    }
     DWORD WINAPI hkXIGS(DWORD idx, XINPUT_STATE* st)
     {
-        DWORD r = !tl_ourRead && akvr_gameplay_enabled() ? akvr_gameplay_read(idx,st) :
+        DWORD r = !tl_ourRead && akvr_gameplay_enabled() ? motion_read(idx, st, oXIGS) :
             (oXIGS ? oXIGS(idx, st) : ERROR_DEVICE_NOT_CONNECTED);
         if (!tl_ourRead) game_read(idx, st, r);
         return r;
@@ -86,7 +123,7 @@ namespace
     DWORD WINAPI hkIat(DWORD idx, XINPUT_STATE* st)
     {
         const XIGS2_t n = g_iatNext;
-        DWORD r = !tl_ourRead && akvr_gameplay_enabled() ? akvr_gameplay_read(idx,st) :
+        DWORD r = !tl_ourRead && akvr_gameplay_enabled() ? motion_read(idx, st, n) :
             (n ? n(idx, st) : ERROR_DEVICE_NOT_CONNECTED);
         if (!tl_ourRead && !akvr_gameplay_enabled() && idx == 0 && st && g_injUntil && GetTickCount64() < g_injUntil)
         {
@@ -195,7 +232,13 @@ namespace
     bool read_real(XINPUT_STATE& st, bool useGameplayMapping = true)
     {
         st = XINPUT_STATE{};
-        if(useGameplayMapping && akvr_gameplay_enabled()) return akvr_gameplay_read(0,&st)==ERROR_SUCCESS;
+        if(useGameplayMapping && akvr_gameplay_enabled()) {
+            const bool ok = akvr_gameplay_read(0,&st)==ERROR_SUCCESS;
+            if(!g_padMerge.load(std::memory_order_relaxed)) return ok;
+            XINPUT_STATE real{};   // PADMERGE: the panel's shortcuts (both sticks clicked) also from the real pad
+            if(read_real(real,false)) merge_into(&st,real);
+            return ok;
+        }
         if (g_iatSlot)
         {   // GAMEROUTE: the top of the game's own chain (whoever sits there: us, Virtual Desktop, ...), unfiltered
             const XIGS2_t top = (XIGS2_t)*g_iatSlot;
@@ -282,9 +325,14 @@ void akvr_gamepad_poll_menu()
             if (!std::isfinite(value)) return 0;
             return static_cast<SHORT>(std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
         };
-        pad.sThumbLX = left.stick.active ? axis(left.stick.value.x) : 0;
-        pad.sThumbLY = left.stick.active ? axis(left.stick.value.y) : 0;
-        pad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | MENU_CHORD);
+        // PADMERGE2 2026-12-10 (JJ: "it works through the Quest controllers but not the gamepad. Same with entering the VR panel"):
+        // with "gamepad works too" on, the controllers ADD to the real pad - A / B / stick clicks are no longer wiped, and the
+        // left stick is whichever is pushed further. Off = the old behaviour (controllers replace the pad).
+        const bool merge = g_padMerge.load(std::memory_order_relaxed);
+        const SHORT cx = left.stick.active ? axis(left.stick.value.x) : 0, cy = left.stick.active ? axis(left.stick.value.y) : 0;
+        if (!merge || (double)cx * cx + (double)cy * cy > (double)pad.sThumbLX * pad.sThumbLX + (double)pad.sThumbLY * pad.sThumbLY)
+        { pad.sThumbLX = cx; pad.sThumbLY = cy; }
+        if (!merge) pad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | MENU_CHORD);
         if (right.primary.active && right.primary.value) pad.wButtons |= XINPUT_GAMEPAD_A;
         if (right.secondary.active && right.secondary.value) pad.wButtons |= XINPUT_GAMEPAD_B;
         if (left.stickClick.active && left.stickClick.value) pad.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
@@ -436,3 +484,8 @@ const char* akvr_gamepad_trigger_diag()
     return s;
 }
 extern "C" __declspec(dllexport) void akvr_pad_inject(int buttons, int ms) { g_injBtns = buttons; g_injUntil = ms > 0 ? GetTickCount64() + (ULONGLONG)ms : 0; }   // PADINJECT
+
+// PADMERGE settings / status (hooks.cpp)
+void akvr_pad_merge_set(bool on) { g_padMerge.store(on, std::memory_order_relaxed); }
+bool akvr_pad_merge_on() { return g_padMerge.load(std::memory_order_relaxed); }
+unsigned long long akvr_pad_merge_real_age_ms() { const ULONGLONG t = g_padMergeRealAt.load(std::memory_order_relaxed); return t ? GetTickCount64() - t : ~0ull; }

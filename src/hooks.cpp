@@ -95,6 +95,7 @@ extern "C" __declspec(dllexport) int akvr_batmobile_seat_adjust(float* forward, 
 #include "openvr_beacon.h"
 #include "gamepad.h"
 #include "input/gameplay_bridge.h"
+void akvr_pad_merge_set(bool on); bool akvr_pad_merge_on(); unsigned long long akvr_pad_merge_real_age_ms();   // gamepad.cpp PADMERGE
 #include "input/roomscale_bridge.h"
 #include "input/body_follow.h"
 #include "input/gadget_aim.h"   // GADGETPOSE / GADGETAIM
@@ -113,7 +114,9 @@ extern "C" __declspec(dllexport) int akvr_batmobile_seat_adjust(float* forward, 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
-#include "imgui_internal.h"   // TempInputIsActive (SLIDEROWN)
+#include "imgui_internal.h"
+#include "panel/knight_panel_ui.hpp"     // KNIGHTPANEL 2026-12-09
+#include "panel/knight_panel_look.hpp"
 // The backend leaves this one inside an `#if 0` on purpose (so the header doesn't
 // have to include <windows.h>) and tells you to copy the line into your own .cpp.
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -164,6 +167,7 @@ int         akvr_xr_engine_shape();                    // SAMEDIR: the drawn len
 void        akvr_dlss_mode_set(int m);
 void        akvr_flareoff_set(int v);                  // FLAREOFF3 (hudsplit.cpp)
 int         g_afwSet = 0, g_afwModeSet = 3;            // AFW (akvr_native/NOTES.md "AFW PLAN"): saved here, AKN reads afw= / afwmode= at start
+int         g_reconHist = 1, g_reconLf = 1, g_reconClean = 1;   // KNIGHTPANEL: rebuilt-eye options, saved as recon_<key>= (AKN reads them at start)
 static bool g_fpHideHead = false;
 int         akvr_engine_shape();                       // wide:tall x1000
 void        akvr_engine_shape_set(int s);
@@ -286,6 +290,7 @@ void        akvr_hud_dump_viewports(const wchar_t* path);   // F1: every HUD vie
 namespace
 {
     void write_startup_diag(bool requested = false);
+    void kp_style(ImGuiIO& io);   // KNIGHTPANEL (knight_panel_game.inl)
     using PresentFn       = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT);
     using ResizeBuffersFn = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 
@@ -503,7 +508,7 @@ namespace
     //   (b) make the foreground/active-window API calls report the game window.
     // Toggle with F3 if it ever misbehaves.
     bool     g_keepFocus    = true;
-    bool     g_desktopMirror = true;
+    bool     g_desktopMirror = false;   // MIRROROFF 2026-12-09 (JJ): the extra 16:9 desktop window is opt-in
     int      g_desktopMirrorRate = 30;
     // Declared this high because BOTH the window-proc size-ceiling override and
     // the per-frame client resync below need it.
@@ -1214,6 +1219,7 @@ namespace
         if (!f) return;
         fprintf(f, "worldscale=%.4f\n", akvr_head_stereo() / kStereoAt1);
         fprintf(f, "motiongamepad=%d\n", akvr_gameplay_enabled()?1:0);
+        fprintf(f, "gamepadmerge=%d\n", akvr_pad_merge_on()?1:0);   // PADMERGE
         fprintf(f, "motiondirection=%d\n", akvr_gameplay_direction());
         fprintf(f, "motiondirection_deadzone=%.4f\n", akvr_gameplay_movement_deadzone());
         fprintf(f, "roomscale=%d\n",akvr_roomscale_enabled()?1:0);
@@ -1313,6 +1319,10 @@ namespace
         fprintf(f, "screentrack=%d\n", akvr_xr_screen_track() ? 1 : 0);
         fprintf(f, "screenaspect=%.3f\n", akvr_xr_screen_aspect());
         fprintf(f, "floatscreen=%.3f\n", akvr_xr_float_screen_scale());
+        fprintf(f, "recon_otheredge=%.2f\n", akvr_xr_other_edge());     // OTHEREDGE: other eye's edge drawn (rebuilt mode)
+        fprintf(f, "screen3d=%d\n", akvr_xr_screen3d() ? 1 : 0);          // BIGSCREEN3D: each eye its own picture on the big screen
+        fprintf(f, "screenlean=%d\n", akvr_xr_screen_lean() ? 1 : 0);     // BIGSCREEN3D: head movement moves the seat
+        fprintf(f, "screen3ddist=%.2f\n", akvr_xr_screen3d_dist());       // BIGSCREEN3D: the 3D screen's distance (m)
         fprintf(f, "menuflat=%d\n", akvr_xr_menu_flat() ? 1 : 0);
         fprintf(f, "menuonespot=%d\n", akvr_xr_menu_one_spot() ? 1 : 0);   // MENU3D
         fprintf(f, "lensmode=%d\n", akvr_xr_lens_mode());   // SAMEDIR (engine stereo): 2 turned eyes, 3 one direction
@@ -1394,6 +1404,9 @@ namespace
                 heldSmoke.forward, heldSmoke.across, heldSmoke.palm, heldSmoke.scale);
         fprintf(f, "fp_head_smooth=%.3f\n", akvr_fp_smooth());
         fprintf(f, "afwmode=%d\n",      g_afwModeSet);
+        fprintf(f, "recon_history=%d\nrecon_lf=%d\nrecon_nearcm=%d\nrecon_moved=%d\nrecon_shine=%d\n",   // KNIGHTPANEL (AKN recon.cpp akn_recon_load)
+                g_reconHist, g_reconLf, g_reconClean ? 15 : 0, g_reconClean, g_reconClean);
+        { const int rp = akn_query("akn_recon_preset"); if (rp >= 0) fprintf(f, "recon_preset=%d\n", rp); }   // RECONPOST (AKN reads it last: it wins)
         fprintf(f, "engineshape=%d\n",  akvr_engine_shape());
         fprintf(f, "geo11shape=%d\n",   akvr_geo11_shape());   // read by earlyres.cpp at load
         fprintf(f, "hudscale=%d\n",     (int)(akvr_hud_scale() * 1000.0f + 0.5f));
@@ -1481,6 +1494,10 @@ namespace
                 akvr_gaze_set(AKVR_GAZE_DIRECT_HEAD, (iv & AKVR_GAZE_DIRECT_HEAD) != 0);
             }
             if (sscanf(line, "menufit=%d", &iv) == 1) akvr_menu_fit_set(iv != 0);   // MENUFIT
+            if (sscanf(line, "recon_otheredge=%f", &v) == 1) akvr_xr_other_edge_set(v);   // OTHEREDGE
+            if (sscanf(line, "screen3d=%d", &iv) == 1) akvr_xr_screen3d_set(iv != 0);          // BIGSCREEN3D
+            if (sscanf(line, "screenlean=%d", &iv) == 1) akvr_xr_screen_lean_set(iv != 0);     // BIGSCREEN3D
+            if (sscanf(line, "screen3ddist=%f", &v) == 1) akvr_xr_screen3d_dist_set(v);        // BIGSCREEN3D
             if (sscanf(line, "desktop_mirror=%d", &iv) == 1) g_desktopMirror = (iv != 0);
             if (sscanf(line, "posepredict=%d", &iv) == 1) akvr_xr_pose_predict_set(iv);   // POSEPREDICT
             { float sv = 0.0f; if (sscanf(line, "sharpen=%f", &sv) == 1) akvr_xr_sharpen_set(sv); }   // SHARPEN
@@ -1488,6 +1505,9 @@ namespace
             if (sscanf(line, "desktop_mirror_rate=%d", &iv) == 1)
                 g_desktopMirrorRate = (iv == 0 || iv == 60) ? iv : 30;
             if (sscanf(line, "afwmode=%d", &iv) == 1) g_afwModeSet = iv >= 1 && iv <= 3 ? iv : 3;   // AFW
+            if (sscanf(line, "recon_history=%d", &iv) == 1) g_reconHist = iv ? 1 : 0;   // KNIGHTPANEL
+            if (sscanf(line, "recon_lf=%d", &iv) == 1) g_reconLf = iv ? 1 : 0;
+            if (sscanf(line, "recon_moved=%d", &iv) == 1) g_reconClean = iv ? 1 : 0;
             if (sscanf(line, "afw=%d", &iv) == 1 && g_afwSet != 2) g_afwSet = iv ? 1 : 0;
             if (sscanf(line, "monorender=%d", &iv) == 1) g_monoRendering = iv != 0;
             if (!strncmp(line, "stereo=recon", 12)) g_afwSet = 2;   // RECON (written after afw=, so it wins)
@@ -1607,6 +1627,7 @@ namespace
                 }
             }
             if      (sscanf(line, "motiongamepad=%d", &iv) == 1) akvr_gameplay_enable(iv!=0);
+            else if (sscanf(line, "gamepadmerge=%d", &iv) == 1) akvr_pad_merge_set(iv!=0);   // PADMERGE
             else if (sscanf(line, "motiondirection=%d", &iv) == 1) akvr_gameplay_direction_set(iv);
             else if (sscanf(line, "motiondirection_deadzone=%f", &v) == 1) akvr_gameplay_movement_deadzone_set(v);
             else if (sscanf(line, "worldscale=%f", &v) == 1) akvr_head_stereo_set(v * kStereoAt1);
@@ -2053,9 +2074,7 @@ namespace
         io.ConfigFlags  |= ImGuiConfigFlags_NavEnableKeyboard;
         // Bigger font so the overlay is legible inside the headset (default 13px is
         // tiny across the VR field of view). 26 = clean 2x of the pixel font.
-        ImFontConfig fcfg; fcfg.SizePixels = 26.0f;
-        io.Fonts->AddFontDefault(&fcfg);
-        ImGui::StyleColorsDark();
+        kp_style(io);   // KNIGHTPANEL 2026-12-09: fonts + colours of the new panel (src/panel/knight_panel_look.hpp)
         ImGui_ImplWin32_Init(g_hwnd);
         ImGui_ImplDX11_Init(g_device, g_context);
         akvr_mouse_block_install([] { return g_vrGameplayMouseBlock.load() || panel_takes_mouse() || g_panelMouseButtons != 0; });
@@ -2074,6 +2093,7 @@ namespace
     // practice". Everything a capture writes now goes into akvr_captures\<date_time>\ (one folder per F2), and the
     // working copies of the traces into akvr_captures\. The game folder keeps only akvr_settings.ini and
     // akvr_startup_log.txt.
+    ULONGLONG g_capLaterAt = 0;   // KNIGHTPANEL: "save a capture in 3 seconds"
     std::wstring g_capDir;   // relative to the game folder, with a trailing backslash; the latest F2's folder
     wchar_t g_pairShotPath[80]{};
     ULONGLONG g_pairShotUntil = 0;
@@ -2145,6 +2165,7 @@ namespace
         // F8 edge-detect toggle (no input hook needed). Hiding the overlay ALSO forces
         // menu mode off, so the game can never be left with a blanked pad behind a
         // hidden panel â€” the invariant is "pad is blanked only while the panel shows."
+        if (g_capLaterAt && GetTickCount64() >= g_capLaterAt) { g_capLaterAt = 0; capture_all(); }   // KNIGHTPANEL "capture in 3 s"
         static bool f8Held = false;
         bool f8Down = key_down(VK_F8);
         if (f8Down && !f8Held) { g_showOverlay = !g_showOverlay; akvr_gamepad_set_menu(g_showOverlay); }
@@ -2726,9 +2747,14 @@ namespace
         }
     }
 
-    void draw_panel()
+    // KNIGHTPANEL 2026-12-09: the old drawer panel is now the TESTS page of the new panel (embedded = inside its card).
+    void draw_hud_parts();
+    void draw_frame_rate();
+    void draw_panel(bool embedded)
     {
         ImGuiIO& io = ImGui::GetIO();
+        if (!embedded)
+        {
         io.FontGlobalScale = 0.78f;   // FONTFIT 2026-09-28 (JJ): the text did not fit the panel width (0.85 -> 0.78)
         ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
         ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
@@ -2736,6 +2762,7 @@ namespace
         ImGui::Begin("AKVR", nullptr,
             ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
             ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+        }
         // SLIDERFIT 2026-09-28 (JJ): sliders were too long and pushed their labels past the window edge.
         // Every slider / box is 42% of the width, leaving the rest for its label.
         ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.42f);
@@ -2744,6 +2771,7 @@ namespace
 
         // When the menu is first opened, give this window nav focus so the very
         // first controller press moves the highlight instead of doing nothing.
+        if (!embedded)
         {
             static bool s_wasMenu = false;
             bool menu = akvr_gamepad_menu();
@@ -2788,20 +2816,18 @@ namespace
             ImGui::TextColored(kAmber, "Your position looks off-centre - press Recenter (F12).");
         if (!g_keepFocus)
             ImGui::TextColored(kAmber, "keep-focus is OFF (F3) - the game may ignore the controller");
-        if (ImGui::CollapsingHeader("Desktop mirror"))
+        if (ImGui::CollapsingHeader("Desktop window"))
         {
-            if (g_desktopMirror && akvr::desktop::fell_back())
-                ImGui::TextDisabled("Using the native window for this session.");
-            bool nativeWindow = !g_desktopMirror;
-            if (ImGui::Checkbox("Native Window", &nativeWindow))
-            {
-                g_desktopMirror = !nativeWindow;
+            // MIRROROFF 2026-12-09 (JJ): off = the game's own window (default); on = an extra 16:9 copy on the desktop
+            if (ImGui::Checkbox("Extra 16:9 desktop window (a copy of the game, for streaming)", &g_desktopMirror))
                 settings_save();
-            }
+            ImGui::TextDisabled("Switches straight away. The headset picture is the same either way.");
+            if (g_desktopMirror && akvr::desktop::fell_back())
+                ImGui::TextDisabled("Using the game's own window for this session.");
             const char* rates[]{"30 FPS", "60 FPS", "Every Frame"};
             constexpr int values[]{30, 60, 0};
             int rate = g_desktopMirrorRate == 0 ? 2 : g_desktopMirrorRate == 60 ? 1 : 0;
-            if (ImGui::Combo("Mirror update rate", &rate, rates, IM_ARRAYSIZE(rates)))
+            if (g_desktopMirror && ImGui::Combo("Copy update rate", &rate, rates, IM_ARRAYSIZE(rates)))
             {
                 g_desktopMirrorRate = values[rate];
                 settings_save();
@@ -3555,65 +3581,7 @@ namespace
             ImGui::SetNextItemOpen(false, ImGuiCond_Once);   // PARTSHUT: closed until opened
             if (ImGui::TreeNode("HUD parts (move, resize, attach)###move / resize single HUD parts  (radar, compass ...)"))
             {
-                ImGui::TextColored(ImVec4(0.6f, 0.85f, 1.0f, 1.0f), "HUD Widgets (attach to Headset / Arms / Hands)");
-                draw_hud_module_widgets();
-                ImGui::Separator();
-                if (ImGui::TreeNode("Advanced: Raw Scaleform HUD Tree & Diff Scanner"))
-                {
-                    if (ImGui::Button("find the HUD parts  (with the HUD on screen)")) { akvr_hud_layers_discover(); s_hudDiffOnly = false; }
-                    ImGui::SameLine();
-                    if (ImGui::Button("1. Snapshot before")) hud_snapshot_visible();
-                    ImGui::SameLine();
-                    ImGui::BeginDisabled(!s_hudBaselineActive);
-                    if (ImGui::Button("2. Find newly visible")) { akvr_hud_layers_discover(); s_hudDiffOnly = true; }
-                    ImGui::EndDisabled();
-                    if (s_hudDiffOnly) { ImGui::SameLine(); if (ImGui::SmallButton("Clear diff")) s_hudDiffOnly = false; }
-                    ImGui::TextDisabled("%s", akvr_hud_layers_diag());
-                    ImGui::TextDisabled("Hover a row to highlight it gold. Tick 'World' on world indicators (grapple, markers) to protect them.");
-                    ImGui::Checkbox("Widget list (flat)", &s_hudFlatList);
-                    ImGui::SameLine();
-                    ImGui::Checkbox("Only visible", &s_hudVisibleOnly);
-                    ImGui::SameLine();
-                    ImGui::Checkbox("Gameplay HUD only", &s_hudGameplayOnly);
-                    if (s_hudFlatList)
-                    {
-                        ImGui::InputTextWithHint("Filter", "name, key, movie, or region (e.g. top-center)", s_hudSearch, sizeof(s_hudSearch));
-                        ImGui::SliderInt("Max subtree parts", &s_hudMaxParts, 1, 300);
-                    }
-                    if (g_showAdvanced)
-                    {   // ROOMALL (settled, PANELTIDY2)
-                        bool all = akvr_hud_room_all();
-                        if (ImGui::Checkbox("whole HUD hangs in the room  (tick 'stays on its target' on parts that point at the world)", &all))
-                        { akvr_hud_room_all_set(all); settings_save(); }
-                    }
-                    ImGui::TextDisabled("   %s", akvr_hud_layer_tag_diag());
-                    if (s_hudFlatList)
-                    {
-                        draw_hud_widget_list();
-                    }
-                    else
-                    {
-                        for (int i = 0; i < akvr_hud_layer_count(); ++i)
-                        {
-                            int d, par, kids; const char* lab; float ls, lx, ly; bool lh, l3;
-                            if (akvr_hud_layer_get(i, d, par, kids, lab, ls, lx, ly, lh, l3) && d == 0)
-                            {
-                                const char *movie = "", *mkey = "";
-                                bool vis = false, menu = false, world_like = false, pos_ok = false;
-                                float sx = 0, sy = 0;
-                                akvr_hud_layer_meta(i, movie, mkey, vis, menu, world_like, sx, sy, pos_ok);
-                                if (s_hudGameplayOnly && menu) continue;
-                                int cn = 0; for (int j = 0; j < i; ++j) { int d2, p2, k2; const char* l2; float a2, b2, c2; bool h2, e2;
-                                                                           if (akvr_hud_layer_get(j, d2, p2, k2, l2, a2, b2, c2, h2, e2) && d2 == 0) ++cn; }
-                                char t[160]; _snprintf_s(t, sizeof(t), _TRUNCATE, "HUD container %d  (%s - %s)%s##lc%d",
-                                                         cn, lab, movie[0] ? movie : "unnamed", menu ? "  [menu]" : "", i);
-                                if (part_hint(i)) ImGui::SetNextItemOpen(true, ImGuiCond_Once);   // PARTOPEN
-                                if (ImGui::TreeNode(t)) { draw_hud_layer_children(i); ImGui::TreePop(); }
-                            }
-                        }
-                    }
-                    ImGui::TreePop();
-                }
+                draw_hud_parts();   // KNIGHTPANEL: moved out (also the new panel's SINGLE HUD PARTS)
                 ImGui::TreePop();
             }
             hud_attachments::set_hover(s_hudHoverHighlight && s_hudHoveredKey[0] ? s_hudHoveredKey : nullptr);
@@ -3820,88 +3788,7 @@ namespace
         ImGui::SetNextItemOpen(false, ImGuiCond_Once); if (akvr_xr_native() && ImGui::CollapsingHeader("FRAME RATE"))
         {
             // FPSLOCK (xr.cpp): every game frame held for the same number of refreshes.
-            {
-                if (akvr_xr_ofxr_active())
-                    ImGui::TextColored(kAmber, "OFXR Bridge frame generation is on: it paces the game, so this lock is paused.");
-                int lock = akvr_xr_fps_lock();
-                // FPSNOTE 2026-09-27 â€” JJ expected "repeat the frame" to raise the frame rate:
-                // both in-between modes hold the GAME at the chosen rate; only "off" frees it.
-                // FPS72 + FPSMORE + FPSSLIDER 2026-10-05 â€” JJ: more rates, then "change this to a slider that
-                // just goes between these values only". 30 .. 120, then "off" (no limit) at the far right.
-                {
-                    const int* rates = nullptr;
-                    const int nr = akvr_xr_fps_lock_choices(&rates);
-                    int idx = nr;   // off
-                    for (int i = 0; i < nr; ++i)
-                        if (rates[i] == lock) idx = i;
-                    char txt[32];
-                    if (idx >= nr) snprintf(txt, sizeof(txt), "off (no limit)");
-                    else snprintf(txt, sizeof(txt), "%d fps", rates[idx]);
-                    if (ImGui::SliderInt("hold the game at", &idx, 0, nr, txt, ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput))
-                    {
-                        akvr_xr_fps_lock_set(idx < nr ? rates[idx] : 0);
-                        g_sliderDirty = true;
-                    }
-                }
-                lock = akvr_xr_fps_lock();
-                // FPSSHOW 2026-09-28 â€” JJ: "the option for double frames or SSW seems to be gone" (it was only
-                // drawn while a lock rate was chosen, and his lock was off). Always shown now, with a note.
-                {
-                    const bool ssw = akvr_xr_fps_lock_ssw();
-                    ImGui::TextUnformatted("between game frames:");
-                    ImGui::SameLine(); if (ImGui::RadioButton("repeat the frame", !ssw)) { akvr_xr_fps_lock_ssw_set(false); settings_save(); }
-                    ImGui::SameLine(); if (ImGui::RadioButton("Virtual Desktop SSW", ssw)) { akvr_xr_fps_lock_ssw_set(true); settings_save(); }
-                    if (!lock)
-                        ImGui::TextColored(kAmber, "   only used when the game is held at a rate. With 'off' the HUD layer moves only when the game draws.");
-                }
-                if (lock)
-                {
-                    const bool ssw = akvr_xr_fps_lock_ssw();
-                    ImGui::TextDisabled("   the game runs at this rate either way; 'off' lets it run as fast as it can.");
-                    if (!ssw)
-                        ImGui::TextDisabled("   back from SSW? set Virtual Desktop's SSW off Always, or VD keeps the game at half rate itself.");
-                    int div = 1; double hz = 0.0; long late = 0, frames = 0;
-                    akvr_xr_fps_lock_info(div, hz, late, frames);
-                    if (hz > 1.0)
-                    {
-                        const double got = hz / div;
-                        if (ssw)
-                        {
-                            ImGui::TextDisabled("   headset %.0f Hz: a new frame every %d refreshes = %.1f fps, SSW fills the rest.  late %ld, early %ld of %ld",
-                                                hz, div, got, late, akvr_xr_fps_lock_early(), frames);
-                            ImGui::TextDisabled("   set Virtual Desktop's SSW to Always (Streaming tab) for this mode.");
-                        }
-                        else
-                            ImGui::TextDisabled("   headset %.0f Hz: each frame shown %d times = %.1f fps;  late frames %ld of %ld",
-                                                hz, div, got, late, frames);
-                        if (fabs(got - lock) > 0.5)
-                        {
-                            // The Quest 3 rates through Virtual Desktop that are a whole multiple of the lock.
-                            char fit[32] = ""; int nf = 0;
-                            for (int q : {72, 80, 90, 120})
-                                if (q % lock == 0)
-                                {
-                                    const size_t len = strlen(fit);
-                                    snprintf(fit + len, sizeof(fit) - len, "%s%d", nf++ ? " or " : "", q);
-                                }
-                            if (nf)
-                                ImGui::TextColored(kAmber, "   %d fps needs the headset at %s Hz (Virtual Desktop setting). Running %.0f now.",
-                                                   lock, fit, got);
-                            else
-                                ImGui::TextColored(kAmber, "   %d fps needs a headset rate that is a multiple of it; the Quest 3 has none (72 / 80 / 90 / 120 Hz), so it runs %.0f.",
-                                                   lock, got);
-                        }
-                    }
-                    // FPS72 / FPSMORE: the mod switches the headset's rate itself when the runtime allows it.
-                    const char* rd = akvr_xr_refresh_diag();
-                    if (akvr_xr_refresh_ext())
-                        ImGui::TextDisabled("   headset refresh: %s", rd[0] ? rd : "waiting for VR");
-                    else
-                        ImGui::TextDisabled("   Virtual Desktop does not let the mod change the refresh rate: set it in its Streaming tab.");
-                    ImGui::TextDisabled("   %d fps needs the game to finish a frame in under %.0f ms: if 'late frames' climbs, lower the picture size.",
-                                        lock, 1000.0 / lock);
-                }
-            }
+            draw_frame_rate();   // KNIGHTPANEL: moved out (also the new panel's FRAME RATE)
             // PANELTIDY3: head-pose delays are measured and settled (posedelay 2, menuposedelay 2; engine stereo stamps
             // each picture exactly) - no sliders
         }
@@ -4190,6 +4077,11 @@ namespace
                 akvr_gameplay_enable(mapped); settings_save();
             }
             ImGui::TextWrapped("Xbox layout: A/B/X/Y, left stick move, right stick camera, triggers LT/RT, grips LB/RB.");
+            {   // PADMERGE: a gamepad keeps working beside the controllers
+                bool merge=akvr_pad_merge_on();
+                if(ImGui::Checkbox("Gamepad works too",&merge)) { akvr_pad_merge_set(merge); settings_save(); }
+                ImGui::TextDisabled(akvr_pad_merge_real_age_ms()<2000 ? "gamepad in use" : "gamepad idle");
+            }
             int direction=akvr_gameplay_direction();
             if(ImGui::RadioButton("Native movement",direction==0)) { akvr_gameplay_direction_set(0); settings_save(); }
             if(ImGui::RadioButton("Head-oriented movement (first person, on foot)",direction==1)) { akvr_gameplay_direction_set(1); settings_save(); }
@@ -4407,7 +4299,7 @@ namespace
             ImGui::TextDisabled("F3 keep-focus   |   F4 release the pad");   // PANELTIDY4: geo-11 and old test keys no longer listed
         }
         // SAVEFIX: save any slider change once nothing is being dragged (see g_sliderDirty).
-        if (g_sliderDirty && !ImGui::IsAnyItemActive())
+        if (!embedded && g_sliderDirty && !ImGui::IsAnyItemActive())
         {
             g_sliderDirty = false;
             if (akvr_xr_native()) akvr_geo11conv_commit();
@@ -4415,8 +4307,161 @@ namespace
         }
         ImGui::PopTextWrapPos();  // TEXTWRAP
         ImGui::PopItemWidth();   // SLIDERFIT
-        ImGui::End();
+        if (!embedded) ImGui::End();
     }
+
+    // KNIGHTPANEL: the HUD parts list (was inline in the HUD drawer) - also the new panel's "SINGLE HUD PARTS".
+    void draw_hud_parts()
+    {
+                ImGui::TextColored(ImVec4(0.6f, 0.85f, 1.0f, 1.0f), "HUD Widgets (attach to Headset / Arms / Hands)");
+                draw_hud_module_widgets();
+                ImGui::Separator();
+                if (ImGui::TreeNode("Advanced: Raw Scaleform HUD Tree & Diff Scanner"))
+                {
+                    if (ImGui::Button("find the HUD parts  (with the HUD on screen)")) { akvr_hud_layers_discover(); s_hudDiffOnly = false; }
+                    ImGui::SameLine();
+                    if (ImGui::Button("1. Snapshot before")) hud_snapshot_visible();
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(!s_hudBaselineActive);
+                    if (ImGui::Button("2. Find newly visible")) { akvr_hud_layers_discover(); s_hudDiffOnly = true; }
+                    ImGui::EndDisabled();
+                    if (s_hudDiffOnly) { ImGui::SameLine(); if (ImGui::SmallButton("Clear diff")) s_hudDiffOnly = false; }
+                    ImGui::TextDisabled("%s", akvr_hud_layers_diag());
+                    ImGui::TextDisabled("Hover a row to highlight it gold. Tick 'World' on world indicators (grapple, markers) to protect them.");
+                    ImGui::Checkbox("Widget list (flat)", &s_hudFlatList);
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Only visible", &s_hudVisibleOnly);
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Gameplay HUD only", &s_hudGameplayOnly);
+                    if (s_hudFlatList)
+                    {
+                        ImGui::InputTextWithHint("Filter", "name, key, movie, or region (e.g. top-center)", s_hudSearch, sizeof(s_hudSearch));
+                        ImGui::SliderInt("Max subtree parts", &s_hudMaxParts, 1, 300);
+                    }
+                    if (g_showAdvanced)
+                    {   // ROOMALL (settled, PANELTIDY2)
+                        bool all = akvr_hud_room_all();
+                        if (ImGui::Checkbox("whole HUD hangs in the room  (tick 'stays on its target' on parts that point at the world)", &all))
+                        { akvr_hud_room_all_set(all); settings_save(); }
+                    }
+                    ImGui::TextDisabled("   %s", akvr_hud_layer_tag_diag());
+                    if (s_hudFlatList)
+                    {
+                        draw_hud_widget_list();
+                    }
+                    else
+                    {
+                        for (int i = 0; i < akvr_hud_layer_count(); ++i)
+                        {
+                            int d, par, kids; const char* lab; float ls, lx, ly; bool lh, l3;
+                            if (akvr_hud_layer_get(i, d, par, kids, lab, ls, lx, ly, lh, l3) && d == 0)
+                            {
+                                const char *movie = "", *mkey = "";
+                                bool vis = false, menu = false, world_like = false, pos_ok = false;
+                                float sx = 0, sy = 0;
+                                akvr_hud_layer_meta(i, movie, mkey, vis, menu, world_like, sx, sy, pos_ok);
+                                if (s_hudGameplayOnly && menu) continue;
+                                int cn = 0; for (int j = 0; j < i; ++j) { int d2, p2, k2; const char* l2; float a2, b2, c2; bool h2, e2;
+                                                                           if (akvr_hud_layer_get(j, d2, p2, k2, l2, a2, b2, c2, h2, e2) && d2 == 0) ++cn; }
+                                char t[160]; _snprintf_s(t, sizeof(t), _TRUNCATE, "HUD container %d  (%s - %s)%s##lc%d",
+                                                         cn, lab, movie[0] ? movie : "unnamed", menu ? "  [menu]" : "", i);
+                                if (part_hint(i)) ImGui::SetNextItemOpen(true, ImGuiCond_Once);   // PARTOPEN
+                                if (ImGui::TreeNode(t)) { draw_hud_layer_children(i); ImGui::TreePop(); }
+                            }
+                        }
+                    }
+                    ImGui::TreePop();
+                }
+    }
+
+    // KNIGHTPANEL: the FRAME RATE drawer's contents (FPSLOCK) - also the new panel's FRAME RATE group.
+    void draw_frame_rate()
+    {
+        const ImVec4 kAmber(1.0f, 0.7f, 0.25f, 1.0f);
+                if (akvr_xr_ofxr_active())
+                    ImGui::TextColored(kAmber, "OFXR Bridge frame generation is on: it paces the game, so this lock is paused.");
+                int lock = akvr_xr_fps_lock();
+                // FPSNOTE 2026-09-27 â€” JJ expected "repeat the frame" to raise the frame rate:
+                // both in-between modes hold the GAME at the chosen rate; only "off" frees it.
+                // FPS72 + FPSMORE + FPSSLIDER 2026-10-05 â€” JJ: more rates, then "change this to a slider that
+                // just goes between these values only". 30 .. 120, then "off" (no limit) at the far right.
+                {
+                    const int* rates = nullptr;
+                    const int nr = akvr_xr_fps_lock_choices(&rates);
+                    int idx = nr;   // off
+                    for (int i = 0; i < nr; ++i)
+                        if (rates[i] == lock) idx = i;
+                    char txt[32];
+                    if (idx >= nr) snprintf(txt, sizeof(txt), "off (no limit)");
+                    else snprintf(txt, sizeof(txt), "%d fps", rates[idx]);
+                    if (ImGui::SliderInt("hold the game at", &idx, 0, nr, txt, ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput))
+                    {
+                        akvr_xr_fps_lock_set(idx < nr ? rates[idx] : 0);
+                        g_sliderDirty = true;
+                    }
+                }
+                lock = akvr_xr_fps_lock();
+                // FPSSHOW 2026-09-28 â€” JJ: "the option for double frames or SSW seems to be gone" (it was only
+                // drawn while a lock rate was chosen, and his lock was off). Always shown now, with a note.
+                {
+                    const bool ssw = akvr_xr_fps_lock_ssw();
+                    ImGui::TextUnformatted("between game frames:");
+                    ImGui::SameLine(); if (ImGui::RadioButton("repeat the frame", !ssw)) { akvr_xr_fps_lock_ssw_set(false); settings_save(); }
+                    ImGui::SameLine(); if (ImGui::RadioButton("Virtual Desktop SSW", ssw)) { akvr_xr_fps_lock_ssw_set(true); settings_save(); }
+                    if (!lock)
+                        ImGui::TextColored(kAmber, "   only used when the game is held at a rate. With 'off' the HUD layer moves only when the game draws.");
+                }
+                if (lock)
+                {
+                    const bool ssw = akvr_xr_fps_lock_ssw();
+                    ImGui::TextDisabled("   the game runs at this rate either way; 'off' lets it run as fast as it can.");
+                    if (!ssw)
+                        ImGui::TextDisabled("   back from SSW? set Virtual Desktop's SSW off Always, or VD keeps the game at half rate itself.");
+                    int div = 1; double hz = 0.0; long late = 0, frames = 0;
+                    akvr_xr_fps_lock_info(div, hz, late, frames);
+                    if (hz > 1.0)
+                    {
+                        const double got = hz / div;
+                        if (ssw)
+                        {
+                            ImGui::TextDisabled("   headset %.0f Hz: a new frame every %d refreshes = %.1f fps, SSW fills the rest.  late %ld, early %ld of %ld",
+                                                hz, div, got, late, akvr_xr_fps_lock_early(), frames);
+                            ImGui::TextDisabled("   set Virtual Desktop's SSW to Always (Streaming tab) for this mode.");
+                        }
+                        else
+                            ImGui::TextDisabled("   headset %.0f Hz: each frame shown %d times = %.1f fps;  late frames %ld of %ld",
+                                                hz, div, got, late, frames);
+                        if (fabs(got - lock) > 0.5)
+                        {
+                            // The Quest 3 rates through Virtual Desktop that are a whole multiple of the lock.
+                            char fit[32] = ""; int nf = 0;
+                            for (int q : {72, 80, 90, 120})
+                                if (q % lock == 0)
+                                {
+                                    const size_t len = strlen(fit);
+                                    snprintf(fit + len, sizeof(fit) - len, "%s%d", nf++ ? " or " : "", q);
+                                }
+                            if (nf)
+                                ImGui::TextColored(kAmber, "   %d fps needs the headset at %s Hz (Virtual Desktop setting). Running %.0f now.",
+                                                   lock, fit, got);
+                            else
+                                ImGui::TextColored(kAmber, "   %d fps needs a headset rate that is a multiple of it; the Quest 3 has none (72 / 80 / 90 / 120 Hz), so it runs %.0f.",
+                                                   lock, got);
+                        }
+                    }
+                    // FPS72 / FPSMORE: the mod switches the headset's rate itself when the runtime allows it.
+                    const char* rd = akvr_xr_refresh_diag();
+                    if (akvr_xr_refresh_ext())
+                        ImGui::TextDisabled("   headset refresh: %s", rd[0] ? rd : "waiting for VR");
+                    else
+                        ImGui::TextDisabled("   Virtual Desktop does not let the mod change the refresh rate: set it in its Streaming tab.");
+                    ImGui::TextDisabled("   %d fps needs the game to finish a frame in under %.0f ms: if 'late frames' climbs, lower the picture size.",
+                                        lock, 1000.0 / lock);
+                }
+    }
+
+    // ---- KNIGHTPANEL 2026-12-09: the new panel (src/panel/knight_panel_ui.cpp), one layout for both versions -----------------
+#include "knight_panel_game.inl"
 
     // Dump the startup transcript to DISK. It lives in an ImGui tree, which is fine to
     // glance at and impossible to send to anyone (JJ, 2026-08-04: "How am I supposed to
@@ -5134,7 +5179,7 @@ namespace
             ImGui::NewFrame();
             inputLock.unlock();
             if (closePanel) ImGui::ClearActiveID();   // finish edits before hiding the panel
-            draw_panel();
+            draw_knight_panel();   // KNIGHTPANEL: the old drawers are its TESTS page
             ImGui::Render();
 
             ID3D11RenderTargetView* ovRtv = nullptr;

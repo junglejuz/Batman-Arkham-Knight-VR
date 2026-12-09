@@ -3231,6 +3231,12 @@ void akvr_head_update()
     float rightAmt = lx, upAmt = ly, fwdAmt = -lz;
     // ...and screen mode freezes the lean too, so the menu cannot drift as you move.
     if (screenFrozen) { rightAmt = upAmt = fwdAmt = 0.0f; }
+    // BIGSCREEN3D (xr.cpp s3d_update, AC4 WINDOWLEAN): on the 3D big screen the head's MOVEMENT from the seat (in the screen's
+    // frame, scaled to the shown scene) moves the camera; head turns never do (screenFrozen above). Along the camera's own axes,
+    // like each eye's window lens.
+    float s3l[3] = {0.0f, 0.0f, 0.0f};
+    const bool s3dLean = akvr_xr_screen3d_lean(s3l);
+    if (s3dLean) { rightAmt = s3l[0]; upAmt = s3l[1]; fwdAmt = s3l[2]; }
 
     // Publish rotation, lean and the render-time quaternion as one snapshot for
     // exact_head and a script that finalizes its camera after the native epilogue.
@@ -3269,7 +3275,7 @@ void akvr_head_update()
     // horizontally while you looked 60 deg down, so the scene moved against the head. On steep shots the lean now uses
     // the same frame as the rotation: level up to 40 deg of camera pitch (gameplay bit-identical), the camera's own
     // forward / right / up from 60 deg, blended between - the YAWAXIS rule.
-    if (tipped)
+    if (tipped || s3dLean)   // BIGSCREEN3D: the camera's own frame (the window lens is built in it)
     {
         // LEANTIP2 2026-10-10 (trace 03:20, 30-45 deg shot: lean forward -> camera up 0.54 per 1 = JJ's "shifts up a
         // little"): the 40-60 deg blend left shallow shots level while the rotation is rigid at every pitch. Rigid too now.

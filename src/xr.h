@@ -52,6 +52,17 @@ const char* akvr_xr_display_status();   // headset-display line for the overlay
 void        akvr_xr_screen_mode_toggle(); // F6: force the image to float world-fixed (menus)
 bool        akvr_xr_screen_mode();
 bool        akvr_xr_screen_frozen();               // screen mode AND the camera ignores the head
+// BIGSCREEN3D 2026-12-10 (engine stereo): the big screen shows each eye its own picture (window lens, AC4 WINDOWVIEW) and
+// head movement (never head turns) moves the seat (AC4 WINDOWLEAN). Settings screen3d / screenlean / screen3ddist.
+bool        akvr_xr_screen3d();
+void        akvr_xr_screen3d_set(bool on);
+float       akvr_xr_other_edge();                  // OTHEREDGE (rebuilt mode): 1 = drawn eye covers both eyes, 0 = its own eye
+void        akvr_xr_other_edge_set(float v);
+bool        akvr_xr_screen_lean();
+void        akvr_xr_screen_lean_set(bool on);
+float       akvr_xr_screen3d_dist();
+void        akvr_xr_screen3d_dist_set(float m);
+bool        akvr_xr_screen3d_lean(float out[3]);   // camera.cpp: the seat's move this frame (metres: right, up, forward); false = none
 bool        akvr_xr_pause_live();                  // PAUSELOOK: paused, shown in full view, head drives the camera
 bool        akvr_xr_pause_candidate();             // PAUSEEDGE: a pause could start now (or is live)
 bool        akvr_xr_pause_look();                  // PAUSELOOK: the setting

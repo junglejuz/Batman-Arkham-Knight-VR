@@ -53,6 +53,7 @@ add_library(akvr SHARED
     src/earlyres.cpp
     src/${AKVR_PROXY}_proxy.cpp
     src/hooks.cpp
+    src/panel/knight_panel_ui.cpp
     src/desktop_mirror.cpp
     src/present_probe.cpp
     src/frameid.cpp
