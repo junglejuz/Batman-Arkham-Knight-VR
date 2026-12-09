@@ -5,6 +5,9 @@
 // Infill order (PDF Part 12): 1 drawn eye moved by depth (forward splat + RIM 3 + boundary clean 2), 2 the rebuilt eye's own last
 // real frame placed with its own depth (4 fixed-point steps), 3 LF match from that frame, 4 GAPFILL 3 (background beside the gap,
 // 6 taps: GOTGVR's tile pass runs only in its centre-view mode), 5 edge fill past the drawn view.
+// RECONPOST (2026-12-10, NOTES "RECONPOST"): `recon post 1` rebuilds AFTER DLSS instead - only the drawn eye is DLSS'd, the other eye is
+// rebuilt at headset size from that DLSS picture + the render-size depth (Invisible_Infill ch. 6: key map at the depth's size); presets
+// `recon preset 0..3` (Custom / Best picture / Balanced / Fastest).
 #include <d3d11_1.h>
 #include <cmath>
 #include <cstdio>
@@ -44,6 +47,9 @@ cbuffer C : register(b0) {
                     // x: GAPFILL: 0 old (picture at the hidden point = the occluder's colour), 1 background beside the gap, 2 mirrored background
     float4 Opt4;    // 0.7.29 upgrade: x LF clamp grows for near surfaces (0.7.16), y boundary cleaning (0.6.65), z history sharpness (0..1), w world units per metre (AK 100)
     float4 Opt5;    // GOTGVR 0.7.32 port: x edge fill past the drawn view (0.6.83/0.6.88), y its period (drawn-view uv), z edge guard (key px), w depth reversed
+    float4 Opt6;    // FPARMS (Invisible_Infill 0.7.75): x MOVED - eye history the drawn eye sees PAST is refused (5 SeenPast), y SHINE-through (7.3)
+                    // z RECONPOST: history landing tolerance in rebuilt-eye px (0.75 history-depth px; = 0.75 when all sizes match)
+    float4 Opt7;    // LENSPAIR: xy history uv per rebuilt-eye uv (the history's lens over this eye's; 1 when the lens is unchanged)
 };
 static const uint NONE = 0xFFFFFFFFu;
 // AKN: depth buffer -> ndc z. Opt5.w 1 = reversed buffer (Odyssey: ndc = 1 - d), 0 = standard (Arkham Knight: ndc = d)
@@ -194,6 +200,7 @@ float4 SampleSharp(Texture2D<float4> T, float2 uv) {   // 9.1: Catmull-Rom, 5 bi
     return clamp(r, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
 }
 
+)HLSL" R"HLSL(
 // 9.2: where the eye's own last frame saw this pixel - 4 fixed-point steps on the history depth. hw = a real distance (6.5).
 bool HistFind(float2 uv, float4 p, out float2 hu, out float hw) {
     hu = float2(-1, -1); hw = 0;
@@ -207,10 +214,33 @@ bool HistFind(float2 uv, float4 p, out float2 hu, out float hw) {
         float4 oc2 = mul(float4(hu * float2(2, -2) + float2(-1, 1), hd, 1.0), HistoryToOther);
         if (oc2.w <= 1e-9) return false;
         float2 miss = uv - ClipUv(oc2);
-        if (length(miss * OutSz.xy) < 0.75) { hw = oc2.w * HistW(hd); return true; }
-        hu += miss;   // same lens for both eyes: the history's uv scale is this eye's
+        if (length(miss * OutSz.xy) < Opt6.z) { hw = oc2.w * HistW(hd); return true; }   // RECONPOST: 0.75 history-depth px
+        hu += miss * Opt7.xy;   // LENSPAIR: the miss in this eye's uv, scaled into the history's uv (its own lens; 1 when unchanged)
     }
     return false;
+}
+
+// FPARMS (Invisible_Infill 0.7.75 ch. 5 SeenPast, used here as an EXTRA refusal, never as a wider acceptance): the drawn eye looks
+// PAST the point (uv, dist) of this eye - all 3 taps of its depth there are more than 2 % farther. Whatever this eye's last frame
+// showed at that point is gone: an object that moved away (Batman's swinging arm two frames ago). A point outside the drawn view,
+// or at infinity, cannot be contradicted (false).
+bool SeenPast(float2 uv, float dist) {
+    if (dist >= 1e29) return false;
+    float4 dc = mul(PointAt(uv, dist), OtherToDrawn), d2 = mul(PointAt(uv, dist * 1.02), OtherToDrawn);
+    if (dc.w <= 1e-9 || d2.w <= 1e-9) return false;
+    float2 su = ClipUv(dc);
+    if (!Inside(su)) return false;
+    float zp = dc.z / dc.w, sp = d2.z / d2.w - zp;
+    if (abs(sp) < 1e-12) return false;
+    int2 q = int2(su * KSz.xy);
+    [unroll] for (int i = -1; i <= 1; i++) if ((DpD(q + int2(i, 0)) - zp) * sign(sp) < abs(sp)) return false;
+    return true;
+}
+// where this eye's point (uv, dist) sits in the drawn picture (uv); false outside it
+bool DrawnUv(float2 uv, float dist, out float2 q) {
+    float4 c = mul(PointAt(uv, dist), OtherToDrawn);
+    q = c.w > 1e-9 ? ClipUv(c) : float2(-1, -1);
+    return c.w > 1e-9 && Inside(q);
 }
 
 float3 LfAt(float2 uv) {   // 10.1
@@ -251,10 +281,11 @@ float3 LfAt(float2 uv) {   // 10.1
 }
 
 )HLSL" R"HLSL(
-groupshared uint gsCnt[7];   // 0 all, 1 picture gap fill, 2 eye history, 3 nothing, 4 old fill on a nearer surface, 5 edge fill, 6 LF changed
+groupshared uint gsCnt[9];   // 0 all, 1 picture gap fill, 2 eye history, 3 nothing, 4 old fill on a nearer surface, 5 edge fill, 6 LF changed,
+                             // 7 eye history refused as moved away (FPARMS), 8 shine-through re-taken (FPARMS)
 // ---- 9: resolve, one thread per rebuilt pixel (headset size)
 [numthreads(8, 8, 1)] void resolve(uint3 t : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi < 7) gsCnt[gi] = 0;
+    if (gi < 9) gsCnt[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
     if (t.x < (uint)OutSz.x && t.y < (uint)OutSz.y) {
         int kind = 0;   // 0 seen by the drawn eye, 1 gap filled from the picture, 2 eye history (real pixels), 3 nothing
@@ -324,12 +355,41 @@ groupshared uint gsCnt[7];   // 0 all, 1 picture gap fill, 2 eye history, 3 noth
                 if (Inside(s2)) col = SampleSharp(SceneD, s2);
             }
         }
+        // FPARMS SHINE-THROUGH (Invisible_Infill 7.3): a close surface stretched in this eye (an arm seen at a flat angle) has its
+        // drawn pixels land more than a cell apart; a background pixel that lands between them wins that cell = specks of the wall
+        // inside the arm. A cell >15 % behind the SAME nearer surface on both sides (within 5 %), whose two neighbours come from
+        // drawn pixels < 1.4 px apart (nothing lies between them in the drawn picture; a real slit has them 2 px apart), takes the
+        // near surface: this eye's last frame at its distance (8 %), else the two neighbours' drawn colours.
+        if (Opt6.y > 0.5 && !gap && seen && kind == 0 && dist < 1e29) {
+            uint kL = NearB(kp + int2(-1, 0)), kR = NearB(kp + int2(1, 0)), kU = NearB(kp + int2(0, -1)), kD = NearB(kp + int2(0, 1));
+            float dA = 0.0, dB = 0.0; bool horiz = true;
+            if (kL != NONE && kR != NONE && max(asfloat(kL), asfloat(kR)) < dist * 0.85 && abs(asfloat(kL) - asfloat(kR)) <= 0.05 * min(asfloat(kL), asfloat(kR))) { dA = asfloat(kL); dB = asfloat(kR); }
+            else if (kU != NONE && kD != NONE && max(asfloat(kU), asfloat(kD)) < dist * 0.85 && abs(asfloat(kU) - asfloat(kD)) <= 0.05 * min(asfloat(kU), asfloat(kD))) { dA = asfloat(kU); dB = asfloat(kD); horiz = false; }
+            float2 qa = 0, qb = 0;
+            if (dA > 0.0) {
+                float2 o = (horiz ? float2(1, 0) : float2(0, 1)) * KSz.zw;
+                if (!DrawnUv(uv - o, dA, qa) || !DrawnUv(uv + o, dB, qb) || length((qb - qa) * KSz.xy) >= 1.4) dA = 0.0;   // drawn (depth) px: = OutSz before DLSS
+            }
+            if (dA > 0.0) {
+                float dn = 0.5 * (dA + dB); float2 hu2; float hw2;
+                if (Z.w > 0.5 && HistFind(uv, PointAt(uv, dn), hu2, hw2) && abs(hw2 - dn) <= 0.08 * dn) { col = float4(SampleSharp(HistC, hu2).rgb, 1.0); kind = 2; }
+                else col = 0.5 * (SampleSharp(SceneD, qa) + SampleSharp(SceneD, qb));
+                zOut = dn;
+                if (Opt2.x > 0.5) { uint o8; InterlockedAdd(gsCnt[8], 1u, o8); }
+            }
+        }
         if (gap || !seen) {
             if (kind == 0) kind = 1;
             float2 hu; float hw;
             // outer strip (!seen or the gap runs to the picture's edge): the history at any depth; a gap: only behind its occluder
-            if (Z.w > 0.5 && HistFind(uv, p, hu, hw) && (!seen || edge || (gapFg > 0.0 ? hw >= gapFg * 1.02 : hw >= dist * 0.85))) {
-                col = float4(lerp(HistC.SampleLevel(Lin, hu, 0).rgb, SampleSharp(HistC, hu).rgb, Opt4.z), 1.0); kind = 2; zOut = hw;
+            bool hTake = Z.w > 0.5 && HistFind(uv, p, hu, hw) && (!seen || edge || (gapFg > 0.0 ? hw >= gapFg * 1.02 : hw >= dist * 0.85));
+            // FPARMS MOVED: the depth rules above cannot tell Batman's arm of two frames ago from a surface hidden behind it (both
+            // sit at about the arm's depth, and a gap run to the picture's edge takes any depth). The drawn eye can: where it sees
+            // past that old point, the arm has moved away - refuse it (it was the "ghost arm" beside the real one in first person).
+            if (hTake && Opt6.x > 0.5 && SeenPast(uv, hw)) { hTake = false; if (Opt2.x > 0.5) { uint o7; InterlockedAdd(gsCnt[7], 1u, o7); } }
+            if (hTake) {
+                // RECONPOST presets: histsharp 0 skips the sharp (5-tap) read entirely (same picture as lerp weight 0)
+                col = float4(Opt4.z > 0.0 ? lerp(HistC.SampleLevel(Lin, hu, 0).rgb, SampleSharp(HistC, hu).rgb, Opt4.z) : HistC.SampleLevel(Lin, hu, 0).rgb, 1.0); kind = 2; zOut = hw;
             }
         }
         // GOTGVR edge fill: the outer strip the drawn eye never saw and this eye's own last frame did not cover either
@@ -374,7 +434,7 @@ groupshared uint gsCnt[7];   // 0 all, 1 picture gap fill, 2 eye history, 3 noth
                             if (kind == 2) InterlockedAdd(gsCnt[2], 1u, o); if (kind == 3) InterlockedAdd(gsCnt[3], 1u, o); }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi < 7 && gsCnt[gi]) { uint o; Counters.InterlockedAdd(gi * 4, gsCnt[gi], o); }
+    if (gi < 9 && gsCnt[gi]) { uint o; Counters.InterlockedAdd(gi * 4, gsCnt[gi], o); }
 }
 )HLSL";
 
@@ -384,6 +444,16 @@ volatile LONG g_on = 0;           // stereo=recon (ini) / "recon 1"
 volatile LONG g_gapfill = 3, g_rim = 3, g_debug = 0, g_history = 1, g_edge = 1, g_hole = 1, g_lfon = 1, g_reach = 64;
 volatile LONG g_lfnear = 1, g_clean = 2, g_histsharp = 100, g_edgefill = 1, g_guard = 1, g_det = 0, g_unitM = 100;
 volatile LONG g_depthRev = 0;     // AK depth is standard (DC1: 0.977 at 4.8 m, sky 1.0)
+// FPARMS (2026-12-09, JJ: first-person arms ghost in recon; references/Framework/Stereo Reconstruction/Invisible_Infill.pdf 0.7.75):
+// nearcm = the gap search reaches as far as the gap beside a surface this close (cm) is wide (doc 5 / 8.1 "reach follows the eye
+// distance"; 0 = the old fixed 64 px at 1920); moved = refuse eye history the drawn eye sees past; shine = shine-through re-take
+volatile LONG g_nearcm = 15, g_moved = 1, g_shine = 1;
+// RECONPOST (2026-12-10, JJ: "DLSS once per frame"; Invisible_Infill ch. 6): 1 = only the drawn eye is DLSS'd, the other eye is rebuilt
+// from that eye's FINISHED (DLSS output) picture at headset size + its render-size depth; 0 = rebuild before DLSS, both eyes DLSS'd
+volatile LONG g_post = 1;   // JJ 2026-12-10: Balanced is the default
+// presets (Invisible_Infill RULE 0.7.72): 0 Custom (nothing touched), 1 Best picture, 2 Balanced, 3 Fastest; any single switch -> 0
+volatile LONG g_preset = 2;   // JJ 2026-12-10: Balanced is the default
+float g_reachPx = 0.0f;
 int g_compile = 0;                // 0 not tried, 2 ready, -1 failed
 ID3D11ComputeShader* g_cs[3]{};   // forward, resolve, lfmatch
 ID3D11Buffer* g_cb = nullptr; ID3D11SamplerState* g_samp = nullptr; ID3DDeviceContextState* g_state = nullptr;
@@ -395,6 +465,8 @@ struct Real {
     ID3D11Texture2D* dep = nullptr; ID3D11ShaderResourceView* depSrv = nullptr;
     UINT w = 0, h = 0, dw = 0, dh = 0; DXGI_FORMAT cf = DXGI_FORMAT_UNKNOWN, df = DXGI_FORMAT_UNKNOWN;
     double V[16]{}, P[16]{}; unsigned long long frame = 0; bool ok = false;
+    ID3D11Texture2D* ext = nullptr;   // RECONPOST: the picture is the eye's own DLSS output (not ours, not copied: colSrv views it, col = null)
+    bool post = false;                // the mode this real frame was kept in (a history of the other mode is never used)
 } g_real[2];
 // the rebuilt eye's outputs (render size): picture (the eye's DLSS input) + its own depth (its DLSS + camera motion depth)
 ID3D11Texture2D* g_out[2]{}; ID3D11UnorderedAccessView* g_outUav[2]{};
@@ -404,12 +476,14 @@ ID3D11Texture2D* g_key = nullptr; ID3D11UnorderedAccessView* g_keyUav = nullptr;
 ID3D11Texture2D* g_lf = nullptr; ID3D11UnorderedAccessView* g_lfUav = nullptr; ID3D11ShaderResourceView* g_lfSrv = nullptr; UINT g_lw = 0, g_lh = 0;
 ID3D11Buffer* g_cnt = nullptr; ID3D11UnorderedAccessView* g_cntUav = nullptr; ID3D11Buffer* g_cntStage[2]{};
 unsigned long long g_stageFrame[2]{}; bool g_stagePending[2]{};
-struct Tq { ID3D11Query* dj = nullptr; ID3D11Query* a = nullptr; ID3D11Query* b = nullptr; bool pending = false; } g_tq[4];
+struct Tq { ID3D11Query* dj = nullptr; ID3D11Query* a = nullptr; ID3D11Query* b = nullptr; ID3D11Query* f = nullptr; ID3D11Query* l = nullptr; bool pending = false; } g_tq[4];
 int g_tqI = 0; double g_msSum = 0; long g_msN = 0;
+double g_msPass[3]{};   // RECONPOST (RULE 0.7.67: rank by a real log): forward, LF match, resolve - summed with g_msSum
+long g_evalsAt = -1; unsigned long long g_frameAt = 0;   // RECONPOST: DLSS evaluates per frame over the last status second
 // counters (logged with the 1 s status line)
 volatile LONG c_rebuilt = 0, c_noInput = 0, c_noHist = 0, c_noXf = 0, c_histUsed = 0;
 unsigned long long g_frame = 0;
-unsigned long long pix[7]{};   // all, picture gap fill, history, nothing, old fill on nearer, edge fill, LF changed
+unsigned long long pix[9]{};   // all, picture gap fill, history, nothing, old fill on nearer, edge fill, LF changed, moved refused, shine-through
 char g_eyes[40]{}; int g_eyesN = 0;
 char g_why[96] = "off";
 bool g_lensLogged = false;
@@ -460,11 +534,11 @@ bool compile_all() {
     if (FAILED(g_dev->CreateBuffer(&bd, nullptr, &g_cb))) return false;
     D3D11_SAMPLER_DESC sd{}; sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(g_dev->CreateSamplerState(&sd, &g_samp))) return false;
-    D3D11_BUFFER_DESC cd{}; cd.ByteWidth = 32; cd.Usage = D3D11_USAGE_DEFAULT; cd.BindFlags = D3D11_BIND_UNORDERED_ACCESS; cd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_BUFFER_DESC cd{}; cd.ByteWidth = 64; cd.Usage = D3D11_USAGE_DEFAULT; cd.BindFlags = D3D11_BIND_UNORDERED_ACCESS; cd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     if (FAILED(g_dev->CreateBuffer(&cd, nullptr, &g_cnt))) return false;
-    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = 8; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = 16; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
     if (FAILED(g_dev->CreateUnorderedAccessView(g_cnt, &ud, &g_cntUav))) return false;
-    for (auto& s : g_cntStage) { D3D11_BUFFER_DESC st{}; st.ByteWidth = 32; st.Usage = D3D11_USAGE_STAGING; st.CPUAccessFlags = D3D11_CPU_ACCESS_READ; g_dev->CreateBuffer(&st, nullptr, &s); }
+    for (auto& s : g_cntStage) { D3D11_BUFFER_DESC st{}; st.ByteWidth = 64; st.Usage = D3D11_USAGE_STAGING; st.CPUAccessFlags = D3D11_CPU_ACCESS_READ; g_dev->CreateBuffer(&st, nullptr, &s); }
     ID3D11Device1* d1 = nullptr;
     if (SUCCEEDED(g_dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&d1)) && d1) {
         const D3D_FEATURE_LEVEL fl = g_dev->GetFeatureLevel();
@@ -498,7 +572,8 @@ DXGI_FORMAT typeless_of(DXGI_FORMAT f) {   // a copy texture of the depth: the t
 }
 // copy this eye's real frame (picture + depth + camera); makes the copies on the first frame or when a size / format changes
 // (DEPTHSRV lesson: never trust a size-only check - the copies are ours, recreated on any desc change)
-bool keep_real(ID3D11DeviceContext* c, int eye, ID3D11Texture2D* pic, ID3D11Resource* depth, const double V[16], const double P[16]) {
+// RECONPOST ext: pic is the eye's own DLSS output - viewed, not copied (it stays untouched until this eye is drawn again)
+bool keep_real(ID3D11DeviceContext* c, int eye, ID3D11Texture2D* pic, bool ext, ID3D11Resource* depth, const double V[16], const double P[16]) {
     Real& r = g_real[eye];
     D3D11_TEXTURE2D_DESC pd{}; pic->GetDesc(&pd);
     ID3D11Texture2D* dt = nullptr;
@@ -507,32 +582,47 @@ bool keep_real(ID3D11DeviceContext* c, int eye, ID3D11Texture2D* pic, ID3D11Reso
     if (pd.SampleDesc.Count != 1 || dd.SampleDesc.Count != 1) return false;
     const DXGI_FORMAT dsf = depth_srv_format(dd.Format);
     if (dsf == DXGI_FORMAT_UNKNOWN) { static int n = 0; if (n++ < 3) logf("recon: depth format %d not readable", (int)dd.Format); return false; }
-    if (!r.col || r.w != pd.Width || r.h != pd.Height || r.cf != pd.Format || r.dw != dd.Width || r.dh != dd.Height || r.df != dd.Format) {
-        drop(r.colSrv); drop(r.col); drop(r.depSrv); drop(r.dep); r.ok = false;
-        if (!make_tex(pd.Width, pd.Height, pd.Format, D3D11_BIND_SHADER_RESOURCE, &r.col) ||
-            FAILED(g_dev->CreateShaderResourceView(r.col, nullptr, &r.colSrv)) ||
-            !make_tex(dd.Width, dd.Height, typeless_of(dd.Format), D3D11_BIND_SHADER_RESOURCE, &r.dep)) { logf("recon: eye %d copies FAILED (%ux%u f%d, depth %ux%u f%d)", eye, pd.Width, pd.Height, (int)pd.Format, dd.Width, dd.Height, (int)dd.Format); return false; }
+    if (ext && !(pd.BindFlags & D3D11_BIND_SHADER_RESOURCE)) { static int n = 0; if (n++ < 3) logf("recon: the DLSS picture has no shader view - not rebuilt"); return false; }
+    // DEPTHSRV rule: views follow the TEXTURE (the external picture's pointer), never the size alone
+    if (!r.dep || !r.colSrv || (ext ? (r.ext != pic || r.col != nullptr) : (r.ext != nullptr || !r.col)) ||
+        r.w != pd.Width || r.h != pd.Height || r.cf != pd.Format || r.dw != dd.Width || r.dh != dd.Height || r.df != dd.Format) {
+        drop(r.colSrv); drop(r.col); drop(r.depSrv); drop(r.dep); r.ext = nullptr; r.ok = false;
+        const bool colOk = ext ? SUCCEEDED(g_dev->CreateShaderResourceView(pic, nullptr, &r.colSrv))
+                               : (make_tex(pd.Width, pd.Height, pd.Format, D3D11_BIND_SHADER_RESOURCE, &r.col) && SUCCEEDED(g_dev->CreateShaderResourceView(r.col, nullptr, &r.colSrv)));
+        if (!colOk || !make_tex(dd.Width, dd.Height, typeless_of(dd.Format), D3D11_BIND_SHADER_RESOURCE, &r.dep)) { logf("recon: eye %d copies FAILED (%ux%u f%d, depth %ux%u f%d)", eye, pd.Width, pd.Height, (int)pd.Format, dd.Width, dd.Height, (int)dd.Format); return false; }
         D3D11_SHADER_RESOURCE_VIEW_DESC s{}; s.Format = dsf; s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; s.Texture2D.MipLevels = 1;
         if (FAILED(g_dev->CreateShaderResourceView(r.dep, &s, &r.depSrv))) { logf("recon: eye %d depth view FAILED", eye); return false; }
+        if (ext) r.ext = pic;
         r.w = pd.Width; r.h = pd.Height; r.cf = pd.Format; r.dw = dd.Width; r.dh = dd.Height; r.df = dd.Format;
-        logf("recon: eye %d real-frame copies %ux%u f%d, depth %ux%u f%d", eye, pd.Width, pd.Height, (int)pd.Format, dd.Width, dd.Height, (int)dd.Format);
+        logf("recon: eye %d real frame %ux%u f%d (%s), depth %ux%u f%d", eye, pd.Width, pd.Height, (int)pd.Format, ext ? "its DLSS output, viewed" : "copied", dd.Width, dd.Height, (int)dd.Format);
     }
-    c->CopyResource(r.col, pic);
+    if (!ext) c->CopyResource(r.col, pic);
     c->CopyResource(r.dep, depth);
-    memcpy(r.V, V, sizeof(r.V)); memcpy(r.P, P, sizeof(r.P)); r.frame = g_frame; r.ok = true;
+    memcpy(r.V, V, sizeof(r.V)); memcpy(r.P, P, sizeof(r.P)); r.frame = g_frame; r.post = ext; r.ok = true;
     return true;
 }
-bool ensure_out(UINT w, UINT h, DXGI_FORMAT f) {
-    if (g_out[0] && g_ow == w && g_oh == h && g_of == f) return true;
-    for (int e = 0; e < 2; ++e) { drop(g_outUav[e]); drop(g_out[e]); drop(g_odUav[e]); drop(g_od[e]); }
-    for (int e = 0; e < 2; ++e) {
-        if (!make_tex(w, h, f, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &g_out[e]) || FAILED(g_dev->CreateUnorderedAccessView(g_out[e], nullptr, &g_outUav[e])) ||
-            !make_tex(w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &g_od[e]) || FAILED(g_dev->CreateUnorderedAccessView(g_od[e], nullptr, &g_odUav[e]))) {
-            logf("recon: output textures %ux%u f%d FAILED", w, h, (int)f); g_ow = 0; return false;
-        }
+// withDepth: the rebuilt eye's own depth (R32F) too - only before DLSS (its DLSS + camera motion need it); RECONPOST has no use for it
+// The depth textures are never dropped by a post switch: the rebuilt eye's DLSS slot still names g_od (weak) until that eye's next render
+// notes the game's depth again - a released texture there could be read by its next evaluate.
+UINT g_odw = 0, g_odh = 0;
+bool ensure_out(UINT w, UINT h, DXGI_FORMAT f, bool withDepth) {
+    if (!(g_out[0] && g_ow == w && g_oh == h && g_of == f)) {
+        for (int e = 0; e < 2; ++e) { drop(g_outUav[e]); drop(g_out[e]); }
+        for (int e = 0; e < 2; ++e)
+            if (!make_tex(w, h, f, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &g_out[e]) || FAILED(g_dev->CreateUnorderedAccessView(g_out[e], nullptr, &g_outUav[e]))) {
+                logf("recon: output textures %ux%u f%d FAILED", w, h, (int)f); g_ow = 0; return false;
+            }
+        g_ow = w; g_oh = h; g_of = f;
+        logf(withDepth ? "recon: rebuilt eye %ux%u f%d before DLSS (+ its own depth R32F)" : "recon: rebuilt eye %ux%u f%d from the drawn eye's DLSS picture (post)", w, h, (int)f);
     }
-    g_ow = w; g_oh = h; g_of = f;
-    logf("recon: rebuilt eye %ux%u f%d before DLSS (+ its own depth R32F)", w, h, (int)f);
+    if (withDepth && !(g_od[0] && g_odw == w && g_odh == h)) {
+        for (int e = 0; e < 2; ++e) { drop(g_odUav[e]); drop(g_od[e]); }
+        for (int e = 0; e < 2; ++e)
+            if (!make_tex(w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &g_od[e]) || FAILED(g_dev->CreateUnorderedAccessView(g_od[e], nullptr, &g_odUav[e]))) {
+                logf("recon: rebuilt-eye depth %ux%u FAILED", w, h); g_odw = 0; return false;
+            }
+        g_odw = w; g_odh = h;
+    }
     return true;
 }
 bool ensure_key(UINT w, UINT h) {
@@ -554,22 +644,30 @@ void read_back(ID3D11DeviceContext* c) {
         D3D11_MAPPED_SUBRESOURCE m{};
         if (SUCCEEDED(c->Map(g_cntStage[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) && m.pData) {
             const unsigned* v = (const unsigned*)m.pData;
-            for (int k = 0; k < 7; ++k) pix[k] += v[k];
+            for (int k = 0; k < 9; ++k) pix[k] += v[k];
             c->Unmap(g_cntStage[i], 0); g_stagePending[i] = false;
         }
     }
     for (auto& q : g_tq) {
         if (!q.pending) continue;
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{}; UINT64 a = 0, b = 0;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{}; UINT64 a = 0, b = 0, f = 0, l = 0;
         if (c->GetData(q.dj, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
-        if (c->GetData(q.a, &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || c->GetData(q.b, &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        if (c->GetData(q.a, &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || c->GetData(q.b, &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+            c->GetData(q.f, &f, sizeof(f), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || c->GetData(q.l, &l, sizeof(l), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
         q.pending = false;
-        if (!dj.Disjoint && dj.Frequency && b > a) { g_msSum += (double)(b - a) * 1000.0 / (double)dj.Frequency; ++g_msN; }
+        if (!dj.Disjoint && dj.Frequency && b > a) {
+            const double k = 1000.0 / (double)dj.Frequency;
+            g_msSum += (double)(b - a) * k; ++g_msN;
+            if (f >= a && l >= f && b >= l) { g_msPass[0] += (double)(f - a) * k; g_msPass[1] += (double)(l - f) * k; g_msPass[2] += (double)(b - l) * k; }   // RECONPOST: per pass
+        }
     }
 }
 } // namespace
 
 bool akn_recon_on() { return g_on != 0; }
+bool akn_recon_post_on() { return g_post != 0; }
+extern "C" __declspec(dllexport) int akn_recon_preset() { return (int)g_preset; }   // RECONPOST: for the panel (akn_query): 0 Custom, 1 Best picture, 2 Balanced, 3 Fastest
+extern "C" __declspec(dllexport) int akn_recon_post() { return (int)g_post; }       // RECONPOST: 1 = DLSS once per frame (the rebuilt eye from the DLSS picture)
 void akn_recon_set(int on) { g_on = on ? 1 : 0; g_eyesN = 0; g_eyes[0] = 0; g_lensLogged = false; for (auto& r : g_real) r.ok = false; logf("recon: %s", g_on ? "ON (one eye drawn per frame, the other rebuilt before DLSS)" : "off (native stereo)"); }
 int  akn_recon_det() { return g_det; }
 void akn_recon_why(const char* why) { if (why && strcmp(why, g_why)) { strncpy_s(g_why, why, _TRUNCATE); logf("recon: %s", why); } }
@@ -578,33 +676,44 @@ void akn_recon_forget() { for (auto& r : g_real) r.ok = false; }
 // The drawn eye's picture (render size, jittered, before DLSS) + its depth -> the other eye rebuilt at the same size into its own
 // jittered lens (same jitter), plus its own depth. Vd/Pd: drawn eye's view + jittered lens; Vo/Po: the other eye's view + jittered
 // lens (row-vector UE3 matrices, translation in the view). Also keeps the drawn eye's real frame as its history.
-bool akn_recon_build(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* pic, ID3D11Resource* depth, const float* Vd, const float* Pd, const float* Vo, const float* Po,
-                     ID3D11Texture2D** outCol, ID3D11Resource** outDepth)
+namespace {
+// One rebuild. post 0 (before DLSS): pic = the drawn eye's render-size jittered picture (copied: the window buffer has no view),
+// PdJ = PdU = its jittered lens, Po = the other eye's lens with the SAME jitter, + the rebuilt eye's own depth.
+// post 1 (RECONPOST, Invisible_Infill ch. 6): pic = the drawn eye's DLSS OUTPUT (headset size, no jitter, viewed not copied); the
+// depth stays at render size and jittered -> the key map is the depth's size (rk = depth width / picture width); points are lifted
+// from the depth with the JITTERED lens PdJ, the picture is read through the UN-jittered lens PdU; Po = the other eye's un-jittered
+// lens; no depth out (nothing DLSS's the rebuilt eye). The rebuilt eye's history = its own last DLSS output (its last real frame).
+bool build_eye(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* pic, bool post, ID3D11Resource* depth, const float* Vd, const float* PdJ, const float* PdU,
+               const float* Vo, const float* Po, ID3D11Texture2D** outCol, ID3D11Resource** outDepth)
 {
-    *outCol = nullptr; *outDepth = nullptr;
+    *outCol = nullptr; if (outDepth) *outDepth = nullptr;
     if (!g_on || drawn < 0 || drawn > 1 || !c || !pic || !depth) { InterlockedIncrement(&c_noInput); return false; }
     if (!g_dev) c->GetDevice(&g_dev);   // kept for the session (the game's device)
     if (!compile_all()) return false;
     ++g_frame;
     if (g_eyesN < 32) { g_eyes[g_eyesN++] = drawn ? 'R' : 'L'; g_eyes[g_eyesN] = 0; }
     const int other = drawn ^ 1;
-    double VD[16], PD[16], VO[16], PO[16];
-    for (int i = 0; i < 16; ++i) { VD[i] = Vd[i]; PD[i] = Pd[i]; VO[i] = Vo[i]; PO[i] = Po[i]; }
-    if (!keep_real(c, drawn, pic, depth, VD, PD)) { InterlockedIncrement(&c_noInput); return false; }
+    double VD[16], PD[16], PDU[16], VO[16], PO[16];
+    for (int i = 0; i < 16; ++i) { VD[i] = Vd[i]; PD[i] = PdJ[i]; PDU[i] = PdU[i]; VO[i] = Vo[i]; PO[i] = Po[i]; }
+    if (!keep_real(c, drawn, pic, post, depth, VD, PDU)) { InterlockedIncrement(&c_noInput); return false; }
     const Real& d = g_real[drawn]; const Real& h = g_real[other];
     if (d.cf != DXGI_FORMAT_R8G8B8A8_UNORM && d.cf != DXGI_FORMAT_B8G8R8A8_UNORM && d.cf != DXGI_FORMAT_R10G10B10A2_UNORM && d.cf != DXGI_FORMAT_R16G16B16A16_FLOAT)
     { static int n = 0; if (n++ < 3) logf("recon: picture format %d has no typed UAV store - not rebuilt", (int)d.cf); InterlockedIncrement(&c_noInput); return false; }
-    if (d.dw != d.w || d.dh != d.h) { static int n = 0; if (n++ < 3) logf("recon: depth %ux%u differs from the picture %ux%u - not rebuilt", d.dw, d.dh, d.w, d.h); InterlockedIncrement(&c_noInput); return false; }
-    const bool hist = g_history && h.ok && h.frame + 3 >= g_frame && h.w == d.w && h.h == d.h;
+    if (!post && (d.dw != d.w || d.dh != d.h)) { static int n = 0; if (n++ < 3) logf("recon: depth %ux%u differs from the picture %ux%u - not rebuilt", d.dw, d.dh, d.w, d.h); InterlockedIncrement(&c_noInput); return false; }
+    if (post) {   // the depth must be exactly the drawn (DLSS input) area, and never larger than the picture
+        UINT rw = 0, rh = 0; akn_dlss_render_size(drawn, rw, rh);
+        if (d.dw != rw || d.dh != rh || d.dw > d.w || d.dh > d.h) { static int n = 0; if (n++ < 3) logf("recon post: depth %ux%u is not the drawn area %ux%u (picture %ux%u) - not rebuilt", d.dw, d.dh, rw, rh, d.w, d.h); InterlockedIncrement(&c_noInput); return false; }
+    }
+    const bool hist = g_history && h.ok && h.post == post && h.frame + 3 >= g_frame && h.w == d.w && h.h == d.h;
     InterlockedIncrement(hist ? &c_histUsed : &c_noHist);
-    if (!ensure_out(d.w, d.h, d.cf) || !ensure_key(d.dw, d.dh) || !ensure_lf(d.w, d.h)) { InterlockedIncrement(&c_noInput); return false; }
+    if (!ensure_out(d.w, d.h, d.cf, !post) || !ensure_key(d.dw, d.dh) || !ensure_lf(d.w, d.h)) { InterlockedIncrement(&c_noInput); return false; }
 
     // matrices in double, world relative to the drawn eye (UE3 world coordinates are ~1e5 units)
     double pd[3], po[3]; eye_pos(VD, pd); eye_pos(VO, po);
-    double VPd[16], W2O[16], C2W[16], iW2O[16], O2D[16], O2H[16]{}, H2O[16]{};
-    vp_rel(VD, PD, pd, VPd); vp_rel(VO, PO, pd, W2O);
+    double VPd[16], VPdU[16], W2O[16], C2W[16], iW2O[16], O2D[16], O2H[16]{}, H2O[16]{};
+    vp_rel(VD, PD, pd, VPd); vp_rel(VD, PDU, pd, VPdU); vp_rel(VO, PO, pd, W2O);
     if (!inv4(VPd, C2W) || !inv4(W2O, iW2O)) { InterlockedIncrement(&c_noXf); return false; }
-    mul4(iW2O, VPd, O2D);
+    mul4(iW2O, VPdU, O2D);   // the picture's lens (post 0: = the depth's)
     bool histOk = false; double PH[16];
     if (hist) {
         double VPh[16], iVPh[16]; vp_rel(h.V, h.P, pd, VPh);
@@ -623,24 +732,69 @@ bool akn_recon_build(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* pic, ID
     cb[80] = (float)d.dw; cb[81] = (float)d.dh; cb[82] = 1.0f / d.dw; cb[83] = 1.0f / d.dh;
     cb[84] = (float)d.w; cb[85] = (float)d.h; cb[86] = 1.0f / d.w; cb[87] = 1.0f / d.h;
     cb[88] = (float)a; cb[89] = (float)b;
-    cb[90] = std::fmax(4.0f, g_reach * (float)d.dw / 1920.0f); cb[91] = histOk ? 1.0f : 0.0f;
+    {   // gap search reach (key px). FPARMS: the gap beside a surface at nearcm is sep x focal / nearcm wide (AK: 6.4 cm eyes,
+        // focal ~630 px at 1520 wide -> an arm at 25 cm leaves ~160 px; the fixed 51 px found only the arm's side, which then
+        // counted as the background - its old pixels and colours filled the gap = the ghost arm). Never below the old reach,
+        // at most a third of the picture.
+        float r = std::fmax(4.0f, g_reach * (float)d.dw / 1920.0f);
+        if (g_nearcm > 0) {
+            const double f = std::fabs(PO[0]) * d.dw * 0.5, nearU = g_nearcm * (double)g_unitM / 100.0;
+            if (nearU > 0) r = (float)std::fmin(std::fmax((double)r, sep * f / nearU), d.dw / 3.0);
+        }
+        cb[90] = std::floor(r); g_reachPx = cb[90];
+    }
+    cb[91] = histOk ? 1.0f : 0.0f;
     cb[92] = (float)ah; cb[93] = (float)bh; cb[94] = (float)(histOk ? h.dw : 1); cb[95] = (float)(histOk ? h.dh : 1);
     cb[96] = (float)g_debug; cb[97] = 0.0f; cb[98] = g_edge ? 1.0f : 0.0f; cb[99] = g_hole ? 1.0f : 0.0f;
     const bool counting = (g_frame % 30) == 0;
-    cb[100] = counting ? 1.0f : 0.0f; cb[101] = g_lfon ? 1.0f : 0.0f; cb[102] = (g_lfon && histOk) ? 1.0f : 0.0f; cb[103] = 1.0f;
+    cb[100] = counting ? 1.0f : 0.0f; cb[101] = g_lfon ? 1.0f : 0.0f; cb[102] = (g_lfon && histOk) ? 1.0f : 0.0f; cb[103] = post ? 0.0f : 1.0f;   // post: no depth out
     cb[104] = (float)g_gapfill; cb[105] = (float)g_rim; cb[106] = 1e-20f;   // RIM: the H7 rule (every much-nearer edge), JJ-approved in Odyssey
     cb[108] = g_lfnear ? 1.0f : 0.0f; cb[109] = (float)g_clean; cb[110] = g_histsharp * 0.01f; cb[111] = (float)g_unitM;
     cb[112] = g_edgefill ? 1.0f : 0.0f; cb[113] = 0.02f; cb[114] = (float)g_guard; cb[115] = g_depthRev ? 1.0f : 0.0f;
-    {   // edge fill period: how far the rebuilt eye sees past the drawn view's side, from the two lenses (at least 2 %)
-        const double wD = 2.0 / std::fabs(PD[0]), cD = -PD[8] / std::fabs(PD[0]), wO = 2.0 / std::fabs(PO[0]), cO = -PO[8] / std::fabs(PO[0]);
-        const double lD = cD - wD * 0.5, rD = cD + wD * 0.5, lO = cO - wO * 0.5, rO = cO + wO * 0.5;
-        double over = std::fmax((rO - rD) / wD, (lD - lO) / wD);
+    cb[116] = g_moved ? 1.0f : 0.0f; cb[117] = g_shine ? 1.0f : 0.0f;
+    // RECONPOST: the history's landing test in rebuilt-eye px = 0.75 px of the history's depth (its depth is render size, the picture
+    // headset size); exactly the old 0.75 before DLSS (all one size)
+    cb[118] = 0.75f * (histOk && h.dw > 0 ? std::fmax(1.0f, (float)d.w / (float)h.dw) : 1.0f);
+    {   // edge fill period: how far the rebuilt eye sees past the drawn view's side (at least 2 %). LENSPAIR: from the full matrices
+        // (lens AND turn of each eye - the eyes may have different lenses, "other eye's edge drawn" m < 1): the rebuilt eye's left / right
+        // edge at infinity (ndc z = a) taken into the drawn picture's uv; the old formula compared lens centres only (same turn assumed)
+        double over = 0.0;
+        for (int s = -1; s <= 1; s += 2) {
+            const double v[4] = { (double)s, 0.0, a, 1.0 };
+            double cc[4]; for (int j = 0; j < 4; ++j) cc[j] = v[0] * O2D[j] + v[1] * O2D[4 + j] + v[2] * O2D[8 + j] + v[3] * O2D[12 + j];
+            if (cc[3] <= 1e-9) continue;
+            const double xd = cc[0] / cc[3];
+            over = std::fmax(over, s > 0 ? (xd - 1.0) * 0.5 : (-1.0 - xd) * 0.5);
+        }
         cb[113] = (float)std::fmax(0.02, over * 1.03);
+    }
+    // LENSPAIR: history uv per this eye's uv (the history = this eye's own last frame, kept with its own lens then)
+    cb[120] = histOk && std::fabs(PO[0]) > 1e-9 ? (float)(std::fabs(PH[0] / PO[0])) : 1.0f;
+    cb[121] = histOk && std::fabs(PO[5]) > 1e-9 ? (float)(std::fabs(PH[5] / PO[5])) : 1.0f;
+    {   // LENSPAIR log: both eyes' lens tangents (l r u d) + the rebuilt eye's turn from the drawn eye, once per change
+        auto tans = [](const double P[16], double t[4]) { t[0] = (-1.0 - P[8]) / P[0]; t[1] = (1.0 - P[8]) / P[0]; t[2] = (1.0 - P[9]) / P[5]; t[3] = (-1.0 - P[9]) / P[5]; };
+        static double s_last[2][4]{}; static double s_turn[2]{};
+        double tD[4], tO[4]; tans(PDU, tD); tans(PO, tO);
+        // the rebuilt eye's forward (row-vector view: world axis k of the view's z = V[k*4+2]) in the drawn eye's frame
+        const double fO[3] = { VO[2], VO[6], VO[10] };
+        const double xr = fO[0] * VD[0] + fO[1] * VD[4] + fO[2] * VD[8], yu = fO[0] * VD[1] + fO[1] * VD[5] + fO[2] * VD[9], zf = fO[0] * VD[2] + fO[1] * VD[6] + fO[2] * VD[10];
+        const double yaw = std::atan2(xr, zf) * 57.29578, pitch = std::atan2(yu, std::sqrt(xr * xr + zf * zf)) * 57.29578;
+        double* lD = s_last[drawn]; double* lO = s_last[other];
+        bool ch = false;
+        for (int k = 0; k < 4; ++k) if (std::fabs(lD[k] - tD[k]) > 2e-3 || std::fabs(lO[k] - tO[k]) > 2e-3) ch = true;
+        if (std::fabs(s_turn[0] - (drawn ? -yaw : yaw)) > 0.2 || std::fabs(s_turn[1] - (drawn ? -pitch : pitch)) > 0.2) ch = true;
+        if (ch) {
+            for (int k = 0; k < 4; ++k) { lD[k] = tD[k]; lO[k] = tO[k]; }
+            s_turn[0] = drawn ? -yaw : yaw; s_turn[1] = drawn ? -pitch : pitch;
+            logf("recon: lenses (tan l r u d) drawn %c %.3f %.3f %.3f %.3f | rebuilt %c %.3f %.3f %.3f %.3f | rebuilt eye turned yaw %.2f pitch %.2f deg from the drawn | edge strip %.3f of the drawn width%s",
+                 drawn ? 'R' : 'L', tD[0], tD[1], tD[2], tD[3], other ? 'R' : 'L', tO[0], tO[1], tO[2], tO[3], yaw, pitch, cb[113], post ? " (post)" : "");
+        }
     }
     read_back(c);
     Tq& tq = g_tq[g_tqI++ & 3];
-    if (!tq.dj) { D3D11_QUERY_DESC qd{ D3D11_QUERY_TIMESTAMP_DISJOINT, 0 }; g_dev->CreateQuery(&qd, &tq.dj); qd.Query = D3D11_QUERY_TIMESTAMP; g_dev->CreateQuery(&qd, &tq.a); g_dev->CreateQuery(&qd, &tq.b); }
-    const bool timing = tq.dj && tq.a && tq.b && !tq.pending;
+    if (!tq.dj) { D3D11_QUERY_DESC qd{ D3D11_QUERY_TIMESTAMP_DISJOINT, 0 }; g_dev->CreateQuery(&qd, &tq.dj); qd.Query = D3D11_QUERY_TIMESTAMP; g_dev->CreateQuery(&qd, &tq.a); g_dev->CreateQuery(&qd, &tq.b);
+                  g_dev->CreateQuery(&qd, &tq.f); g_dev->CreateQuery(&qd, &tq.l); }
+    const bool timing = tq.dj && tq.a && tq.b && tq.f && tq.l && !tq.pending;
     ID3D11DeviceContext1* c1 = nullptr; ID3DDeviceContextState* prev = nullptr;
     if (g_state && SUCCEEDED(c->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&c1)) && c1) c1->SwapDeviceContextState(g_state, &prev);
     if (timing) { c->Begin(tq.dj); c->End(tq.a); }
@@ -649,11 +803,12 @@ bool akn_recon_build(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* pic, ID
     c->ClearUnorderedAccessViewUint(g_keyUav, clearKey);
     if (counting) c->ClearUnorderedAccessViewUint(g_cntUav, zero4);
     ID3D11ShaderResourceView* srvs[5]{ d.depSrv, d.colSrv, histOk ? h.depSrv : nullptr, histOk ? h.colSrv : nullptr, g_lfSrv };
-    ID3D11UnorderedAccessView* uavs[5]{ g_keyUav, g_outUav[other], g_cntUav, nullptr, g_odUav[other] };
+    ID3D11UnorderedAccessView* uavs[5]{ g_keyUav, g_outUav[other], g_cntUav, nullptr, post ? nullptr : g_odUav[other] };
     c->CSSetConstantBuffers(0, 1, &g_cb); c->CSSetSamplers(0, 1, &g_samp);
     c->CSSetShader(g_cs[0], nullptr, 0);   // 8: forward splat
     c->CSSetShaderResources(0, 2, srvs); c->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     c->Dispatch((d.dw + 15) / 16, (d.dh + 7) / 8, 1);
+    if (timing) c->End(tq.f);   // RECONPOST: per-pass times (forward | LF match | resolve)
     if (cb[102] > 0.5f) {   // 10.1: low-frequency match map
         ID3D11UnorderedAccessView* lu[4]{ g_keyUav, nullptr, nullptr, g_lfUav };
         c->CSSetShaderResources(0, 4, srvs); c->CSSetUnorderedAccessViews(0, 4, lu, nullptr);
@@ -662,6 +817,7 @@ bool akn_recon_build(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* pic, ID
         ID3D11UnorderedAccessView* none[4]{};
         c->CSSetUnorderedAccessViews(0, 4, none, nullptr);
     }
+    if (timing) c->End(tq.l);
     c->CSSetShaderResources(0, 5, srvs); c->CSSetUnorderedAccessViews(0, 5, uavs, nullptr);   // 9: resolve
     c->CSSetShader(g_cs[1], nullptr, 0);
     c->Dispatch((d.w + 7) / 8, (d.h + 7) / 8, 1);
@@ -671,25 +827,71 @@ bool akn_recon_build(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* pic, ID
     if (timing) { c->End(tq.b); c->End(tq.dj); tq.pending = true; }
     if (c1) { if (prev) { c1->SwapDeviceContextState(prev, nullptr); prev->Release(); } c1->Release(); }
     InterlockedIncrement(&c_rebuilt);
-    *outCol = g_out[other]; *outDepth = g_od[other];
+    *outCol = g_out[other]; if (outDepth) *outDepth = post ? nullptr : g_od[other];
     return true;
+}
+} // namespace
+
+bool akn_recon_build(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* pic, ID3D11Resource* depth, const float* Vd, const float* Pd, const float* Vo, const float* Po,
+                     ID3D11Texture2D** outCol, ID3D11Resource** outDepth)
+{
+    *outDepth = nullptr;
+    return build_eye(c, drawn, pic, false, depth, Vd, Pd, Pd, Vo, Po, outCol, outDepth);
+}
+// RECONPOST: dlssPic = the drawn eye's DLSS output (headset size); PdJ its jittered lens (what the depth was drawn with), PdU the same
+// lens without the jitter (the DLSS picture's); Po the other eye's lens WITHOUT jitter. Returns the rebuilt eye at headset size.
+bool akn_recon_build_post(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* dlssPic, ID3D11Resource* depth, const float* Vd, const float* PdJ, const float* PdU,
+                          const float* Vo, const float* Po, ID3D11Texture2D** outCol)
+{
+    return build_eye(c, drawn, dlssPic, true, depth, Vd, PdJ, PdU, Vo, Po, outCol, nullptr);
 }
 
 // one status line a second (probe.cpp's 1 s block)
 const char* akn_recon_diag()
 {
-    static char s[700];
+    static char s[1200];
     const double tot = pix[0] ? (double)pix[0] : 1.0;
     const double ms = g_msN ? g_msSum / g_msN : 0.0;
-    snprintf(s, sizeof(s), "RECON %s (%s) | rebuilt %ld (%.2f ms GPU), no input %ld, no history %ld, no matrices %ld | of the rebuilt eye: drawn eye moved %.2f %% "
-             "(LF-changed %.2f %%), own last frame %.2f %%, gap fill beside %.2f %% (on a nearer surface %.3f %%), edge fill %.2f %%, nothing %.3f %% | eyes %s",
+    // RECONPOST: DLSS evaluates per rebuilt frame (2 before DLSS, 1 in post) + the rebuild's passes, for the A/B from the log
+    const long ev = akn_dlss_evals_total();
+    const double evPer = (g_evalsAt >= 0 && g_frame > g_frameAt) ? (double)(ev - g_evalsAt) / (double)(g_frame - g_frameAt) : 0.0;
+    g_evalsAt = ev; g_frameAt = g_frame;
+    static const char* const kPreset[4] = { "Custom", "Best picture", "Balanced", "Fastest" };
+    int k = snprintf(s, sizeof(s), "RECONPOST post %ld, preset %ld (%s), DLSS evaluates per frame %.2f, rebuild ms %.2f (forward %.2f, LF match %.2f, resolve %.2f) | ",
+                     g_post, g_preset, kPreset[g_preset & 3], evPer, ms, g_msN ? g_msPass[0] / g_msN : 0.0, g_msN ? g_msPass[1] / g_msN : 0.0, g_msN ? g_msPass[2] / g_msN : 0.0);
+    for (auto& p : g_msPass) p = 0;
+    if (k < 0 || k >= (int)sizeof(s)) k = 0;
+    snprintf(s + k, sizeof(s) - k, "RECON %s (%s) | rebuilt %ld (%.2f ms GPU), no input %ld, no history %ld, no matrices %ld | of the rebuilt eye: drawn eye moved %.2f %% "
+             "(LF-changed %.2f %%), own last frame %.2f %%, gap fill beside %.2f %% (on a nearer surface %.3f %%), edge fill %.2f %%, nothing %.3f %% | "
+             "FPARMS: gap reach %.0f px (nearcm %ld), old pixels refused as moved away %.3f %% (moved %ld), shine-through re-taken %.3f %% (shine %ld) | eyes %s",
              g_on ? "on" : "off", g_why, c_rebuilt, ms, c_noInput, c_noHist, c_noXf,
              100.0 * (pix[0] - pix[1] - pix[2] - pix[3]) / tot, 100.0 * pix[6] / tot, 100.0 * pix[2] / tot, 100.0 * pix[1] / tot, 100.0 * pix[4] / tot,
-             100.0 * pix[5] / tot, 100.0 * pix[3] / tot, g_eyes);
+             100.0 * pix[5] / tot, 100.0 * pix[3] / tot, g_reachPx, g_nearcm, 100.0 * pix[7] / tot, g_moved, 100.0 * pix[8] / tot, g_shine, g_eyes);
     g_msSum = 0; g_msN = 0; for (auto& p : pix) p = 0; g_eyesN = 0; g_eyes[0] = 0;
     return s;
 }
 
+namespace {
+// RECONPOST presets (Invisible_Infill RULE 0.7.72: a preset changes only settings measured for cost; never a correctness fix
+// (moved / shine / nearcm / rim / clean / gapfill stay as set); never the DLSS quality or the render size)
+struct PresetRow { const char* name; LONG post, histsharp, lf, edgefill, history; };
+const PresetRow kPresets[4] = {
+    { "Custom", -1, -1, -1, -1, -1 },
+    { "Best picture", 0, 100, 1, 1, 1 },   // today's path: both eyes DLSS'd, all detail on
+    { "Balanced", 1, 100, 1, 1, 1 },       // DLSS once per frame (post), all detail on
+    { "Fastest", 1, 0, 0, 1, 1 },          // post + no sharp history read (resolve -6 % lab) + no LF match pass (~-1 % lab)
+};
+bool preset_key(const char* k) { return !strcmp(k, "post") || !strcmp(k, "histsharp") || !strcmp(k, "lf") || !strcmp(k, "edgefill") || !strcmp(k, "history"); }
+void apply_preset(int p)
+{
+    p = p < 0 ? 0 : p > 3 ? 3 : p;
+    if (p == 0) { g_preset = 0; logf("recon: preset 0 'Custom' - every switch stays as set (post %ld, histsharp %ld, lf %ld, edgefill %ld, history %ld)", g_post, g_histsharp, g_lfon, g_edgefill, g_history); return; }
+    const PresetRow& r = kPresets[p];
+    g_post = r.post; g_histsharp = r.histsharp; g_lfon = r.lf; g_edgefill = r.edgefill; g_history = r.history; g_preset = p;
+    logf("recon: preset %d '%s' set: post %ld (%s), histsharp %ld, lf %ld, edgefill %ld, history %ld (DLSS quality and render size not touched)",
+         p, r.name, r.post, r.post ? "DLSS once per frame" : "DLSS on both eyes", r.histsharp, r.lf, r.edgefill, r.history);
+}
+}
 bool akn_recon_cmd(const char* line)
 {
     if (strncmp(line, "recon", 5) != 0) return false;
@@ -697,12 +899,20 @@ bool akn_recon_cmd(const char* line)
     char key[24] = ""; int v = 0;
     if (sscanf_s(a, "%d", &v) == 1) { akn_recon_set(v); return true; }
     if (sscanf_s(a, "%23s %d", key, (unsigned)sizeof(key), &v) != 2) { logf("recon: usage 'recon 0|1' or 'recon <key> N'"); return true; }
+    if (!strcmp(key, "preset")) { apply_preset(v); return true; }   // RECONPOST
     struct { const char* k; volatile LONG* p; int lo, hi; } t[] = {
+        {"post", &g_post, 0, 1},   // RECONPOST (the render thread resets DLSS + both eyes' histories when it changes)
         {"gapfill", &g_gapfill, 0, 3}, {"rim", &g_rim, 0, 16}, {"debug", &g_debug, 0, 2}, {"history", &g_history, 0, 1}, {"edge", &g_edge, 0, 1},
         {"hole", &g_hole, 0, 1}, {"lf", &g_lfon, 0, 1}, {"reach", &g_reach, 4, 256}, {"lfnear", &g_lfnear, 0, 1}, {"clean", &g_clean, 0, 2},
         {"histsharp", &g_histsharp, 0, 100}, {"edgefill", &g_edgefill, 0, 1}, {"guard", &g_guard, 0, 4}, {"det", &g_det, 0, 1},
-        {"unitm", &g_unitM, 1, 10000}, {"depthrev", &g_depthRev, 0, 1} };
-    for (auto& e : t) if (!strcmp(key, e.k)) { *e.p = v < e.lo ? e.lo : v > e.hi ? e.hi : v; logf("recon: %s = %ld", e.k, *e.p); return true; }
+        {"unitm", &g_unitM, 1, 10000}, {"depthrev", &g_depthRev, 0, 1},
+        {"nearcm", &g_nearcm, 0, 200}, {"moved", &g_moved, 0, 1}, {"shine", &g_shine, 0, 1} };
+    for (auto& e : t) if (!strcmp(key, e.k)) {
+        const LONG was = *e.p;
+        *e.p = v < e.lo ? e.lo : v > e.hi ? e.hi : v; logf("recon: %s = %ld", e.k, *e.p);
+        if (g_preset && preset_key(e.k) && *e.p != was) { g_preset = 0; logf("recon: preset -> 0 'Custom' (%s changed by hand)", e.k); }   // RECONPOST
+        return true;
+    }
     logf("recon: unknown key '%s'", key);
     return true;
 }
@@ -711,11 +921,12 @@ void akn_recon_load(const char* buf)
 {
     if (!buf) return;
     if (strstr(buf, "\nstereo=recon") || !strncmp(buf, "stereo=recon", 12)) g_on = 1;
-    static const char* keys[] = { "gapfill", "rim", "history", "lf", "edgefill", "det", "debug" };
+    // RECONPOST: post and histsharp too; recon_preset= LAST (a preset other than 0 sets its switches over the single keys)
+    static const char* keys[] = { "gapfill", "rim", "history", "lf", "edgefill", "det", "debug", "nearcm", "moved", "shine", "post", "histsharp", "preset" };
     for (const char* k : keys) {
         char pat[40]; snprintf(pat, sizeof(pat), "\nrecon_%s=", k);
         const char* p = strstr(buf, pat);
         if (p) { char cmd[48]; snprintf(cmd, sizeof(cmd), "recon %s %d", k, atoi(p + strlen(pat))); akn_recon_cmd(cmd); }
     }
-    logf("recon: at start %s (akvr_settings.ini stereo=)", g_on ? "ON" : "off");
+    logf("recon: at start %s (akvr_settings.ini stereo=), post %ld, preset %ld", g_on ? "ON" : "off", g_post, g_preset);
 }

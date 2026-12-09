@@ -404,6 +404,31 @@ bool g_scrQuadNow = false;      // this frame's screen is the quad (eye pictures
 XrCompositionLayerQuad g_scrQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
 XrCompositionLayerQuad g_scrQuadL{XR_TYPE_COMPOSITION_LAYER_QUAD}, g_scrQuadR{XR_TYPE_COMPOSITION_LAYER_QUAD};
 ID3D11PixelShader *g_scrPSdec = nullptr;   // display values -> linear, for an sRGB headset image (it encodes them back)
+// BIGSCREEN3D 2026-12-10 (JJ: "yes, add the 3D big screen to both"; design ac4vr/WINDOW_PORT_SPEC.md, memory
+// big-screen-lean-default-on): with "Play on a big screen now" in engine stereo, each eye sees its OWN picture on the screen.
+// The game camera stays still (head turns never reach it); AKN renders each eye through the window lens (WINDOWVIEW: the game's
+// own horizontal view, zero parallax at the screen distance) as ONE centred covering lens for both eyes (AK's light culling
+// needs a centred lens - TURNEDEYE) and AKVR cuts each eye's window out of it (uv) and draws it onto the screen's four room
+// corners through that eye's real view (AC4 window_compose; same drawing as SCREENROOM). Lean (WINDOWLEAN): the head centre's
+// move from where the screen was placed, in the screen's frame, scaled to the shown scene, moves the game camera (camera.cpp)
+// and each eye's window. Off = today's flat screen exactly. Settings screen3d, screenlean, screen3ddist; live: akvr_command.txt.
+bool g_screen3d = true;          // setting screen3d (default ON)
+bool g_screenLean = true;        // setting screenlean (default ON, memory big-screen-lean-default-on)
+float g_s3dDistM = 3.0f;         // setting screen3ddist: the 3D screen's distance (m); its width keeps the flat screen's angle
+int g_s3dHud = 1;                // command screen3dhud: 0 = the old floating-screen HUD, 1 = one quad on the screen (cut to it), 2 = whole sheet
+float g_s3dCoverM = 0.2f;        // command screen3dcover: the lean (room m) the fixed render lens covers; 0 = the lens follows every lean
+bool g_s3dWant = false;          // this frame: big screen + engine stereo + screen3d (frame_begin decides)
+bool g_s3dNow = false;           // the eye pictures hold the 3D screen (the views loop declares g_s3dHead's eyes)
+bool g_s3dPlaced = false;        // g_s3dSeat taken (switching on, recentre)
+XrPosef g_s3dSeat{};             // level head pose the screen was placed from; the screen hangs g_s3dC ahead of it
+XrPosef g_s3dHead{};             // the head pose the eye pictures were drawn from
+float g_s3dC = 3.0f, g_s3dHW = 1.0f, g_s3dHH = 0.56f;   // this frame's distance, half width, half height (room metres)
+float g_s3dUv[2][4] = {};        // per eye: the window inside that eye's picture (u0 v0 du dv)
+float g_s3dHudUv[4] = {0, 0, 1, 1};   // the window from the seat itself (HUD sheet cut)
+bool g_s3dLensOk = false;
+int g_s3dMiss = 0;               // frames without a fresh pair while the 3D screen shows (the last picture is kept up to 30)
+long g_s3dDraws = 0, g_s3dFails = 0;
+volatile float g_s3dLean[3] = {0, 0, 0}; volatile bool g_s3dLeanOk = false;   // camera.cpp reads it (game thread)
 // The main menu runs a live 3D camera exactly like gameplay, so the detector calls it
 // GAMEPLAY. But its place in the sequence is fixed: boot/splash (screen) -> main
 // menu (camera live) -> loading screen -> game. So the FIRST camera-live stretch after
@@ -498,6 +523,22 @@ void mode_log(const char *what) {
     if (!t) { HMODULE m = GetModuleHandleW(L"XINPUT9_1_0.dll"); f = m ? (DumpFn)GetProcAddress(m, "akn_hudring_dump") : nullptr; t = m != nullptr; }
     if (f) f(what, 300);
   }
+}
+
+// BIGSCREEN3D: full lines into akvr_captures\akvr_bigscreen3d.txt (flushed at once; the mode timeline keeps only ~50 characters)
+void s3d_log(const char *what) {
+  mode_log(what);
+  static FILE *f = nullptr; static bool tried = false;
+  if (!tried) {
+    tried = true;
+    wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH);
+    if (wchar_t *sl = wcsrchr(p, L'\\')) { sl[1] = 0; wcscat_s(p, L"akvr_captures\\akvr_bigscreen3d.txt"); _wfopen_s(&f, p, L"a"); }
+    if (f) { SYSTEMTIME t; GetLocalTime(&t); fprintf(f, "--- %04d-%02d-%02d %02d:%02d:%02d game start\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond); }
+  }
+  if (!f) return;
+  SYSTEMTIME t; GetLocalTime(&t);
+  fprintf(f, "%02d:%02d:%02d.%03d %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, what);
+  fflush(f);
 }
 
 // SVRSPACE: point g_localSpace at the chosen space; a live change re-zeroes (head heading, floating screens, HUD)
@@ -1439,6 +1480,7 @@ bool tr_decide() {
   if (on != s_was) { char t[48]; snprintf(t, sizeof(t), on ? "full-view transition on (%s)" : "full-view transition off", g_trWhy); mode_log(t); s_was = on; }
   return on;
 }
+bool s3d_draw(ID3D11Texture2D *pair, UINT halfW, UINT h);   // BIGSCREEN3D (after hud_layer_build)
 bool aknSbsUpdate(IDXGISwapChain *sc, bool blackGap) {
   const bool roomWant = g_nearScreenNow;   // SCREENROOM (this frame's screen kind is decided later: last frame's)
   g_roomScrNow = false; g_scrQuadNow = false;
@@ -1471,7 +1513,12 @@ bool aknSbsUpdate(IDXGISwapChain *sc, bool blackGap) {
   // window picture): the window picture
   bright_probe(bb, d.Width, d.Height);
   if (fresh) { if (!(g_sharpen > 0.001f && sharpen_pair(pair, sbsW, sbsH))) { if (g_sharpen > 0.001f) ++g_shpFallback; g_ctx->CopyResource(g_aknSbs, pair); }   // SHARPEN
-    g_sbsHasHud = false; g_aknSeq = seq; ++g_aknPairs; if (sbsH != d.Height) g_mirrorPending = true; }   // MIRRORLATE
+    g_sbsHasHud = false; g_aknSeq = seq; ++g_aknPairs; if (sbsH != d.Height) g_mirrorPending = true;   // MIRRORLATE
+    // BIGSCREEN3D: each eye's window drawn onto the room screen (a failure leaves the plain pair = today's flat screen)
+    g_s3dNow = g_s3dWant && s3d_draw(g_aknSbs, sbsW / 2, sbsH);   // the pair as just copied (SHARPEN output included)
+    if (g_s3dNow) g_s3dMiss = 0;
+  }
+  else if (g_s3dWant && g_s3dNow && ++g_s3dMiss <= 30) {}   // BIGSCREEN3D: no new pair - the last 3D screen picture stays
   else if (blackGap && (g_sbsRTV || SUCCEEDED(g_device->CreateRenderTargetView(g_aknSbs, nullptr, &g_sbsRTV)))) {   // BLACKGAP
     const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     g_ctx->ClearRenderTargetView(g_sbsRTV, black);
@@ -1491,6 +1538,7 @@ bool aknSbsUpdate(IDXGISwapChain *sc, bool blackGap) {
     ++g_aknFlat;
   }
   g_aknFresh = fresh;
+  if (!fresh && (!g_s3dWant || g_s3dMiss > 30)) g_s3dNow = false;   // BIGSCREEN3D: pairs stopped (load) - the flat screen again
   {   // SCREENQUAD2: which way a start-up / loading screen reached the headset - logged on every change
     const int path = !roomWant ? 0 : g_scrQuadNow ? 1 : g_roomScrNow ? 2 : blackGap ? 3 : 4;
     static int s_path = -1; static bool s_pairSeen = false;
@@ -2286,7 +2334,29 @@ bool hud_layer_build(XrCompositionLayerQuad &q, const XrFovf &fov) {
   q.size = {ms * D * (tr - tl), ms * D * (tu - td)};
   if (g_firstPersonWheelHud)
     akvr_fit_hud_aspect(q.size.width, q.size.height, float(w) * akvr_hud_aspect_factor() / float(h));
-  if (g_hudOnScreen && !g_hudMenuNow) {
+  if (g_s3dNow && g_s3dHud > 0 && !g_hudMenuNow) {
+    // BIGSCREEN3D (spec part 5, WINDOWHUDSINGLE): ONE quad for both eyes ON the screen (2 cm in front), the screen's size.
+    // The sheet is laid out over the whole eye picture; the screen shows the window part of it (g_s3dHudUv).
+    // 1 = the sheet cut to the screen; 2 = the whole sheet, aligned with the picture (reaches past the screen's edges).
+    const float *u = g_s3dHudUv;
+    float sw = 2.0f * g_s3dHW, sh = 2.0f * g_s3dHH;
+    if (g_s3dHud == 1) {
+      q.subImage.imageRect.offset = {(int32_t)(u[0] * w), (int32_t)(u[1] * h)};
+      q.subImage.imageRect.extent = {(int32_t)(u[2] * w), (int32_t)(u[3] * h)};
+    } else {
+      q.subImage.imageRect.offset = {0, 0};
+      q.subImage.imageRect.extent = {(int32_t)w, (int32_t)h};
+      if (u[2] > 0.05f && u[3] > 0.05f) { sw /= u[2]; sh /= u[3]; }
+    }
+    q.size = {sw, sh};
+    q.space = g_localSpace;
+    q.pose.orientation = g_s3dSeat.orientation;
+    const XrVector3f o = quat_rotate(g_s3dSeat.orientation, XrVector3f{0.0f, 0.0f, -(g_s3dC - 0.02f)});
+    q.pose.position = {g_s3dSeat.position.x + o.x, g_s3dSeat.position.y + o.y, g_s3dSeat.position.z + o.z};
+    D = g_s3dC;
+    static bool s_logged = false;
+    if (!s_logged) { s_logged = true; char m[128]; snprintf(m, sizeof(m), "BIGSCREEN3D: HUD as one quad on the screen (%s), sheet %ux%u", g_s3dHud == 1 ? "cut to the screen" : "whole sheet", w, h); s3d_log(m); }
+  } else if (g_hudOnScreen && !g_hudMenuNow) {
     // MAPFLAT: on a floating screen the HUD hangs ON that screen (the screen's own room pose), not at the gameplay HUD's
     // room anchor - opened while looking elsewhere, the map's icons sat off to one side of the map
     q.space = g_localSpace;
@@ -2297,6 +2367,207 @@ bool hud_layer_build(XrCompositionLayerQuad &q, const XrFovf &fov) {
   g_hudLastQ = q; g_hudLastQOk = true;   // HUDINEYE: where the HUD hangs, for drawing it into the eye pictures
   g_hudDistUsed = D; g_hudSizeW = q.size.width; g_hudSizeH = q.size.height;
   ++g_hudSubmits;
+  return true;
+}
+
+// BIGSCREEN3D: live test words from akvr_command.txt beside the game exe (re-read whenever the file changes; the whole file is
+// replayed, so overwrite it with only the new words): "bigscreen 0|1", "screen3d 0|1", "screenlean 0|1", "screen3ddist M",
+// "screen3dhud 0|1|2", "screen3dcover M". Not saved (the panel saves).
+void s3d_command_poll() {
+  static ULONGLONG s_next = 0; static FILETIME s_ft{}; static wchar_t s_path[MAX_PATH] = L"";
+  const ULONGLONG now = GetTickCount64();
+  if (now < s_next) return;
+  s_next = now + 500;
+  if (!s_path[0]) {
+    GetModuleFileNameW(nullptr, s_path, MAX_PATH);
+    if (wchar_t *sl = wcsrchr(s_path, L'\\')) { sl[1] = 0; wcscat_s(s_path, L"akvr_command.txt"); } else { s_path[0] = 0; return; }
+  }
+  WIN32_FILE_ATTRIBUTE_DATA fa{};
+  static bool s_started = false;
+  const bool have = GetFileAttributesExW(s_path, GetFileExInfoStandard, &fa) != FALSE;
+  if (!s_started) {   // the file as it was at game start is not replayed; a file made later is read at once
+    s_started = true;
+    if (have) { s_ft = fa.ftLastWriteTime; s3d_log("BIGSCREEN3D: akvr_command.txt found (old words not replayed at start)"); }
+    return;
+  }
+  if (!have || CompareFileTime(&fa.ftLastWriteTime, &s_ft) == 0) return;
+  s_ft = fa.ftLastWriteTime;
+  FILE *f = nullptr;
+  if (_wfopen_s(&f, s_path, L"r") || !f) return;
+  char line[128];
+  while (fgets(line, sizeof(line), f)) {
+    int iv = 0; float fv = 0.0f; char m[160]; m[0] = 0;
+    if (sscanf(line, "bigscreen %d", &iv) == 1) { if ((iv != 0) != g_forceScreen) akvr_xr_screen_mode_toggle(); snprintf(m, sizeof(m), "command: big screen %s", g_forceScreen ? "on" : "off"); }
+    else if (sscanf(line, "screen3dhud %d", &iv) == 1) { g_s3dHud = iv < 0 ? 0 : (iv > 2 ? 2 : iv); snprintf(m, sizeof(m), "command: 3D screen HUD %d (0 old place, 1 on the screen cut, 2 whole sheet)", g_s3dHud); }
+    else if (sscanf(line, "screen3dcover %f", &fv) == 1) { g_s3dCoverM = fv < 0.0f ? 0.0f : (fv > 1.0f ? 1.0f : fv); snprintf(m, sizeof(m), "command: 3D screen fixed lens covers %.2f m of lean (0 = follows every lean)", g_s3dCoverM); }
+    else if (sscanf(line, "screen3ddist %f", &fv) == 1) { akvr_xr_screen3d_dist_set(fv); g_s3dPlaced = false; snprintf(m, sizeof(m), "command: 3D screen distance %.2f m", g_s3dDistM); }
+    else if (sscanf(line, "screen3d %d", &iv) == 1) { g_screen3d = iv != 0; snprintf(m, sizeof(m), "command: 3D picture on the big screen %s", g_screen3d ? "on" : "off"); }
+    else if (sscanf(line, "screenlean %d", &iv) == 1) { g_screenLean = iv != 0; snprintf(m, sizeof(m), "command: lean to look around %s", g_screenLean ? "on" : "off"); }
+    if (m[0]) s3d_log(m);
+  }
+  fclose(f);
+}
+
+// BIGSCREEN3D, frame_begin (present thread), after the views are located: the screen's place and size, the seat's lean, each
+// eye's window, the covering lens AKN renders, and the eye offsets. True = the eyes were sent (the caller sends nothing).
+bool s3d_update() {
+  s3d_command_poll();
+  static bool s_was = false;
+  g_s3dWant = g_forceScreen && g_screen3d && akvr_engine_stereo() && g_native;
+  if (!g_s3dWant || !g_rawFovOk) {
+    if (s_was && !g_s3dWant) { s_was = false; s3d_log("BIGSCREEN3D: off (flat big screen / no big screen)"); }
+    if (!g_s3dWant) g_s3dPlaced = false;
+    g_s3dLensOk = false; g_s3dLeanOk = false;
+    return false;
+  }
+  const XrPosef head = g_curPose;
+  if (!g_s3dPlaced) {   // in front of the head, level (heading only), like every floating screen
+    g_s3dSeat = head;
+    const float n = sqrtf(head.orientation.w * head.orientation.w + head.orientation.y * head.orientation.y);
+    g_s3dSeat.orientation = n > 1e-6f ? XrQuaternionf{0.0f, head.orientation.y / n, 0.0f, head.orientation.w / n} : XrQuaternionf{0.0f, 0.0f, 0.0f, 1.0f};
+    g_s3dPlaced = true;
+  }
+  // The screen: AK's floating-screen size (the flat big screen's angle: g_floatScreenScale of the headset view) at the 3D distance;
+  // its shape = the screen-shape setting (SCREENWIDE), or the picture's own shape when that is 0.
+  const float C = g_s3dDistM < 1.0f ? 1.0f : (g_s3dDistM > 20.0f ? 20.0f : g_s3dDistM);
+  const float rH = (g_eyeW && g_swH) ? (float)g_swH / (float)g_eyeW : 1.0f;   // eye picture height / width
+  const float A = g_screenAspect > 0.5f ? g_screenAspect : 1.0f / rH;          // screen width / height
+  float Ts = tanf(g_headHalfH * g_floatScreenScale);
+  if (!(Ts > 0.05f && Ts < 5.0f)) Ts = 0.5f;
+  const float hw = C * Ts, hh = hw / A;
+  g_s3dC = C; g_s3dHW = hw; g_s3dHH = hh;
+  // WINDOWVIEW: the game's own horizontal view (AK's camera FOV, live: zooms follow), else 71.5 deg; zero parallax at C.
+  const float gf = akvr_camera_game_fov();
+  const bool ownFov = gf > 20.0f && gf < 130.0f;
+  const float T = tanf((ownFov ? gf : 71.5f) * 0.5f * 0.01745329f), TV = T / A;
+  // WINDOWLEAN: the head centre's move from the seat, in the screen's level frame (x right, y up, +z back), room metres ->
+  // the shown scene (the screen's half width -> T * C), clamped like AC4.
+  float lx = 0.0f, ly = 0.0f, lz = 0.0f;
+  if (g_screenLean) {
+    const XrQuaternionf inv{-g_s3dSeat.orientation.x, -g_s3dSeat.orientation.y, -g_s3dSeat.orientation.z, g_s3dSeat.orientation.w};
+    const XrVector3f r = quat_rotate(inv, XrVector3f{head.position.x - g_s3dSeat.position.x, head.position.y - g_s3dSeat.position.y, head.position.z - g_s3dSeat.position.z});
+    const float s = hw > 0.05f ? T * C / hw : 1.0f;
+    lx = (r.x < -1.0f ? -1.0f : (r.x > 1.0f ? 1.0f : r.x)) * s;
+    ly = (r.y < -1.0f ? -1.0f : (r.y > 1.0f ? 1.0f : r.y)) * s;
+    lz = (r.z < -0.6f * C ? -0.6f * C : (r.z > 2.0f ? 2.0f : r.z)) * s;
+    if (!std::isfinite(lx + ly + lz)) lx = ly = lz = 0.0f;
+  }
+  g_s3dLean[0] = lx; g_s3dLean[1] = ly; g_s3dLean[2] = -lz;   // camera.cpp: right, up, forward
+  g_s3dLeanOk = g_screenLean;
+  // Each eye's window (tangents from that eye through the screen's edges), then ONE centred lens covering both (square pixels on
+  // the eye picture's own shape); the windows become uv rectangles inside it.
+  const float ipd = akn_ipd_m(), dist = C + lz > 0.2f ? C + lz : 0.2f;
+  float tw[2][4], Tc = 0.0f, Vm = 0.0f;
+  for (int e = 0; e < 2; ++e) {
+    const float px = (e ? 0.5f : -0.5f) * ipd + lx;
+    tw[e][0] = (-T * C - px) / dist; tw[e][1] = (T * C - px) / dist;
+    tw[e][2] = (TV * C - ly) / dist; tw[e][3] = (-TV * C - ly) / dist;
+    Tc = fmaxf(Tc, fmaxf(fabsf(tw[e][0]), fabsf(tw[e][1])));
+    Vm = fmaxf(Vm, fmaxf(fabsf(tw[e][2]), fabsf(tw[e][3])));
+  }
+  // WINFIXED (essentials/hud.md, WWMVR hags11): ONE fixed lens covering an ordinary lean (g_s3dCoverM room metres sideways, up / down
+  // and forward), so the lens AKN renders (and DLSS sees) does not change with every head move; only a bigger lean widens it.
+  if (g_s3dCoverM > 0.0f && hw > 0.05f) {
+    const float m = g_s3dCoverM * T * C / hw, dc = C - m > 0.2f ? C - m : 0.2f;
+    Tc = fmaxf(Tc, (T * C + 0.5f * ipd + m) / dc);
+    Vm = fmaxf(Vm, (TV * C + m) / dc);
+  }
+  Tc *= 1.005f; Vm *= 1.005f;
+  const float Tv = fmaxf(Tc * rH, Vm);
+  Tc = Tv / rH;
+  for (int e = 0; e < 2; ++e) {
+    g_s3dUv[e][0] = (tw[e][0] + Tc) / (2.0f * Tc); g_s3dUv[e][2] = (tw[e][1] - tw[e][0]) / (2.0f * Tc);
+    g_s3dUv[e][1] = (Tv - tw[e][2]) / (2.0f * Tv); g_s3dUv[e][3] = (tw[e][2] - tw[e][3]) / (2.0f * Tv);
+  }
+  g_s3dHudUv[0] = (Tc - T) / (2.0f * Tc); g_s3dHudUv[2] = T / Tc;
+  g_s3dHudUv[1] = (Tv - TV) / (2.0f * Tv); g_s3dHudUv[3] = TV / Tv;
+  g_s3dLensOk = true;
+  const float tan8[8] = {-Tc, Tc, Tv, -Tv, -Tc, Tc, Tv, -Tv};
+  const float half = 0.5f * ipd * akvr_head_pos_scale();
+  const float off2[2] = {-half, half};
+  akn_send_eyes(tan8, off2, 2);   // 2 = centred lens (here straight ahead: the lens is symmetric, so no turn)
+  if (!s_was) {
+    s_was = true;
+    char m[320];
+    snprintf(m, sizeof(m), "BIGSCREEN3D: on, lens %.1f deg (%s), screen %.2f m away, %.2f m wide x %.2f m (shape %.3f), render lens tan %.3f x %.3f, "
+             "shown rows %.0f%% of the picture, eyes %.1f mm, lean %s (fixed lens covers %.2f m)",
+             2.0f * atanf(T) * 57.29578f, ownFov ? "the game's own" : "default 71.5", C, 2.0f * hw, 2.0f * hh, A, Tc, Tv,
+             100.0f * g_s3dHudUv[3], ipd * 1000.0f, g_screenLean ? "on" : "off", g_s3dCoverM);
+    s3d_log(m);
+  }
+  return true;
+}
+
+// BIGSCREEN3D, present thread: each eye's window of the fresh pair drawn on the screen's four room corners, as that eye sees them
+// from the latest head pose through the runtime's own lens (SCREENROOM's drawing), black around; the views loop declares those eyes.
+ID3D11Texture2D *g_s3dSrc = nullptr; ID3D11ShaderResourceView *g_s3dSrv = nullptr;
+bool s3d_draw(ID3D11Texture2D *pair, UINT halfW, UINT h) {
+  if (!pair || !g_s3dLensOk || !g_rawFovOk || !g_aknSbs || !stretch_build() || !hie_build() || !g_mcVS || !g_mcVCB) { ++g_s3dFails; return false; }
+  D3D11_TEXTURE2D_DESC d{}; pair->GetDesc(&d);
+  if (g_s3dSrc) { D3D11_TEXTURE2D_DESC sd{}; g_s3dSrc->GetDesc(&sd); if (sd.Width != d.Width || sd.Height != d.Height || sd.Format != d.Format) { if (g_s3dSrv) g_s3dSrv->Release(); g_s3dSrv = nullptr; g_s3dSrc->Release(); g_s3dSrc = nullptr; } }
+  if (!g_s3dSrc) {
+    D3D11_TEXTURE2D_DESC sd = d; sd.MipLevels = 1; sd.ArraySize = 1; sd.SampleDesc = {1, 0}; sd.Usage = D3D11_USAGE_DEFAULT;
+    sd.BindFlags = D3D11_BIND_SHADER_RESOURCE; sd.CPUAccessFlags = 0; sd.MiscFlags = 0;
+    if (FAILED(g_device->CreateTexture2D(&sd, nullptr, &g_s3dSrc)) || FAILED(g_device->CreateShaderResourceView(g_s3dSrc, nullptr, &g_s3dSrv))) {
+      if (g_s3dSrc) { g_s3dSrc->Release(); g_s3dSrc = nullptr; }
+      if (g_s3dFails++ < 3) s3d_log("BIGSCREEN3D: picture copy setup FAILED - flat screen");
+      return false;
+    }
+  }
+  if (!g_sbsRTV && FAILED(g_device->CreateRenderTargetView(g_aknSbs, nullptr, &g_sbsRTV))) { ++g_s3dFails; return false; }
+  const float hw = g_s3dHW, hh = g_s3dHH, C = g_s3dC;
+  const XrVector3f loc[4] = {{-hw, hh, -C}, {hw, hh, -C}, {-hw, -hh, -C}, {hw, -hh, -C}};   // TL TR BL BR (g_mcVS order)
+  XrVector3f corner[4];
+  for (int k = 0; k < 4; ++k) {
+    const XrVector3f o = quat_rotate(g_s3dSeat.orientation, loc[k]);
+    corner[k] = {g_s3dSeat.position.x + o.x, g_s3dSeat.position.y + o.y, g_s3dSeat.position.z + o.z};
+  }
+  const XrPosef head = g_curPose;
+  float q[2][20]; bool front[2] = {true, true};
+  for (int e = 0; e < 2; ++e) {
+    const XrFovf &f = g_rawFov[e];
+    const float tl = tanf(f.angleLeft), tr = tanf(f.angleRight), tu = tanf(f.angleUp), td = tanf(f.angleDown);
+    const XrVector3f r = quat_rotate(head.orientation, XrVector3f{(e == 0 ? -0.5f : 0.5f) * akn_ipd_m(), 0.0f, 0.0f});
+    const XrVector3f ep{head.position.x + r.x, head.position.y + r.y, head.position.z + r.z};
+    const XrQuaternionf inv{-head.orientation.x, -head.orientation.y, -head.orientation.z, head.orientation.w};
+    for (int k = 0; k < 4; ++k) {
+      const XrVector3f v = quat_rotate(inv, XrVector3f{corner[k].x - ep.x, corner[k].y - ep.y, corner[k].z - ep.z});
+      const float w = -v.z;
+      if (w < 0.05f) front[e] = false;
+      q[e][k * 4 + 0] = (2.0f * v.x + (tr + tl) * v.z) / (tr - tl);
+      q[e][k * 4 + 1] = (2.0f * v.y + (tu + td) * v.z) / (tu - td);
+      q[e][k * 4 + 2] = 0.5f * w; q[e][k * 4 + 3] = w;
+    }
+    const int src = swap_eff() ? 1 - e : e;   // this eye's half of the side-by-side pair
+    q[e][16] = 0.5f * ((float)src + g_s3dUv[e][0]); q[e][17] = g_s3dUv[e][1];
+    q[e][18] = 0.5f * g_s3dUv[e][2];                q[e][19] = g_s3dUv[e][3];
+  }
+  g_ctx->CopyResource(g_s3dSrc, pair);
+  ID3D11DeviceContext1 *c1 = nullptr; ID3DDeviceContextState *prev = nullptr;
+  if (FAILED(g_ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&c1)) || !c1) { ++g_s3dFails; return false; }
+  c1->SwapDeviceContextState(g_strState, &prev);
+  { const FLOAT bf0[4] = {0, 0, 0, 0}; c1->OMSetBlendState(nullptr, bf0, 0xffffffff); }   // STRBLEND: opaque
+  c1->OMSetDepthStencilState(g_hieDS, 0); c1->RSSetState(g_hieRS);
+  const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  c1->ClearRenderTargetView(g_sbsRTV, black);
+  c1->IASetInputLayout(nullptr); c1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  c1->VSSetShader(g_mcVS, nullptr, 0); c1->VSSetConstantBuffers(0, 1, &g_mcVCB);
+  c1->PSSetShader(g_strPS, nullptr, 0);
+  c1->PSSetShaderResources(0, 1, &g_s3dSrv); c1->PSSetSamplers(0, 1, &g_strSamp);
+  c1->OMSetRenderTargets(1, &g_sbsRTV, nullptr);
+  for (int e = 0; e < 2; ++e) {
+    if (!front[e]) continue;   // the screen behind this eye: black
+    c1->UpdateSubresource(g_mcVCB, 0, nullptr, q[e], 0, 0);
+    D3D11_VIEWPORT vp{(float)(e * halfW), 0.0f, (float)halfW, (float)h, 0.0f, 1.0f};
+    c1->RSSetViewports(1, &vp);
+    c1->Draw(4, 0);
+  }
+  ID3D11ShaderResourceView *none = nullptr; c1->PSSetShaderResources(0, 1, &none);
+  ID3D11RenderTargetView *nrt = nullptr; c1->OMSetRenderTargets(1, &nrt, nullptr);
+  if (prev) { c1->SwapDeviceContextState(prev, nullptr); prev->Release(); }
+  c1->Release();
+  g_s3dHead = head;
+  if (g_s3dDraws++ == 0) s3d_log("BIGSCREEN3D: live - each eye's own picture drawn on the room screen");
   return true;
 }
 
@@ -2357,6 +2628,14 @@ ID3D11RenderTargetView *g_hieRTV = nullptr; ID3D11Texture2D *g_hieDst = nullptr;
 char g_hieDiag[512] = "HUD in the eyes: not used yet";   // 512: MKSAMEFRAME / MKCARRY counters
 char g_mkCardDiag[2048] = "marker cards: none yet";   // EYESHOT: the first card's numbers, written into each capture (cards.txt)
 int g_hieNPts = 0; float g_hiePts[16] = {}, g_hieXf[4] = {};   // MARKERCUT
+// MKFREEZE 2026-12-10 (AKN MKOFFVIEW): the HUD's on-target points of the last HUD frame (sheet NDC). AKN anchors a marker the game
+// clamped to the edge of ITS screen (object outside the game camera's view, but in the headset's) to the drawn widget's own point.
+extern "C" __declspec(dllexport) int akvr_hud_target_pts(float *xy, int max) {
+  if (!xy || max <= 0) return 0;
+  int n = g_hieNPts; if (n > max) n = max; if (n > 8) n = 8; if (n < 0) n = 0;
+  for (int i = 0; i < n * 2; ++i) xy[i] = g_hiePts[i];
+  return n;
+}
 bool g_mkSameFrame = true; unsigned g_mkSfUsed = 0, g_mkSfLearn = 0, g_mkSfNew = 0;   // MKSAMEFRAME (below)
 bool g_mkCarryOn = true; unsigned g_mkCarry = 0;   // MKCARRY (below)
 // MKEYE 2026-10-11 (akvr_native/NOTES.md RETHINK MARKERS 2): AKN draws each marker piece into a left- and a right-eye
@@ -2780,12 +3059,34 @@ void mirror_menu_hud(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, const 
 // drawn view must cover BOTH eyes' windows. Each eye gets the SAME lens: the union of the two runtime lenses, 3 % wider (whole picture
 // strip for the rebuilt eye's outer side), straight ahead with the union's centre pitch - centred, as AK's light culling needs
 // (TURNEDEYE's reason). Declared = drawn: the views loop, HUD and straightening all take the lens from here.
+// OTHEREDGE 2026-12-10 (JJ; Invisible_Infill 9.10 "Other eye's edge drawn" = recon_aer_margin; author: "the biggest lever ... reduces
+// the central rendered view back to per eye or closer"): m = 1 the union above (today); lower m pulls the OTHER eye's outer side back
+// toward this eye's own lens (tan space), m = 0 = this eye's own runtime lens - never narrower (JJ: "don't let it go beneath one").
+// Below 1 the two eyes' lenses differ (mirror images); lens mode 2 still centres + turns each. Fewer columns at the NEXT start
+// (engine shape follows this lens); live, only the view changes.
+float g_reconOtherEdge = 0.75f;   // JJ 2026-12-10: Balanced is the default
 XrFovf akn_lens_src(int e) {
   if (!akn_recon_selected()) return g_rawFov[e];
-  const XrFovf &a = g_rawFov[0], &b = g_rawFov[1];
-  float l = tanf(a.angleLeft < b.angleLeft ? a.angleLeft : b.angleLeft), r = tanf(a.angleRight > b.angleRight ? a.angleRight : b.angleRight);
+  const XrFovf &a = g_rawFov[0], &b = g_rawFov[1], &o = g_rawFov[e ? 1 : 0];
+  const float m = g_reconOtherEdge;
+  const float ul = tanf(a.angleLeft < b.angleLeft ? a.angleLeft : b.angleLeft), ur = tanf(a.angleRight > b.angleRight ? a.angleRight : b.angleRight);
+  float l = tanf(o.angleLeft) + (ul - tanf(o.angleLeft)) * m, r = tanf(o.angleRight) + (ur - tanf(o.angleRight)) * m;
   const float u = a.angleUp > b.angleUp ? a.angleUp : b.angleUp, d = a.angleDown < b.angleDown ? a.angleDown : b.angleDown;
-  const float grow = 0.015f * (r - l); l -= grow; r += grow;
+  const float grow = 0.015f * m * (r - l); l -= grow; r += grow;
+  static float s_logged = -1.0f;
+  if (s_logged != m) {
+    s_logged = m;
+    char t[220]; _snprintf_s(t, sizeof(t), _TRUNCATE, "OTHEREDGE: other eye's edge drawn %.2f -> eye %d lens tan left %.4f right %.4f (own %.4f %.4f, both eyes %.4f %.4f), width x%.3f of its own eye",
+                             m, e, l, r, tanf(o.angleLeft), tanf(o.angleRight), ul, ur, (r - l) / (tanf(o.angleRight) - tanf(o.angleLeft)));
+    OutputDebugStringA(t);
+    static FILE *lf = nullptr; static bool tried = false;   // akvr_captures\akvr_otheredge.txt (full lines, flushed at once)
+    if (!tried) {
+      tried = true;
+      wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH);
+      if (wchar_t *sl = wcsrchr(p, L'\\')) { sl[1] = 0; wcscat_s(p, L"akvr_captures\\akvr_otheredge.txt"); _wfopen_s(&lf, p, L"a"); }
+    }
+    if (lf) { SYSTEMTIME st; GetLocalTime(&st); fprintf(lf, "%02d:%02d:%02d.%03d %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, t); fflush(lf); }
+  }
   return XrFovf{atanf(l), atanf(r), u, d};
 }
 bool akn_eye_lens(const XrFovf &rf, XrFovf &fov, XrQuaternionf &turn) {
@@ -5071,7 +5372,7 @@ void akvr_xr_try_init() {
     // the headset for 72 Hz through it; without it the panel tells the player to set VD).
     g_fbRefresh = runtime_has_ext(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     const auto& profileExts = akvr::input::ControllerProfileExtensions;
-    const char *exts[2 + std::size(profileExts)] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME,
+    const char *exts[2 + std::size(akvr::input::ControllerProfileExtensions)] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME,
                                                   XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strcpy(ci.applicationInfo.applicationName, "AKVR");
@@ -5453,8 +5754,8 @@ void akvr_xr_frame_begin() {
         rl[rn++] = (const XrCompositionLayerBaseHeader *)&g_scrQuad;
       if (g_rpHasProj && g_dimHas) rl[rn++] = (const XrCompositionLayerBaseHeader *)&g_dimQuad;   // PAUSEDIM
       // HUDLAYER4: the HUD is re-placed for THIS frame's display time (head-locked at 90 Hz).
-      if (g_rpHasProj && g_rpHasHud && hud_place(g_rpHud, fs.predictedDisplayTime)) {
-        if (g_hudEyes && !g_nativePausePoseValid && !(g_roomScrNow && g_hudOnScreen)) {
+      if (g_rpHasProj && g_rpHasHud && ((g_s3dNow && g_s3dHud > 0) || hud_place(g_rpHud, fs.predictedDisplayTime))) {   // BIGSCREEN3D: room-fixed on the screen
+        if (g_hudEyes && !g_nativePausePoseValid && !(g_roomScrNow && g_hudOnScreen) && !(g_s3dNow && g_s3dHud > 0)) {   // HUDLAYER5 (SCREENQUAD2: not on a room screen)
           hud_eye_pair(g_rpHud, g_rpHudL, g_rpHudR);
           rl[rn++] = (const XrCompositionLayerBaseHeader *)&g_rpHudL;
           rl[rn++] = (const XrCompositionLayerBaseHeader *)&g_rpHudR;
@@ -5648,6 +5949,7 @@ void akvr_xr_frame_begin() {
       g_recenterPending = false;
       akvr_head_recenter();
       g_refixScreen = true;
+      g_s3dPlaced = false;   // BIGSCREEN3D: the 3D screen re-hangs in front of you too
       g_menu3dWas = false;   // re-take the pinned-menu reference as well
     }
   }
@@ -5790,6 +6092,7 @@ void akvr_xr_frame_begin() {
           g_headHalfH = 0.5f * (hL + hR);
           g_headHalfV = 0.5f * (vL + vR);
         }
+        if (!s3d_update()) {   // BIGSCREEN3D: the 3D big screen sends its own lens + eyes
         float tan8[8];
         for (int e = 0; e < 2; ++e) {
           const XrFovf lf = akn_lens_src(e);   // RECON: both eyes the union lens (g_rawFov was just set from vv)
@@ -5808,6 +6111,7 @@ void akvr_xr_frame_begin() {
         const float half = (menuFlatNow || flatScr) ? 0.0f : 0.5f * akn_ipd_m() * akvr_head_pos_scale();
         const float off2[2] = {-half, half};
         akn_send_eyes(tan8, off2, flatScr ? 0 : g_aknLensMode);   // TURNEDEYE: 2 = centred lens on a turned eye camera (default), 1 = off-centre
+        }   // BIGSCREEN3D
       }
     }
   }
@@ -6172,7 +6476,7 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
           last_attachment_pair && attachment_now - last_attachment_pair <= 250;
       if (!held_attachment_pair) attachment_render::prepare(can_attach, submitPose, g_firstPersonWheelHud);
       attachment_prepared = true;
-      g_hieThisFrame = (hieNormal || (g_trFullNow && g_aknFresh)) && hud_in_eyes(g_aknSbs, submitPose);
+      g_hieThisFrame = (hieNormal || (g_trFullNow && g_aknFresh && !g_s3dNow)) && hud_in_eyes(g_aknSbs, submitPose);   // BIGSCREEN3D: never over the room view
       if (can_attach && !g_hieThisFrame) attachment_render::prepare(false, submitPose);
       if (!held_attachment_pair)
           last_attachment_pair = can_attach && g_hieThisFrame ? attachment_now : 0;
@@ -6278,7 +6582,7 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
                 // screen floats, give both eyes the same half: a flat picture.
                 int sourceEye = swap_eff() ? (1 - e) : e;
                 if ((g_menuFlat && !effGameplay && !akvr_engine_stereo()) || (akvr_engine_stereo() && !effGameplay && !akvr_xr_main_menu_detected() && !g_pauseLive)) sourceEye = swap_eff() ? 1 : 0;   // engine mode: floating screens flat
-                if (g_roomScrNow && akvr_engine_stereo()) sourceEye = e;   // SCREENROOM: each half is drawn for its own eye
+                if ((g_roomScrNow || g_s3dNow) && akvr_engine_stereo()) sourceEye = e;   // SCREENROOM / BIGSCREEN3D: each half is drawn for its own eye
                 box.left = (UINT)sourceEye * g_eyeW;
                 box.right = box.left + g_eyeW;
                 box.top = 0;
@@ -6649,6 +6953,16 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
       views[e].subImage.imageRect.extent.width = (int32_t)g_eyeW;
       views[e].subImage.imageRect.extent.height = (int32_t)g_swH;
     }
+    if (g_s3dNow && akvr_engine_stereo() && g_rawFovOk) {
+      // BIGSCREEN3D: each half holds the room screen as this eye saw it from g_s3dHead through the runtime's own straight lens
+      views[e].fov = g_rawFov[e];
+      const XrVector3f r = quat_rotate(g_s3dHead.orientation, XrVector3f{(e == 0 ? -0.5f : 0.5f) * akn_ipd_m(), 0.0f, 0.0f});
+      views[e].pose = g_s3dHead;
+      views[e].pose.position.x += r.x; views[e].pose.position.y += r.y; views[e].pose.position.z += r.z;
+      views[e].subImage.imageRect.offset = {g_sbsActive ? e * (int32_t)g_eyeW : 0, 0};
+      views[e].subImage.imageRect.extent.width = (int32_t)g_eyeW;
+      views[e].subImage.imageRect.extent.height = (int32_t)g_swH;
+    }
   }
   // Peak-hold the correction so a spin leaves a readable number behind instead of
   // snapping back to 0 the moment you stop — you cannot read a live figure while
@@ -6745,7 +7059,7 @@ void akvr_xr_frame_submit(IDXGISwapChain *swapChain, float gameFovDeg,
   if (g_dimHas)
     layers[nLayers++] = (const XrCompositionLayerBaseHeader *)&g_dimQuad;
   XrCompositionLayerQuad hudL{XR_TYPE_COMPOSITION_LAYER_QUAD}, hudR{XR_TYPE_COMPOSITION_LAYER_QUAD};
-  if (hasHud && g_hudEyes && !nativePause && !(g_roomScrNow && g_hudOnScreen)) {
+  if (hasHud && g_hudEyes && !nativePause && !(g_roomScrNow && g_hudOnScreen) && !(g_s3dNow && g_s3dHud > 0)) {   // BIGSCREEN3D: ONE quad   // HUDLAYER5: eye shift (SCREENQUAD2: not on a room screen)
     hud_eye_pair(hudq, hudL, hudR);
     layers[nLayers++] = (const XrCompositionLayerBaseHeader *)&hudL;
     layers[nLayers++] = (const XrCompositionLayerBaseHeader *)&hudR;
@@ -6931,8 +7245,24 @@ void akvr_xr_pause_look_set(bool on) { g_pauseLook = on; }
 float akvr_xr_pause_dim() { return g_pauseDim; }
 void akvr_xr_pause_dim_set(float v) { g_pauseDim = v < 0.0f ? 0.0f : (v > 0.9f ? 0.9f : v); }
 bool akvr_xr_screen_frozen() {
+  if (g_s3dWant) return true;   // BIGSCREEN3D: head turns never move the camera (lean comes from akvr_xr_screen3d_lean)
   if (g_forceScreen && g_screenTrack) return false;
   return akvr_xr_screen_mode();
+}
+// BIGSCREEN3D accessors (settings screen3d / screenlean / screen3ddist; panel MENUS & SCREENS)
+// OTHEREDGE (see akn_lens_src)
+float akvr_xr_other_edge() { return g_reconOtherEdge; }
+void akvr_xr_other_edge_set(float v) { g_reconOtherEdge = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+bool akvr_xr_screen3d() { return g_screen3d; }
+void akvr_xr_screen3d_set(bool on) { if (g_screen3d != on) { g_screen3d = on; s3d_log(on ? "BIGSCREEN3D: setting on (3D picture on the big screen)" : "BIGSCREEN3D: setting off (flat big screen)"); } }
+bool akvr_xr_screen_lean() { return g_screenLean; }
+void akvr_xr_screen_lean_set(bool on) { if (g_screenLean != on) { g_screenLean = on; s3d_log(on ? "BIGSCREEN3D: lean to look around on" : "BIGSCREEN3D: lean to look around off (fixed seat)"); } }
+float akvr_xr_screen3d_dist() { return g_s3dDistM; }
+void akvr_xr_screen3d_dist_set(float m) { g_s3dDistM = m < 1.0f ? 1.0f : (m > 20.0f ? 20.0f : m); }
+bool akvr_xr_screen3d_lean(float out[3]) {
+  if (!g_s3dWant || !g_s3dLeanOk) return false;
+  out[0] = g_s3dLean[0]; out[1] = g_s3dLean[1]; out[2] = g_s3dLean[2];
+  return true;
 }
 // MENU3D: the main-menu phase, shown live and head-tracked instead of floating.
 bool akvr_xr_menu3d_active() {

@@ -37,3 +37,9 @@ void  akn_recon_load(const char* buf);                   // akvr_settings.ini te
 // the drawn eye's picture (render size, jittered) + depth -> the other eye's picture + its own depth (R32F), before DLSS
 bool  akn_recon_build(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* pic, ID3D11Resource* depth, const float* Vd, const float* Pd,
                       const float* Vo, const float* Po, ID3D11Texture2D** outCol, ID3D11Resource** outDepth);
+// RECONPOST (NOTES "RECONPOST 2026-12-10"): `recon post 1` = only the drawn eye is DLSS'd; the other eye is rebuilt AFTER DLSS from the
+// drawn eye's DLSS output (headset size) + its render-size depth. PdJ / PdU: drawn lens with / without jitter; Po: other lens, no jitter.
+bool  akn_recon_post_on();                               // recon post (live; the game thread latches it per frame)
+bool  akn_recon_build_post(ID3D11DeviceContext* c, int drawn, ID3D11Texture2D* dlssPic, ID3D11Resource* depth, const float* Vd, const float* PdJ,
+                           const float* PdU, const float* Vo, const float* Po, ID3D11Texture2D** outCol);
+long  akn_dlss_evals_total();                            // both eyes' DLSS evaluates so far (RECONPOST: evaluates per frame)

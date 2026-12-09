@@ -663,6 +663,10 @@ float g_flipR = 0.12f;   // FLIPRAD 2026-10-14: FLIPREC's search radius (command
 volatile LONG g_recOn = 0;   // HR5 quiet: HUDCOVER readback, SCANREC / SCANPIECE / FLIPREC / MKMISS event lines only with "recorders 1" (counters stay)
 volatile LONG g_mkCarry2 = 1, c_mkCarry2 = 0;   // MKCARRY2 (mk_eye_frame)
 volatile LONG g_mkCont = 0, c_mkContHeld = 0, c_mkContTake = 0, g_mkContLines = 0;   // MKCONT (mk_eye_frame): off by default so grapple/world markers switch ledges immediately without a 2-frame HELDDROP blink
+// MKOFFVIEW / MKFREEZE 2026-12-10 (mk_eye_frame, mk_route_begin, per-second log): command "mkoffview 0|1" (0 = before: a marker whose
+// object is outside the GAME camera's view stays flat on the HUD sheet); c_mkIdleMarked = marked marker pieces drawn while no marker is placed
+volatile LONG g_mkOffView = 1, c_mkOffPlaced = 0, c_mkOffUnseen = 0, c_mkOffNoTp = 0, c_mkOffBehind = 0, g_mkOffLines = 0;
+volatile LONG c_mkIdleMarked = 0, c_mkMapRelease = 0, g_mkUnstick = 0, c_mkUnstick = 0, g_mkOffProj = 0;
 volatile LONG g_mkHeldNow = 0, c_mkHeldDrop = 0;   // HELDDROP: this HUD frame's map / point was held back; marked pieces out of reach are left out, not drawn flat
 volatile LONG c_mkMissNone = 0, c_mkMissReach = 0, g_mkMissLines = 0;   // MKMISS
 volatile LONG c_mkPlaceJump = 0, g_mkPlaceLines = 0;   // MKPLACE
@@ -767,6 +771,9 @@ void do_command(char* line)
         if (sscanf_s(line, "rainlight2 %d", &v) == 1) { g_rainLight2 = v; logf("command: rain lit from the eye that drew the light picture %d (RAINLIGHT2)", v);  return; }
         if (sscanf_s(line, "rainlight %d", &v) == 1) { g_rainLight = v; logf("command: rain lit from the eye's own spot %d (RAINLIGHT)", v);  return; }
         if (sscanf_s(line, "mkcont %d", &v) == 1) { g_mkCont = v; g_mkContLines = 0; logf("command: marker points kept through one-off jumps %d (MKCONT)", v);  return; }
+        if (sscanf_s(line, "mkoffview %d", &v) == 1) { g_mkOffView = v ? 1 : 0; g_mkOffLines = 0; logf("command: markers outside the game camera's view placed at their object when an eye sees it %d (MKOFFVIEW; 0 = flat on the HUD as before)", v ? 1 : 0); return; }
+        if (strncmp(line, "mkunstick", 9) == 0) { InterlockedExchange(&g_mkUnstick, 1); logf("command: MKFREEZE manual reset of the marker point / layout map holds"); return; }
+        if (sscanf_s(line, "mkofflog %d", &v) == 1) { g_mkOffProj = v < 0 ? 0 : v > 400 ? 400 : v; logf("command: MKOFFVIEW logs the next %d off-view marker decisions", (int)g_mkOffProj); return; }
         if (strncmp(line, "psnew list", 10) == 0) { ps_new_list(); return; }
         if (sscanf_s(line, "psnew %d", &v) == 1) { g_pnOn = 1; g_pnArmed = v; g_pnArmT = GetTickCount64(); g_pnLines = 0; logf("command: PSNEW %s (shaders known so far are the baseline)", v ? "armed" : "collecting");  return; }
         if (strncmp(line, "flatwin", 7) == 0) { g_flatUntil = GetTickCount64() + 700; g_flatLines = 0; g_flatSigN = 0; logf("FLATREC: manual window - flat HUD draws for 0.7 s");  return; }
@@ -1276,7 +1283,10 @@ volatile LONG c_afwEye[2] = {};
 // RECON (recon.cpp, NOTES "RECON"): one eye drawn per frame, the other rebuilt BEFORE DLSS - both eyes get DLSS every frame
 volatile bool g_reconFrame = false;          // game thread: this frame's views are a recon frame (one eye drawn, jitter index = frame)
 volatile ULONGLONG g_reconHoldUntil = 0;     // render thread: the rebuild had no usable input - native until then
-unsigned long long jitter_frame() { return g_afwFrame && !g_reconFrame ? (unsigned long long)c_stereoFrames >> 1 : (unsigned long long)c_stereoFrames; }   // AFW: each eye walks the whole sequence; RECON: both eyes DLSS'd every frame, same index   // AFW: each eye walks the whole jitter sequence
+volatile bool g_reconPostFrame = false;      // RECONPOST (game thread): this recon frame DLSS's only the drawn eye -> each eye's feature is
+                                             // evaluated every 2nd frame, so the jitter index = frame / 2 as in AFW (each feature walks the whole
+                                             // sequence; L and R of one pair still share one index)
+unsigned long long jitter_frame() { return g_afwFrame && (!g_reconFrame || g_reconPostFrame) ?(unsigned long long)c_stereoFrames >> 1 : (unsigned long long)c_stereoFrames; }   // AFW: each eye walks the whole sequence; RECON: both eyes DLSS'd every frame, same index   // AFW: each eye walks the whole jitter sequence
 // One eye's view + lens from the game's own (view space x right, y up, z forward; row vectors, translation in row 3).
 // jit: add this frame's DLSS jitter (noted in g_eyeJit[eye]). Was inline in hk_Ctor before AFW.
 void eye_build(M44& view, M44& proj, int eye, float w, float h, bool jit)
@@ -1417,6 +1427,7 @@ FamDtorFn p_FamDtor = nullptr; FreeFn p_Free = nullptr; MallocFn p_Malloc = null
 void* volatile g_fam1 = nullptr;   // the game's family this frame (left eye)
 void* volatile g_fam2 = nullptr;   // our clone (right eye)
 volatile bool g_fam1Recon = false;   // RECON: this AFW-style frame rebuilds the other eye before DLSS
+volatile bool g_fam1Post = false;    // RECONPOST: ...after the drawn eye's DLSS instead (recon post 1)
 volatile bool g_fam1Afw = false;   // AFW: the game's family this frame draws ONE eye (g_fam1Eye), no clone
 volatile int g_fam1Eye = 0;
 void drop_fam2()
@@ -1563,11 +1574,12 @@ void* stereo_calc(void* p, void* fam, void* loc, void* rot, void* vp, void* draw
         // the render thread (STR-012); the right eye keeps its own view state = its own history (M3b T3, STR-015).
         const int e = g_afwNext;
         if (e == 1) vs = vsR;
-        tl_eye = e; g_afwFrame = true; g_reconFrame = rc; g_afwDstOk = 0;
+        const bool rcPost = rc && akn_recon_post_on();   // RECONPOST: latched once per frame, carried to the render thread with the tag
+        tl_eye = e; g_afwFrame = true; g_reconFrame = rc; g_reconPostFrame = rcPost; g_afwDstOk = 0;
         void* r = o_Calc(p, fam, loc, rot, vp, drawer);
         after_calc();
-        vs = vs0; tl_eye = -1; g_afwFrame = false; g_reconFrame = false;
-        g_fam1 = fam; g_fam1Afw = true; g_fam1Eye = e; g_fam1Recon = rc;
+        vs = vs0; tl_eye = -1; g_afwFrame = false; g_reconFrame = false; g_reconPostFrame = false;
+        g_fam1 = fam; g_fam1Afw = true; g_fam1Eye = e; g_fam1Recon = rc; g_fam1Post = rcPost;
         g_famStamp = fin_now();
         g_afwNext = e ^ 1; InterlockedIncrement(&c_afwEye[e]);
         InterlockedIncrement(&c_stereoFrames);
@@ -1603,10 +1615,11 @@ void* stereo_calc(void* p, void* fam, void* loc, void* rot, void* vp, void* draw
 using RCtorFn = void*(__fastcall*)(void*, void*, void*, void*, U);
 using RenderVFFn = void(__fastcall*)(void*);
 RCtorFn o_RCtor = nullptr; RenderVFFn o_RenderVF = nullptr;
-struct RTag { void* r; int eye; unsigned long long stamp; float basePos[3], baseFwd[3]; bool baseOk; M44 v, p; bool vpOk; float jit[2]; bool afw; bool recon; M44 dv, dp; bool dOk; float ax[9]; bool axOk; M44 bvp; bool bvpOk; };   // PAIRAXES: ax   // MKEYE: bvp   // AFW: one eye this frame + the other eye's view (warp target)
+struct RTag { void* r; int eye; unsigned long long stamp; float basePos[3], baseFwd[3]; bool baseOk; M44 v, p; bool vpOk; float jit[2]; bool afw; bool recon; bool post; M44 dv, dp; bool dOk; float ax[9]; bool axOk; M44 bvp; bool bvpOk; };   // PAIRAXES: ax   // MKEYE: bvp   // AFW: one eye this frame + the other eye's view (warp target)
 float g_rendJit[2] = {};   // DLSS D1: the jitter of the eye render in progress
 M44 g_rendDV = {}, g_rendDP = {}; volatile LONG g_rendDOk = 0;   // AFW: the other eye's view + lens for the render in progress
 thread_local bool tl_recon = false;   // RECON: the eye render in progress rebuilds the other eye
+thread_local bool tl_reconPost = false;   // RECONPOST: ...from its DLSS output (only this eye is DLSS'd)
 thread_local bool tl_afw = false;   // AFW: the eye render in progress is an AFW frame
 volatile LONG c_afwPairs = 0, c_afwMono = 0;   // AFW: pairs with a warped eye / the drawn eye shown in both
 // RAINDEPTH 2026-10-08 (JJ: paused / isolated rain "on a flat plane, all at the same depth"). RAINVP: the rain draw
@@ -1654,7 +1667,7 @@ void* __fastcall hk_RCtor(void* self, void* fam, void* hp, void* xf, U a5)
         g_rtag[i].axOk = g_mkAxOk != 0; for (int k = 0; k < 9; ++k) g_rtag[i].ax[k] = g_mkAx[k];   // PAIRAXES
         g_rtag[i].bvpOk = g_mkBaseOk && g_mkGameOk;
         if (g_rtag[i].bvpOk) g_rtag[i].bvp = mul44(g_mkTrackedLayout ? g_mkGameV : g_mkVbase, g_mkGameP);
-        g_rtag[i].afw = afw; g_rtag[i].recon = afw && g_fam1Recon; g_rtag[i].dOk = afw && g_afwDstOk; if (afw) { g_rtag[i].dv = g_afwDstV; g_rtag[i].dp = g_afwDstP; }   // AFW
+        g_rtag[i].afw = afw; g_rtag[i].recon = afw && g_fam1Recon; g_rtag[i].post = afw && g_fam1Recon && g_fam1Post; g_rtag[i].dOk = afw && g_afwDstOk; if (afw) { g_rtag[i].dv = g_afwDstV; g_rtag[i].dp = g_afwDstP; }   // AFW
     }
     if (g_trace10 > 0) logf("TRACE10 renderer ctor %p fam %p -> eye %d", self, fam, eye);
     return o_RCtor(self, fam, hp, xf, a5);
@@ -2068,13 +2081,20 @@ bool mk_eye_frame()
         // frame while its world point and the game's layout point stayed put = the HUD layout map (AKVR's shrink / move of the HUD
         // movie) changed for that frame). A new map must hold 3 HUD frames before markers use it; until then the last one is used.
         static float s_acc[4] = {}; static bool s_have = false; static float s_cand[4] = {}; static int s_run = 0;
+        static int s_heldRun = 0;   // MKFREEZE: HUD frames in a row the map was held back
         auto same = [](const float* a, const float* b) { for (int k = 0; k < 4; ++k) if (fabsf(a[k] - b[k]) > 0.004f) return false; return true; };
-        if (!s_have || same(xf, s_acc) || !g_mkCont) { memcpy(s_acc, xf, sizeof(s_acc)); s_have = true; s_run = 0; }
+        if (g_mkUnstick == 1) { s_have = false; s_run = 0; s_heldRun = 0; InterlockedExchange(&g_mkUnstick, 2); }   // MKFREEZE reset (MKCONT below clears it)
+        if (!s_have || same(xf, s_acc) || !g_mkCont) { memcpy(s_acc, xf, sizeof(s_acc)); s_have = true; s_run = 0; s_heldRun = 0; }
         else
         {
             s_run = same(xf, s_cand) ? s_run + 1 : 1; memcpy(s_cand, xf, sizeof(s_cand));
             if (g_recOn && g_mkContLines < 60) { InterlockedIncrement(&g_mkContLines); logf("MAPCONT: HUD layout map %.4f %.4f %.4f %.4f -> %.4f %.4f %.4f %.4f (frame %d of 3)", s_acc[0], s_acc[1], s_acc[2], s_acc[3], xf[0], xf[1], xf[2], xf[3], s_run); }
-            if (s_run >= 3) { memcpy(s_acc, xf, sizeof(s_acc)); s_run = 0; InterlockedIncrement(&c_mkContTake); }
+            if (s_run >= 3) { memcpy(s_acc, xf, sizeof(s_acc)); s_run = 0; s_heldRun = 0; InterlockedIncrement(&c_mkContTake); }
+            else if (++s_heldRun > 45)
+            {   // MKFREEZE self-recovery: a map that keeps changing never holds 3 frames, so the old one would be used for good
+                logf("MKFREEZE recovery: the HUD layout map was held back %d HUD frames in a row - taking the newest (%.4f %.4f %.4f %.4f)", s_heldRun, xf[0], xf[1], xf[2], xf[3]);
+                memcpy(s_acc, xf, sizeof(s_acc)); s_run = 0; s_heldRun = 0; InterlockedIncrement(&c_mkMapRelease);
+            }
             else { memcpy(xf, s_acc, sizeof(s_acc)); InterlockedIncrement(&c_mkContHeld); g_mkHeldNow = 1; }
         }
     }
@@ -2108,6 +2128,7 @@ bool mk_eye_frame()
         static McPt s_acc[16]; static int s_accN = 0; static ULONGLONG s_accAt = 0; static McPt s_cand[16]; static int s_candN = 0, s_candRun = 0;
         const ULONGLONG nowT = GetTickCount64();
         auto sameW = [](const McPt& a, const McPt& b) { const float dx = a.w[0] - b.w[0], dy = a.w[1] - b.w[1], dz = a.w[2] - b.w[2]; return dx * dx + dy * dy + dz * dz < 300.0f * 300.0f; };
+        if (g_mkUnstick == 2) { s_accN = 0; s_candN = 0; s_candRun = 0; InterlockedExchange(&g_mkUnstick, 0); InterlockedIncrement(&c_mkUnstick); logf("MKFREEZE recovery: marker point hold and layout map hold cleared"); }
         if (g_mkCont && n > 0)
         {
             bool allKnown = s_accN > 0;
@@ -2191,6 +2212,27 @@ bool mk_eye_frame()
             }
         }
     }
+    // MKOFFVIEW 2026-12-10 (MKFREEZE; JJ: the distance marker "falling off the world space onto the 2D HUD sheet again" while he stood
+    // and looked around): when the marked object is outside the GAME camera's view, Canvas.Project answers a point off the layout
+    // (reconpost-run1 03:09:09.840 on: R y 1.34 - 1.58, knightpanel-run1: up to 2.55) and the game draws the marker clamped to the edge
+    // of its own screen (AKVR's on-target point stays at sheet (0.000 0.515-0.520)). The headset sees far more than the game camera, so
+    // the object can be in view while the marker sat flat on the HUD - and with no marker placed every marked piece went flat (mkIdle).
+    // Now: an off-layout point whose object at least one eye sees is anchored to the drawn widget (an AKVR on-target point not taken
+    // by an on-screen marker, nearest the edge point toward R) and placed at its object like any other marker. Off = "mkoffview 0".
+    float otp[16] = {}; int notp = 0; bool otpUsed[8] = {};
+    if (g_mkOffView)
+    {
+        using TpFn = int (*)(float*, int); static TpFn p_tp = nullptr; static bool s_tpTried = false;
+        if (!s_tpTried) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); p_tp = hm ? (TpFn)GetProcAddress(hm, "akvr_hud_target_pts") : nullptr; s_tpTried = hm != nullptr;
+                          if (hm && !p_tp) logf("MKOFFVIEW: dinput8.dll has no akvr_hud_target_pts (older AKVR) - markers off the game's view stay flat"); }
+        notp = p_tp ? p_tp(otp, 8) : 0; if (notp < 0) notp = 0; if (notp > 8) notp = 8;
+        for (int j = 0; j < notp; ++j)
+        {   // sheet -> the game's layout; taken when an on-layout projected point sits on it
+            const float Tx = otp[j * 2] * sx + xf[2], Ty = otp[j * 2 + 1] * sy + xf[3];
+            for (int i = 0; i < n && !otpUsed[j]; ++i)
+                if (fabsf(pts[i].r[0]) <= 1.2f && fabsf(pts[i].r[1]) <= 1.2f) { const float dx = pts[i].r[0] - Tx, dy = pts[i].r[1] - Ty; otpUsed[j] = dx * dx + dy * dy < 0.15f * 0.15f; }
+        }
+    }
     int m = 0;
     for (int i = 0; i < n && m < 8; ++i)
     {
@@ -2200,8 +2242,41 @@ bool mk_eye_frame()
         const int lagUse = g_mkLagMode == 2 ? g_mkLagUse : g_mkLagMode;
         const float R0[2] = { R[0], R[1] };
         if (m == 0) { g_mkLagC[0][0] = (R0[0] - xf[2]) / sx; g_mkLagC[0][1] = (R0[1] - xf[3]) / sy; g_mkLagC[1][0] = (R1[0] - xf[2]) / sx; g_mkLagC[1][1] = (R1[1] - xf[3]) / sy; g_mkLagCOk = true; }
-        if (fabsf(R[0]) > 1.2f || fabsf(R[1]) > 1.2f) continue;   // off screen: edge arrows stay on the HUD sheet
         float cb[4]; for (int k = 0; k < 4; ++k) cb[k] = W[0] * bvp.m[0][k] + W[1] * bvp.m[1][k] + W[2] * bvp.m[2][k] + bvp.m[3][k];
+        if (fabsf(R[0]) > 1.2f || fabsf(R[1]) > 1.2f)
+        {   // off the game's screen: an edge-clamped widget (before MKOFFVIEW always left flat on the HUD sheet)
+            if (!g_mkOffView) continue;
+            const char* why = nullptr; int bj = -1; float eye[2][2] = {};
+            bool seen = false;
+            for (int e = 0; e < 2; ++e)
+            {   // does this eye see the object? (a small margin: a marker straddling the edge still belongs to its object)
+                float c4[4]; for (int k = 0; k < 4; ++k) c4[k] = W[0] * ev[e].m[0][k] + W[1] * ev[e].m[1][k] + W[2] * ev[e].m[2][k] + ev[e].m[3][k];
+                if (c4[3] > 1e-3f) { eye[e][0] = c4[0] / c4[3]; eye[e][1] = c4[1] / c4[3]; if (fabsf(eye[e][0]) <= 1.05f && fabsf(eye[e][1]) <= 1.05f) seen = true; }
+            }
+            if (cb[3] <= 1e-3f) { why = "behind the game camera"; InterlockedIncrement(&c_mkOffBehind); }
+            else if (!seen) { why = "neither eye sees it (edge arrow stays flat)"; InterlockedIncrement(&c_mkOffUnseen); }
+            else
+            {
+                const float big = fabsf(R[0]) > fabsf(R[1]) ? fabsf(R[0]) : fabsf(R[1]);
+                const float ex = R[0] / big, ey = R[1] / big;   // where the game's edge lies toward the object
+                float bd = 0.6f * 0.6f;
+                for (int j = 0; j < notp; ++j)
+                {
+                    if (otpUsed[j]) continue;
+                    const float Tx = otp[j * 2] * sx + xf[2], Ty = otp[j * 2 + 1] * sy + xf[3];
+                    const float dx = Tx - ex, dy = Ty - ey, d2 = dx * dx + dy * dy;
+                    if (d2 < bd) { bd = d2; bj = j; }
+                }
+                if (bj < 0) { why = "no drawn widget near the edge point"; InterlockedIncrement(&c_mkOffNoTp); }
+            }
+            if (g_mkOffProj > 0 && InterlockedDecrement(&g_mkOffProj) >= 0)
+                logf("MKOFFVIEW: W %.0f %.0f %.0f layout R %.3f %.3f | eyes L %.3f %.3f R %.3f %.3f | widget points %d (first %.3f %.3f) -> %s", W[0], W[1], W[2], R[0], R[1], eye[0][0], eye[0][1], eye[1][0], eye[1][1], notp, notp ? otp[0] : 0.0f, notp ? otp[1] : 0.0f, why ? why : "PLACED at the object");
+            if (bj < 0) continue;
+            otpUsed[bj] = true;
+            R[0] = otp[bj * 2] * sx + xf[2]; R[1] = otp[bj * 2 + 1] * sy + xf[3];   // the widget's own layout point = the card's centre
+            InterlockedIncrement(&c_mkOffPlaced);
+            if (g_mkOffLines < 20) { InterlockedIncrement(&g_mkOffLines); logf("MKOFFVIEW: marker off the game's view placed at its object - W %.0f %.0f %.0f, game point %.3f %.3f, drawn widget %.3f %.3f, left eye %.3f %.3f", W[0], W[1], W[2], R0[0], R0[1], R[0], R[1], eye[0][0], eye[0][1]); }
+        }
         if (cb[3] <= 1e-3f) continue;
         // MKFACE 2026-10-11 (MKREC 045423, JJ's recorded run: while he tilted his head the marker's up followed the
         // "head-free" game camera's up, which swung up to 28 deg from the world's up - the game camera inherits the head
@@ -3434,7 +3509,22 @@ void rain_vp_publish(ID3D11DeviceContext* c, const M44& L)
     if (!g_rl3VP) { ID3D11Device* dev = nullptr; c->GetDevice(&dev); if (!dev) return; D3D11_BUFFER_DESC d{ 64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 }; dev->CreateBuffer(&d, nullptr, &g_rl3VP); dev->Release(); if (!g_rl3VP) return; }
     c->UpdateSubresource(g_rl3VP, 0, nullptr, &L.m[0][0], 0, 0); g_rl3Have = 1;
 }
+bool rain_l3_setup_once(ID3D11DeviceContext* c);
+// SETUPLOCK 2026-12-10 (fork crash at the main menu, JJ): draw hooks run on several game threads (deferred contexts). Two threads set this
+// up at once ("RAINLIGHT3: ready" twice in one ms): one saw the shader already set while the constant buffer was still null and called
+// UpdateSubresource on it -> access violation in d3d11. One thread builds; the others wait and then see it complete.
 bool rain_l3_setup(ID3D11DeviceContext* c)
+{
+    static volatile LONG s_ready = 0; static SRWLOCK s_lk = SRWLOCK_INIT;
+    if (s_ready) return true;
+    if (g_rl3Failed) return false;
+    AcquireSRWLockExclusive(&s_lk);
+    const bool ok = s_ready ? true : (g_rl3Failed ? false : rain_l3_setup_once(c));
+    if (ok) InterlockedExchange(&s_ready, 1);
+    ReleaseSRWLockExclusive(&s_lk);
+    return ok;
+}
+bool rain_l3_setup_once(ID3D11DeviceContext* c)
 {
     if (g_rl3Cs) return true; if (g_rl3Failed) return false;
     ID3D11Device* dev = nullptr; c->GetDevice(&dev); if (!dev) return false;
@@ -3471,7 +3561,22 @@ bool rain_l3_setup(ID3D11DeviceContext* c)
 // cb0[13].x = 0 (positions, age and wrap unchanged; cb0[13].y, the streak length, kept) = same drops, its own lighting. "rainrelight 0|1".
 volatile LONG g_rainRelight = 0, c_rainRelit = 0, c_rainRelightSkip = 0; thread_local bool tl_rainRelight = false; ID3D11Buffer* g_rlZero = nullptr;
 ID3D11ComputeShader* g_rlCs = nullptr; ID3D11Buffer* g_rlCb = nullptr; ID3D11Buffer* g_rlOut = nullptr; ID3D11UnorderedAccessView* g_rlUav = nullptr;
+bool rain_light_setup_once(ID3D11DeviceContext* c);
+// SETUPLOCK 2026-12-10 (fork crash at the main menu, JJ): draw hooks run on several game threads (deferred contexts). Two threads set this
+// up at once ("RAINLIGHT: ready" twice in one ms): one saw the shader already set while the constant buffer was still null and called
+// UpdateSubresource on it -> access violation in d3d11. One thread builds; the others wait and then see it complete.
 bool rain_light_setup(ID3D11DeviceContext* c)
+{
+    static volatile LONG s_ready = 0; static SRWLOCK s_lk = SRWLOCK_INIT;
+    if (s_ready) return true;
+    if (g_rlFailed) return false;
+    AcquireSRWLockExclusive(&s_lk);
+    const bool ok = s_ready ? true : (g_rlFailed ? false : rain_light_setup_once(c));
+    if (ok) InterlockedExchange(&s_ready, 1);
+    ReleaseSRWLockExclusive(&s_lk);
+    return ok;
+}
+bool rain_light_setup_once(ID3D11DeviceContext* c)
 {
     if (g_rlCs) return true; if (g_rlFailed) return false;
     ID3D11Device* dev = nullptr; c->GetDevice(&dev); if (!dev) return false;
@@ -5574,6 +5679,11 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
     const float s_aimV = aim_tag_v();   // AIMHUD: the turret reticle's mark (AKVR earlyres kAimTag)
     const bool aimOn = g_aimOn && s_aimV != 0.0f && g_aimRTV;
     const bool mkIdle = g_mkCN == 0 && g_mkPieces <= 0;
+    if (mkIdle && g_vsCb0)
+    {   // MKFREEZE: a marked marker piece drawn while no marker is placed = it lands flat on the HUD sheet (was invisible in the log)
+        const CbShadow& ei = cb_slot(g_vsCb0);
+        if (ei.b == g_vsCb0 && mk_tag_in(ei.m, (int)(ei.bytes / 4))) InterlockedIncrement(&c_mkIdleMarked);
+    }
     if (mkIdle && !aimOn) return 0;
     const CbShadow& e = cb_slot(g_vsCb0);
     if (!g_vsCb0 || e.b != g_vsCb0) { InterlockedIncrement(&c_mkNoCb); return 0; }
@@ -6697,7 +6807,15 @@ void after_eye_render(int eye, unsigned long long headCaptureId, bool sectionSwe
             // RECON: the other eye rebuilt from this picture (render size, jittered, world only) + this eye's depth, BEFORE DLSS,
             // into the other eye's lens with the SAME jitter; then each eye's own DLSS runs on its own picture + depth
             ID3D11Texture2D* rcCol = nullptr; ID3D11Resource* rcDep = nullptr; M44 rcPo = g_rendDP; bool rcOk = false;
-            if (tl_recon && tl_afw && akn_dlss_mode() > 0 && g_rendVPok && g_rendDOk)
+            const bool rcPost = tl_recon && tl_reconPost;   // RECONPOST: this frame rebuilds AFTER the drawn eye's DLSS (one evaluate)
+            if (tl_recon)
+            {   // RECONPOST: a live change of the path restarts both eyes' DLSS histories (their evaluate rhythm and inputs change) and
+                // forgets both eyes' real frames (picture size / lens differ) - render thread, before any evaluate of this frame
+                static int s_lastPost = -1;
+                if (s_lastPost >= 0 && s_lastPost != (rcPost ? 1 : 0)) { akn_dlss_reset(); akn_recon_forget(); logf("recon: path changed to %s - DLSS histories reset, eye histories forgotten", rcPost ? "post 1 (DLSS once per frame, the other eye rebuilt from the DLSS picture)" : "post 0 (rebuilt before DLSS, both eyes DLSS'd)"); }
+                s_lastPost = rcPost ? 1 : 0;
+            }
+            if (tl_recon && !rcPost && tl_afw && akn_dlss_mode() > 0 && g_rendVPok && g_rendDOk)
             {
                 rcPo.m[2][0] += 2.0f * g_rendJit[0] / (float)d.Width; rcPo.m[2][1] += -2.0f * g_rendJit[1] / (float)d.Height;   // eye_build's jitter, same index
                 rcOk = akn_recon_build(ctx, eye, bb, akn_dlss_depth(eye), &g_rendV.m[0][0], &g_rendP.m[0][0], &g_rendDV.m[0][0], &rcPo.m[0][0], &rcCol, &rcDep);
@@ -6708,6 +6826,17 @@ void after_eye_render(int eye, unsigned long long headCaptureId, bool sectionSwe
             ID3D11Texture2D* up = akn_dlss_mode() > 0 ? akn_dlss_eval(ctx, eye, bb, g_rendJit[0], g_rendJit[1], &g_rendV.m[0][0], &g_rendP.m[0][0], g_rendVPok != 0) : nullptr;
             ID3D11Texture2D* upO = nullptr;   // RECON: the rebuilt eye after its own DLSS
             if (rcOk && up) { akn_dlss_note_depth(eye ^ 1, rcDep); upO = akn_dlss_eval(ctx, eye ^ 1, rcCol, g_rendJit[0], g_rendJit[1], &g_rendDV.m[0][0], &rcPo.m[0][0], true); }
+            if (rcPost && up && tl_afw && g_rendVPok && g_rendDOk)
+            {   // RECONPOST: the other eye rebuilt from the drawn eye's FINISHED picture (DLSS output, headset size, no jitter) + its
+                // render-size depth (drawn with the jittered lens), into the other eye's UN-jittered lens; it gets no DLSS of its own
+                M44 pU = g_rendP; pU.m[2][0] = 0.0f; pU.m[2][1] = 0.0f;   // recon runs with the centred turned lens (asym 2): jitter = [2][0], [2][1]
+                ID3D11Texture2D* rb = nullptr;
+                const bool ok = akn_recon_build_post(ctx, eye, up, akn_dlss_depth(eye), &g_rendV.m[0][0], &g_rendP.m[0][0], &pU.m[0][0], &g_rendDV.m[0][0], &g_rendDP.m[0][0], &rb);
+                static int s_failP = 0;
+                if (!ok && ++s_failP >= 3) { s_failP = 0; g_reconHoldUntil = GetTickCount64() + 2000; }
+                else if (ok) s_failP = 0;
+                if (ok) upO = rb;
+            }
             if (g_pmOn) { D3D11_TEXTURE2D_DESC ud{}; if (up) up->GetDesc(&ud); pm_line("%s eye: DLSS evaluate %s %ux%u -> copied into its half of the pair (world only: our HUD / markers are drawn later by AKVR)", eye == 0 ? "LEFT" : "RIGHT", up ? "done" : "NOT run (off / no input)", ud.Width, ud.Height); }   // PASSMAP
             if (up) { D3D11_TEXTURE2D_DESC ud; up->GetDesc(&ud); d.Width = ud.Width; d.Height = ud.Height; }
             ID3D11Texture2D* const eyePic = up ? up : bb;
@@ -6835,7 +6964,7 @@ void __fastcall hk_RenderVF(void* r)
     bool afw = false;   // AFW: this frame's only eye render (frame start and end in one)
     for (auto& t : g_rtag) if (t.r == r)
     {
-        eye = t.eye; stamp = t.stamp; t.r = nullptr; afw = t.afw; tl_recon = t.recon;
+        eye = t.eye; stamp = t.stamp; t.r = nullptr; afw = t.afw; tl_recon = t.recon; tl_reconPost = t.recon && t.post;
         InterlockedExchange64(&g_worldTraceSpriteStamp, static_cast<LONG64>(stamp));
         g_rendDOk = t.dOk ? 1 : 0; if (t.dOk) { g_rendDV = t.dv; g_rendDP = t.dp; }   // AFW: the warp's target view
         g_rendAxOk = t.axOk ? 1 : 0; for (int k = 0; k < 9; ++k) g_rendAx[k] = t.ax[k];   // PAIRAXES
@@ -6857,7 +6986,7 @@ void __fastcall hk_RenderVF(void* r)
         break;
     }
     tl_renderStamp = stamp;
-    tl_afw = afw; if (!afw) tl_recon = false;
+    tl_afw = afw; if (!afw) { tl_recon = false; tl_reconPost = false; }
     const bool first = eye >= 0 && (afw || eye == 1), last = eye >= 0 && (afw || eye == 0);   // the frame's first / last eye render
     if (first && g_pmWant) { g_pmWant = 0; g_pmN = 0; g_pmLast = 0; g_pmT0 = qpc(); g_pmOn = 1; pm_line("frame begins (%s, DLSS mode %d)", afw ? "AFW: one eye drawn" : "native stereo: right eye first, then left + HUD", akn_dlss_mode()); }   // PASSMAP
     if (g_pmOn && eye >= 0) pm_line("%s EYE RENDER BEGINS (renderer %p, frame stamp %llu)", eye == 0 ? "LEFT" : "RIGHT", r, stamp);   // PASSMAP
@@ -7513,6 +7642,24 @@ DWORD WINAPI worker(LPVOID)
                                                                    dau, dal, dar, dan, sn, sn ? sp / sn : 0.0, sn ? ss / sn : 0.0); }
                     using SetsFn = long(*)(); static SetsFn p_sets = nullptr; if (!p_sets) { HMODULE hm = akvr_module(); if (hm) p_sets = (SetsFn)GetProcAddress(hm, "akvr_marker_tag_sets"); }
                     logf("  markers: HUD shaders known one-piece %ld batched %ld | draws to the marker sheet/s %ld (split %ld), not routable/s %ld | MKTAG mode %ld: marked draws/s %ld, marked but not routable/s %ld, marks set %ld | off-sheet draws skipped %ld", p_cnt ? p_cnt() : -1L, p_bcnt ? p_bcnt() : -1L, dR, dS, dF, g_mkByTag, dT, dL, p_sets ? p_sets() : -1L, c_mkOffSheet);
+                    {   // MKOFFVIEW / MKFREEZE per second + the stuck-state watchdog
+                        static LONG o1 = 0, o2 = 0, o3 = 0, o4 = 0, o5 = 0, o6 = 0; static int s_flatRun = 0; static ULONGLONG s_lastFix = 0;
+                        const LONG p1 = c_mkOffPlaced - o1, p2 = c_mkOffUnseen - o2, p3 = c_mkOffNoTp - o3, p4 = c_mkOffBehind - o4, p5 = c_mkIdleMarked - o5, p6 = c_mkMapRelease - o6;
+                        o1 = c_mkOffPlaced; o2 = c_mkOffUnseen; o3 = c_mkOffNoTp; o4 = c_mkOffBehind; o5 = c_mkIdleMarked; o6 = c_mkMapRelease;
+                        if (p1 || p2 || p3 || p4 || p5 || p6)
+                            logf("  MKOFFVIEW mode %ld: markers outside the game's view placed at their object/s %ld, left flat - no eye sees the object/s %ld, no drawn widget to anchor/s %ld, behind the game camera/s %ld | MKFREEZE: marked marker pieces drawn flat with no marker placed/s %ld, layout map holds released %ld",
+                                 g_mkOffView, p1, p2, p3, p4, p5, p6);
+                        s_flatRun = p5 >= 30 ? s_flatRun + 1 : 0;
+                        const ULONGLONG nowW = GetTickCount64();
+                        if (s_flatRun >= 2 && nowW - s_lastFix > 10000)
+                        {   // marker pieces have been drawn flat for 2 s in a row: say why, and clear every hold of ours (the only states that can stick)
+                            int pn = 0, poff = 0; float r0[2] = {};
+                            AcquireSRWLockShared(&g_mcLock); pn = g_mcN[g_mcCur]; for (int i = 0; i < pn && i < 16; ++i) { if (i == 0) { r0[0] = g_mcPts[g_mcCur][0].r[0]; r0[1] = g_mcPts[g_mcCur][0].r[1]; } if (fabsf(g_mcPts[g_mcCur][i].r[0]) > 1.2f || fabsf(g_mcPts[g_mcCur][i].r[1]) > 1.2f) ++poff; } ReleaseSRWLockShared(&g_mcLock);
+                            logf("MKFREEZE: marked marker pieces drawn FLAT on the HUD sheet for %d s (%ld/s) | projected marker points now %d (off the game's view %d, first %.3f %.3f) | MKOFFVIEW %ld: placed %ld, no eye sees %ld, no widget %ld, behind %ld /s | self-recovery: clearing the marker point + layout map holds",
+                                 s_flatRun, p5, pn, poff, r0[0], r0[1], g_mkOffView, p1, p2, p3, p4);
+                            InterlockedExchange(&g_mkUnstick, 1); s_lastFix = nowW;
+                        }
+                    }
                 }
                 logf("  dice shared: game thread %ld, render thread %ld (mode %ld) | once-time: left renders with zero elapsed time %ld (mode %ld, offset %ld) | render wait %ld (timeouts %ld) | recorded draws %ld dispatches %ld, playbacks %ld | far rain patched %ld (no axes %ld, near %ld) | rain depth draws %ld", c_randGame, c_randRender, g_randSync, c_deltaZeroed, g_deltaZero, g_deltaOff, c_rtWaits, c_rtWaitTimeouts, c_defDraw, c_defDisp, c_execCL, c_farPatched, c_farNoAxes, c_nearPatched, c_rainDepth);
                 { static LONG lr = 0; const LONG dr = c_rainLight - lr; lr = c_rainLight; static LONG lrr = 0, lrs = 0; const LONG drr = c_rainRelit - lrr, drs = c_rainRelightSkip - lrs; lrr = c_rainRelit; lrs = c_rainRelightSkip; static LONG lsl = 0; const LONG dsl = c_smokeLight - lsl; lsl = c_smokeLight; static LONG lld = 0; const LONG dld = c_lightDir - lld; lld = c_lightDir; logf("  LIGHTDIR: sprite / lit draws given the head-free light rows/s %ld (smokelight %ld; grid forward/s %ld)", dld, (long)g_smokeLight, dsl); static LONG lsp = 0; const LONG dsp = c_spriteAxes - lsp; lsp = c_spriteAxes; static LONG lcf = 0; const LONG dcf = c_charFace - lcf; lcf = c_charFace; logf("  SPRITEAXES: particle sprite draws turned to the head-free camera/s %ld (spriteaxes %ld), facing Batman/s %ld", dsp, (long)g_spriteAxes, dcf); { static LONG lds = 0; const LONG dds = c_drawFastSnaps - lds; lds = c_drawFastSnaps; logf("  DRAWFAST %ld: draws sharing one shader lookup/s %ld", (long)g_drawFast, dds); }   /* DRAWFAST */ static LONG lm = 0; const LONG dm2 = c_rainMask - lm; lm = c_rainMask; logf("  RAINMASK: rain draws marked for DLSS/s %ld (rainmask %ld)", dm2, (long)g_rainMask); static LONG l2 = 0; const LONG d2 = c_rainLight2 - l2; l2 = c_rainLight2; logf("  RAINLIGHT2: rain lit from the left eye's view/s %ld (rainlight2 %ld)", d2, (long)g_rainLight2); logf("  RAINLIGHT: rain lighting spots corrected/s %ld (rainlight %ld) | RAINRELIGHT: second-eye relights/s %ld, skipped %ld", dr, (long)g_rainLight, drr, drs); }
@@ -7597,7 +7744,8 @@ DWORD WINAPI worker(LPVOID)
 // ---- exports for AKVR (M5): looked up with GetProcAddress(GetModuleHandle("XINPUT9_1_0.dll"), ...) ----
 extern "C" __declspec(dllexport) int akn_api_version() { return 1; }
 // AFW (AKVR overlay): bit 0 = on, bits 4-7 = warp mode; and the status line
-extern "C" __declspec(dllexport) int akn_afw_state() { return (akn_afw_on() ? 1 : 0) | (akn_recon_on() ? 2 : 0) | (akn_afw_mode() << 4); }   // RECON: bit 1
+extern "C" int akn_recon_preset();   // recon.cpp (exported: akn_query("akn_recon_preset"))
+extern "C" __declspec(dllexport) int akn_afw_state() { return (akn_afw_on() ? 1 : 0) | (akn_recon_on() ? 2 : 0) | (akn_afw_mode() << 4) | ((akn_recon_preset() & 3) << 8) | (akn_recon_post_on() ? 0x400 : 0); }   // RECON: bit 1; RECONPOST: bits 8-9 preset, bit 10 post
 extern "C" __declspec(dllexport) const char* akn_afw_status() { return akn_afw_diag(); }
 extern "C" __declspec(dllexport) int akn_active() { return g_base && g_stereo && g_armed ? 1 : 0; }
 // the eye pair (2W x H, left half = left eye) and its counter (+1 per complete frame); null until the first 3D frame
