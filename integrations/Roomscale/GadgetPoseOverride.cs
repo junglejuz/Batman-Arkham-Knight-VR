@@ -88,11 +88,57 @@ public sealed unsafe class GadgetPoseOverride : Script
     private static GadgetHolds? _holds;
     private const string HoldsFile = "gadget_holds.json";
 
-    private static string HoldsDirectory() => HandPoseFiles.DirectoryFor(BinariesDirectory());
+    private static int _holdsFamily = -1;
+    private static string HoldsDirectory()
+    {
+        string root = HandPoseFiles.DirectoryFor(BinariesDirectory());
+        return _holdsFamily <= 0 ? root : Path.Combine(root, PlayableCharacterProfile.Names[_holdsFamily]);
+    }
+
+    private static void SelectLibrary()
+    {
+        int family = PlayableCharacterProfile.Family;
+        if (_holdsFamily == family) return;
+        _holdsFamily = family;
+        _holds = null;
+        BodyOverride = false;
+        _axisLoaded = false;
+        _axisSum = default;
+        _axisSamples = 0;
+        _captureSince = _inHandSince = 0;
+    }
+    private static bool HandMount(SkeletalMeshComponent mesh, string name)
+    {
+        if (name is "Bip01_R_Hand" or "Bip01_L_Hand") return true;
+        var bone = new FName(name);
+        return mesh.MatchRefBone(bone) >= 0 && (name.StartsWith("Gundummy", StringComparison.OrdinalIgnoreCase) ||
+            mesh.BoneIsChildOf(bone, new FName("Bip01_R_Hand")) ||
+            mesh.BoneIsChildOf(bone, new FName("Bip01_L_Hand")));
+    }
+
+    internal static FName EquipBone(RPawnPlayer pawn, int side)
+    {
+        var mount = new FName(side == 0 ? "Gundummy02" : "Gundummy");
+        return pawn.Mesh is { IsValid: true } mesh && mesh.MatchRefBone(mount) < 0
+            ? new FName(side == 0 ? "Bip01_L_Hand" : "Bip01_R_Hand") : mount;
+    }
+
+    private static void LoadHolds()
+    {
+        if (_holds != null) return;
+        _holds = HandPoseFiles.Read<GadgetHolds>(HoldsDirectory(), HoldsFile) ?? new GadgetHolds();
+        if (_holdsFamily == 0) return;
+        // Older captures included belt attachments while the native equip was still in progress.
+        foreach (var list in _holds.Offsets.Values)
+            list.RemoveAll(o => o.Bone == "Bip01_Pelvis" || o.Bone.Contains("belt", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static bool HaveHold(string gadget)
     {
-        _holds ??= HandPoseFiles.Read<GadgetHolds>(HoldsDirectory(), HoldsFile) ?? new GadgetHolds();
-        return _holds.Holds.TryGetValue(gadget, out var hold) && hold is { Length: 60 };
+        SelectLibrary();
+        LoadHolds();
+        return _holds!.Holds.TryGetValue(gadget, out var hold) && hold is { Length: 60 } &&
+            (_holdsFamily == 0 || (_holds.Offsets.TryGetValue(gadget, out var mounts) && mounts.Count > 0));
     }
     internal static float[]? HoldFor(string gadget) =>
         HaveHold(gadget) ? _holds!.Holds[gadget] : null;
@@ -110,7 +156,7 @@ public sealed unsafe class GadgetPoseOverride : Script
     internal static bool BodyOverride;          // the gadget stance is being replaced by the normal body right now
     private static long _lastGadgetUse;
     private static RPlayerController? _controller;
-    private static RPawnPlayerBm? _pawn;
+    private static RPawnPlayer? _pawn;
     private static RInventoryGadget? _gadget;
     internal static FName LastNormalWeaponStance;
 
@@ -143,11 +189,12 @@ public sealed unsafe class GadgetPoseOverride : Script
     {
         try
         {
+            SelectLibrary();
             if (!_settingsRead) ReadSettings();
             if (!_resolved) Resolve();
             ReadConfig();
             var controller = Game.GetPlayerController(0);
-            var pawn = controller is { IsValid: true } ? controller.Pawn as RPawnPlayerBm : null;
+            var pawn = controller is { IsValid: true } ? controller.Pawn as RPawnPlayer : null;
             bool onFoot = controller is { IsValid: true, bCinematicMode: false } &&
                 pawn is { IsValid: true, Health: > 0, DrivenVehicle: null };
             _controller = onFoot ? controller : null;
@@ -182,19 +229,22 @@ public sealed unsafe class GadgetPoseOverride : Script
             {
                 if (_captureSince == 0) _captureSince = nowMs;
                 bool gadgetStance = stanceNow is not ("" or "Standing" or "Crouching" or "None");
+                if (_holdsFamily != 0 && (!inHand || !gadgetStance)) _inHandSince = 0;
                 if (inHand && gadgetStance && _inHandSince == 0) _inHandSince = nowMs;
                 if (_inHandSince != 0 && nowMs - _inHandSince >= EquipSettleMs)
                 {
                     var hold = HandFingerRig.Active?.CaptureRightHold();
                     var offsets = CaptureOffsets(pawn!, _gadget!);
-                    if (hold != null) SaveHold(gadgetName, hold, offsets, stanceNow);
+                    if (hold != null && (_holdsFamily == 0 || offsets.Count != 0)) SaveHold(gadgetName, hold, offsets, stanceNow);
                     else Write($"hold capture failed for {gadgetName} (finger rig not ready)");
-                    BodyOverride = true;
+                    BodyOverride = _holdsFamily == 0 || HaveHold(gadgetName);
+                    if (!BodyOverride) _inHandSince = nowMs;
                 }
                 else if (nowMs - _captureSince >= CaptureGiveUpMs)
                 {
+                    _captureSince = nowMs;
                     Write($"hold capture gave up for {gadgetName}: inHand={inHand} stance={stanceNow}");
-                    BodyOverride = true;
+                    BodyOverride = _holdsFamily == 0;
                 }
             }
             // GADGETRELEASE (log 2026-11-20: 15 ms after LT was released the stance came back as StandingBatarang and the
@@ -321,7 +371,7 @@ public sealed unsafe class GadgetPoseOverride : Script
         fixed (byte* p = Ansi(name)) return _useIkMode(p) != 0;
     }
 
-    private void UpdateKeepIk(RPawnPlayerBm? pawn, RInventoryGadget? gadget)
+    private void UpdateKeepIk(RPawnPlayer? pawn, RInventoryGadget? gadget)
     {
         bool on = false;
         bool bodyHold = false;
@@ -423,7 +473,7 @@ public sealed unsafe class GadgetPoseOverride : Script
     // GADGETAIM: the aim ray while a gadget is in use - the right controller in hand mode, the headset view in
     // headset mode - traced into the world. The hit point drives the game's aim camera (hand mode only) and the
     // reticle's depth (both modes).
-    private void AimTarget(RPlayerController? controller, RPawnPlayerBm? pawn)
+    private void AimTarget(RPlayerController? controller, RPawnPlayer? pawn)
     {
         if (_target == null) return;
         if (controller == null || pawn == null || !GadgetInUse())
@@ -508,12 +558,12 @@ public sealed unsafe class GadgetPoseOverride : Script
         float near = MinAimMeters * units, far = AimRange;
         try
         {
-            if (!pawn.FastTrace(start + dir * far, start + dir * near, Vector3.Zero, false))
+            if (!SolidAimPathClear(pawn, start + dir * near, start + dir * far))
             {
                 for (int step = 0; step < 14; step++)
                 {
                     float mid = .5f * (near + far);
-                    if (pawn.FastTrace(start + dir * mid, start + dir * near, Vector3.Zero, false)) near = mid;
+                    if (SolidAimPathClear(pawn, start + dir * near, start + dir * mid)) near = mid;
                     else far = mid;
                 }
                 point = start + dir * far;
@@ -537,10 +587,13 @@ public sealed unsafe class GadgetPoseOverride : Script
         }
     }
 
+    internal static bool SolidAimPathClear(Actor source, Vector3 start, Vector3 end) =>
+        source.FastTrace(end, start, Vector3.Zero, false);
+
     private static bool Finite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
     private static readonly HashSet<string> s_insaneLogged = new();
-    private static bool SaneRay(RPawnPlayerBm pawn, Vector3 start, Vector3 dir, string kind)
+    private static bool SaneRay(RPawnPlayer pawn, Vector3 start, Vector3 dir, string kind)
     {
         bool ok = Finite(start) && Finite(dir) && dir.LengthSquared() > .5f && dir.LengthSquared() < 1.5f &&
             Vector3.DistanceSquared(start, pawn.Location) < 250f * 250f;   // within ~2.5 m of Batman
@@ -665,7 +718,7 @@ public sealed unsafe class GadgetPoseOverride : Script
     // animation moves into the palm. Without the stance that bone stays by the forearm. The recording keeps where the
     // weapon bone sits relative to the nearer hand, in the animation itself (LocalAtoms, before any IK); here the
     // gadget's meshes are re-attached straight to that hand bone at that offset, so they follow the tracked hand.
-    private static bool Reroute(RPawnPlayerBm pawn, RInventoryGadget gadget, int side = 1)
+    private static bool Reroute(RPawnPlayer pawn, RInventoryGadget gadget, int side = 1)
     {
         var recorded = _holds != null && _holds.Offsets.TryGetValue(ClassName(gadget), out var list) ? list : null;
         if (recorded == null || recorded.Count == 0 || pawn.Mesh is not { IsValid: true } mesh) return false;
@@ -679,6 +732,7 @@ public sealed unsafe class GadgetPoseOverride : Script
             if (a.Component is not { IsValid: true } component || !IsGadgetPart(component, gadget)) continue;
             var bone = a.BoneName.ToString();
             var offset = offsets.Find(o => o.Bone == bone);
+            if (offset?.Hand == bone) continue;
             // LEFTUSE (2026-11-21: a left-hand gadget jumped to the right hand when used - the game's use/fire moves
             // (LineLauncherLoop) re-attach it to the right weapon bone Gundummy): a part on the other hand's weapon
             // bone goes to the holding hand at that hand's offset.
@@ -708,9 +762,10 @@ public sealed unsafe class GadgetPoseOverride : Script
     internal static bool HandPose(RInventoryGadget gadget, int side, out string handBone, out Vector3 t, out Quaternion q)
     {
         handBone = ""; t = default; q = Quaternion.Identity;
-        _holds ??= HandPoseFiles.Read<GadgetHolds>(HoldsDirectory(), HoldsFile) ?? new GadgetHolds();
+        SelectLibrary();
+        LoadHolds();
         if (!_holds.Offsets.TryGetValue(ClassName(gadget), out var list)) return false;
-        var right = list.Find(o => o.Bone == "Gundummy");
+        var right = list.Find(o => o.Bone == "Gundummy") ?? (_holdsFamily == 0 ? null : list.Find(o => o.Hand == "Bip01_R_Hand"));
         if (right == null) return false;
         var o = side == 0 ? MirrorOffset(right, ClassName(gadget)) : right;
         handBone = o.Hand;
@@ -814,7 +869,7 @@ public sealed unsafe class GadgetPoseOverride : Script
         catch (Exception e) { Write($"link {name}: error {e.Message}"); }
     }
 
-    private static List<HoldOffset> CaptureOffsets(RPawnPlayerBm pawn, RInventoryGadget gadget)
+    private static List<HoldOffset> CaptureOffsets(RPawnPlayer pawn, RInventoryGadget gadget)
     {
         var result = new List<HoldOffset>();
         try
@@ -832,8 +887,15 @@ public sealed unsafe class GadgetPoseOverride : Script
                 !AnimTransform(mesh, "Bip01_L_Hand", out var leftT, out var leftQ)) return result;
             foreach (var bone in bones)
             {
-                if (bone.EndsWith("_Hand", StringComparison.OrdinalIgnoreCase) || !AnimTransform(mesh, bone, out var t, out var q)) continue;
+                if (_holdsFamily != 0 && !HandMount(mesh, bone)) continue;
+                if ((_holdsFamily == 0 && bone.EndsWith("_Hand", StringComparison.OrdinalIgnoreCase)) || !AnimTransform(mesh, bone, out var t, out var q)) continue;
                 bool right = Vector3.DistanceSquared(t, rightT) <= Vector3.DistanceSquared(t, leftT);
+                if (_holdsFamily != 0)
+                {
+                    var mount = new FName(bone);
+                    if (bone is "Gundummy" or "Bip01_R_Hand" || mesh.BoneIsChildOf(mount, new FName("Bip01_R_Hand"))) right = true;
+                    else if (bone is "Gundummy02" or "Bip01_L_Hand" || mesh.BoneIsChildOf(mount, new FName("Bip01_L_Hand"))) right = false;
+                }
                 var handT = right ? rightT : leftT;
                 var handQ = right ? rightQ : leftQ;
                 var inverse = Quaternion.Conjugate(handQ);
@@ -900,7 +962,7 @@ public sealed unsafe class GadgetPoseOverride : Script
         return new Rotator(pitch * degrees, yaw * degrees, roll * degrees);
     }
     internal static bool AttachedByUs => _held is { IsValid: true };
-    private void HoldInHand(RPawnPlayerBm? pawn)
+    private void HoldInHand(RPawnPlayer? pawn)
     {
         var gadget = _gadget;
         bool want = pawn != null && Enabled && On(MaskHold) && BodyOverride && gadget is { IsValid: true } && ActiveUse();
@@ -941,7 +1003,7 @@ public sealed unsafe class GadgetPoseOverride : Script
                     if (side == 0)
                     {   // left hand: the game's left weapon bone (probe F: Gundummy02, child of Bip01_L_Hand)
                         _nextAttach = now + 250;
-                        gadget.AttachToHand(new FName("Gundummy02"));
+                        gadget.AttachToHand(EquipBone(pawn, 0));
                         if (!_equipCalled) { _equipCalled = true; PlayGadgetSound(pawn, gadget, true); }
                         if (_held == null) Write($"gadget put in the left hand: {ClassName(gadget)} bone={gadget.CurrEquippedBoneName}");
                     }
@@ -952,7 +1014,7 @@ public sealed unsafe class GadgetPoseOverride : Script
                         controller.EquipGadget();
                         // Guard against a mirrored PosePlayer stance attaching a right-hand gadget to Gundummy02.
                         if (gadget.CurrEquippedBoneName.ToString() == "Gundummy02")
-                            gadget.AttachToHand(new FName("Gundummy"));
+                            gadget.AttachToHand(EquipBone(pawn, 1));
                         PlayGadgetSound(pawn, gadget, true);
                         Write($"native equip call: {ClassName(gadget)} inHand={gadget.IsGadgetAttachedToHand()} bone={gadget.CurrEquippedBoneName}");
                     }
@@ -1422,7 +1484,7 @@ public sealed unsafe class GadgetPoseOverride : Script
         return (equip, putAway);
     }
 
-    internal static void PlayGadgetSound(RPawnPlayerBm pawn, RInventoryGadget gadget, bool equip)
+    internal static void PlayGadgetSound(RPawnPlayer pawn, RInventoryGadget gadget, bool equip)
     {
         try
         {
@@ -1484,6 +1546,11 @@ public sealed unsafe class GadgetPoseOverride : Script
 
     internal static void HandleAttachToHand(RInventoryGadget self, FName customBone, Action<FName> callOriginal)
     {
+        if (self is RGrappleGun)
+        {
+            callOriginal(customBone);
+            return;
+        }
         Seen("AttachToHand", $"{ClassName(self)} bone={customBone}");
         bool canHold = _pawn is { IsValid: true } && _gadget is { IsValid: true } current && self.Ptr == current.Ptr &&
             Enabled && On(MaskHold) && BodyOverride && !(HolsterHeld() && HolsterSafeStage >= 1);
@@ -1506,7 +1573,7 @@ public sealed unsafe class GadgetPoseOverride : Script
     private static extern int FirstPersonLevel();
     private string _lastState = "";
     private bool _levelExport = true;
-    private void LogState(RPlayerController? controller, RPawnPlayerBm? pawn)
+    private void LogState(RPlayerController? controller, RPawnPlayer? pawn)
     {
         if (controller == null || pawn == null || _gadget is not { IsValid: true } gadget) { _lastState = ""; return; }
         string state;
@@ -1544,13 +1611,14 @@ public sealed unsafe class GadgetPoseOverride : Script
     private static RInventoryGadget? _holsterGadget;
     private static delegate* unmanaged<int, void> _gadgetHudHand;
     private static int _holsterSide = 1;
-    internal static int HoldSide => _holsterGadget is { IsValid: true } ? _holsterSide : 1;
+    internal static int HoldSide => _gadget is not RGrappleGun && _holsterGadget is { IsValid: true }
+        ? _holsterSide : 1;
     internal static RInventoryGadget? LastHolsterGadget;   // the one just put back (GadgetHolsters deactivates it)
     internal static int HolsterSafeStage;   // CRASHHUNT (GadgetHolsters): 0 normal, 1+ no hand-bone re-attach
     internal static RInventoryGadget? HolsterGadget => _holsterGadget is { IsValid: true } g ? g : null;
     private static bool HolsterHeld() =>
         _holsterGadget is { IsValid: true } g && _gadget is { IsValid: true } current && g.Ptr == current.Ptr;
-    internal static void HolsterHold(RPawnPlayerBm pawn, RInventoryGadget gadget, int side)
+    internal static void HolsterHold(RPawnPlayer pawn, RInventoryGadget gadget, int side)
     {
         if (pawn.Mesh is { IsValid: true } mesh)
             foreach (var part in new[] { gadget.Mesh, gadget.Mesh2 })
@@ -1635,7 +1703,7 @@ public sealed unsafe class GadgetPoseOverride : Script
     private static void RestoreOverlayMirror(TArray<RAnimUtil_PosePlayer.FStanceChange> changes) =>
         ClearNormalMirror(changes);
 
-    private static void MirrorLeftGadgetAnim(RPawnPlayerBm? pawn, RInventoryGadget? gadget)
+    private static void MirrorLeftGadgetAnim(RPawnPlayer? pawn, RInventoryGadget? gadget)
     {
         if (pawn is not { IsValid: true } || pawn.Anim is not { IsValid: true } anim)
         {
@@ -2002,6 +2070,10 @@ public sealed class PawnPose : ScriptComponent<RPawnCharacter>
         bool mirrored, RPawnCharacter.FCustomTransitionConfig customTransition, RPawnCharacter.FCustomIdleConfig customIdle,
         RAnimUtil.EMirrorChoice transitionMirrored, float durationScale)
     {
+        if (Owner is RPawnPlayer { CurrentSpecialMove: RSpecialMoveInstance_FireGrapple })
+            return Owner.ChangePose(movementStance, weaponStance, transitionName, mirrored, customTransition,
+                customIdle, transitionMirrored, durationScale);
+
         movementStance = RewriteCombatStance(movementStance);
         bool rewrite = Rewrite() && weaponStance != GadgetPoseOverride.LastNormalWeaponStance;
         bool mirrorLeft = GadgetPoseOverride.LeftAnimActive && (transitionName != FName.None || weaponStance != GadgetPoseOverride.LastNormalWeaponStance);
@@ -2016,6 +2088,10 @@ public sealed class PawnPose : ScriptComponent<RPawnCharacter>
         Inventory newTransitionWeapon, FName transitionName, bool mirrored, RPawnCharacter.FCustomTransitionConfig customTransition,
         RPawnCharacter.FCustomIdleConfig customIdle, RAnimUtil.EMirrorChoice transitionMirrored)
     {
+        if (Owner is RPawnPlayer { CurrentSpecialMove: RSpecialMoveInstance_FireGrapple })
+            return Owner.ChangePoseWeapon(movementStance, weaponStance, newWeapon, newTransitionWeapon,
+                transitionName, mirrored, customTransition, customIdle, transitionMirrored);
+
         movementStance = RewriteCombatStance(movementStance);
         bool rewrite = Rewrite() && weaponStance != GadgetPoseOverride.LastNormalWeaponStance;
         bool mirrorLeft = GadgetPoseOverride.LeftAnimActive && (transitionName != FName.None || weaponStance != GadgetPoseOverride.LastNormalWeaponStance);

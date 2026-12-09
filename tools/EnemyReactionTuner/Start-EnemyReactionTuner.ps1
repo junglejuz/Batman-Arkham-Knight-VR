@@ -169,6 +169,29 @@ try {
             }
             switch ("$($req.HttpMethod) $path") {
                 'GET /api/status' { SendJson $res 200 (Get-Status) }
+                'GET /api/glide-kick' {
+                    $tunePath = Join-Path $script:GameRoot 'Binaries\Win64\akvr_combat_tuning.json'
+                    $values = (Read-Text $tunePath) | ConvertFrom-Json
+                    $kick = @{}
+                    foreach ($prop in $values.PSObject.Properties) {
+                        if ($prop.Name -like 'Kick*') { $kick[$prop.Name] = $prop.Value }
+                    }
+                    SendJson $res 200 @{ok=$true; values=$kick}
+                }
+                'POST /api/glide-kick' {
+                    if (-not (Test-GameRoot $script:GameRoot)) { throw 'Select the game installation first.' }
+                    $tunePath = Join-Path $script:GameRoot 'Binaries\Win64\akvr_combat_tuning.json'
+                    $values = (Read-Text $tunePath) | ConvertFrom-Json
+                    if ($null -eq $values) { throw 'Cannot read the installed combat tune.' }
+                    foreach ($prop in ($body | ConvertFrom-Json).PSObject.Properties) {
+                        if ($prop.Name -cnotmatch '^Kick((Approach|Standard|Steep|Drop)(Short|Right|Above)|PrepareRange|ImpactRange|HomingSpeed|ContactPhase|Timeline)$') { throw 'Unknown glide-kick setting.' }
+                        $v = [double]$prop.Value
+                        if ([double]::IsNaN($v) -or [double]::IsInfinity($v) -or ($v -lt 0 -and $prop.Name -notlike '*Right')) { throw 'Invalid glide-kick setting.' }
+                        $values | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $v -Force
+                    }
+                    Write-Atomic $tunePath ($values | ConvertTo-Json -Depth 12)
+                    SendJson $res 200 @{ok=$true}
+                }
                 'GET /api/batman-clip' {
                     $name = $req.QueryString['name']
                     if ($name -cnotmatch '^CH_Btmn_[A-Za-z0-9_]{1,88}$') { throw 'Invalid Batman clip name' }

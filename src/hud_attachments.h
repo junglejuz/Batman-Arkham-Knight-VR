@@ -43,7 +43,20 @@ inline constexpr int kGadgetReticleSlot = slot_count - 1;   // reserved for HAL:
 inline constexpr int kHealthXpSlot = slot_count - 2;
 inline constexpr int kHealthFillSlot = kHealthXpSlot - 1;
 inline constexpr int kHealthFrameSlot = kHealthFillSlot - 1;
-inline constexpr int kHealthChildSlots = 3;
+inline constexpr int kHealthComboSlot = kHealthFrameSlot - 1;
+inline constexpr int kHealthMeterSlot = kHealthComboSlot - 1;
+inline constexpr int kHealthChildFirstSlot = kHealthMeterSlot;
+inline constexpr int kHealthChildSlots = kHealthXpSlot - kHealthChildFirstSlot + 1;
+inline constexpr int kHealthAuditInnerCount = 10;
+inline constexpr int kHealthAuditBranchCount = 12;
+inline constexpr int kHealthAuditCount = kHealthAuditInnerCount + kHealthAuditBranchCount;
+inline constexpr char kDetectiveLabelId[] = "mod/DetectiveScanLabel";
+
+struct DetectiveCalloutSettings {
+    bool target_bracket = true;
+    bool connector = true;
+};
+DetectiveCalloutSettings detective_callout_settings();
 inline constexpr float tag(int slot) { return -(6400.0f + 4.0f * slot) / 4194304.0f; }
 inline bool is_tag(float value) {
     const float slot = (-value * 4194304.0f - 6400.0f) / 4.0f;
@@ -93,6 +106,7 @@ inline constexpr int grid = 64;
 using CellRow = uint64_t;   // one bit per column
 
 struct Route {
+    bool detective_label = false;
     bool health_group = false;
     HudChildAdjustment health_children[kHealthChildSlots]{};
     uint64_t tuning_preview = 0;

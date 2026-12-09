@@ -10,6 +10,17 @@ bool approx(float a,float b) { return std::fabs(a-b)<1e-4f; }
 XrQuaternionf yaw(float angle) { return {0,std::sin(angle/2),0,std::cos(angle/2)}; }
 int main() {
     using namespace akvr::input;
+    RailExitStick railExit;
+    CHECK(!railExit.update(1, false, 0.f));
+    CHECK(railExit.update(1, true, 1.57079632679f));
+    const auto forwardLookingRight = orient_stick({0.f, 1.f}, 1.57079632679f);
+    CHECK(approx(forwardLookingRight.x, 1.f) && approx(forwardLookingRight.y, 0.f));
+    CHECK(railExit.update(1, true, 0.f));
+    CHECK(approx(railExit.worldYaw, 1.57079632679f));
+    CHECK(!railExit.update(1, false, 0.f));
+    CHECK(!railExit.update(1, true, 0.f));
+    CHECK(railExit.update(2, true, 0.f));
+    CHECK(approx(railExit.worldYaw, 0.f));
     for (int hand = 0; hand < 2; ++hand) {
         ForearmWheelInput wheel;
         InputSnapshot raw{};
@@ -32,6 +43,60 @@ int main() {
         routed.focused = false;
         wheel.route(routed, 301, true);
         CHECK(!wheel.read(hand, 301, &x, &y));
+    }
+    for (int hand = 0; hand < 2; ++hand) {
+        ForearmWheelInput wheel;
+        InputSnapshot raw{};
+        raw.ready = raw.focused = true;
+        raw.hands[0].stick = {{.25f, -.75f}, true};
+        raw.hands[1].stick = {{-.5f, .8f}, true};
+        raw.hands[hand].squeeze = {0.f, true};
+        raw.hands[hand].trigger = {0.f, true};
+        raw.hands[1-hand].trigger = {.7f, true};
+        float x, y;
+        unsigned click;
+        CHECK(!wheel.read_mission(hand, 200, &x, &y, &click));
+        auto routed = raw;
+        wheel.route(routed, 201, true);
+        CHECK(routed.hands[0].stick.value.x == raw.hands[0].stick.value.x);
+        CHECK(routed.hands[1].stick.value.x == raw.hands[1].stick.value.x);
+
+        raw.hands[hand].squeeze.value = .8f;
+        routed = raw;
+        wheel.route(routed, 202, true);
+        CHECK(wheel.read_mission(hand, 202, &x, &y, &click));
+        CHECK(x == raw.hands[hand].stick.value.x && y == raw.hands[hand].stick.value.y);
+        CHECK(routed.hands[0].stick.value.x == 0.f && routed.hands[1].stick.value.x == 0.f);
+        const unsigned before = click;
+        raw.hands[hand].trigger.value = .8f;
+        routed = raw;
+        wheel.route(routed, 203, true);
+        CHECK(routed.hands[hand].trigger.value == 0.f);
+        CHECK(routed.hands[1-hand].trigger.value == .7f);
+        CHECK(wheel.read_mission(hand, 203, &x, &y, &click) && click == before + 1);
+        routed = raw;
+        wheel.route(routed, 204, true);
+        CHECK(wheel.read_mission(hand, 204, &x, &y, &click) && click == before + 1);
+
+        raw.hands[hand].squeeze.value = 0.f;
+        routed = raw;
+        wheel.route(routed, 205, true);
+        CHECK(!wheel.read_mission(hand, 205, &x, &y, &click));
+        CHECK(routed.hands[0].stick.value.x == raw.hands[0].stick.value.x);
+        CHECK(routed.hands[1].stick.value.x == raw.hands[1].stick.value.x);
+        CHECK(!wheel.read_mission(-1, 205, nullptr, nullptr, nullptr));
+        raw.hands[hand].squeeze.value = .8f;
+        routed = raw;
+        wheel.route(routed, 206, true);
+        CHECK(routed.hands[hand].stick.value.x == raw.hands[hand].stick.value.x);
+        CHECK(routed.hands[hand].trigger.value == 0.f);
+        raw.hands[hand].trigger.value = 0.f;
+        routed = raw;
+        wheel.route(routed, 207, true);
+        raw.hands[hand].trigger.value = .75f;
+        routed = raw;
+        wheel.route(routed, 208, true);
+        CHECK(routed.hands[hand].trigger.value == .75f);
     }
     constexpr float pi=3.14159265359f;
     float heading=0;

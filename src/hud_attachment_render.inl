@@ -12,8 +12,9 @@ using Bounds = LayoutBounds;
 struct LayoutStats {
     Bounds bounds;
     unsigned cells[2 * grid];   // PIECES: two uints per row, 64 columns
+    unsigned orange_pixels;
 };
-static_assert(sizeof(LayoutStats) == (4 + 2 * grid) * sizeof(unsigned), "shader writes 4 bounds uints and two occupancy uints per row");
+static_assert(sizeof(LayoutStats) == (5 + 2 * grid) * sizeof(unsigned), "HUD layout compute readback");
 struct CaptureView {
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<ID3D11Buffer> staging;
@@ -26,12 +27,17 @@ struct CaptureView {
     long restored_sequence = -1;
     uint64_t identity = 0;
     uint64_t next_diagnostic_measure = 0;
+    long grapple_measure_sequence = -1;
+    unsigned grapple_orange_pixels = 0;
 };
 struct Card {
     ID3D11ShaderResourceView* view = nullptr;
     float data[2][20]{};
     bool highlight = false;
     bool flat = false;
+    bool segmented_grapple = false;
+    bool detective_label = false;
+    float detective_label_uv[2]{};
     bool masked = false;          // PIECES: draw only the attached piece's cells
     CellRow mask[grid]{};         // PIECES: the piece's cells, one bit per grid column
 };
@@ -39,6 +45,8 @@ struct Card {
 CaptureView capture_views[slot_count];
 CaptureView tuning_capture;
 CaptureView tuning_outline;
+CaptureView grapple_tuning_candidate;
+unsigned grapple_tuning_score = 0;
 uint64_t tuning_capture_id = 0;
 Card cards[slot_count];
 ComPtr<ID3D11Device> device;
@@ -46,6 +54,7 @@ ComPtr<ID3D11ComputeShader> bounds_shader;
 ComPtr<ID3D11Buffer> bounds_buffer;
 ComPtr<ID3D11UnorderedAccessView> bounds_uav;
 ComPtr<ID3D11PixelShader> card_shader, highlight_shader;
+ComPtr<ID3D11PixelShader> grapple_card_shader;
 ComPtr<ID3D11PixelShader> masked_card_shader, masked_highlight_shader, masked_restore_shader;
 ComPtr<ID3D11Buffer> mask_buffer;
 ComPtr<ID3D11VertexShader> visor_vs;
@@ -97,17 +106,19 @@ bool build() {
     constexpr char bounds_hlsl[] = R"(
         Texture2D<float4> image : register(t0);
         RWBuffer<uint> limits : register(u0);
-        groupshared uint l, t, r, b;
+        groupshared uint l, t, r, b, orange;
         groupshared uint2 row[64];
         [numthreads(16,16,1)]
         void main(uint3 p: SV_DispatchThreadID, uint member: SV_GroupIndex) {
-            if (member == 0) { l = t = 0xffffffffu; r = b = 0; }
+            if (member == 0) { l = t = 0xffffffffu; r = b = orange = 0; }
             if (member < 64) row[member] = uint2(0, 0);
             GroupMemoryBarrierWithGroupSync();
             uint w, h;
             image.GetDimensions(w, h);
             if (p.x < w && p.y < h) {
                 float4 px = image.Load(int3(p.xy, 0));
+                if (px.r > 0.39 && px.r - px.g > 0.08 && px.g - px.b > 0.028)
+                    InterlockedAdd(orange, 1);
                 if (max(px.a, max(px.r, max(px.g, px.b))) >= 0.004) {
                     InterlockedMin(l, p.x); InterlockedMin(t, p.y);
                     InterlockedMax(r, p.x + 1); InterlockedMax(b, p.y + 1);
@@ -119,6 +130,7 @@ bool build() {
             }
             GroupMemoryBarrierWithGroupSync();
             if (member == 0) {
+                if (orange) InterlockedAdd(limits[132], orange);
                 if (r > 0) {
                     InterlockedMin(limits[0], l); InterlockedMin(limits[1], t);
                     InterlockedMax(limits[2], r); InterlockedMax(limits[3], b);
@@ -141,6 +153,41 @@ bool build() {
         float4 highlight(float4 pos: SV_Position, float2 uv: TEXCOORD0): SV_Target {
             float4 value = image.Sample(samplerState, uv);
             return float4(float3(1, 0.75, 0.18) * value.a, value.a);
+        }
+    )";
+    constexpr char grapple_card_hlsl[] = R"(
+        Texture2D<float4> image : register(t0);
+        SamplerState samplerState : register(s0);
+
+        float orange_strength(float4 color) {
+            return (color.r > 0.39 && color.r - color.g > 0.08 && color.g - color.b > 0.028)
+                ? color.r - color.b : 0.0;
+        }
+        float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            float2 horizontal = ddx(uv);
+            float2 vertical = ddy(uv);
+            float4 artwork = image.SampleGrad(samplerState, uv, horizontal, vertical);
+            float4 selected = artwork;
+            // Preserve narrow orange segments as the bar is reduced onto the eye
+            // buffer. Match the source color rather than drawing synthetic fill.
+            [unroll] for (int i = -1; i <= 1; ++i) {
+                [unroll] for (int j = -1; j <= 1; ++j) {
+                    float4 candidate = image.SampleGrad(samplerState,
+                        uv + 0.5 * (i * horizontal + j * vertical), horizontal, vertical);
+                    if (orange_strength(candidate) > orange_strength(selected)) selected = candidate;
+                }
+            }
+            if (orange_strength(selected) > 0.0) {
+                // Keep the original warm color ratio and reinforce the native fill.
+                // The texture is premultiplied, so retain any nonzero color with
+                // enough alpha to read against the scene behind the HUD.
+                float peak = max(selected.r, max(selected.g, selected.b));
+                selected.rgb = saturate(selected.rgb * (max(peak, 0.80) / peak));
+                selected.a = max(selected.a, max(selected.r, max(selected.g, selected.b)));
+                artwork = selected;
+            }
+            if (all(artwork == 0.0)) discard;
+            return artwork;
         }
     )";
     // PIECES: the mask is one bit per occupancy cell, in the same 64x64 grid the bounds pass builds.
@@ -184,6 +231,9 @@ bool build() {
         FAILED(device->CreatePixelShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, card_shader.ReleaseAndGetAddressOf())) ||
         !shader_code(card_hlsl, sizeof(card_hlsl) - 1, "highlight", "ps_5_0") ||
         FAILED(device->CreatePixelShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, highlight_shader.ReleaseAndGetAddressOf()))) return false;
+    if (shader_code(grapple_card_hlsl, sizeof(grapple_card_hlsl) - 1, "main", "ps_5_0"))
+        device->CreatePixelShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr,
+            grapple_card_shader.ReleaseAndGetAddressOf());
     // PIECES: the masked variants share the card/highlight/restore entry points of masked_hlsl.
     const auto masked_shader = [&](const char* entry, ComPtr<ID3D11PixelShader>& target) {
         return shader_code(masked_hlsl, sizeof(masked_hlsl) - 1, entry, "ps_5_0") &&
@@ -399,19 +449,50 @@ bool build_tuning_outline() {
     return true;
 }
 
+bool copy_tuning_frame(CaptureView& destination, const CaptureView& source, ID3D11Texture2D* image) {
+    D3D11_TEXTURE2D_DESC desc{};
+    image->GetDesc(&desc);
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> copy;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, copy.GetAddressOf())) ||
+        !use_image(destination, copy.Get())) return false;
+    g_ctx->CopyResource(copy.Get(), image);
+    destination.layout = source.layout;
+    return true;
+}
+
+void clear_tuning_capture(uint64_t next_id = 0) {
+    tuning_capture = {};
+    grapple_tuning_candidate = {};
+    grapple_tuning_score = 0;
+    tuning_capture_id = next_id;
+}
+
 void measure(CaptureView& view, int slot = -1, bool record_bounds = false, bool track_prompt = false,
-    bool transient_bar = false, bool closed_gadget_widget = false) {
+    bool transient_bar = false, bool closed_gadget_widget = false, bool track_detective_label = false) {
     if (view.waiting) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(g_ctx->Map(view.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) return;
         const auto& stats = *static_cast<const LayoutStats*>(mapped.pData);
+        if (view.grapple_measure_sequence >= 0) {
+            view.grapple_orange_pixels = stats.orange_pixels;
+            diag_log("grapple fill seq=%ld slot=%d orange_pixels=%u",
+                view.grapple_measure_sequence, slot, stats.orange_pixels);
+            if (grapple_tuning_candidate.view && grapple_tuning_candidate.identity == tuning_capture_id &&
+                stats.orange_pixels > grapple_tuning_score) {
+                grapple_tuning_score = stats.orange_pixels;
+                tuning_capture = std::move(grapple_tuning_candidate);
+            }
+            grapple_tuning_candidate = {};
+            view.grapple_measure_sequence = -1;
+        }
         if (track_prompt) view.gadget_prompt.sample(stats.bounds, view.width, view.height);
         if (record_bounds)
             diag_log("widget recording capture=%llu time=%llu slot=%d bounds=%u,%u-%u,%u",
                 static_cast<unsigned long long>(diagnostic_capture_deadline()),
                 static_cast<unsigned long long>(GetTickCount64()), slot,
                 stats.bounds.left, stats.bounds.top, stats.bounds.right, stats.bounds.bottom);
-        if (view.layout.ready()) {
+        if (view.layout.ready() && !track_detective_label) {
             g_ctx->Unmap(view.staging.Get(), 0);
             view.waiting = false;
             return;
@@ -424,7 +505,13 @@ void measure(CaptureView& view, int slot = -1, bool record_bounds = false, bool 
                     view.layout.ready() ? 1 : 0, view.layout.samples);
         }
         const bool valid = !closed_gadget_widget || radial_gadget_widget_bounds(stats.bounds, view.width, view.height);
-        view.layout.sample(valid ? stats.bounds : Bounds{});
+        if (track_detective_label) {
+            // Native callout variants can replace or move the label on the source sheet.
+            if (stats.bounds.left < stats.bounds.right && stats.bounds.top < stats.bounds.bottom)
+                view.layout = { stats.bounds, 3 };
+        } else {
+            view.layout.sample(valid ? stats.bounds : Bounds{});
+        }
         // The segmented bar can disappear before repeated samples settle.
         if (transient_bar && view.layout.samples) view.layout.samples = 3;
         for (int y = 0; y < grid; ++y)
@@ -449,27 +536,28 @@ void measure(CaptureView& view, int slot = -1, bool record_bounds = false, bool 
     view.waiting = true;
 }
 
-float gadget_reticle_width(ID3D11Texture2D* isolated) {
+bool measure_native_reticle(ID3D11Texture2D* texture, XrVector2f& extent) {
     static CaptureView sample;
-    static uint64_t nextMeasure = 0;
+    static uint64_t nextSample = 0;
     const auto now = GetTickCount64();
-    if (isolated && now >= nextMeasure && build() && use_image(sample, isolated) && !sample.layout.ready()) {
-        nextMeasure = now + 100;
-        ComPtr<ID3D11DeviceContext1> context;
-        if (SUCCEEDED(g_ctx->QueryInterface(IID_PPV_ARGS(context.GetAddressOf())))) {
-            ComPtr<ID3DDeviceContextState> previous;
-            context->SwapDeviceContextState(render_state.Get(), previous.GetAddressOf());
-            g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
-            measure(sample);
-            context->SwapDeviceContextState(previous.Get(), nullptr);
-        }
-    }
-    if (!sample.layout.ready() || !sample.width || !sample.height) return 0.f;
-    const auto& box = sample.layout.bounds;
-    const float width = float(box.right - box.left) / sample.width;
-    const float height = float(box.bottom - box.top) / sample.height;
-    // Reject captures that include other native aim widgets.
-    return width >= .003f && width <= .15f && height <= .16f ? width : 0.f;
+    if (now < nextSample || !build() || !use_image(sample, texture)) return false;
+    nextSample = now + 60;
+
+    ComPtr<ID3D11DeviceContext1> context;
+    if (FAILED(g_ctx->QueryInterface(IID_PPV_ARGS(context.GetAddressOf())))) return false;
+    ComPtr<ID3DDeviceContextState> previous;
+    context->SwapDeviceContextState(render_state.Get(), previous.GetAddressOf());
+    g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    measure(sample);
+    context->SwapDeviceContextState(previous.Get(), nullptr);
+    if (!sample.layout.ready()) return false;
+
+    const auto& b = sample.layout.bounds;
+    extent = {float(b.right - b.left + 1) / sample.width,
+              float(b.bottom - b.top + 1) / sample.height};
+    if (extent.x >= .003f && extent.x <= .15f && extent.y >= .003f && extent.y <= .16f) return true;
+    sample.layout = {};
+    return false;
 }
 
 XrQuaternionf adjust_rotation(const Adjustment& adjustment) {
@@ -494,7 +582,7 @@ struct RaycastPose {
 bool project(Card& card, const CaptureView& image, const Bounds& bounds, const Placement& placement,
     const XrPosef& head, const RigPose& rig, const RaycastPose& raycast, const float* pair_vp,
     const GadgetPromptLayout* prompt = nullptr, const Bounds* child_crop = nullptr,
-    const HudChildAdjustment* child = nullptr) {
+    const HudChildAdjustment* child = nullptr, bool headset_local_origin = false) {
     if (!image.layout.ready()) return false;
     const float x0 = static_cast<float>(bounds.left > 4 ? bounds.left - 4 : 0) / image.width;
     const float y0 = static_cast<float>(bounds.top > 4 ? bounds.top - 4 : 0) / image.height;
@@ -572,8 +660,10 @@ bool project(Card& card, const CaptureView& image, const Bounds& bounds, const P
     const BonePose* source_pose = hmd ? nullptr : &rig.bones[bone];
     const XrVector3f origin = hmd ? head.position : XrVector3f{source_pose->position[0], source_pose->position[1], source_pose->position[2]};
     const XrQuaternionf base = hmd ? head.orientation : XrQuaternionf{source_pose->rotation[0], source_pose->rotation[1], source_pose->rotation[2], source_pose->rotation[3]};
-    const float center_u = prompt && prompt->remote ? prompt->normal_u : 0.5f * (x0 + x1);
-    const float center_v = prompt && prompt->remote ? prompt->normal_v : 0.5f * (y0 + y1);
+    const float center_u = headset_local_origin ? 0.5f :
+        prompt && prompt->remote ? prompt->normal_u : 0.5f * (x0 + x1);
+    const float center_v = headset_local_origin ? 0.5f :
+        prompt && prompt->remote ? prompt->normal_v : 0.5f * (y0 + y1);
     const float hmd_ratio = a.position[2] * 0.01f / (std::max)(akvr_geo11_hud_dist(), 0.3f);
     // Bip01_L_Hand and Bip01_R_Hand are mirror images across their local XY plane, so mirroring
     // from right hand to left hand flips local Z and reflects the rotation quaternion (-x, -y, z, w).
@@ -638,6 +728,30 @@ bool project(Card& card, const CaptureView& image, const Bounds& bounds, const P
         card.data[e][18] = card.data[e][19] = 1.0f;
     }
     return true;
+}
+
+void log_grapple_eye_range(const Card& card, const CaptureView& view, const Bounds& bounds, long sequence) {
+    static uint64_t next_sample = 0;
+    const auto now = GetTickCount64();
+    if (now < next_sample || !view.grapple_orange_pixels) return;
+    next_sample = now + 500;
+    float bottom[2]{FLT_MAX, FLT_MAX}, top[2]{-FLT_MAX, -FLT_MAX};
+    for (int eye = 0; eye < 2; ++eye) {
+        const auto* data = card.data[eye];
+        for (unsigned y : {bounds.top, bounds.bottom}) {
+            for (unsigned x : {bounds.left, bounds.right}) {
+                const float u = static_cast<float>(x) / view.width;
+                const float v = static_cast<float>(y) / view.height;
+                const float clip_y = data[1] + u * (data[5] - data[1]) + v * (data[9] - data[1]);
+                const float clip_w = data[3] + u * (data[7] - data[3]) + v * (data[11] - data[3]);
+                if (clip_w <= 0.001f) continue;
+                bottom[eye] = (std::min)(bottom[eye], clip_y / clip_w);
+                top[eye] = (std::max)(top[eye], clip_y / clip_w);
+            }
+        }
+    }
+    diag_log("grapple eye placement seq=%ld orange_pixels=%u left_y=%.3f..%.3f right_y=%.3f..%.3f",
+        sequence, view.grapple_orange_pixels, bottom[0], top[0], bottom[1], top[1]);
 }
 
 // PIECES: the shader reads the piece as two uints per row, matching the bounds pass.
@@ -745,6 +859,18 @@ void project_visor(bool stereo_gameplay, const XrPosef& head) {
     visor_draw.active = true;
 }
 
+bool detective_label_edge(int eye, float* clip) {
+    for (const auto& card : cards) {
+        if (!card.view || !card.detective_label) continue;
+        const float* c = card.data[eye];
+        const float u = card.detective_label_uv[0], v = card.detective_label_uv[1];
+        for (int i = 0; i < 4; ++i)
+            clip[i] = c[i] + u * (c[4 + i] - c[i]) + v * (c[8 + i] - c[i]);
+        return clip[3] > 0.001f;
+    }
+    return false;
+}
+
 void draw_eye(int eye, const float* flat) {
     bool any = visor_draw.active && visor_vs && visor_ps;
     for (const auto& card : cards) any |= card.view != nullptr;
@@ -783,6 +909,7 @@ void draw_eye(int eye, const float* flat) {
         } else {
             ID3D11PixelShader* shader = nullptr;
             if (card.masked) shader = card.highlight ? masked_highlight_shader.Get() : masked_card_shader.Get();
+            else if (card.segmented_grapple && !card.highlight) shader = grapple_card_shader.Get();
             draw_card(card.view, card.data[eye], card.highlight, shader);
         }
     }
@@ -799,11 +926,16 @@ bool has_detached_card() {
 }
 
 void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet = false) {
-    for (auto& card : cards) { card.view = nullptr; card.masked = false; }
+    for (auto& card : cards) {
+        card.view = nullptr;
+        card.masked = false;
+        card.segmented_grapple = false;
+        card.detective_label = false;
+    }
     visor_draw.active = false;
     if (build()) project_visor(stereo_gameplay, head);
     const bool requested_routes = any_routes();
-    if (!requested_routes && !had_routes) { tuning_capture = {}; tuning_capture_id = 0; set_frame_available(false); return; }
+    if (!requested_routes && !had_routes) { clear_tuning_capture(); set_frame_available(false); return; }
     had_routes = requested_routes;
     using ReadImage = int (*)(int, long, Image*);
     using ReadPairVp = int (*)(float*);
@@ -827,8 +959,7 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
     if (!sheet) return;
     if (sheet != last_hud) {
         for (auto& view : capture_views) view = {};
-        tuning_capture = {};
-        tuning_capture_id = 0;
+        clear_tuning_capture();
         last_hud = sheet;
     }
     ComPtr<ID3D11DeviceContext1> context;
@@ -851,7 +982,7 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
     if (raycast.valid) {
         float gx0 = 1.0f, gy0 = 1.0f, gx1 = 0.0f, gy1 = 0.0f;
         bool any_ray = false;
-        for (int s = 0; s < kHealthFrameSlot; ++s) {
+        for (int s = 0; s < kHealthChildFirstSlot; ++s) {
             Route r;
             const auto& v = capture_views[s];
             if (!route(s, r) || r.placement.anchor != Anchor::BatmobileRaycast ||
@@ -882,22 +1013,44 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
         xp_view.identity = xp_identity;
     }
     for (int i = 0; i < kHealthChildSlots; ++i) {
-        const int child_slot = kHealthFrameSlot + i;
+        const int child_slot = kHealthChildFirstSlot + i;
         auto& image = child_images[i];
         child_captured[i] = read(child_slot, sequence, &image) && image.texture &&
             image.draws && use_image(capture_views[child_slot], image.texture);
     }
-    for (int slot = 0; slot < kHealthFrameSlot; ++slot) {
+    const auto draw_health_children = [&](const CaptureView& parent_view, const Route& active) {
+        if (!active.health_group || active.masked || active.placement.anchor != Anchor::Headset ||
+            !parent_view.layout.ready() || parent_view.identity != active.identity) return;
+        for (int i = 0; i < kHealthChildSlots; ++i) {
+            const int child_slot = kHealthChildFirstSlot + i;
+            const auto& child_image = child_images[i];
+            auto& child_view = capture_views[child_slot];
+            if (!child_captured[i] || !child_image.detached || child_image.incomplete ||
+                parent_view.width != child_view.width || parent_view.height != child_view.height) continue;
+            if (!child_view.layout.ready()) measure(child_view, child_slot, false, false, true);
+            if (!child_view.layout.ready()) continue;
+            auto& child_card = cards[child_slot];
+            const HudChildAdjustment child = health_audit_index >= 0
+                ? HudChildAdjustment{} : active.health_children[i];
+            if (child.hidden) {
+                child_drawn[i] = true;
+            } else if (project(child_card, parent_view, parent_view.layout.bounds, active.placement,
+                    head, rig, raycast, vp_ok ? vp : nullptr, nullptr, &child_view.layout.bounds, &child)) {
+                child_card.view = child_view.view.Get();
+                child_card.highlight = active.highlight;
+                child_card.flat = false;
+                child_drawn[i] = true;
+            }
+        }
+    };
+    for (int slot = 0; slot < kHealthChildFirstSlot; ++slot) {
         static int prev_state[slot_count]{}; // 0=none, 1=card, 2=offscreen, 3=restored, 4=uncaptured, 5=not_detached
         Route active;
         Image image;
         const bool requested = route(slot, active);
         if (active.tuning_preview) {
             tuning_requested = true;
-            if (tuning_capture_id != active.tuning_preview) {
-                tuning_capture = {};
-                tuning_capture_id = active.tuning_preview;
-            }
+            if (tuning_capture_id != active.tuning_preview) clear_tuning_capture(active.tuning_preview);
         }
         const bool wheel_on_sheet = active.gadget_wheel && (keep_wheel_on_sheet || native_gadget_wheel());
         const bool attach_slot = can_attach && requested && !wheel_on_sheet;
@@ -912,6 +1065,10 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
             }
         }
         if (!captured || !image.texture || !image.draws) {
+            auto& last_view = capture_views[slot];
+            if (active.grapple_segmented_bar && last_view.grapple_measure_sequence >= 0 && last_view.waiting)
+                measure(last_view, slot, false, false, true);
+            if (attach_slot) draw_health_children(capture_views[slot], active);
             if (attach_slot && active.show_tuning_preview) {
                 auto& card = cards[slot];
                 const bool real = tuning_capture.view && tuning_capture.layout.ready();
@@ -922,10 +1079,12 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
                 auto placement = active.placement;
                 if (placement.anchor == Anchor::Flat) placement.select(Anchor::Headset);
                 if ((real || build_tuning_outline()) && project(card, source, bounds, placement,
-                        head, rig, raycast, vp_ok ? vp : nullptr, prompt)) {
+                        head, rig, raycast, vp_ok ? vp : nullptr, prompt, nullptr, nullptr,
+                        active.grapple_segmented_bar || active.detective_label)) {
                     card.view = source.view.Get();
                     card.highlight = false;
                     card.flat = false;
+                    card.segmented_grapple = real && active.grapple_segmented_bar;
                     card.masked = masked;
                     if (masked) memcpy(card.mask, active.mask, sizeof(card.mask));
                 }
@@ -951,31 +1110,35 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
         const bool record_bounds = active.diagnostic_widget && now < diagnostic_capture_deadline();
         const bool track_prompt = active.gadget_prompt && !active.masked &&
             active.placement.anchor == Anchor::Headset;
+        const bool measure_grapple = active.grapple_segmented_bar;
+        const bool track_detective_label = active.detective_label && !active.masked &&
+            active.placement.anchor == Anchor::Headset;
         if (can_attach && requested && !wheel_on_sheet && !image.incomplete &&
-            (!view.layout.ready() || ((record_bounds || track_prompt) &&
+            (!view.layout.ready() || ((record_bounds || track_prompt || measure_grapple || track_detective_label) &&
                 (view.waiting || now >= view.next_diagnostic_measure)))) {
-            if (!view.waiting) view.next_diagnostic_measure = now + (track_prompt ? 80 : 250);
-            measure(view, slot, record_bounds, track_prompt, active.grapple_segmented_bar, active.gadget_wheel);
+            const bool was_waiting = view.waiting;
+            if (!was_waiting) {
+                const unsigned interval = track_prompt ? 80 : (measure_grapple || track_detective_label ? 150 : 250);
+                view.next_diagnostic_measure = now + interval;
+            }
+            measure(view, slot, record_bounds, track_prompt, measure_grapple, active.gadget_wheel, track_detective_label);
+            if (measure_grapple && !was_waiting && view.waiting) {
+                view.grapple_measure_sequence = sequence;
+                if (active.tuning_preview && view.layout.ready() &&
+                    copy_tuning_frame(grapple_tuning_candidate, view, image.texture))
+                    grapple_tuning_candidate.identity = active.tuning_preview;
+            }
         }
         report_layout(slot, view.cells, view.width, view.height, view.layout.ready());
         auto& card = cards[slot];
         // PIECES: a masked card is sized and placed by its piece, not by the whole capture.
         const auto* prompt = track_prompt && view.gadget_prompt.crop.right ? &view.gadget_prompt : nullptr;
         const Bounds& card_bounds = active.masked ? active.piece : prompt ? prompt->crop : view.layout.bounds;
-        if (attach_slot && active.tuning_preview && !tuning_capture.view && !image.incomplete &&
-            view.layout.ready()) {
-            D3D11_TEXTURE2D_DESC desc{};
-            image.texture->GetDesc(&desc);
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            ComPtr<ID3D11Texture2D> copy;
-            if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, copy.GetAddressOf())) &&
-                use_image(tuning_capture, copy.Get())) {
-                g_ctx->CopyResource(copy.Get(), image.texture);
-                tuning_capture.layout = view.layout;
-                if (prompt) {
-                    tuning_capture.gadget_prompt = *prompt;
-                    tuning_capture.layout.bounds = prompt->crop;
-                }
+        if (attach_slot && active.tuning_preview && !measure_grapple && !tuning_capture.view && !image.incomplete &&
+            view.layout.ready() && copy_tuning_frame(tuning_capture, view, image.texture)) {
+            if (prompt) {
+                tuning_capture.gadget_prompt = *prompt;
+                tuning_capture.layout.bounds = prompt->crop;
             }
         }
         const bool is_hmd = active.placement.anchor == Anchor::Headset;
@@ -988,30 +1151,9 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
             (is_hmd || (is_raycast ? (raycast.valid && vp_ok)
                 : (bones && bone_idx >= 0 && bone_idx < rig_bone_count && (rig.mask & (1u << bone_idx)))));
         const bool positioned = anchor_ready &&
-            project(card, view, card_bounds, active.placement, head, rig, raycast, vp_ok ? vp : nullptr, prompt);
-        if (active.health_group && !active.masked && is_hmd && anchor_ready && image.detached) {
-            for (int i = 0; i < kHealthChildSlots; ++i) {
-                const int child_slot = kHealthFrameSlot + i;
-                const auto& child_image = child_images[i];
-                auto& child_view = capture_views[child_slot];
-                if (!child_captured[i] || !child_image.detached || child_image.incomplete ||
-                    view.width != child_view.width || view.height != child_view.height) continue;
-                if (!child_view.layout.ready()) measure(child_view, child_slot, false, false, true);
-                if (!child_view.layout.ready()) continue;
-                auto& child_card = cards[child_slot];
-                const HudChildAdjustment child = health_audit_index >= 0
-                    ? HudChildAdjustment{} : active.health_children[i];
-                if (child.hidden) {
-                    child_drawn[i] = true;
-                } else if (project(child_card, view, card_bounds, active.placement, head, rig,
-                        raycast, vp_ok ? vp : nullptr, nullptr, &child_view.layout.bounds, &child)) {
-                    child_card.view = child_view.view.Get();
-                    child_card.highlight = active.highlight;
-                    child_card.flat = false;
-                    child_drawn[i] = true;
-                }
-            }
-        }
+            project(card, view, card_bounds, active.placement, head, rig, raycast, vp_ok ? vp : nullptr,
+                prompt, nullptr, nullptr, active.grapple_segmented_bar || active.detective_label);
+        if (anchor_ready && image.detached) draw_health_children(view, active);
         if (can_attach && requested && active.placement.anchor >= Anchor::LeftUpperArm && !anchor_ready) {
             static ULONGLONG last_bone_diag = 0;
             const auto now = GetTickCount64();
@@ -1040,6 +1182,13 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
             card.view = view.view.Get();
             card.highlight = active.highlight;
             card.flat = false;
+            card.segmented_grapple = active.grapple_segmented_bar;
+            card.detective_label = active.detective_label && is_hmd;
+            if (card.detective_label) {
+                card.detective_label_uv[0] = static_cast<float>(card_bounds.left) / view.width;
+                card.detective_label_uv[1] = 0.5f * (card_bounds.top + card_bounds.bottom) / view.height;
+            }
+            if (card.segmented_grapple && is_hmd) log_grapple_eye_range(card, view, card_bounds, sequence);
             card.masked = active.masked;
             if (active.masked) {
                 // PIECES: the piece left the sheet, so the rest of the capture goes back to it once.
@@ -1092,12 +1241,12 @@ void prepare(bool stereo_gameplay, const XrPosef& head, bool keep_wheel_on_sheet
         }
     }
     for (int i = 0; i < kHealthChildSlots; ++i) {
-        auto& view = capture_views[kHealthFrameSlot + i];
+        auto& view = capture_views[kHealthChildFirstSlot + i];
         if (child_captured[i] && !child_drawn[i] && view.restored_sequence != sequence &&
             restore_sheet(sheet, view, fallback, false, no_cells))
             view.restored_sequence = sequence;
     }
-    if (!tuning_requested) { tuning_capture = {}; tuning_capture_id = 0; }
+    if (!tuning_requested) clear_tuning_capture();
     g_ctx->PSSetShaderResources(0, 1, &no_srv);
     g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
     context->SwapDeviceContextState(previous.Get(), nullptr);

@@ -12,7 +12,7 @@ namespace AKVRRoomscale;
 internal sealed class DirectHeadTracking
 {
     private const string ControlName = "AKVR_DirectHead";
-    private const int HeadIndex = 7;
+    private int _headIndex = -1;
 
     [StructLayout(LayoutKind.Sequential, Size = 40)]
     internal struct Pose
@@ -26,6 +26,7 @@ internal sealed class DirectHeadTracking
 
     private SkeletalMeshComponent? _mesh;
     private AnimTree? _tree;
+    private SkeletalMesh? _asset;
     private SkelControlSingleBone? _control;
     private Quaternion? _neutral;
     private long _nextBind, _calibrateAt, _lastTick;
@@ -33,7 +34,7 @@ internal sealed class DirectHeadTracking
     private bool _fault, _reportedUnready;
 
     private static bool VerifiedBones(SkeletalMeshComponent mesh, FName head) =>
-        mesh.MatchRefBone(head) == HeadIndex && mesh.GetParentBone(head) == new FName("Bip01_Neck");
+        mesh.MatchRefBone(head) >= 0 && mesh.GetParentBone(head) == new FName("Bip01_Neck");
 
     internal static void Prepare(SkeletalMeshComponent mesh, AnimTree tree)
     {
@@ -76,10 +77,10 @@ internal sealed class DirectHeadTracking
         else tail.NextControl = control;
     }
 
-    internal void Tick(RPawnPlayerBm pawn, SkeletalMeshComponent mesh, ReadPose? read, bool log)
+    internal void Tick(RPawnPlayerAnim pawn, SkeletalMeshComponent mesh, ReadPose? read, bool log, bool grapple, bool railExit)
     {
-        if (_fault || read == null) return;
-        try { Apply(pawn, mesh, read, log); }
+        if (read == null || (_fault && mesh == _mesh && mesh.Animations == _tree && mesh.SkeletalMesh == _asset)) return;
+        try { Apply(pawn, mesh, read, log, grapple, railExit); }
         catch (Exception ex)
         {
             _fault = true;
@@ -88,12 +89,12 @@ internal sealed class DirectHeadTracking
         }
     }
 
-    private void Apply(RPawnPlayerBm pawn, SkeletalMeshComponent mesh, ReadPose read, bool log)
+    private void Apply(RPawnPlayerAnim pawn, SkeletalMeshComponent mesh, ReadPose read, bool log, bool grapple, bool railExit)
     {
         if (read(out Pose sample) == 0 || !mesh.bEnableSkeletalMeshSkelControls ||
             mesh.Animations is not AnimTree tree ||
             pawn.Anim is not { IsValid: true } anim ||
-            (!MotionCombat.OwnsGestureView(pawn) && !BatmanGestureAnimation.OwnsPose(pawn) &&
+            (!grapple && !railExit && !(pawn is RPawnPlayer batman && (MotionCombat.OwnsGestureView(batman) || BatmanGestureAnimation.OwnsPose(batman))) &&
              anim.IsInAnyNonAutomaticTransition(RAnimUtil.EFuzziness.FUZZ_Exact)))
         {
             Release();
@@ -101,11 +102,13 @@ internal sealed class DirectHeadTracking
         }
 
         long now = Environment.TickCount64;
-        if (_mesh != mesh || _tree != tree)
+        if (_mesh != mesh || _tree != tree || _asset != mesh.SkeletalMesh)
         {
             Reset();
             _mesh = mesh;
+            _asset = mesh.SkeletalMesh;
             _tree = tree;
+            _headIndex = mesh.MatchRefBone(new FName("Bip01_Head"));
         }
         if (_control is not { IsValid: true })
         {
@@ -123,14 +126,14 @@ internal sealed class DirectHeadTracking
         }
 
         var poses = mesh.SpaceBases;
-        if (poses.Count <= HeadIndex ||
-            !ReadRotation(poses[HeadIndex].Rotation, out var head) ||
+        if (_headIndex < 0 || poses.Count <= _headIndex || poses.Count > poses.Capacity ||
+            !ReadRotation(poses[_headIndex].Rotation, out var head) ||
             !ReadRotation(mesh.LocalToWorldBoneAtom.Rotation, out var component))
         {
             Release();
             return;
         }
-        float bodyYaw = pawn.Rotation.Yaw;
+        float bodyYaw = (grapple || railExit) && _neutral != null ? sample.Heading : pawn.Rotation.Yaw;
         if (!float.IsFinite(bodyYaw)) { Release(); return; }
         var body = HeadPoseMath.Rotation(0f, bodyYaw, 0f);
         if (_neutral is not Quaternion neutral)
@@ -146,6 +149,7 @@ internal sealed class DirectHeadTracking
 
         float yaw = HeadPoseMath.Wrap(sample.Heading + sample.Yaw - bodyYaw);
         Vector3 target = HeadPoseMath.Target(sample.Pitch, yaw, sample.Roll);
+        if (railExit) target.Y = yaw;
         Quaternion world = body * HeadPoseMath.Rotation(target.X, target.Y, target.Z) * neutral;
         Vector3 rotation = HeadPoseMath.Angles(Quaternion.Normalize(Quaternion.Conjugate(component) * world));
         // Start on the first eligible tick and only blend when taking control back.
@@ -153,7 +157,7 @@ internal sealed class DirectHeadTracking
         float elapsed = _lastTick == 0 ? 16f : Math.Clamp(now - _lastTick, 0, 40);
         _strength = MathF.Min(1f, _strength + elapsed / EngageBlendMs);
         _lastTick = now;
-        float strength = _strength * HeadPoseMath.RearInfluence(yaw);
+        float strength = _strength * (railExit ? 1f : HeadPoseMath.RearInfluence(yaw));
         _control.BoneRotation = new Rotator(rotation.X, rotation.Y, rotation.Z);
         _control.ControlStrength = strength;
         _control.StrengthTarget = strength;
@@ -166,7 +170,7 @@ internal sealed class DirectHeadTracking
         }
     }
 
-    private static SkelControlSingleBone? FindRegisteredControl(SkeletalMeshComponent mesh, AnimTree tree)
+    private SkelControlSingleBone? FindRegisteredControl(SkeletalMeshComponent mesh, AnimTree tree)
     {
         if (!VerifiedBones(mesh, new FName("Bip01_Head"))) return null;
         var instances = mesh.SkelControlInstances;
@@ -176,7 +180,7 @@ internal sealed class DirectHeadTracking
         for (int i = 0; i < instances.Count; ++i)
         {
             var entry = instances[i];
-            if (entry.MainBone != HeadIndex || entry.Control is not SkelControlSingleBone control ||
+            if (entry.MainBone != _headIndex || entry.Control is not SkelControlSingleBone control ||
                 !control.IsValid || control.Outer != tree || control.ControlName != name ||
                 !string.IsNullOrEmpty(control.InitErrors.ToString())) continue;
             int count = 0;

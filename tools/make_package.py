@@ -42,6 +42,8 @@ FILES = {  # package path -> source path (relative to akvr/)
     'files/akvr_cockpit_art.txt': 'install/files/akvr_cockpit_art.txt',
     'files/akvr_enemy_reactions.json': 'install/files/akvr_enemy_reactions.json',
     'files/akvr_combat_tuning.json': 'install/files/akvr_combat_tuning.json',
+    'files/akvr_ladder_legs.bin': 'install/files/akvr_ladder_legs.bin',
+    'files/akvr_shadow_cape_guides.json': 'install/files/akvr_shadow_cape_guides.json',
     'files/akvr_motion_combat.enabled': 'install/files/akvr_motion_combat.enabled',
     'files/akvr_imported_pose_preview.enabled': 'install/files/akvr_imported_pose_preview.enabled',
     'files/akn/cape_shape.json': 'install/files/akn/cape_shape.json',
@@ -54,6 +56,13 @@ FILES = {  # package path -> source path (relative to akvr/)
     'files/plugins/AkvrSprintSteering.asi': '../builds/current/sprint-steering/Release/AkvrSprintSteering.asi',
     'files/README.txt': 'install/files/README.txt',
 }
+
+# The AKVR launcher (launcher/build.ps1). The installer puts it in the game folder and points the VR shortcuts at it.
+# CI builds it into builds/current/launcher like the other build outputs; a plain local build lands in launcher/bin.
+_launcher = '../builds/current/launcher/AKVR-Launcher.exe'
+if not os.path.isfile(os.path.join(AKVR, _launcher)):
+    _launcher = 'launcher/bin/AKVR-Launcher.exe'
+FILES['AKVR-Launcher.exe'] = _launcher
 
 # Bundle all Roomscale BmSDK scripts so the release includes VR hands, holsters, cape, and cockpit.
 for _cs in sorted(glob.glob(os.path.join(AKVR, 'integrations', 'Roomscale', '*.cs'))):
@@ -82,6 +91,26 @@ if os.path.isdir(_gesture_clips_dir):
     for _clip in sorted(glob.glob(os.path.join(_gesture_clips_dir, '*.json'))):
         _name = os.path.basename(_clip)
         FILES[f'files/akvr_batman_gesture_clips/{_name}'] = f'install/files/akvr_batman_gesture_clips/{_name}'
+
+# Bundle character IK profiles, character-specific hand poses, and dash audio cues.
+for _char_ini in sorted(glob.glob(os.path.join(AKVR, 'install', 'files', 'akvr_character_*.ini'))):
+    _name = os.path.basename(_char_ini)
+    FILES[f'files/{_name}'] = f'install/files/{_name}'
+
+_hand_poses_dir = os.path.join(AKVR, 'install', 'files', 'akn', 'hand-poses')
+if os.path.isdir(_hand_poses_dir):
+    for _root, _dirs, _fnames in os.walk(_hand_poses_dir):
+        for _fn in sorted(_fnames):
+            _full = os.path.join(_root, _fn)
+            _rel = os.path.relpath(_full, _hand_poses_dir).replace('\\', '/')
+            FILES[f'files/akn/hand-poses/{_rel}'] = f'install/files/akn/hand-poses/{_rel}'
+
+_dash_audio_dir = os.path.join(AKVR, 'install', 'files', 'akvr_dash_audio')
+if os.path.isdir(_dash_audio_dir):
+    for _wav in sorted(glob.glob(os.path.join(_dash_audio_dir, '*'))):
+        if os.path.isfile(_wav):
+            _name = os.path.basename(_wav)
+            FILES[f'files/akvr_dash_audio/{_name}'] = f'install/files/akvr_dash_audio/{_name}'
 
 # Bundle self-contained Ultimate ASI Loader + BmSDK runtime so players need zero extra downloads.
 _bmsdk_rt = os.path.normpath(os.path.join(AKVR, '..', 'references', 'bmsdk-runtime'))

@@ -106,6 +106,8 @@ public sealed unsafe class ForearmMapIndicator : Script
     private readonly float[] _openness = new float[2];
     private readonly bool[] _childrenVisible = new bool[2];
     private int _expandedArm = -1;
+    private bool _insideBatmobile;
+    private int AvailableIndicators => _insideBatmobile ? (int)Action.CallBatmobile : Indicators.Length;
     private Vector3 _launcherOffset = new(21, 0, 6);
     private Vector3 _launcherTweak;
     private Vector2 _launcherAngles;
@@ -149,6 +151,7 @@ public sealed unsafe class ForearmMapIndicator : Script
     private readonly FName[] _indexDistal = new FName[2];
     private SkeletalMeshComponent? _skeleton;
     private delegate* unmanaged<uint, FingerPose*, int> _readFingers;
+    private delegate* unmanaged<int> _callBatmobile;
     private bool _disabled;
     private bool _markersVisible;
     private bool _imageMode, _imagesPublished;
@@ -182,6 +185,8 @@ public sealed unsafe class ForearmMapIndicator : Script
             if (module != 0 && NativeLibrary.TryGetExport(module, "akvr_read_hand_gesture", out nint read))
             {
                 _readFingers = (delegate* unmanaged<uint, FingerPose*, int>)read;
+                if (NativeLibrary.TryGetExport(module, "akvr_forearm_call_batmobile", out nint call))
+                    _callBatmobile = (delegate* unmanaged<int>)call;
                 if (NativeLibrary.TryGetExport(module, "akvr_forearm_read_offsets", out nint offsets))
                     _readOffsets = (delegate* unmanaged<OffsetAdjustments*, void>)offsets;
                 if (NativeLibrary.TryGetExport(module, "akvr_forearm_read_angles", out nint angles))
@@ -221,7 +226,7 @@ public sealed unsafe class ForearmMapIndicator : Script
         if (_disabled || _readFingers == null) return;
         var pc = Game.GetPlayerController(0);
         if (pc is not { IsValid: true, bCinematicMode: false } ||
-            pc.Pawn is not RPawnPlayerBm { IsValid: true, Health: > 0, DrivenVehicle: null, bDeleteMe: false } pawn ||
+            WristHologram.ResolveWearer(pc, out bool seated) is not { } pawn ||
             pawn.Mesh is not { IsValid: true } skeleton ||
             pc.IsPaused() || pc.IsLoadingScreenVisible() ||
             pc.BackScreenMovie is { IsValid: true, bMovieIsOpen: true } ||
@@ -234,6 +239,11 @@ public sealed unsafe class ForearmMapIndicator : Script
             return;
         }
 
+        if (_insideBatmobile != seated)
+        {
+            Detach();
+            _insideBatmobile = seated;
+        }
         bool preview = _previewActive != null && _previewActive() != 0;
         FingerPose left = default, right = default;
         if (!preview && (_readFingers(0, &left) != 1 || _readFingers(1, &right) != 1))
@@ -300,7 +310,7 @@ public sealed unsafe class ForearmMapIndicator : Script
                     continue;
                 }
                 float indexCurl = touchingHand == 0 ? left.Index : right.Index;
-                int count = _expandedArm == arm && _openness[arm] == 1f ? Indicators.Length : 1;
+                int count = _expandedArm == arm && _openness[arm] == 1f ? AvailableIndicators : 1;
                 for (int i = 0; i < count; i++)
                 {
                     var indicator = Indicators[i];
@@ -339,7 +349,7 @@ public sealed unsafe class ForearmMapIndicator : Script
             AkWwise.StartGlobalAudioEvent(sound, AkWwise.EGlobalAudioSourceID.AK_HUD_SOURCE_ID);
     }
 
-    private void Activate(RPlayerController pc, RPawnPlayerBm pawn, int arm, Action action)
+    private void Activate(RPlayerController pc, RPawnPlayer pawn, int arm, Action action)
     {
         Debug.Log($"AKVR forearm touch: {action} on {(arm == 0 ? "left" : "right")} arm");
         switch (action)
@@ -360,9 +370,11 @@ public sealed unsafe class ForearmMapIndicator : Script
             case Action.ArChallenges:
                 WristHologram.ToggleMission(pc, pawn, arm, ForearmMissionMode.ArChallenges);
                 break;
-            case Action.CallBatmobile when pc.CanCallBatmobile():
+            case Action.CallBatmobile:
                 WristHologram.CloseMission();
-                pc.CallBatmobileToMe();
+                if (_callBatmobile != null && _callBatmobile() != 0)
+                    Debug.Log("AKVR forearm Batmobile: stock call/board input queued");
+                else if (pc.CanCallBatmobile()) pc.CallBatmobileToMe();
                 break;
             case Action.BatmobileRemote:
                 WristHologram.CloseMission();
@@ -381,7 +393,7 @@ public sealed unsafe class ForearmMapIndicator : Script
         return float.IsFinite(tip.LengthSquared());
     }
 
-    private void Attach(RPlayerController pc, RPawnPlayerBm pawn, SkeletalMeshComponent skeleton)
+    private void Attach(RPlayerController pc, RPawnPlayer pawn, SkeletalMeshComponent skeleton)
     {
         Detach();
         for (int arm = 0; arm < 2; arm++)
@@ -410,7 +422,7 @@ public sealed unsafe class ForearmMapIndicator : Script
         _skeleton = skeleton;
         int markerIndex = 0;
         for (int arm = 0; arm < 2; arm++)
-            for (int i = 0; i < Indicators.Length; i++)
+            for (int i = 0; i < AvailableIndicators; i++)
             {
                 var indicator = Indicators[i];
                 AttachGlyph(pawn, skeleton, mesh, material, arm, Mirror(arm, _launcherOffset),
@@ -418,7 +430,7 @@ public sealed unsafe class ForearmMapIndicator : Script
             }
     }
 
-    private void AttachGlyph(RPawnPlayerBm pawn, SkeletalMeshComponent skeleton, StaticMesh mesh,
+    private void AttachGlyph(RPawnPlayer pawn, SkeletalMeshComponent skeleton, StaticMesh mesh,
         MaterialInstanceConstant material, int arm, Vector3 center, Vector3 travel, Stroke[] glyph, ref int markerIndex)
     {
         var facing = LauncherFacing(arm);
@@ -531,7 +543,7 @@ public sealed unsafe class ForearmMapIndicator : Script
             var up = Vector3.Transform(Vector3.UnitY * radius, facing);
             var anchor = Mirror(arm, _launcherOffset + _launcherTweak);
             float openness = _openness[arm];
-            int visible = openness >= .36f ? Indicators.Length : 1;
+            int visible = openness >= .36f ? AvailableIndicators : 1;
             float travel = Ease(openness);
             for (int i = 0; i < visible; i++)
             {

@@ -1,5 +1,6 @@
 #include "gamepad.h"
 #include "input/gameplay_bridge.h"
+#include "input/gameplay_pad.h"
 #include "xr.h"
 #include "camera.h"
 #include <algorithm>
@@ -23,12 +24,15 @@ namespace
     XIGS_t oXIGS = nullptr;          // original (un-intercepted) XInputGetState, via MinHook trampoline
     bool   g_hooked = false;
     std::atomic<bool> g_menu{false};
+    akvr::input::LadderMovementLock g_ladderMovement;
     std::atomic<bool> g_swallowMenuB{false};
     XINPUT_GAMEPAD g_menuPad{};   // one unrotated sample shared by the panel and its shortcuts
     bool g_menuClosePressed = false;
     volatile ULONGLONG g_rsAt = 0;   // SWINGEASE: the last game read with the right stick off centre
     std::atomic<ULONGLONG> g_turnStickAt{0};
     std::atomic<ULONGLONG> g_turnStickSample{0};
+    std::atomic<ULONGLONG> g_grapplePressAt{0};
+    std::atomic<bool> g_grappleButtonDown{false};
     volatile ULONGLONG g_r3At = 0;   // ZOOMPRESS: the last right-stick click (press edge) the game read
     volatile bool g_r3Was = false;
     volatile ULONGLONG g_ltAt = 0;   // AIMTRIGGER: the last game read with the left trigger (aim / battle mode) held
@@ -184,6 +188,8 @@ namespace
     }
     void game_read(DWORD idx, XINPUT_STATE* st, DWORD r)
     {
+        if (r == ERROR_SUCCESS && st && idx < 4 && !g_menu && !akvr_xr_pause_live())
+            g_ladderMovement.filter(*st, GetTickCount64());
         // AIMTRIGGER2 2026-10-03 - JJ holds the left trigger but head aiming was lost: the trigger was only looked
         // for on pad slot 0. Any slot the game reads counts for the trigger now (menu blanking stays slot 0).
         if (r == ERROR_SUCCESS && st && idx != 0 && idx < 4 && st->Gamepad.bLeftTrigger > 64) { g_ltAt = GetTickCount64(); g_ltIdx = (int)idx; }
@@ -191,6 +197,9 @@ namespace
         {
             g_turnStickSample.store((GetTickCount64() << 1) |
                 (!g_menu && abs(st->Gamepad.sThumbRX) > 2600 ? 1ull : 0ull), std::memory_order_relaxed);
+            const bool grappleDown = !g_menu && (st->Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER);
+            const bool grappleWasDown = g_grappleButtonDown.exchange(grappleDown);
+            if (grappleDown && !grappleWasDown) g_grapplePressAt.store(GetTickCount64());
             if (!g_menu && abs(st->Gamepad.sThumbRX) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE)
                 g_turnStickAt.store(GetTickCount64(), std::memory_order_relaxed);
             if (abs(st->Gamepad.sThumbRX) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE ||
@@ -299,6 +308,7 @@ extern "C" __declspec(dllexport) const char* akvr_pad_route()
 
 void akvr_gamepad_set_menu(bool on) { g_menu = on; }
 bool akvr_gamepad_menu()            { return g_menu; }
+extern "C" __declspec(dllexport) int akvr_ladder_tuning_menu() { return g_menu ? 1 : 0; }
 
 void akvr_gamepad_poll_menu()
 {
@@ -392,6 +402,11 @@ bool akvr_gamepad_menu_chord_pressed()
     }
     return false;
 }
+extern "C" __declspec(dllexport) void akvr_ladder_movement_observe(int held)
+{
+    g_ladderMovement.observe(held != 0, GetTickCount64());
+}
+
 bool akvr_gamepad_chord_double_tap() { const bool v = g_chordDoubleTap; g_chordDoubleTap = false; return v; }
 
 GamepadDiag akvr_gamepad_diag()
@@ -444,6 +459,11 @@ unsigned long long akvr_gamepad_right_stick_ms() { return g_rsAt ? GetTickCount6
 bool akvr_gamepad_recent_turn() {
     const auto tick = g_turnStickAt.load(std::memory_order_relaxed);
     return tick && GetTickCount64() - tick < 100;
+}
+unsigned long long akvr_gamepad_grapple_press_tick() { return g_grapplePressAt.load(); }
+extern "C" __declspec(dllexport) unsigned long long akvr_fp_grapple_press_tick()
+{
+    return akvr_fp_active() && !g_menu && !akvr_xr_pause_live() ? akvr_gamepad_grapple_press_tick() : 0;
 }
 bool akvr_gamepad_turn_active() {
     const auto sample = g_turnStickSample.load(std::memory_order_relaxed);

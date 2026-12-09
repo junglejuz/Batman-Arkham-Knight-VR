@@ -56,7 +56,7 @@ public sealed unsafe class GadgetHolsters : Script
     private delegate* unmanaged<float> _readSmokeGlow;
     private delegate* unmanaged<float*, void> _readSmokeHeld;
     private SkeletalMeshComponent? _heldSmoke, _heldSmokeParent;
-    private RPawnPlayerBm? _heldSmokePawn;
+    private RPawnPlayer? _heldSmokePawn;
     private bool _searchedSmokeAsset;
     private SkeletalMesh? _smokeAsset;
     private Vector4 _appliedSmokeTransform;
@@ -71,7 +71,7 @@ public sealed unsafe class GadgetHolsters : Script
     private readonly Vector3[] _forearmPelletOffset = new Vector3[2];
     private readonly float[] _forearmPelletScale = new float[2];
     private readonly bool[] _forearmPelletVisible = new bool[2];
-    private RPawnPlayerBm? _forearmPelletPawn;
+    private RPawnPlayer? _forearmPelletPawn;
     private SkeletalMeshComponent? _forearmPelletParent;
     private delegate* unmanaged<int> _driveActive;
     private nint _compactWheel;
@@ -81,7 +81,9 @@ public sealed unsafe class GadgetHolsters : Script
 
     private delegate* unmanaged<int*, float*, float*, byte*, byte*, int, int> _config;
     private bool _resolved, _on;
-    private long _nextConfig, _nextFind;
+    private long _nextConfig, _nextFind, _nextAssignment;
+    private RPawnPlayer? _assignmentPawn;
+    private readonly string[] _configured = ["", ""];
     private int _generation = -1;
     private readonly float[][] _offset = [new float[6], new float[6]];
     private readonly string[] _assigned = ["", ""];
@@ -178,7 +180,7 @@ public sealed unsafe class GadgetHolsters : Script
         return peak;
     }
 
-    private static Vector3 SwingDirection(Queue<ThrowSample> history, RPawnPlayerBm pawn)
+    private static Vector3 SwingDirection(Queue<ThrowSample> history, RPawnPlayer pawn)
     {
         if (history.Count >= 2)
         {
@@ -196,7 +198,7 @@ public sealed unsafe class GadgetHolsters : Script
         return new Vector3(MathF.Cos(yaw), MathF.Sin(yaw), 0f);
     }
 
-    private void Interact(RPlayerController controller, RPawnPlayerBm pawn, bool smokePreview)
+    private void Interact(RPlayerController controller, RPawnPlayer pawn, bool smokePreview)
     {
         if (_readViewGrip == null || _readFingers == null) return;
         long now = Environment.TickCount64;
@@ -419,7 +421,7 @@ public sealed unsafe class GadgetHolsters : Script
         }
     }
 
-    private void ShowHeldSmoke(RPawnPlayerBm pawn, int hand, long now)
+    private void ShowHeldSmoke(RPawnPlayer pawn, int hand, long now)
     {
         if ((uint)hand >= 2 || pawn.Mesh is not { IsValid: true } parent) return;
         Vector4 transform = _smokeTransform;
@@ -448,7 +450,7 @@ public sealed unsafe class GadgetHolsters : Script
         Write($"held smoke mesh registered on the {SideName(hand)} hand (material={held.GetMaterial(0)?.GetPathName() ?? "none"})");
     }
 
-    private SkeletalMeshComponent? CreateSmokeMesh(RPawnPlayerBm pawn)
+    private SkeletalMeshComponent? CreateSmokeMesh(RPawnPlayer pawn)
     {
         if (!_searchedSmokeAsset)
         {
@@ -476,6 +478,8 @@ public sealed unsafe class GadgetHolsters : Script
     }
 
     private static readonly FName SmokeGlowAlpha = new("Alpha");
+    private static readonly FName SmokeGlowColor = new("metalColour");
+    private const float SmokeGlowMaxAlpha = .5f;
     private readonly SkeletalMeshComponent?[] _forearmGlowShell = new SkeletalMeshComponent?[2];
     private readonly Vector3[] _forearmPelletLocal = new Vector3[2];
     private MaterialInstanceConstant? _forearmPelletMaterial;
@@ -483,7 +487,7 @@ public sealed unsafe class GadgetHolsters : Script
     private float _smokeGlow = .25f;
     private float _appliedSmokeGlow = -1f;
 
-    private void UpdateSmokeGlow(RPawnPlayerBm pawn, SkeletalMeshComponent parent, int arm, bool placementChanged)
+    private void UpdateSmokeGlow(RPawnPlayer pawn, SkeletalMeshComponent parent, int arm, bool placementChanged)
     {
         var shell = _forearmGlowShell[arm];
         if (_smokeGlow <= 0f)
@@ -494,22 +498,24 @@ public sealed unsafe class GadgetHolsters : Script
         if (!_searchedForearmPelletMaterial)
         {
             _searchedForearmPelletMaterial = true;
-            using var path = new FString("VFX_Forensics.Xray.xrayMetal_MINES");
+            using var path = new FString("VFX_Forensics.CatVision.CatVision_InfoHighlight_Master");
             var stock = GameObject.DynamicLoadObject(path, Material.StaticClass(), true) as Material;
             if (stock is { IsValid: true, bUsedWithSkeletalMesh: true,
                     BlendMode: EngineTypes.EBlendMode.BLEND_Additive,
                     LightingModel: EngineTypes.EMaterialLightingModel.MLM_Unlit } &&
-                stock.GetScalarParameterValue(SmokeGlowAlpha, out _))
+                stock.GetScalarParameterValue(SmokeGlowAlpha, out _) &&
+                stock.GetVectorParameterValue(SmokeGlowColor, out var color) && color.B > 4f)
             {
                 _forearmPelletMaterial = new MaterialInstanceConstant(pawn);
                 _forearmPelletMaterial.SetParent(stock);
+                Write($"forearm smoke additive blue shader ready (blue={color.B:F1}, max alpha={SmokeGlowMaxAlpha:F2})");
             }
             else Write("forearm smoke additive material unavailable; using stock pellet");
         }
         if (_forearmPelletMaterial is not { IsValid: true } material) return;
         if (_appliedSmokeGlow != _smokeGlow)
         {
-            material.SetScalarParameterValue(SmokeGlowAlpha, _smokeGlow);
+            material.SetScalarParameterValue(SmokeGlowAlpha, _smokeGlow * SmokeGlowMaxAlpha);
             _appliedSmokeGlow = _smokeGlow;
         }
         if (shell is not { IsValid: true })
@@ -527,12 +533,12 @@ public sealed unsafe class GadgetHolsters : Script
             // keeps its depth stable while the stock shaded mesh supplies the texture below it.
             if (parent.IsComponentAttached(shell)) parent.DetachComponent(shell);
             parent.AttachComponent(shell, ForearmBones[arm], _forearmPelletLocal[arm], default,
-                new Vector3(_smokeTransform.W * 1.015f));
+                new Vector3(_smokeTransform.W * 1.025f));
         }
         if (shell.HiddenGame) shell.SetHidden(false);
     }
 
-    private void UpdateForearmPellets(RPawnPlayerBm pawn, uint mask)
+    private void UpdateForearmPellets(RPawnPlayer pawn, uint mask)
     {
         if (pawn.Mesh is not { IsValid: true } parent) return;
         if (_forearmPelletParent?.Ptr != parent.Ptr)
@@ -611,7 +617,7 @@ public sealed unsafe class GadgetHolsters : Script
     }
 
     private float _appliedSmokeGrip = 1f;
-    private void AttachHeldSmoke(RPawnPlayerBm pawn, SkeletalMeshComponent parent, SkeletalMeshComponent held,
+    private void AttachHeldSmoke(RPawnPlayer pawn, SkeletalMeshComponent parent, SkeletalMeshComponent held,
         int hand, Vector4 transform, float grip)
     {
         var wrist = WristBones[hand];
@@ -660,7 +666,7 @@ public sealed unsafe class GadgetHolsters : Script
     private delegate* unmanaged<int*, int*, int*, void> _padDiag;
     private bool _ghostArmed, _stowShown;
 
-    private void ShowGhost(RPawnPlayerBm pawn, RInventoryGadget? gadget, int holster)
+    private void ShowGhost(RPawnPlayer pawn, RInventoryGadget? gadget, int holster)
     {
         if (_stowMarker == null) return;
         if (gadget == null || holster < 0) { HideGhost(); return; }
@@ -690,7 +696,7 @@ public sealed unsafe class GadgetHolsters : Script
     private delegate* unmanaged<int, byte*, void> _assign;
     private int _wheelHolster = -1, _wheelHand = -1;
 
-    private void OpenWheel(RPlayerController controller, RPawnPlayerBm pawn, int side, int holster)
+    private void OpenWheel(RPlayerController controller, RPawnPlayer pawn, int side, int holster)
     {
         if (_panelStick == null || _wheelHand >= 0 || !WristHologram.OpenSelection(controller, pawn, side)) return;
         _wheelHolster = holster;
@@ -706,7 +712,7 @@ public sealed unsafe class GadgetHolsters : Script
         _wheelHolster = _wheelHand = -1;
     }
 
-    private bool WheelDone(RPlayerController controller, RPawnPlayerBm pawn, int side)
+    private bool WheelDone(RPlayerController controller, RPawnPlayer pawn, int side)
     {
         if (side != _wheelHand) return true;
         ViewGripPose view;
@@ -754,7 +760,7 @@ public sealed unsafe class GadgetHolsters : Script
     private bool Easing(RInventoryGadget gadget) =>
         _ease.Gadget is { IsValid: true } g && g.Ptr == gadget.Ptr && Environment.TickCount64 - _ease.Start <= EaseMs + 400;
 
-    private void ApplyEase(RPawnPlayerBm pawn)
+    private void ApplyEase(RPawnPlayer pawn)
     {
         if (_ease.Gadget is not { IsValid: true } gadget || pawn.Mesh is not { IsValid: true } mesh || gadget.Mesh is not { IsValid: true } part)
         { _ease.Gadget = null; return; }
@@ -802,7 +808,7 @@ public sealed unsafe class GadgetHolsters : Script
         return u * u * (3f - 2f * u);
     }
 
-    private int NearestHolster(RPawnPlayerBm pawn, Vector3 at, float zone, out float distance)
+    private int NearestHolster(RPawnPlayer pawn, Vector3 at, float zone, out float distance)
     {
         int best = -1;
         distance = float.MaxValue;
@@ -815,7 +821,7 @@ public sealed unsafe class GadgetHolsters : Script
         return best;
     }
 
-    private void Tap(RPawnPlayerBm pawn, int side, int holster)
+    private void Tap(RPawnPlayer pawn, int side, int holster)
     {
         // the gadget of this holster is out (in either hand): put it back
         if (holster == SmokeHolster && _outHolster == holster && _outHand != side) return;
@@ -823,7 +829,7 @@ public sealed unsafe class GadgetHolsters : Script
         Equip(pawn, side, holster, holdMode: false);
     }
 
-    private void Equip(RPawnPlayerBm pawn, int side, int holster, bool holdMode)
+    private void Equip(RPawnPlayer pawn, int side, int holster, bool holdMode)
     {
         string assigned = holster == SmokeHolster ? SmokeClass : _assigned[holster];
         if (assigned.Length == 0)
@@ -909,7 +915,7 @@ public sealed unsafe class GadgetHolsters : Script
     internal static void StowForOther(string why)
     {
         if (s_instance is not { } holsters || holsters._outHolster < 0) return;
-        var pawn = Game.GetPlayerController(0) is { IsValid: true } pc ? pc.Pawn as RPawnPlayerBm : null;
+        var pawn = Game.GetPlayerController(0) is { IsValid: true } pc ? pc.Pawn as RPawnPlayer : null;
         holsters.Stow(pawn is { IsValid: true } ? pawn : null, why, deactivate: false);
     }
 
@@ -993,7 +999,7 @@ public sealed unsafe class GadgetHolsters : Script
         try { File.Delete(AknPath("holster_equip_pending")); } catch { }
     }
 
-    private void Stow(RPawnPlayerBm? pawn, string why, bool deactivate = true)
+    private void Stow(RPawnPlayer? pawn, string why, bool deactivate = true)
     {
         if (_outHolster < 0) return;
         if (_outHolster == SmokeHolster)
@@ -1032,7 +1038,7 @@ public sealed unsafe class GadgetHolsters : Script
     // moved off it to the Batarang (the game's default), so a plain LT is the normal Batarang again.
     private (int Side, int Holster, bool Hold, long Until)? _pending;
     private delegate* unmanaged<void> _stowed;
-    private void Deactivate(RPawnPlayerBm pawn, RInventoryGadget? stowed, string why)
+    private void Deactivate(RPawnPlayer pawn, RInventoryGadget? stowed, string why)
     {
         if (_stowed != null) _stowed();
         var controller = pawn.Controller as RPlayerController;
@@ -1053,7 +1059,7 @@ public sealed unsafe class GadgetHolsters : Script
         }
         catch (Exception e) { Write("deactivate error: " + e.Message); }
     }
-    private static bool Busy(RPawnPlayerBm pawn, out string what)
+    private static bool Busy(RPawnPlayer pawn, out string what)
     {
         what = "";
         try
@@ -1087,8 +1093,27 @@ public sealed unsafe class GadgetHolsters : Script
             if (_config == null) return;
             ReadConfig();
             var controller = Game.GetPlayerController(0);
-            var pawn = controller is { IsValid: true } ? controller.Pawn as RPawnPlayerBm : null;
-            bool playerOnFoot = controller is { IsValid: true, bCinematicMode: false } &&
+            var pawn = controller is { IsValid: true } ? controller.Pawn as RPawnPlayer : null;
+            if (pawn != _assignmentPawn)
+            {
+                CancelWheel();
+                Stow(null, "player changed", deactivate: false);
+                for (int side = 0; side < 2; ++side)
+                {
+                    if (_assignmentPawn is { IsValid: true } previous && _placed[side].Gadget is { IsValid: true } old)
+                        TakeOff(previous, old, side, "player changed");
+                    _placed[side].Gadget = null;
+                    _hands[side] = new Hand();
+                }
+                _ease.Gadget = null;
+                _pending = null;
+                _owned.Clear();
+                _nextAssignment = _nextFind = _nextConfig = 0;
+                _generation = -1;
+                _assignmentPawn = pawn;
+                ReadConfig();
+            }
+            bool playerOnFoot = PlayableCharacterProfile.SettingsReady && controller is { IsValid: true, bCinematicMode: false } &&
                 pawn is { IsValid: true, Health: > 0, DrivenVehicle: null } && pawn.Mesh is { IsValid: true };
             if (_remoteHold != null && _remoteHold() != 0)
             {
@@ -1096,6 +1121,7 @@ public sealed unsafe class GadgetHolsters : Script
                     Write($"left X hold: native Batmobile Remote requested, remoteDrive={controller!.IsBatmobileUnderRemoteControl()}");
                 else Write($"left X hold: Batmobile Remote unavailable (onFoot={playerOnFoot})");
             }
+            if (playerOnFoot) RefreshAssignments(controller!, pawn!);
             bool onFoot = _on && playerOnFoot;
             bool manualGadgets = playerOnFoot && _driveActive != null && _driveActive() != 0;
             for (int side = 0; side < 2; side++)
@@ -1131,7 +1157,7 @@ public sealed unsafe class GadgetHolsters : Script
             }
             else _pending = null;
             if (!onFoot && _outHolster >= 0 && _outHolster != SmokeHolster) Stow(pawn, "hip holsters disabled");
-            bool smokePreview = playerOnFoot && _smokePreviewActive != null && _smokePreviewActive() != 0;
+            bool smokePreview = playerOnFoot && _smokePreviewActive != null && _smokePreviewActive() != 0 && Owned(pawn!, SmokeClass) != null;
             if (onFoot || manualGadgets || smokePreview) ReadSmokePlacement();
             if (onFoot || manualGadgets) Interact(controller!, pawn!, smokePreview);
             else
@@ -1158,7 +1184,7 @@ public sealed unsafe class GadgetHolsters : Script
         }
     }
 
-    internal static bool RequestBatmobileRemote(RPlayerController controller, RPawnPlayerBm pawn)
+    internal static bool RequestBatmobileRemote(RPlayerController controller, RPawnPlayer pawn)
     {
         if (controller.Pawn?.Ptr != pawn.Ptr || pawn.DrivenVehicle is not null ||
             pawn.InvManager is not RInventoryManager { IsValid: true } inventory ||
@@ -1223,12 +1249,40 @@ public sealed unsafe class GadgetHolsters : Script
         _generation = generation;
         _on = on != 0;
         for (int i = 0; i < 6; i++) { _offset[0][i] = left[i]; _offset[1][i] = right[i]; }
-        _assigned[0] = Marshal.PtrToStringAnsi((nint)leftName) ?? "";
-        _assigned[1] = Marshal.PtrToStringAnsi((nint)rightName) ?? "";
+        _configured[0] = Marshal.PtrToStringAnsi((nint)leftName) ?? "";
+        _configured[1] = Marshal.PtrToStringAnsi((nint)rightName) ?? "";
+        Array.Copy(_configured, _assigned, 2);
+        _nextAssignment = 0;
         Write($"settings: on={_on} left={_assigned[0]} ({Text(_offset[0])}) right={_assigned[1]} ({Text(_offset[1])})");
     }
 
-    private RInventoryGadget? Owned(RPawnPlayerBm pawn, string className)
+    private void RefreshAssignments(RPlayerController controller, RPawnPlayer pawn)
+    {
+        if (PlayableCharacterProfile.Family == 0 || Environment.TickCount64 < _nextAssignment) return;
+        _nextAssignment = Environment.TickCount64 + 2000;
+        if (pawn.InvManager is not RInventoryManager { IsValid: true } inventory ||
+            controller.GetCharacterData() is not { IsValid: true } data) return;
+        var slots = data.GadgetsForGadgetWheel;
+        int count = Math.Clamp(data.GadgetWheelMaxSlots, 0, 12);
+        Array.Copy(_configured, _assigned, 2);
+        for (int side = 0; side < 2; ++side)
+        {
+            if (_configured[side].Length == 0 || Owned(pawn, _configured[side]) != null) continue;
+            _assigned[side] = "";
+            for (int i = 0; i < count; ++i)
+            {
+                var item = inventory.GetGadgetByName(slots[i], true);
+                if (item is not { IsValid: true } || item is RBatmobileRemote or RSmokeBomb or RBatarang) continue;
+                string name = GName(item);
+                if (name == _assigned[1 - side] || name == _configured[1 - side]) continue;
+                _assigned[side] = name;
+                _owned[name] = item;
+                break;
+            }
+        }
+    }
+
+    private RInventoryGadget? Owned(RPawnPlayer pawn, string className)
     {
         if (_owned.TryGetValue(className, out var known) && known is { IsValid: true } && known.Owner?.Ptr == pawn.Ptr) return known;
         long now = Environment.TickCount64;
@@ -1242,7 +1296,7 @@ public sealed unsafe class GadgetHolsters : Script
 
     // The holster's transform in the world: Batman's facing, then out to his side, up, and the panel rotation
     // (yaw and roll mirrored for the left side so both holsters are set the same way).
-    private void HolsterWorld(RPawnPlayerBm pawn, int side, out Vector3 location, out Rotator rotation)
+    private void HolsterWorld(RPawnPlayer pawn, int side, out Vector3 location, out Rotator rotation)
     {
         var o = _offset[side];
         float sign = side == 0 ? -1f : 1f;
@@ -1286,7 +1340,7 @@ public sealed unsafe class GadgetHolsters : Script
         return MathF.Max(0f, Vector3.Distance(pellet, closest) - thickness);
     }
 
-    private bool TrySmokePosition(RPawnPlayerBm pawn, int arm, out Vector3 position, out Vector3 axis)
+    private bool TrySmokePosition(RPawnPlayer pawn, int arm, out Vector3 position, out Vector3 axis)
     {
         position = axis = default;
         if (pawn.Mesh is not { IsValid: true } mesh ||
@@ -1315,7 +1369,7 @@ public sealed unsafe class GadgetHolsters : Script
         if (!projected && self != null) self._compactWheel = 0;
         var pc = Game.GetPlayerController(0);
         if ((!projected && (self == null || self._driveActive == null || self._driveActive() == 0)) ||
-            pc is not { IsValid: true, Pawn: RPawnPlayerBm { IsValid: true } pawn } ||
+            pc is not { IsValid: true, Pawn: RPawnPlayer { IsValid: true } pawn } ||
             (!projected && pc.RadialGadgetSelect?.Ptr != wheel.Ptr) || pawn.InvManager is not RInventoryManager { IsValid: true } inventory ||
             pc.GetCharacterData() is not { IsValid: true } data)
         {
@@ -1343,7 +1397,7 @@ public sealed unsafe class GadgetHolsters : Script
                 if (name.ToString().Equals("None", StringComparison.OrdinalIgnoreCase)) continue;
                 var gadget = inventory.GetGadgetByName(name, true);
                 if (gadget is not { IsValid: true } ||
-                    gadget is RBatarang or RSmokeBomb or RBatmobileRemote) continue;
+                    gadget is RSmokeBomb or RBatmobileRemote || (gadget is RBatarang && PlayableCharacterProfile.Family == 0)) continue;
                 slots[visible++] = name;
             }
             // The game's population function divides by the slot count.
@@ -1514,7 +1568,7 @@ public sealed unsafe class GadgetHolsters : Script
         else wheel.PostCloseGadgetAction();
     }
 
-    private void PutOn(RPawnPlayerBm pawn, RInventoryGadget gadget, int side)
+    private void PutOn(RPawnPlayer pawn, RInventoryGadget gadget, int side)
     {
         var mesh = pawn.Mesh!;
         HolsterWorld(pawn, side, out var location, out var rotation);
@@ -1531,7 +1585,7 @@ public sealed unsafe class GadgetHolsters : Script
         Write($"{SideName(side)} holster: {GName(gadget)} at the hip (parts={parts}) offset ({Text(_offset[side])})");
     }
 
-    private void TakeOff(RPawnPlayerBm? pawn, RInventoryGadget gadget, int side, string why)
+    private void TakeOff(RPawnPlayer? pawn, RInventoryGadget gadget, int side, string why)
     {
         _placed[side].Gadget = null;
         _placed[side].Generation = -1;
@@ -1568,14 +1622,14 @@ public sealed unsafe class GadgetHolsters : Script
         for (int side = 0; side < 2; side++)
             if (_placed[side].Gadget is { IsValid: true } g)
             {
-                RPawnPlayerBm? pawn = null;
-                try { pawn = Game.GetPlayerController(0)?.Pawn as RPawnPlayerBm; } catch { }
+                RPawnPlayer? pawn = null;
+                try { pawn = Game.GetPlayerController(0)?.Pawn as RPawnPlayer; } catch { }
                 TakeOff(pawn, g, side, why);
             }
     }
 
     // In either hand: the game says so, or a part hangs on a hand or weapon bone (our own re-attach goes to the hand).
-    private static bool InHand(RPawnPlayerBm pawn, RInventoryGadget gadget)
+    private static bool InHand(RPawnPlayer pawn, RInventoryGadget gadget)
     {
         try { if (gadget.IsGadgetAttachedToHand()) return true; } catch { }
         if (pawn.Mesh is not { IsValid: true } mesh) return false;
@@ -1591,7 +1645,7 @@ public sealed unsafe class GadgetHolsters : Script
         return false;
     }
 
-    private static bool OnPelvis(RPawnPlayerBm pawn, RInventoryGadget gadget) =>
+    private static bool OnPelvis(RPawnPlayer pawn, RInventoryGadget gadget) =>
         pawn.Mesh is { IsValid: true } mesh && gadget.Mesh is { IsValid: true } part && OnBone(mesh, part, Pelvis);
 
     private static bool OnBone(SkeletalMeshComponent mesh, ActorComponent part, string bone)

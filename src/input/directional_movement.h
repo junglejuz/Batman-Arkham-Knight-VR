@@ -1,7 +1,23 @@
 #pragma once
 #include <openxr/openxr.h>
 #include <cmath>
+#include <cstdint>
 namespace akvr::input {
+struct RailExitStick {
+    uint64_t ticket = 0;
+    bool moving = false, consumed = false;
+    float worldYaw = 0.f;
+    bool update(uint64_t exitTicket, bool pressed, float viewYaw) {
+        if (ticket != exitTicket) {
+            ticket = exitTicket;
+            moving = consumed = false;
+        }
+        if (moving && !pressed) consumed = true;
+        if (pressed && !moving && !consumed) worldYaw = viewYaw;
+        moving = pressed;
+        return pressed && !consumed;
+    }
+};
 // OpenXR's +Y yaw is left. XInput +X is right, +Y is forward.
 // Project forward onto the horizontal plane; pitch never changes movement speed.
 inline bool horizontal_heading(const XrQuaternionf& q,float referenceYaw,float& rightRadians) {

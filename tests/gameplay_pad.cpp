@@ -122,6 +122,18 @@ void test_on_foot_controls() {
     CHECK(replay.step(10, true).bRightTrigger == 255);
 }
 
+void test_forearm_batmobile_button() {
+    CapeReplay replay;
+    replay.pad.request_batmobile(replay.tick);
+    CHECK(replay.step().wButtons == XINPUT_GAMEPAD_LEFT_SHOULDER);
+    CHECK(replay.step(114).wButtons == XINPUT_GAMEPAD_LEFT_SHOULDER);
+    CHECK(replay.step(1).wButtons == 0);
+    replay.pad.request_batmobile(replay.tick);
+    CHECK(replay.step(1, false, true).wButtons == 0);
+    replay.pad.suspend();
+    CHECK(replay.step(1).wButtons == 0);
+}
+
 void test_prompt_bindings() {
     CapeReplay replay;
     replay.input.hands[1].primary.active = true;
@@ -328,13 +340,13 @@ void test_cape_glide() {
     gripsOnly.grips(true, true);
     CHECK(gripsOnly.step().wButtons == 0);
 
-    // Arms lowered or hands too close together do not trigger glide even with both triggers held.
+    // Mid-air and perch launches accept both triggers at a relaxed hand height.
     CapeReplay armsDown;
     armsDown.lowered();
     armsDown.triggers(true, true);
-    CHECK(armsDown.step().wButtons == 0);
+    CHECK(armsDown.step().wButtons == glide);
     armsDown.chest(); // span 0.24 < 0.35
-    CHECK(armsDown.step(10).wButtons == 0);
+    CHECK(armsDown.step(10).wButtons == glide);
 
     // Only one trigger held does not trigger glide even with arms raised.
     CapeReplay singleTrigger;
@@ -354,10 +366,10 @@ void test_cape_glide() {
             glideTest.frame.mode = CapePawnMode::CanPrepare;
         glideTest.lowered();
         glideTest.triggers(true, true);
-        CHECK(glideTest.step().wButtons == 0);
-        // Raising only one arm is not enough.
+        CHECK(glideTest.step().wButtons == (groundGrab ? 0 : glide));
+        // Ground preparation still requires the spread pose.
         glideTest.input.hands[0].grip.value.position.y = -.05f;
-        CHECK(glideTest.step(10).wButtons == 0);
+        CHECK(glideTest.step(10).wButtons == (groundGrab ? 0 : glide));
         // Raising both arms enters Ready on ground or Starting (holding A) in air.
         glideTest.input.hands[1].grip.value.position.y = -.05f;
         const auto armed = glideTest.step(10);
@@ -400,15 +412,16 @@ void test_cape_glide() {
         auto state = flight.step(10);
         CHECK(state.wButtons == glide && state.bLeftTrigger == 0 && state.bRightTrigger == 0);
         flight.frame.mode = CapePawnMode::Gliding;
-        // Turning head 90 degrees keeps the pose valid; right stick X boosts sThumbLX past deadzone and keeps sThumbRX/RY zeroed.
+        // Turning head 90 degrees keeps the pose valid; right stick X steers glide yaw on sThumbLX
+        // while keeping sThumbRX/sThumbRY zeroed so the camera does not orbit.
         flight.frame.head.pose.orientation = {0, .7071068f, 0, .7071068f};
         state = flight.step(15);
         CHECK(state.wButtons == glide && state.bLeftTrigger == 0 && state.bRightTrigger == 0);
-        CHECK(state.sThumbLX > 25000 && state.sThumbLY == -19661);
+        CHECK(state.sThumbLX == 16384 && state.sThumbLY == -19661);
         CHECK(state.sThumbRX == 0 && state.sThumbRY == 0);
         flight.input.hands[1].stick = {{-.75f, 0.f}, true};
         state = flight.step(15);
-        CHECK(state.wButtons == glide && state.sThumbLX < -28000 && state.sThumbRX == 0);
+        CHECK(state.wButtons == glide && state.sThumbLX == -24576 && state.sThumbRX == 0);
         // Extended arms angled slightly downward smoothly pitch glide downward (without Dive Bomb).
         flight.input.hands[0].stick = {{0.f, 0.f}, true};
         flight.input.hands[0].grip.value.position.y = -.04f;
@@ -494,7 +507,69 @@ void test_cape_glide() {
     }
 }
 
-int main() {
+static void check_ladder_movement_lock() {
+    LadderMovementLock lock;
+    const XINPUT_STATE walking{17, {XINPUT_GAMEPAD_LEFT_THUMB, 23, 42, -12000, 23000, 10000, 3200}};
+    auto input = walking;
+    lock.observe(true, 1000);
+    lock.filter(input, 1000);
+    CHECK(input.Gamepad.sThumbLX == 0 && input.Gamepad.sThumbLY == 0);
+    CHECK(input.Gamepad.sThumbRX == 10000 && input.Gamepad.sThumbRY == 3200);
+    CHECK(input.Gamepad.wButtons == XINPUT_GAMEPAD_LEFT_THUMB);
+    CHECK(input.Gamepad.bLeftTrigger == 23 && input.Gamepad.bRightTrigger == 42);
+    CHECK(input.dwPacketNumber != walking.dwPacketNumber);
+    lock.observe(false, 1010);
+    input = walking;
+    lock.filter(input, 1010);
+    CHECK(input.Gamepad.sThumbLX == -12000 && input.dwPacketNumber == walking.dwPacketNumber);
+    lock.observe(true, 1030);
+    lock.filter(input, 1281);
+    CHECK(input.Gamepad.sThumbLY == 23000 && input.dwPacketNumber == walking.dwPacketNumber);
+}
+
+static void check_glide_kick_input() {
+    CapeReplay r;
+    auto& y = r.input.hands[0].secondary;
+    y.active = true;
+    r.step();
+    r.pad.glide_kick_input(true,r.tick);
+    y.value = true;
+    CHECK(!(r.step(10).wButtons & XINPUT_GAMEPAD_Y));
+    unsigned press = r.pad.glide_kick_input(true,r.tick);
+    CHECK((press & 3) == 3 && (press >> 2) != 0);
+    CHECK((r.pad.glide_kick_input(true,r.tick) & 3) == 2);
+    r.pad.glide_kick_input(false,r.tick);
+    CHECK(!(r.step(10).wButtons & XINPUT_GAMEPAD_Y));
+    CHECK(r.pad.glide_kick_input(true,r.tick) == ((press & ~3u) | 2u));
+    y.value = false; r.step(10);
+    y.value = true; r.step(10); y.value = false; r.step(10);
+    unsigned tap = r.pad.glide_kick_input(true,r.tick);
+    CHECK((tap & 3) == 1 && (tap >> 2) != (press >> 2));
+    r.pad.glide_kick_input(false,r.tick);
+    y.value = true;
+    CHECK(r.step(10).wButtons & XINPUT_GAMEPAD_Y);
+    CHECK((r.pad.glide_kick_input(true,r.tick) & 3) == 0);
+    CHECK(r.step(10).wButtons & XINPUT_GAMEPAD_Y);
+    y.value = false; r.step(10); y.value = true;
+    CHECK(r.step(210).wButtons & XINPUT_GAMEPAD_Y);
+    CHECK((r.pad.glide_kick_input(true,r.tick) & 3) == 0);
+}
+int main(int argc, char** argv) {
+    check_glide_kick_input();
+    if (argc == 2 && std::strcmp(argv[1], "--glide-kick") == 0) return 0;
+    if (argc == 2 && std::strcmp(argv[1], "--cape-glide") == 0) {
+        test_cape_glide();
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--ladder-movement") == 0) {
+        check_ladder_movement_lock();
+        return 0;
+    }
+    check_ladder_movement_lock();
+    if (argc == 2 && std::strcmp(argv[1], "--forearm-batmobile") == 0) {
+        test_forearm_batmobile_button();
+        return 0;
+    }
     using namespace akvr::input;
     {
         CapeReplay replay;
@@ -821,6 +896,21 @@ int main() {
         poll(7700); CHECK(out.Gamepad.wButtons&XINPUT_GAMEPAD_A); // native hold prompts still work
         s.hands[1].primary.value=false;
         poll(7710); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+
+        // On foot, left-stick click in a lateral, rear, or neutral dodge direction must not
+        // latch sprint (A) and must clear any existing sprint latch so side-dashes never run-on.
+        s.hands[0].stick={{0,1},true};
+        s.hands[0].stickClick.value=true;
+        poll(7800); CHECK(out.Gamepad.wButtons&XINPUT_GAMEPAD_A);
+        s.hands[0].stickClick.value=false; poll(7820);
+        s.hands[0].stick={{-1,0},true};
+        s.hands[0].stickClick.value=true;
+        poll(7840); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+        s.hands[0].stickClick.value=false; poll(7860);
+        s.hands[0].stick={{0,-1},true};
+        s.hands[0].stickClick.value=true;
+        poll(7880); CHECK(!(out.Gamepad.wButtons&XINPUT_GAMEPAD_A));
+        s.hands[0].stickClick.value=false;
     }
     // Menus read this same XINPUT state: right A still carries A + grapple, and a
     // gameplay run latch must not leak into a menu as an extra held A.
@@ -866,6 +956,7 @@ int main() {
     test_holster_aim_on_draw();
     test_on_foot_controls();
     test_prompt_bindings();
+    test_forearm_batmobile_button();
     test_cape_glide();
     puts("Xbox mapping, grip hysteresis, neutral/stale safety, concurrent publication and cape gesture replays passed.");
 }

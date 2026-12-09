@@ -116,6 +116,7 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
 <div id="app">
   <header>
     <h1>AKVR <span>Enemy Reaction Tuner</span></h1>
+    <button id="openKick" type="button">Glide kick</button>
     <span class="pill" id="statusPill">Loading…</span>
     <span class="pill" id="gamePill" title="Game folder status">Game: ?</span>
     <button id="btnShadowClips" type="button">Shadow Clips</button>
@@ -128,6 +129,17 @@ dialog input[type=text] { width: 100%; background: #14171d; border: 1px solid va
     <button id="btnExport" class="primary" title="Save to the repo AND copy into Binaries\Win64 (works while the game is running)">⇪ Export to Game</button>
     <input type="file" id="fileInput" accept=".json,application/json" hidden>
   </header>
+  <dialog id="kickDialog" style="background:var(--panel);color:inherit;border:1px solid var(--line);max-height:85vh">
+    <h2>Enemy glide kick</h2>
+    <label>Placement <select id="kickVariant"><option>Approach</option><option>Standard</option><option>Steep</option><option>Drop</option></select></label>
+    <div id="kickFields"></div>
+    <label>Leg pose <select id="kickClip"><option>In</option><option>Idle</option><option selected>Kick</option></select></label>
+    <label>Clip progress <input id="kickFrame" type="range" min="0" max="1" step=".01" value=".5"></label>
+    <canvas id="kickViews" width="400" height="140" aria-label="Front and side placement relative to the enemy"></canvas>
+    <p id="kickStatus" role="status"></p>
+    <button id="kickApply" type="button">Apply to installed game</button>
+    <button id="kickClose" type="button">Close</button>
+  </dialog>
   <main>
     <nav id="sidebar"></nav>
     <div id="stage">
@@ -1565,6 +1577,71 @@ function updateStatus() {
   }
   if (SERVER && gameInfo) gp.title = `${gameInfo.gameRoot}\\Binaries\\Win64\\akvr_enemy_reactions.json — click to change the game folder`;
 }
+const kickDefaults={KickPrepareRange:1500,KickImpactRange:250,KickHomingSpeed:1500,KickContactPhase:.5,KickTimeline:0};
+for(const [variant,back,up] of [['Approach',0,0],['Standard',75,50],['Steep',50,125],['Drop',25,150]]) {
+  Object.assign(kickDefaults,{['Kick'+variant+'Short']:back,['Kick'+variant+'Above']:up,['Kick'+variant+'Right']:0});
+}
+let kickValues={},kickChanges={};
+function drawKickViews() {
+  const g=$('kickViews').getContext('2d'), key='Kick'+$('kickVariant').value;
+  g.clearRect(0,0,400,140);g.font='13px sans-serif';
+  for(const [i,keyX] of ['Right','Short'].entries()){
+    const x=100+200*i,y=102;
+    g.fillStyle='#a8b0bc';g.fillText(i?'Side':'Front',x-18,18);
+    g.strokeStyle='#707781';g.beginPath();g.moveTo(x-86,y);g.lineTo(x+86,y);g.stroke();
+    g.fillStyle='#e27f74';g.fillRect(x-3,y-4,6,8);
+    const origin=[-kickValues[key+'Short'],kickValues[key+'Right'],kickValues[key+'Above']];
+    const project=p=>[x+p[i?0:1]*.37,y-p[2]*.37];
+    const [px,py]=project(origin);
+    g.fillStyle='#7bddff';g.beginPath();g.arc(px,py,3,0,2*Math.PI);g.fill();
+    const data=batmanTracks.get(kickClipName());
+    if(!data)continue;
+    const progress=Number($('kickFrame').value),frame=Math.round(progress*data.Duration*data.Rate);
+    for(const [side,sign] of [['R',1],['L',-1]]){
+      let rot=I3,point=add(origin,[0,sign*10,-4]);
+      const projectJoint=()=>project(point);
+      const [hx,hy]=projectJoint();g.strokeStyle=side==='L'?'#7bddff':'#8399ab';g.lineWidth=2;g.beginPath();g.moveTo(hx,hy);
+      for(const [bone,offset] of [['Thigh',[0,0,-44]],['Calf',[0,0,-42]],['Foot',[16,0,0]]]){
+        const q=data.Bones['Bip01_'+side+'_'+bone][frame];
+        rot=mm(rot,quatMat(...q));point=add(point,mv(rot,offset));g.lineTo(...projectJoint());
+      }
+      g.stroke();
+    }
+    g.lineWidth=1;
+  }
+  g.fillStyle='#a8b0bc';g.fillText('Red square = enemy anchor     Blue dot = pawn origin',45,132);
+}
+function kickClipName(){
+  const v=$('kickVariant').value;
+  return 'CH_Btmn_GlideKick_'+(v==='Steep'?'SteepAngle_':v==='Drop'?'Drop_':'')+$('kickClip').value;
+}
+async function loadKickPose(){
+  const name=kickClipName();
+  if(!batmanTracks.has(name) && !await loadBatmanPreview({name})){
+    $('kickStatus').textContent=batmanTrackErrors.get(name)||'Clip unavailable.';return;
+  }
+  drawKickViews();
+}
+$('kickClip').onchange=loadKickPose;
+$('kickFrame').oninput=drawKickViews;
+function renderKickFields(){
+  const k='Kick'+$('kickVariant').value, host=$('kickFields');host.replaceChildren();
+  for(const [key,label,min,max,step] of [[k+'Short','Short of target (cm)',0,300,1],[k+'Right','Right (cm)',-300,300,1],[k+'Above','Above (cm)',0,300,1],['KickPrepareRange','Preparation range (cm)',250,4000,1],['KickImpactRange','Impact range (cm)',50,500,1],['KickHomingSpeed','Approach speed (cm/s)',100,4000,1],['KickContactPhase','Contact fraction',.25,.75,.01],['KickTimeline','Debug timeline (0 or 1)',0,1,1]]){
+    const row=document.createElement('p'),field=document.createElement('input'),caption=document.createElement('label');
+    field.type='number';field.min=min;field.max=max;field.step=step;field.value=kickValues[key];
+    field.oninput=()=>{if(field.value!=='' && field.checkValidity()){kickChanges[key]=kickValues[key]=field.valueAsNumber;drawKickViews();}};
+    caption.append(label+' ',field);row.append(caption);host.append(row);
+  }
+  drawKickViews();
+}
+$('openKick').onclick=async()=>{
+  $('kickDialog').showModal();$('kickApply').disabled=true;$('kickStatus').textContent='';
+  try {const data=await api('/api/glide-kick');kickValues={...kickDefaults,...data.values};kickChanges={};renderKickFields();loadKickPose();$('kickApply').disabled=false;}
+  catch(e){$('kickStatus').textContent=e.message;}
+};
+$('kickVariant').onchange=()=>{renderKickFields();loadKickPose();};
+$('kickClose').onclick=()=>$('kickDialog').close();
+$('kickApply').onclick=async()=>{try{if(!$('kickDialog').querySelector('input:invalid')){await api('/api/glide-kick',JSON.stringify(kickChanges));kickChanges={};$('kickStatus').textContent='Applied to installed game.';}}catch(e){$('kickStatus').textContent=e.message;}};
 async function api(path, body) {
   const r = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-AKVR-Token': TOKEN, 'Content-Type': 'application/json' }, body });
   const data = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
 
 namespace akvr::body {
 
@@ -17,6 +18,91 @@ inline float smoothstep01(float t) {
     return t * t * (3.f - 2.f * t);
 }
 
+// The native pair can release while Batman is still crouched. Measure the rise
+// relative to his capsule so travel over the ground does not prolong recovery.
+struct KickHeadRecovery {
+    bool armed = false;
+    std::uint64_t lastImpact = 0, lastMotion = 0;
+    float heightAtMotion = 0.f;
+
+    bool update(std::uint64_t now, float heightCm, bool impact) {
+        if (impact) {
+            armed = true;
+            lastImpact = lastMotion = now;
+            heightAtMotion = heightCm;
+            return true;
+        }
+        if (!armed) return false;
+        if (std::fabs(heightCm - heightAtMotion) >= 1.5f) {
+            heightAtMotion = heightCm;
+            lastMotion = now;
+        }
+        const auto elapsed = now - lastImpact;
+        if (elapsed >= 2000 || (elapsed >= 700 && now - lastMotion >= 180))
+            armed = false;
+        return armed;
+    }
+};
+
+// Blend the authored approach viewpoint before the independent stereo/HMD transforms.
+struct KickApproachEye {
+    float correction[3]{};
+    void apply(float eye[3], const float* goal, float dt) {
+        const float blend = 1.f - std::exp(-std::fmin(.1f, std::fmax(0.f, dt)) / (goal ? .055f : .085f));
+        for (int i = 0; i < 3; ++i) {
+            const float desired = goal ? goal[i] - eye[i] : 0.f;
+            correction[i] += (desired - correction[i]) * blend;
+            eye[i] += correction[i];
+        }
+    }
+};
+
+struct KickLandingEye {
+    float previousSide = 0.f, heldSide = 0.f, weight = 0.f;
+    bool valid = false, holding = false;
+
+    void apply(float eye[3], const float root[3], float yaw, bool kick, float dt) {
+        const float rx = -std::sin(yaw), ry = std::cos(yaw);
+        const float side = (eye[0] - root[0]) * rx + (eye[1] - root[1]) * ry;
+        if (kick && !holding) heldSide = valid ? previousSide : side;
+        holding = kick;
+        weight = kick ? 1.f : std::fmax(0.f, weight - std::fmax(0.f, dt) / .22f);
+        const float correction = (heldSide - side) * smoothstep01(weight);
+        eye[0] += correction * rx;
+        eye[1] += correction * ry;
+        previousSide = side + correction;
+        valid = true;
+    }
+};
+
+struct LandingEyeBlend {
+    void reset() { *this = {}; }
+
+    void apply(float eye[3], const float root[3], bool landing, float dt) {
+        if (landing) {
+            for (int axis = 0; axis < 3; ++axis) lastOffset_[axis] = eye[axis] - root[axis];
+            wasLanding_ = true;
+            remaining_ = 0.f;
+            return;
+        }
+        constexpr float seconds = .24f;
+        if (wasLanding_) {
+            for (int axis = 0; axis < 3; ++axis)
+                correction_[axis] = root[axis] + lastOffset_[axis] - eye[axis];
+            remaining_ = seconds;
+            wasLanding_ = false;
+        }
+        if (remaining_ <= 0.f) return;
+        float weight = smoothstep01(remaining_ / seconds);
+        for (int axis = 0; axis < 3; ++axis) eye[axis] += correction_[axis] * weight;
+        if (dt > 0.f) remaining_ = std::fmax(0.f, remaining_ - dt);
+    }
+
+private:
+    float lastOffset_[3] = {}, correction_[3] = {}, remaining_ = 0.f;
+    bool wasLanding_ = false;
+};
+
 struct LocomotionBob {
     void reset() { hasAnchor_ = false; hasGroundZ_ = false; reset_crouch(); interrupt(); }
     void interrupt() { standingSeconds_ = 0.f; poseWeight_ = 0.f; reset_crouch(); reset_step(); }
@@ -32,7 +118,7 @@ struct LocomotionBob {
     // Return true only when the matching standing torso anchor can be applied.
     bool stabilize(float center[3], const float root[3], float yaw, bool standing, float dt,
                    bool lowPose = false, float groundZ = NAN, bool smoothSteps = false,
-                   bool stabilizeLowPose = false) {
+                   bool stabilizeLowPose = false, bool snapToLowPose = false) {
         const bool validGroundZ = std::isfinite(groundZ);
         if (!hasAnchor_) {
             if (lowPose || !(dt > 0.f && dt <= .1f)) { interrupt(); return false; }
@@ -55,7 +141,9 @@ struct LocomotionBob {
             return true;
         }
 
-        if (dt > 0.f && dt <= .1f) {
+        if (lowPose && snapToLowPose) {
+            poseWeight_ = 1.f;
+        } else if (dt > 0.f && dt <= .1f) {
             constexpr float kPoseTransitionSeconds = .15f;
             const float step = dt / kPoseTransitionSeconds;
             poseWeight_ = lowPose ? std::fmin(1.f, poseWeight_ + step) : std::fmax(0.f, poseWeight_ - step);

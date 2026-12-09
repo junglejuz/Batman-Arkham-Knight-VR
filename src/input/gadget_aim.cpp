@@ -179,21 +179,36 @@ extern "C" __declspec(dllexport) void akvr_batarang_focus_publish(uintptr_t pawn
     batarangFocus.publish({pawn, actor, {x, y, z}, {freeX, freeY, freeZ}, pawn ? GetTickCount64() : 0});
 }
 
+bool akvr_batarang_focus_active()
+{
+    BatarangFocus focus{};
+    return batarangFocus.read(focus) && focus.pawn && recent(focus.tick);
+}
+
 bool akvr_batarang_focus_point(const float head[3], const float forward[3], float out[3], bool& locked)
 {
     // Target selection ticks on the game thread. Use the compositor pose for free-aim direction
     // and use the sampled hit for depth, so slow raycasts never step the reticle across the view.
-    static uintptr_t pawn = 0, actor = 0;
+    static uintptr_t pawn = 0, actor = 0, depthPawn = 0;
     static uint64_t start = 0, lastFrame = 0;
     static float shown[3]{}, offset[3]{};
     static float depth = 0.f;
     BatarangFocus focus{};
     XrAim aim{};
     akvr::ik::ArmView view{};
-    if (!batarangFocus.read(focus) || !focus.pawn || !recent(focus.tick) ||
-        !fresh_aim(aim) || !akvr_arm_ik_latest_view(view) || focus.pawn != view.pawn) {
-        pawn = 0;
+    if (!batarangFocus.read(focus) || !focus.pawn || !recent(focus.tick)) {
+        pawn = depthPawn = 0;
         return false;
+    }
+    const bool haveView = akvr_arm_ik_latest_view(view);
+    if (haveView && focus.pawn != view.pawn) { pawn = depthPawn = 0; return false; }
+    if (!haveView || !fresh_aim(aim)) {
+        // A missed view sample should move the existing reticle onto the head ray at its last depth.
+        const float fallbackDepth = depthPawn == focus.pawn ? depth : 2.f;
+        for (int i = 0; i < 3; ++i) out[i] = head[i] + forward[i] * fallbackDepth;
+        pawn = 0;
+        locked = false;
+        return true;
     }
 
     const uint64_t now = GetTickCount64();
@@ -201,10 +216,11 @@ bool akvr_batarang_focus_point(const float head[3], const float forward[3], floa
     const float hitDepth = std::hypot(focus.free[0] - view.eye.x, focus.free[1] - view.eye.y,
         focus.free[2] - view.eye.z) / aim.units;
     if (!std::isfinite(hitDepth)) { pawn = 0; return false; }
-    const float goalDepth = std::clamp(hitDepth, .5f, 80.f);
+    const float goalDepth = std::clamp(hitDepth, .15f, 80.f);
     const float dt = reset ? 0.f : float(now - lastFrame);
-    const float response = goalDepth < depth ? 25.f : 65.f;
-    depth = reset ? goalDepth : depth + (goalDepth - depth) * -std::expm1(-dt / response);
+    // Pull forward immediately when a floor or wall is closer; smoothing outward stays on its near side.
+    depth = reset || goalDepth < depth ? goalDepth : depth + (goalDepth - depth) * -std::expm1(-dt / 65.f);
+    depthPawn = focus.pawn;
 
     // Invert world_to_tracking for the live free-aim point so lock transitions can still
     // interpolate in world space across both eyes, even as the player turns.
@@ -565,7 +581,7 @@ void publish_image_quads(akvr::AtomicSnapshot<ImageQuads<Size>>& destination,
 
 extern "C" __declspec(dllexport) void akvr_publish_combat_cues_v2(const float* vertices, unsigned count)
 {
-    publish_image_quads(counterCues, vertices, count, 63);
+    publish_image_quads(counterCues, vertices, count, 69);
 }
 
 extern "C" __declspec(dllexport) void akvr_publish_forearm_icons(const float* vertices, unsigned count)
@@ -690,6 +706,22 @@ extern "C" __declspec(dllexport) void akvr_batarang_chest_cue_v2(
     // x/y/z are the chest offset from the pawn root sampled by the script.
     chestCue.publish({{x, y, z}, yaw, units, pawn ? GetTickCount64() : 0, pawn});
 }
+
+namespace {
+    std::atomic<float> nativeBatarangHalfWidth{0.f};
+    std::atomic<bool> nativeBatarangHalfWidthDirty{false};
+}
+
+float akvr_batarang_native_half_width() { return nativeBatarangHalfWidth.load(std::memory_order_relaxed); }
+
+void akvr_batarang_native_half_width_set(float halfWidth, bool measured)
+{
+    if (!std::isfinite(halfWidth) || halfWidth < .003f || halfWidth > .3f) return;
+    const float old = nativeBatarangHalfWidth.exchange(halfWidth, std::memory_order_relaxed);
+    if (measured && std::fabs(halfWidth - old) > old * .02f) nativeBatarangHalfWidthDirty.store(true);
+}
+
+bool akvr_batarang_native_half_width_save_take() { return nativeBatarangHalfWidthDirty.exchange(false); }
 
 namespace { akvr::AtomicSnapshot<BatarangEmblemTuning> emblemTuning; }
 
@@ -818,10 +850,19 @@ std::string akvr_gadget_aim_serialize()
     return out;
 }
 
+void akvr_clear_character_gadget_modes()
+{
+    std::lock_guard guard(lock);
+    modes.clear();
+    useIk.clear();
+    throwTrigger.clear();
+}
+
 void akvr_gadget_aim_parse(const char* value)
 {
     if (!value) return;
     std::lock_guard guard(lock);
+    modes.clear();
     std::string item;
     auto take = [&] {
         const auto colon = item.rfind(':');
@@ -904,6 +945,7 @@ void akvr_gadget_use_ik_parse(const char* value)
 {
     if (!value) return;
     std::lock_guard guard(lock);
+    useIk.clear();
     std::string item;
     auto take = [&] {
         const auto colon = item.rfind(':');
@@ -972,6 +1014,7 @@ void akvr_gadget_throw_parse(const char* value)
 {
     if (!value) return;
     std::lock_guard guard(lock);
+    throwTrigger.clear();
     std::string item;
     auto take = [&] {
         const auto colon = item.rfind(':');

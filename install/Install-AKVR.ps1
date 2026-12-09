@@ -436,9 +436,22 @@ Say '   Uninstall-AKVR.bat put in the game folder' 'Green'
 # Tuned presets, custom emblem/cape art, gadget holds, hand poses, and Batmobile handle offsets.
 # Copied only if absent so a player's own tweaks are preserved on re-install.
 $presetCopied = 0; $presetKept = 0
-foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_cockpit_art.txt', 'akvr_enemy_reactions.json', 'akvr_combat_tuning.json',
-                 'akvr_motion_combat.enabled', 'akvr_imported_pose_preview.enabled', 'akn\cape_shape.json', 'akn\cape_stun_preview.enable',
-                 'akn\forearm_offsets.json', 'akn\hand-poses\gadget_holds.json', 'akn\hand-poses\gadget_aim_axis.json', 'akn\hand-poses\poses.json') {
+$presetList = @(
+    'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_cockpit_art.txt', 'akvr_enemy_reactions.json',
+    'akvr_combat_tuning.json', 'akvr_ladder_legs.bin', 'akvr_shadow_cape_guides.json',
+    'akvr_motion_combat.enabled', 'akvr_imported_pose_preview.enabled',
+    'akn\cape_shape.json', 'akn\cape_stun_preview.enable', 'akn\forearm_offsets.json'
+)
+foreach ($charIni in Get-ChildItem -LiteralPath $files -Filter 'akvr_character_*.ini' -File -ErrorAction SilentlyContinue) {
+    $presetList += $charIni.Name
+}
+$hpSrc = Join-Path $files 'akn\hand-poses'
+if (Test-Path -LiteralPath $hpSrc -PathType Container) {
+    foreach ($hp in Get-ChildItem -LiteralPath $hpSrc -Recurse -File) {
+        $presetList += ('akn\hand-poses\' + $hp.FullName.Substring($hpSrc.Length).TrimStart('\', '/'))
+    }
+}
+foreach ($rel in ($presetList | Select-Object -Unique)) {
     $srcPreset = Join-Path $files $rel
     if (-not (Test-Path -LiteralPath $srcPreset)) { continue }
     $dstPreset = Join-Path $GameDir $rel
@@ -449,6 +462,19 @@ foreach ($rel in 'akvr_batarang_art.txt', 'akvr_batmobile_handles.txt', 'akvr_co
 }
 if ($presetCopied -or $presetKept) {
     Say "   tuned presets & art: $presetCopied installed, $presetKept existing kept" 'Green'
+}
+
+# Dash audio cues: always updated to match this release.
+$dashAudioSrcDir = Join-Path $files 'akvr_dash_audio'
+if (Test-Path -LiteralPath $dashAudioSrcDir -PathType Container) {
+    $dashAudioDstDir = Join-Path $GameDir 'akvr_dash_audio'
+    New-Item -ItemType Directory -Force -Path $dashAudioDstDir | Out-Null
+    $audioCount = 0
+    foreach ($af in Get-ChildItem -LiteralPath $dashAudioSrcDir -File) {
+        Copy-Item -LiteralPath $af.FullName -Destination (Join-Path $dashAudioDstDir $af.Name) -Force
+        $audioCount++
+    }
+    if ($audioCount) { Say "   dash audio installed ($audioCount file(s) in akvr_dash_audio)" 'Green' }
 }
 
 # Custom imported enemy reaction animation clips: always updated to match this release.
@@ -593,23 +619,61 @@ else {
 
 # ---- 6. the VR shortcuts ----------------------------------------------------------------------
 # Starting the game from Steam plays it normally with nothing of the mod running; the shortcuts start it in VR.
+# With the launcher in the package (AKVR-Launcher.exe), the shortcuts start the launcher's Play: it checks Steam, the
+# VR runtime and the headset first, starts the game, watches it and keeps the logs. Without it, they run the .bat files.
 Step '6. The VR shortcuts'
 $made = 0
+$launcher = $null
+$launcherSrc = Join-Path $PSScriptRoot 'AKVR-Launcher.exe'
+if (Test-Path -LiteralPath $launcherSrc) {
+    $launcher = Join-Path $GameDir 'AKVR-Launcher.exe'
+    try {
+        if ((Resolve-Path -LiteralPath $launcherSrc).Path -ne $launcher) {
+            if (Test-Path -LiteralPath $launcher) {
+                # A running launcher can be renamed but not overwritten; it deletes the .old copy when it next starts.
+                Remove-Item -LiteralPath "$launcher.old" -Force -ErrorAction SilentlyContinue
+                Move-Item -LiteralPath $launcher -Destination "$launcher.old" -Force
+            }
+            Copy-Item -LiteralPath $launcherSrc -Destination $launcher -Force
+        }
+        Say '   AKVR launcher copied into the game folder (AKVR-Launcher.exe)' 'Green'
+    } catch {
+        Say "   could not copy the launcher ($($_.Exception.Message)); the shortcuts use the .bat files" 'Yellow'
+        $launcher = $null
+    }
+}
 try {
     $shell = New-Object -ComObject WScript.Shell
+    $places = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) | Where-Object { $_ }
     foreach ($l in $Game.Launchers.Keys) {
-        Copy-Item (Join-Path $PSScriptRoot $l) (Join-Path $GameDir $l) -Force
-        foreach ($place in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
-            if (-not $place) { continue }
+        Copy-Item (Join-Path $PSScriptRoot $l) (Join-Path $GameDir $l) -Force   # kept as a fallback either way
+        foreach ($place in $places) {
             $lnk = $shell.CreateShortcut((Join-Path $place ($Game.Launchers[$l] + '.lnk')))
-            $lnk.TargetPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
-            $lnk.Arguments = '/c "' + (Join-Path $GameDir $l) + '"'
+            if ($launcher) {
+                $lnk.TargetPath = $launcher
+                $lnk.Arguments = if ($l -match 'SteamVR') { '--play --runtime steamvr' } else { '--play' }
+                $lnk.WindowStyle = 1
+            } else {
+                $lnk.TargetPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
+                $lnk.Arguments = '/c "' + (Join-Path $GameDir $l) + '"'
+                $lnk.WindowStyle = 7                                 # minimised: no console flashing up
+            }
             $lnk.WorkingDirectory = $GameDir
-            $lnk.WindowStyle = 7                                     # minimised: no console flashing up
             $lnk.IconLocation = (Join-Path $GameDir $Game.Exe) + ',0'
             $lnk.Description = "Start $($Game.Name) in VR (from Steam it starts normally)"
             $lnk.Save()
             $made++
+        }
+    }
+    if ($launcher) {
+        foreach ($place in $places) {
+            $lnk = $shell.CreateShortcut((Join-Path $place 'Batman Arkham Knight VR Launcher.lnk'))
+            $lnk.TargetPath = $launcher
+            $lnk.Arguments = ''
+            $lnk.WorkingDirectory = $GameDir
+            $lnk.IconLocation = "$launcher,0"
+            $lnk.Description = 'AKVR launcher: VR settings, logs, install and repair'
+            $lnk.Save()
         }
     }
     # and one for removing the mod, in the Start menu
@@ -623,7 +687,11 @@ try {
         $lnk.Save()
     }
 } catch { Say "   could not make the shortcuts: $($_.Exception.Message)" 'Yellow' }
-if ($made) { Say '   "Batman Arkham Knight (VR)" and "Batman Arkham Knight (VR, SteamVR)" on your desktop and in the Start menu' 'Green' }
+if ($made) {
+    Say '   "Batman Arkham Knight (VR)" and "Batman Arkham Knight (VR, SteamVR)" on your desktop and in the Start menu' 'Green'
+    if ($launcher) { Say '   "Batman Arkham Knight VR Launcher" too: VR settings, logs and repair' 'Green' }
+}
+elseif ($launcher) { Say "   start VR with AKVR-Launcher.exe in $GameDir" 'Yellow' }
 else { Say "   start VR with AKVR-Launch-VR.bat in $GameDir" 'Yellow' }
 
 Write-Host ''

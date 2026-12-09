@@ -1,6 +1,7 @@
 #include "../src/ik/arm_input.h"
 #include "../src/ik/limb_orientation.h"
 #include "../src/ik/hand_gestures.h"
+#include "../src/ik/hand_pose_tuner.h"
 #include "../src/input/gameplay_pad.h"
 #include <windows.h>
 #include <cstdlib>
@@ -20,8 +21,51 @@ extern "C" int akvr_arm_ik_read_aligned_grip(unsigned,akvr::ik::AlignedGripPose*
 extern "C" int akvr_arm_ik_read_calibrated_grip(unsigned,akvr::ik::CalibratedGripPose*);
 extern "C" int akvr_arm_ik_read_calibrated_grip_v2(unsigned,akvr::ik::CalibratedGripPoseV2*);
 extern "C" int akvr_read_hand_gesture(unsigned,akvr::ik::FingerPose*);
+extern "C" int akvr_read_ladder_grip_v2(unsigned,akvr::ik::Vec3*,float*,uint32_t*,float*);
 static void check(bool v) { if(!v) std::abort(); }
 static bool nearValue(float a,float b) { return std::fabs(a-b)<.001f; }
+
+extern "C" void akvr_hand_tuner_read_v4(akvr::hand_tuner::EditorV4*);
+extern "C" void akvr_hand_tuner_read_v5(akvr::hand_tuner::EditorV5*);
+extern "C" void akvr_hand_tuner_read_v6(akvr::hand_tuner::Editor*);
+extern "C" void akvr_hand_tuner_family_v6(const float*, unsigned, akvr::hand_tuner::Editor*);
+extern "C" void akvr_ladder_palm_offset(unsigned, unsigned, akvr::hand_tuner::PalmOffset*);
+
+static void checkLadderTuner() {
+    using namespace akvr::hand_tuner;
+    std::array<float, gestures * adjustments> values{};
+    values[9 * adjustments] = 12.f;
+    values[10 * adjustments] = -34.f;
+    values[11 * adjustments] = 27.f;
+    Editor previous{};
+    akvr_hand_tuner_family_v6(values.data(), (1u << 9) | (1u << 10) | (1u << 11), &previous);
+    state.gesture = 11;
+    state.mode = Preview;
+    Editor current{};
+    akvr_hand_tuner_read_v6(&current);
+    check(current.degrees[9][0] == 12.f && current.degrees[10][0] == -34.f && current.degrees[11][0] == 27.f && current.mode == Preview);
+    struct {
+        EditorV5 v5{};
+        unsigned sentinel = 99;
+    } compatV5;
+    akvr_hand_tuner_read_v5(&compatV5.v5);
+    check(compatV5.sentinel == 99 && compatV5.v5.degrees[10][0] == -34.f && compatV5.v5.gesture == 0 && compatV5.v5.mode == 0);
+    struct {
+        EditorV4 old{};
+        unsigned sentinel = 42;
+    } legacy;
+    akvr_hand_tuner_read_v4(&legacy.old);
+    check(legacy.sentinel == 42 && legacy.old.gesture == 0 && legacy.old.mode == 0);
+    set_palm_offset(1, 0, {2.f, -3.f, 99.f});
+    PalmOffset offset{};
+    akvr_ladder_palm_offset(1, 0, &offset);
+    check(offset == PalmOffset{2.f, -3.f, palmOffsetLimit} && palm_offset(0, 0) == PalmOffset{});
+    set_palm_offset(1, 0, {25.f, -35.f, 90.f}, true);
+    check(palm_offset(1, 0, true) == PalmOffset{25.f, -35.f, palmAngleLimit});
+    check(palm_offset(1, 0) == offset && palm_offset(1, 1, true) == PalmOffset{});
+    set_palm_offset(1, 0, {}, true);
+    check(palm_offset(1, 0, true) == PalmOffset{} && palm_offset(1, 0) == offset);
+}
 
 static void checkGestures(const XrSpaceLocation& head, akvr::input::InputSnapshot input) {
     using namespace akvr::ik;
@@ -143,6 +187,17 @@ int main() {
     akvr_arm_ik_publish(input,head,true,0,0,100);
     check(akvr_arm_ik_read_grip(0,&grip)==0 && akvr_arm_ik_read_grip(1,&grip)==1);
     check(nearValue(grip.position.x,30)&&nearValue(grip.position.y,20)&&nearValue(grip.position.z,-10));
+    auto movedHead = head;
+    movedHead.pose.position = {.13f, .3f, -.12f};
+    input.hands[1].squeeze = {.8f, true};
+    akvr_arm_ik_publish(input,movedHead,true,0,1.57079632679f,100);
+    Vec3 ladderPosition{};
+    float ladderSqueeze = 0.f, ladderHeading = 0.f;
+    uint32_t ladderEpoch = 0;
+    check(akvr_read_ladder_grip_v2(1,&ladderPosition,&ladderSqueeze,&ladderEpoch,&ladderHeading)==1);
+    check(nearValue(ladderPosition.x,30) && nearValue(ladderPosition.y,20) &&
+        nearValue(ladderPosition.z,-10) && nearValue(ladderSqueeze,.8f) && ladderEpoch==grip.generation);
+    input.hands[1].squeeze = {};
     const auto generation=grip.generation;
     akvr_arm_ik_recenter();
     check(akvr_arm_ik_read_grip(1,&grip)==0);
@@ -293,5 +348,6 @@ int main() {
     input.focused=false; akvr_arm_ik_publish(input,head,true,0,0,100); check(!akvr_arm_ik_target(1,t));
     input.focused=true; akvr_arm_ik_publish(input,head,true,0,0,100); Sleep(110); check(!akvr_arm_ik_target(1,t));
     akvr_arm_ik_enable(false); check(!akvr_arm_ik_target(1,t) && !akvr_arm_ik_drive_enabled());
+    checkLadderTuner();
     std::puts("PASS IK bridge: axes, handedness, independent tracking, focus/stale, solver ABI and zero steady-state allocations");
 }

@@ -266,6 +266,8 @@ int main() {
     load_line("hudhealthxp=0:51:0:0:0:0:0");
     load_line("hudhealthfill=0:-4:0:0:0:0:0");
     load_line("hudhealthframe=1:0:0:0:0:0:0");
+    load_line("hudhealthcombo=0:0:4:0:0:0:0");
+    load_line("hudhealthmeter=1:0:0:0:0:0:0");
     RouteKey health_keys[slot_count]{};
     const int health_count = route_keys(health_keys);
     bool found_health = false;
@@ -273,29 +275,44 @@ int main() {
         if (std::strcmp(health_keys[i].key, "mod/HUD/1") != 0) continue;
         Route health;
         found_health = route(health_keys[i].slot, health) && health.health_group;
-        const auto& xp = health.health_children[kHealthXpSlot - kHealthFrameSlot];
+        const auto& xp = health.health_children[kHealthXpSlot - kHealthChildFirstSlot];
         check(xp.hidden && xp.position[0] == 3 &&
             xp.rotation[2] == 30 && health.placement.current().scale == 0.29f,
             "XP settings apply independently of parent placement and reject out-of-range values");
-        check(health.health_children[kHealthFillSlot - kHealthFrameSlot].position[0] == -4 &&
-            health.health_children[kHealthFrameSlot - kHealthFrameSlot].hidden,
+        check(health.health_children[kHealthFillSlot - kHealthChildFirstSlot].position[0] == -4 &&
+            health.health_children[kHealthFrameSlot - kHealthChildFirstSlot].hidden,
             "health fill and frame retain independent settings");
+        check(health.health_children[kHealthComboSlot - kHealthChildFirstSlot].position[1] == 4 &&
+            health.health_children[kHealthMeterSlot - kHealthChildFirstSlot].hidden,
+            "combo and vertical meter affect only their own controls");
     }
     check(found_health, "HUD Extra 1 has a health child route");
+    check(detective_callout_settings().target_bracket && detective_callout_settings().connector,
+        "Detective bracket and connector default to visible");
+    load_line("huddetective=0:1");
+    load_line("huddetective=2:0");
+    check(!detective_callout_settings().target_bracket && detective_callout_settings().connector,
+        "Detective bracket and connector settings load independently");
     FILE* health_file = nullptr;
     if (tmpfile_s(&health_file) == 0 && health_file) {
         save(health_file);
         std::rewind(health_file);
         bool found_xp_record = false;
+        bool found_detective_record = false;
         char line[256];
-        while (std::fgets(line, sizeof(line), health_file))
+        while (std::fgets(line, sizeof(line), health_file)) {
             found_xp_record |= std::strcmp(line, "hudhealthxp=1:3:-2:1:10:20:30\n") == 0;
+            found_detective_record |= std::strcmp(line, "huddetective=0:1\n") == 0;
+        }
         check(found_xp_record, "XP child settings round-trip as a separate INI record");
+        check(found_detective_record, "Detective settings persist as a separate INI record");
         std::fclose(health_file);
     } else check(false, "XP child settings test can open a temporary file");
     load_line("hudhealthxp=0:0:0:0:0:0:0");
     load_line("hudhealthfill=0:0:0:0:0:0:0");
     load_line("hudhealthframe=0:0:0:0:0:0:0");
+    load_line("hudhealthcombo=0:0:0:0:0:0:0");
+    load_line("hudhealthmeter=0:0:0:0:0:0:0");
     load_line("hudattach=mod/HUD/1:0:1:21:1:30:0:0:4:0.29");
     load_line("hudraycast=1.5:-2.25:-0.5:1.2");
     const auto ro = batmobile_raycast_offset();

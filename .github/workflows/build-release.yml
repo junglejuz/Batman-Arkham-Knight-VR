@@ -118,6 +118,15 @@ jobs:
           cmake --build builds/current/sprint-steering --config Release --parallel
           ctest --test-dir builds/current/sprint-steering -C Release --output-on-failure
 
+      - name: Build AKVR launcher (AKVR-Launcher.exe)
+        run: |
+          # Windows PowerShell: the build script uses .NET Framework 4.8 (the launcher's target) and its C# compiler
+          powershell -NoProfile -ExecutionPolicy Bypass -File Batman-Arkham-Knight-VR/launcher/build.ps1 -Out builds/current/launcher
+          if ($LASTEXITCODE -ne 0) { throw "launcher build failed ($LASTEXITCODE)" }
+          # Headless check: the exe starts and reports (no game on the runner, so only that it runs)
+          $p = Start-Process -FilePath builds/current/launcher/AKVR-Launcher.exe -ArgumentList '--selftest', "$env:RUNNER_TEMP/selftest.json" -Wait -PassThru
+          if (-not (Test-Path "$env:RUNNER_TEMP/selftest.json")) { throw "launcher self-test wrote no report (exit $($p.ExitCode))" }
+
       - name: Package AKVR-ArkhamKnight.zip
         run: |
           python Batman-Arkham-Knight-VR/tools/make_package.py

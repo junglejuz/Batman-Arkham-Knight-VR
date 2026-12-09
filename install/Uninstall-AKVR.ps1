@@ -120,7 +120,16 @@ foreach ($l in 'AKVR-Launch-VR.bat', 'AKVR-Launch-VR-SteamVR.bat', 'AKVR-Launch-
 }
 foreach ($place in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
     if (-not $place) { continue }
-    foreach ($s in 'Batman Arkham Knight (VR).lnk', 'Batman Arkham Knight (VR, SteamVR).lnk', 'Uninstall Batman Arkham Knight VR.lnk') { $n += Remove-IfThere (Join-Path $place $s) }
+    foreach ($s in 'Batman Arkham Knight (VR).lnk', 'Batman Arkham Knight (VR, SteamVR).lnk', 'Batman Arkham Knight VR Launcher.lnk',
+                   'Batman Arkham Knight (VR, Direct).lnk', 'Uninstall Batman Arkham Knight VR.lnk') { $n += Remove-IfThere (Join-Path $place $s) }
+}
+# The AKVR launcher. When the uninstall was started from the launcher it is still running: it removes itself when it
+# closes. Its logs and reports (%LOCALAPPDATA%\AKVR-Launcher) are left for bug reports.
+foreach ($f in 'AKVR-Launcher.exe.old', 'akvr_launcher_install.json') { $n += Remove-IfThere (Join-Path $GameDir $f) }
+$launcherExe = Join-Path $GameDir 'AKVR-Launcher.exe'
+if (Test-Path -LiteralPath $launcherExe) {
+    try { Remove-Item -LiteralPath $launcherExe -Force; $n++ }
+    catch { Say '   the AKVR launcher is open: it removes itself when you close it' 'Gray' }
 }
 # dinput8.dll only if it is ours (the name is common to other mods).
 foreach ($name in 'dinput8.dll', 'dinput8Hooked.dll') {

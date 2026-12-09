@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 void expect(bool result, int line) {
     if (result) return;
@@ -13,7 +14,82 @@ void expect(bool result, int line) {
 
 bool near(float a, float b) { return std::fabs(a - b) < 0.001f; }
 
-int main() {
+void check_hard_landing() {
+    akvr::body::LocomotionBob bob;
+    float root[3] = {};
+    float eye[3] = {0.f, 0.f, 170.f};
+    CHECK(bob.stabilize(eye, root, 0.f, true, .016f));
+    // The native move can remain active after physics has switched to walking.
+    for (float height : {72.f, 101.f}) {
+        eye[2] = height;
+        CHECK(!bob.stabilize(eye, root, 0.f, true, .016f, true, NAN, true, false, true));
+        CHECK(near(eye[2], height));
+    }
+    CHECK(!bob.stabilize(eye, root, 0.f, true, .075f));
+    CHECK(near(eye[2], 135.5f));
+    CHECK(bob.stabilize(eye, root, 0.f, true, .075f));
+    CHECK(near(eye[2], 170.f));
+
+    akvr::body::LandingEyeBlend handoff;
+    eye[0] = 15.f;
+    eye[2] = 70.f;
+    handoff.apply(eye, root, true, .016f);
+    // Dropping the landing flag may expose an entirely different standing anchor.
+    root[0] = 4.f;
+    eye[0] = -20.f;
+    eye[2] = 170.f;
+    handoff.apply(eye, root, false, .12f);
+    CHECK(near(eye[0], 19.f) && near(eye[2], 70.f));
+    eye[0] = -20.f;
+    eye[2] = 170.f;
+    handoff.apply(eye, root, false, .12f);
+    CHECK(near(eye[0], -.5f) && near(eye[2], 120.f));
+    eye[0] = -20.f;
+    eye[2] = 170.f;
+    handoff.apply(eye, root, false, .016f);
+    CHECK(near(eye[0], -20.f) && near(eye[2], 170.f));
+}
+
+int main(int argc, char**) {
+    {
+        akvr::body::KickLandingEye anchor;
+        float root[3] = {0,0,0}, eye[3] = {14,2,80};
+        anchor.apply(eye,root,0,false,.016f);
+        root[1] += 25;
+        eye[0] = 20; eye[1] = 10; eye[2] = 65;
+        anchor.apply(eye,root,0,true,.016f);
+        CHECK(near(eye[0],20) && near(eye[1],27) && near(eye[2],65));
+        eye[1] = 10;
+        anchor.apply(eye,root,0,false,.22f);
+        CHECK(near(eye[1],10));
+    }
+    {
+        akvr::body::KickApproachEye blend;
+        float eye[3]{}, goal[3]{};
+        for (int frame = 0; frame < 90; ++frame) {
+            eye[0] = frame * 4.f; eye[1] = -10; eye[2] = 171;
+            goal[0] = eye[0] - 30; goal[1] = 2; goal[2] = 145;
+            blend.apply(eye, goal, 1.f/90);
+        }
+        for (int i = 0; i < 3; ++i) CHECK(near(eye[i],goal[i]));
+        for (int frame = 0; frame < 100; ++frame) {
+            eye[0] = 100; eye[1] = 2; eye[2] = 171;
+            blend.apply(eye, nullptr, 1.f/90);
+        }
+        CHECK(near(eye[0],100) && near(eye[1],2) && near(eye[2],171));
+    }
+    {
+        akvr::body::KickHeadRecovery recovery;
+        CHECK(!recovery.update(0, 170.f, false));
+        CHECK(recovery.update(100, 90.f, true));
+        for (int ms = 120; ms <= 1200; ms += 20)
+            CHECK(recovery.update(ms, 90.f + (ms - 100) * .06f, false));
+        CHECK(!recovery.update(1400, 156.f, false));
+        CHECK(recovery.update(1500, 90.f, true));
+        CHECK(!recovery.update(3500, 135.f, false));
+    }
+    check_hard_landing();
+    if (argc > 1) return 0;
     akvr::body::LocomotionBob bob;
     float root[3] = {100, 200, 0};
     float center[3] = {108, 204, 170};

@@ -71,7 +71,7 @@ struct RigidRest {
 };
 RigidRest rigidRest[chainCount]{};
 uintptr_t rigidRestMesh = 0;
-uint64_t rigidRestStarted = 0, rigidRestLast = 0;
+uint64_t rigidRestLast = 0;
 
 Quat nlerp_quat(Quat a, Quat b, float t) {
     const float d = a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
@@ -113,7 +113,7 @@ bool shape_chain(const SkinChain& chain, const Basis& basis, float det, Bone* bo
                     rest->offset[i] = saved[i].translation - root;
                     rest->rotation[i] = saved[i].rotation;
                 }
-            } else {
+            } else if (restAlpha > 0.f) {
                 for (int i = 1; i <= tip; ++i) {
                     const auto cur = saved[i].translation - root;
                     rest->offset[i] = rest->offset[i] + (cur - rest->offset[i]) * restAlpha;
@@ -242,18 +242,14 @@ void __fastcall upload(void* object, int lod, void* component, void* weights) {
     if (!rigid || rigidRestMesh != mesh || uploadNow < rigidRestLast || uploadNow - rigidRestLast > 150) {
         for (auto& r : rigidRest) r.valid = false;
         rigidRestMesh = rigid ? mesh : 0;
-        rigidRestStarted = uploadNow;
     }
     rigidRestLast = rigid ? uploadNow : 0;
-    // Settle quickly during the first 350 ms as the glider unfolds, then filter heavily
-    // to eliminate high-frequency PhysX wind flutter.
-    const float restAlpha = (uploadNow - rigidRestStarted < 350) ? 0.14f : 0.015f;
     bool allChanged=state.pose.count==chainCount;
     for (unsigned i=0;i<state.pose.count;++i)
     {
         changed[i]=shape_chain(state.pose.chains[i],basis,det,bones,array.count,saved[i],
                                i==traceIndex ? &sample : nullptr,&contact.points[i],rigid,
-                               rigid ? &rigidRest[i] : nullptr, restAlpha);
+                               rigid ? &rigidRest[i] : nullptr);
         allChanged=allChanged && changed[i];
     }
     original(object,lod,component,weights);

@@ -47,7 +47,12 @@ internal static class EnemyAnimPlayer
     private readonly record struct MeshPose(Rotator Rot, System.Numerics.Vector3 Trans);
 
     private static readonly Dictionary<nint, Pending> PendingByEnemy = new();
-    private static readonly Dictionary<nint, (ClipChoice Choice, long Until, RPawnCombat? KoAttacker, Actor? Facing, int CueSide)> PendingImports = new();
+    private static readonly Dictionary<nint, long> HeldStruggleLoopUntil = new();
+    private static readonly string[] HeldStruggleClips =
+    {
+        "CapeHitReaction_Idle", "Group_Stun", "Fear_Takedown_Reaction_Front", "HitReaction_Super_Stun",
+    };
+    private static readonly Dictionary<nint, (ClipChoice Choice, long Until, RPawnCombat? KoAttacker, Actor? Facing, int CueSide, int TravelSide, Action<RPawnVillain>? OnFloorKnockdown)> PendingImports = new();
     private static readonly HashSet<nint> KoPendingEnemies = new();
     private static readonly Dictionary<nint, (RPawnVillain Enemy, RPawnCombat Attacker, long RetryUntil)> DeferredKoRetries = new();
     private static readonly Dictionary<nint, Stances> LastStances = new();
@@ -82,7 +87,7 @@ internal static class EnemyAnimPlayer
 
     // side: -1 = the hit pushes toward Batman's left, +1 = toward his right, 0 = straight (picks the tuner variant).
     internal static void Arm(RPawnVillain enemy, ReactionProfile profile, int side, RPawnCombat? koAttacker = null,
-        Actor? faceTarget = null, ClipChoice? selected = null)
+        Actor? faceTarget = null, ClipChoice? selected = null, Action<RPawnVillain>? onFloorKnockdown = null)
     {
         var choice = selected ?? EnemyReactionConfig.AnimationFor(profile, side);
         PendingImports.Remove(enemy.Ptr);
@@ -94,7 +99,9 @@ internal static class EnemyAnimPlayer
             if (ImportedPosePreview.IsImportedName(choice.Clip))
             {
                 int cueSide = profile.Gesture == "DiagUpLeft" ? -1 : profile.Gesture == "DiagUpRight" ? 1 : 0;
-                PendingImports[enemy.Ptr] = (choice, Environment.TickCount64 + WindowMs, koAttacker, faceTarget, cueSide);
+                // Directional arrows always throw the enemy toward the side the fist swung.
+                int travelSide = EnemyReactionConfig.TravelSideFor(profile.Gesture);
+                PendingImports[enemy.Ptr] = (choice, Environment.TickCount64 + WindowMs, koAttacker, faceTarget, cueSide, travelSide, koAttacker == null ? onFloorKnockdown : null);
                 return;
             }
             var sequence = FindSequence(choice.Clip);
@@ -148,7 +155,7 @@ internal static class EnemyAnimPlayer
         if (!choice.IsSet) return;
         try
         {
-            if (enemy is not { IsValid: true } || enemy.Health <= 0) return;
+            if (enemy is not { IsValid: true } || enemy.Health <= 0 || ImportedPosePreview.OwnsReactionPose(enemy)) return;
             var sequence = FindSequence(choice.Clip);
             if (sequence == null)
             {
@@ -362,7 +369,7 @@ internal static class EnemyAnimPlayer
                 RestoreMeshPose(enemy);
             }
             bool started = Environment.TickCount64 <= imported.Until &&
-                ImportedPosePreview.PlayReaction(enemy, imported.Choice, imported.KoAttacker, imported.Facing, imported.CueSide, vaultContact);
+                ImportedPosePreview.PlayReaction(enemy, imported.Choice, imported.KoAttacker, imported.Facing, imported.CueSide, vaultContact, imported.OnFloorKnockdown, imported.TravelSide);
             if (started) whenPresented?.Invoke();
             else ImportedPosePreview.BlendToNative(enemy);
             if (!started && imported.KoAttacker is { IsValid: true } attacker) FinishDeferredKo(enemy, attacker);
@@ -680,7 +687,11 @@ internal static class EnemyAnimPlayer
                 ko.bWillKnockOverOtherPawns = false;
                 enemy.Velocity = System.Numerics.Vector3.Zero;
                 if (enemy.Mesh is { IsValid: true } mesh)
+                {
+                    if (!mesh.bHasPhysicsAssetInstance)
+                        mesh.SetHasPhysicsAssetInstance(true, true);
                     mesh.UpdateRBBonesFromSpaceBases(true, true);
+                }
             }
             var result = enemy.DamagedBy(ko);
             bool accepted = result == RPawnCombat.DamageResult.DMG_KO ||
@@ -736,6 +747,7 @@ internal static class EnemyAnimPlayer
         }
         BaseMeshPose.Clear();
         PendingByEnemy.Clear();
+        HeldStruggleLoopUntil.Clear();
         List<nint>? dead = null;
         foreach (var (ptr, pawn) in Hooked) if (!pawn.IsValid || pawn.bDeleteMe) (dead ??= new()).Add(ptr);
         if (dead == null) return;
@@ -783,18 +795,22 @@ internal static class EnemyAnimPlayer
     }
 
     // Vault contact is visual only. Damage and the optional dive impact are separate.
-    internal static bool PlayRedirectStumble(RPawnVillain enemy, Actor player)
+    // Stage 1 (startStage=true) plays StartAnimation (e.g. ReDirect_Forward_Aerial) during boot plant;
+    // Stage 2 (startStage=false) chains into Animation (e.g. ReDirect_Forward_JumpOff) as Batman impulses off.
+    internal static bool PlayRedirectStumble(RPawnVillain enemy, Actor player, bool startStage = false)
     {
         try
         {
             if (enemy is not { IsValid: true } || enemy.Health <= 0) return false;
             var profile = EnemyReactionConfig.Get(ReactionGesture.VaultContact);
-            var choice = profile.Animation;
+            var choice = startStage && profile.StartAnimation.IsSet ? profile.StartAnimation : profile.Animation;
             AnimSequence? seq = null;
             if (choice.IsSet)
             {
                 if (ImportedPosePreview.IsImportedName(choice.Clip))
                 {
+                    if (startStage && profile.StartAnimation.IsSet)
+                        return ImportedPosePreview.PlayReaction(enemy, choice, null, player, 0, vaultContact: true);
                     Arm(enemy,profile,0,faceTarget:player);
                     if (Commit(enemy, vaultContact: true)) return true;
                 }
@@ -818,6 +834,60 @@ internal static class EnemyAnimPlayer
         }
         catch (Exception) { }
         return false;
+    }
+
+    // Loops a front-facing stunned/struggle animation in place while the player holds the enemy by the shoulders
+    // for a Dual / Batmobile Takedown. Stops cleanly via StopHeldStruggle when released or lifted into the takedown.
+    internal static bool PlayHeldStruggleLoop(RPawnVillain enemy, Actor player, long now)
+    {
+        try
+        {
+            if (enemy is not { IsValid: true } || enemy.Health <= 0) return false;
+            if (HeldStruggleLoopUntil.TryGetValue(enemy.Ptr, out long nextAt) && now < nextAt &&
+                PendingByEnemy.TryGetValue(enemy.Ptr, out var active) && active.Consumed)
+                return true;
+
+            ImportedPosePreview.BlendToNative(enemy);
+            AnimSequence? seq = null;
+            for (int i = 0; i < HeldStruggleClips.Length && seq == null; ++i)
+                seq = FindSequence(HeldStruggleClips[i]);
+            if (seq == null) return false;
+
+            EnsureHooked(enemy);
+            float faceYaw = enemy.Rotation.Yaw;
+            float dx = player.Location.X - enemy.Location.X;
+            float dy = player.Location.Y - enemy.Location.Y;
+            if (dx * dx + dy * dy > 1f)
+                faceYaw = MathF.Atan2(dy, dx) * (180f / MathF.PI);
+
+            float len = MathF.Max(0.6f, seq.SequenceLength);
+            float loopEnd = MathF.Max(0.45f, len - 0.28f);
+            var choice = new ClipChoice(seq.SequenceName.ToString(), Start: 0f, End: loopEnd, InPlace: true);
+            var pending = new Pending
+            {
+                Sequence = seq,
+                Choice = choice,
+                Gesture = "DualGrabHold",
+                Until = now,
+                LogUntil = now + LogWindowMs,
+                HasBaseFacingYaw = true,
+                BaseFacingYaw = faceYaw,
+            };
+            PendingByEnemy[enemy.Ptr] = pending;
+            PlayClipNow(enemy, pending, now);
+            float dilation = ReadTimeDilation(enemy);
+            HeldStruggleLoopUntil[enemy.Ptr] = now + (long)(MathF.Max(0.35f, loopEnd - 0.12f) * 1000f / dilation);
+            return true;
+        }
+        catch (Exception) { return false; }
+    }
+
+    internal static void StopHeldStruggle(RPawnVillain enemy)
+    {
+        if (enemy is not { IsValid: true }) return;
+        HeldStruggleLoopUntil.Remove(enemy.Ptr);
+        if (PendingByEnemy.TryGetValue(enemy.Ptr, out var p) && p.Gesture == "DualGrabHold")
+            PendingByEnemy.Remove(enemy.Ptr);
     }
 
     private static AnimSequence? FindSequence(string clip)

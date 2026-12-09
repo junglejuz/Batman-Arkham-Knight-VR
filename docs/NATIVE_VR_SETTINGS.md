@@ -15,7 +15,7 @@ The memory override loaded its bytes before the pause screen opened, but the liv
 
 ## Controls
 
-- Rendering cycles through Native, AFW (Experimental), and Mono.
+- Rendering cycles through Native, AFW (Experimental), Mono, and Fast (RECON).
 - World Scale spans 0.50–2.00×. Picture Per Eye spans 0.50× to the same height cap as F8, with changes applied after restart. FOV Scale spans 0.65–1.00×. Current Resolution reads the live per-eye backbuffer dimensions when the page opens.
 - The sliders show their current multiplier to two decimal places and update it during adjustment. Focus changes use the stock Game Options navigation sound through the Invert Look focus callback.
 - DLSS quality is saved for the next start. DLSS Model and Texture Sharpness apply live. Perspective toggles the existing first-person setting.

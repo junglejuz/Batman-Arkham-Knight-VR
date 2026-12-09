@@ -1,4 +1,5 @@
 {
+  "KickTimeline": 1,
   "_about": "Motion combat feel. Edit beside BatmanAK.exe while the game runs; re-read every 0.5 s. Defaults follow Arkham Shadow 350961. Keys starting with _ are notes.",
 
   "_swing": "A punch counts only after a full stroke: travel (m) from the guard position at peak speed (m/s). Per-hand cooldown after each hit.",
@@ -12,9 +13,11 @@
   "BeatdownMinTravel": 0.15,
   "SwingRunMinSpeed": 0.80,
 
-  "_rhythm": "Minimum time between combo steps (Shadow IsGoodPunch).",
+  "_rhythm": "Minimum time between combo steps (Shadow IsGoodPunch) and Cape-Stun Beatdown sequence length (4 fill punches + 4..1 countdown).",
   "MinMoveSeconds": 0.31,
   "BeatdownMinMoveSeconds": 0.08,
+  "BeatdownTotalHits": 8,
+  "BeatdownCountdownStart": 4,
 
   "_contact": "The hit lands when the fist slows below this share of its peak speed, or after the cap.",
   "ContactDecelRatio": 0.55,
@@ -23,7 +26,8 @@
   "_reactions": "1 = Shadow enemy reactions carry the enemy with the clip's own movement; 0 = keep inPlace clips pinned where the hit landed.",
   "ImportedClipRootMotion": 1,
   "_smoothing": "Seconds of smoothing on Shadow reaction poses to remove per-frame jitter. 0 = off; higher = softer but laggier.",
-  "ReactionPoseSmoothing": 0.025,
+  "ReactionPoseSmoothing": 0.012,
+  "ReactionEntranceBlendSeconds": 0.09,
 
   "_slomo": "Impact time dip (Shadow PlayerCombatSlomo). 1 = full curve (regular dips to 0.30x, KO to 0.20x), 0 = off. Scaled by swing speed relative to SlomoSpeedReference.",
   "SlomoRegularStrength": 0.45,
@@ -39,5 +43,16 @@
   "HapticKoSeconds": 1.00,
   "HapticKoFade": 0.35,
   "HapticCounterSeconds": 0.50,
-  "HapticCounterFade": 0.20
+  "HapticCounterFade": 0.20,
+
+  "_groundTakedown": "Shadow BsAI_GroundTakedown_04 tuning. Floor stun duration, 1.35 m/s hand speed literal, tunable L/R hammer pair window, and crouch height drop.",
+  "GroundKnockdownStunSeconds": 4.80,
+  "GroundTakedownMinSpeed": 1.35,
+  "GroundTakedownMinTravel": 0.11,
+  "GroundTakedownMultiMinMoveSeconds": 0.16,
+  "GroundTakedownHammerMinSpeed": 1.35,
+  "GroundTakedownHammerMinTravel": 0.12,
+  "GroundTakedownHammerPairWindowMs": 380,
+  "GroundTakedownStepTimeoutMs": 2600,
+  "GroundTakedownCrouchDropCm": 66
 }

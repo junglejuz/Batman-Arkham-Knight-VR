@@ -36,6 +36,7 @@ internal enum ReactionGesture
     DodgeRight,
     DodgeBack,
     VaultRunUp,
+    GroundTakedownPose,
 }
 
 // One gesture's enemy reaction. Units: Unreal units (100 uu = 1 m), uu/s, degrees, milliseconds.
@@ -111,6 +112,31 @@ internal static class EnemyReactionConfig
     internal const int SchemaVersion = 1;
     internal const string FileName = "akvr_enemy_reactions.json";
     private const long PollIntervalMs = 500;
+
+    // Which way (from Batman's view) a directional gesture should throw the enemy: -1 left, +1 right, 0 none.
+    // SwingLeft is the >> arrow (rightward hook) and SwingRight the << arrow.
+    internal static int TravelSideFor(string gesture) => gesture switch
+    {
+        "SwingLeft" or "DiagUpRight" or "DiagDownRight" => 1,
+        "SwingRight" or "DiagUpLeft" or "DiagDownLeft" => -1,
+        _ => 0,
+    };
+
+    // Minimum sideways angle (deg) a sided knockback keeps, so a diagonal never reads as straight back.
+    internal const float MinSideTravelDeg = 15f;
+
+    // Returns the clip turn (deg, + = toward Batman's right) that keeps the tuner's chosen throw angle but puts it
+    // on `side`. `lateral`/`back` are the clip's authored root travel relative to the player->enemy axis
+    // (+lateral = Batman's right, +back = away from Batman). Unchanged when side is 0 or the clip barely travels.
+    internal static float SidedTurn(float lateral, float back, float turnDeg, int side, float minDeg = MinSideTravelDeg)
+    {
+        if (side == 0 || lateral * lateral + back * back < 20f * 20f) return turnDeg;
+        float authored = MathF.Atan2(lateral, back) * (180f / MathF.PI);
+        float final = authored + turnDeg;
+        if (MathF.Sign(final) == side && MathF.Abs(final) >= minDeg) return turnDeg;
+        float wanted = side * MathF.Max(MathF.Abs(final), minDeg);
+        return wanted - authored;
+    }
 
     // Reaction classes the tuner offers and the game script can resolve (MotionCombat.ResolveDamageType).
     internal static readonly string[] KnownReactions =
@@ -350,6 +376,8 @@ internal static class EnemyReactionConfig
         all[(int)ReactionGesture.AerialVaultPunch] = Arrow("RDmgType_BatClawSlam", 500f, 180f, 180f);
         all[(int)ReactionGesture.AerialVaultPunch].Damage = 12f;
         all[(int)ReactionGesture.AerialVaultPunch].TargetBone = "Chest";
+        all[(int)ReactionGesture.GroundTakedownPose] = new()
+            { BatmanAnimation = "CH_Btmn_010_GroundTakedownPose", BatmanMask = BatmanAnimationMask.Legs };
         foreach (var gesture in Enum.GetValues<ReactionGesture>())
         {
             all[(int)gesture] ??= new();

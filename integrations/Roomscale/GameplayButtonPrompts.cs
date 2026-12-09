@@ -85,6 +85,7 @@ public sealed class GameplayButtonPrompts : Script
         // The target string is an animation label (such as GrappleLedges).
         // Its frame script sets the controller/keyboard text on a child widget.
         hud.SetGrappleTarget2D(text, x, y, depth);
+        WorldIndicatorCapture.Record("grapple_hud", hud.Ptr, 0, new System.Numerics.Vector3(x, y, depth));
         if (!ReferenceEquals(_grapnelHud, hud))
         {
             ClearGrapnelHud();

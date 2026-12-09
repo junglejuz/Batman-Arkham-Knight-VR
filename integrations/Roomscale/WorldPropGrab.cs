@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using BmSDK;
+using BmSDK.BmGame;
 using BmSDK.BmScript;
 using BmSDK.Engine;
 
@@ -58,7 +59,7 @@ internal sealed class WorldPropGrab
 
     // Update prop grabbing and carrying for both hands.
     // `eligible[side]` is false when the hand owns a gadget, is in a holster/cape zone, or Batman is not on foot.
-    internal void Update(RPawnPlayerBm pawn,
+    internal void Update(RPawnPlayerAnim pawn,
         ReadOnlySpan<Vector3> handPos, ReadOnlySpan<Quaternion> handRot,
         ReadOnlySpan<float> gripValues, ReadOnlySpan<bool> eligible,
         Vector3 pawnVelocity, long now)
@@ -108,7 +109,7 @@ internal sealed class WorldPropGrab
         }
     }
 
-    private void TryGrab(int side, RPawnPlayerBm pawn, Vector3 wristPos, Quaternion wristRot, long now)
+    private void TryGrab(int side, RPawnPlayerAnim pawn, Vector3 wristPos, Quaternion wristRot, long now)
     {
         if (!FindGrabbableProp(pawn, wristPos, wristRot, side, out var actor, out var comp)) return;
         var body = comp.BodyInstance;
@@ -281,7 +282,7 @@ internal sealed class WorldPropGrab
         catch { }
     }
 
-    private static bool FindGrabbableProp(RPawnPlayerBm pawn, Vector3 wristPos, Quaternion wristRot, int side,
+    private static bool FindGrabbableProp(RPawnPlayerAnim pawn, Vector3 wristPos, Quaternion wristRot, int side,
         out Actor actor, out PrimitiveComponent component)
     {
         actor = null!;

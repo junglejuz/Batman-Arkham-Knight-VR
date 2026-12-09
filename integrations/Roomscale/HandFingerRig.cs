@@ -26,9 +26,12 @@ internal sealed class HandFingerRig
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int ReadEvaluation(nint mesh, out uint calls, out uint applied, out uint wrongThread);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private unsafe delegate int Bind(nint mesh, nint* controls, uint count);
+    private unsafe delegate int Bind(nint mesh, nint* controls, uint count, int traversalFlags);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private unsafe delegate int Publish(nint mesh, uint mask, Rotator* rotations, in Owners owners, AnimationSlot* slots, uint count);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate int PublishV2(nint mesh, uint mask, Rotator* rotations, in Owners owners,
+        AnimationSlot* slots, uint count, uint ladderMask);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void ReleaseNative(nint mesh, uint mask);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -42,24 +45,35 @@ internal sealed class HandFingerRig
         public readonly int Bone = bone, Parent = parent;
         public Quaternion Neutral;
         public Quaternion Basis;
+        public AKVRRoomscale.FingerCaptureSpace.Mapping CaptureSpace = new(Quaternion.Identity, Quaternion.Identity);
         public Vector3 Axis;
         public Vector3 BasePos;
         public Vector3 SegVec;
     }
+
+    private PublishV2? _publishV2;
 
     private readonly Joint[,] _joints = new Joint[2, Joints];
     private readonly Vector3[] _palmFacingLocal = new Vector3[2];
     private readonly Vector3[] _palmForwardLocal = new Vector3[2];
     private readonly float[] _smokePoseBlend = new float[2];
     private uint _smokePoseReported;
+    private uint _customLadderPoseReported;
     private readonly AKVRRoomscale.FingerSurfaceSolver _surfaceSolver = new();
     private readonly int[] _fingerContactEpoch = new int[2];
+    private readonly AKVRRoomscale.HandPhysicsGeometry.Capsule[] _ladderFingerSurface = new AKVRRoomscale.HandPhysicsGeometry.Capsule[1];
     private readonly long[] _freeSince = new long[2];
+    private readonly float[] _sideHandleWeights = [1f, 1f];
+    private long _sideHandleBlendAt;
     private readonly long[] _lastPose = new long[2];
     private readonly Pose[] _poses = new Pose[2];
     internal float LastGrip(int side) => side is 0 or 1 ? _poses[side].Grip : 0f;
     internal Vector3 PalmFacingLocal(int side) => side is 0 or 1 ? _palmFacingLocal[side] : default;
     internal Vector3 PalmForwardLocal(int side) => side is 0 or 1 ? _palmForwardLocal[side] : default;
+    internal Vector3 ThumbBaseLocal(int side) => _calibrated && side is 0 or 1 && (_boundHands & (1u << side)) != 0
+        ? _joints[side, 0].BasePos : default;
+    internal Vector3 PalmCenterLocal(int side) => _calibrated && side is 0 or 1 && (_boundHands & (1u << side)) != 0
+        ? _joints[side, 6].BasePos * .65f : default;
     private ReadPose? _read;
     private ReadEvaluation? _readEvaluation;
     private Bind? _bind;
@@ -67,7 +81,8 @@ internal sealed class HandFingerRig
     private ReleaseNative? _release;
     private SkeletalMeshComponent? _mesh;
     private AnimTree? _tree;
-    private RPawnPlayerBm? _pawn;
+    private int _lastJointBone;
+    private RPawnPlayerAnim? _pawn;
     private RPlayerController? _controller;
     private RInventoryGadget? _gadget;
     private RVehicleBatmobileBase? _vehicle;
@@ -78,6 +93,47 @@ internal sealed class HandFingerRig
     private bool _animationGraphReady;
     private uint _armed;
     private bool _calibrated;
+    private uint _boundHands;
+    private readonly Dictionary<FName, uint> _mountSides = new();
+    private FName _leftWrist, _rightWrist;
+    private bool _checkWeaponMounts;
+    private long _nextMountCheck;
+    private uint _occupiedHands;
+
+    private uint MountSide(SkeletalMeshComponent mesh, FName bone)
+    {
+        if (_mountSides.TryGetValue(bone, out var mask)) return mask;
+        if (mesh.MatchRefBone(bone) < 0 && mesh.GetSocketByName(bone) is { IsValid: true } socket)
+            mask = HandSide(mesh, socket.BoneName);
+        else mask = HandSide(mesh, bone);
+        _mountSides[bone] = mask;
+        return mask;
+    }
+
+    private uint HandSide(SkeletalMeshComponent mesh, FName bone) =>
+        bone == _leftWrist || mesh.BoneIsChildOf(bone, _leftWrist) ? 1u :
+        bone == _rightWrist || mesh.BoneIsChildOf(bone, _rightWrist) ? 2u : 0u;
+
+    private uint OccupiedHands(RPawnPlayerAnim pawn, SkeletalMeshComponent mesh, long now)
+    {
+        if (!_checkWeaponMounts) return 0;
+        if (now < _nextMountCheck) return _occupiedHands;
+        _nextMountCheck = now + 80;
+        uint mask = 0;
+        var parts = mesh.Attachments;
+        for (int i = 0, n = CheckedCount(parts); i < n && mask != 3; ++i)
+        {
+            var part = parts[i];
+            if (part.Component is MeshComponent { IsValid: true, HiddenGame: false } && part.BoneName != FName.None)
+                mask |= MountSide(mesh, part.BoneName);
+        }
+        var actors = pawn.Attached;
+        for (int i = 0, n = CheckedCount(actors); i < n && mask != 3; ++i)
+            if (actors[i] is { IsValid: true, bHidden: false } actor && actor.BaseSkelComponent == mesh &&
+                actor.BaseBoneName != FName.None)
+                mask |= MountSide(mesh, actor.BaseBoneName);
+        return _occupiedHands = mask;
+    }
     private long _reportAgain;
     internal static HandFingerRig? Active { get; private set; }
     // GADGETHOLD: set by GadgetPoseOverride while the right hand holds a gadget. HoldRightPose is the game's own
@@ -103,38 +159,34 @@ internal sealed class HandFingerRig
     internal static void Prepare(SkeletalMeshComponent mesh, AnimTree tree)
     {
         var module = GetModuleHandleW("AkvrArmRegistration.asi");
-        if (module == 0 || GetProcAddress(module, "akvr_finger_evaluation_bind_v2") == 0) return;
+        if (module == 0 || GetProcAddress(module, "akvr_finger_evaluation_bind_v3") == 0) return;
         var lists = tree.SkelControlLists;
         if (lists.Count <= 0 || lists.Count > 2048 - 2 * Joints) return;
         for (int side = 0; side < 2; ++side)
-        for (int joint = 0; joint < Joints; ++joint)
         {
-            var name = BoneName(side, joint);
-            var parent = BoneName(side, joint % 3 == 0 ? -1 : joint - 1);
-            if (mesh.MatchRefBone(name) < 0 || mesh.GetParentBone(name) != parent ||
-                tree.FindSkelControl(new FName(ControlName(side, joint))) != null) return;
-            for (int i = 0; i < lists.Count; ++i)
-                if (lists[i].BoneName == name) return;
-        }
-        var controls = new SkelControlSingleBone[2, Joints];
-        for (int side = 0; side < 2; ++side)
-        for (int joint = 0; joint < Joints; ++joint)
-        {
-            string name = ControlName(side, joint);
-            var control = new SkelControlSingleBone(tree, name)
+            bool valid = true;
+            for (int joint = 0; joint < Joints && valid; ++joint)
             {
-                ControlName = new FName(name), ControlStrength = 0, StrengthTarget = 0, BlendTimeToGo = 0,
-                bSetStrengthFromAnimNode = false, bControlledByAnimMetada = false,
-                IgnoreAtOrAboveLOD = int.MaxValue,
-                bApplyTranslation = false, bApplyRotation = false, bAddRotation = false,
-                BoneRotationSpace = SkelControlBase.EBoneControlSpace.BCS_ParentBoneSpace,
-            };
-            if (control.Outer != tree || control.NextControl != null) return;
-            controls[side, joint] = control;
+                var name = BoneName(side, joint);
+                valid = mesh.MatchRefBone(name) >= 0 &&
+                    mesh.GetParentBone(name) == BoneName(side, joint % 3 == 0 ? -1 : joint - 1);
+            }
+            if (!valid) continue;
+            for (int joint = 0; joint < Joints; ++joint)
+            {
+                string name = ControlName(side, joint);
+                if (tree.FindSkelControl(new FName(name)) != null) continue;
+                var control = new SkelControlSingleBone(tree, name)
+                {
+                    ControlName = new FName(name), ControlStrength = 0, StrengthTarget = 0, BlendTimeToGo = 0,
+                    bSetStrengthFromAnimNode = false, bControlledByAnimMetada = false,
+                    IgnoreAtOrAboveLOD = int.MaxValue,
+                    bApplyTranslation = false, bApplyRotation = false, bAddRotation = false,
+                    BoneRotationSpace = SkelControlBase.EBoneControlSpace.BCS_ParentBoneSpace,
+                };
+                if (!AKVRRoomscale.ArmIkProbe.AppendControl(tree, BoneName(side, joint), control)) break;
+            }
         }
-        for (int side = 0; side < 2; ++side)
-        for (int joint = 0; joint < Joints; ++joint)
-            lists.Add(new AnimTree.FSkelControlListHead { BoneName = BoneName(side, joint), ControlHead = controls[side, joint] });
     }
 
     internal void Resolve(nint module)
@@ -148,7 +200,7 @@ internal sealed class HandFingerRig
         Unbind();
         if (_read == null || _bind != null) return;
         var module = GetModuleHandleW("AkvrArmRegistration.asi");
-        var export = module == 0 ? 0 : GetProcAddress(module, "akvr_finger_evaluation_bind_v2");
+        var export = module == 0 ? 0 : GetProcAddress(module, "akvr_finger_evaluation_bind_v3");
         if (export == 0) return;
         var publish = GetProcAddress(module, "akvr_finger_pose_publish");
         var release = GetProcAddress(module, "akvr_finger_pose_release");
@@ -158,41 +210,78 @@ internal sealed class HandFingerRig
         _readEvaluation = evaluation == 0 ? null : Marshal.GetDelegateForFunctionPointer<ReadEvaluation>(evaluation);
         var instances = mesh.SkelControlInstances;
         var ticks = mesh.SkelControlTickArray;
+        _lastJointBone = -1;
         nint* pointers = stackalloc nint[2 * Joints];
+        new Span<nint>(pointers, 2 * Joints).Clear();
+        _boundHands = 0;
         for (int side = 0; side < 2; ++side)
-        for (int joint = 0; joint < Joints; ++joint)
         {
-            int bone = mesh.MatchRefBone(BoneName(side, joint));
-            int parent = mesh.MatchRefBone(BoneName(side, joint % 3 == 0 ? -1 : joint - 1));
-            if (bone < 0 || parent < 0 || tree.FindSkelControl(new FName(ControlName(side, joint))) is not SkelControlSingleBone control ||
-                !control.IsValid || control.Outer != tree || control.ControlStrength != 0 || control.StrengthTarget != 0 ||
-                control.bApplyRotation || control.bApplyTranslation || !string.IsNullOrEmpty(control.InitErrors.ToString())) return;
-            int instancesFound = 0, ticksFound = 0;
-            for (int i = 0; i < instances.Count; ++i)
-                if (instances[i].MainBone == bone && instances[i].Control == control) ++instancesFound;
-            for (int i = 0; i < ticks.Count; ++i)
-                if (ticks[i] == control) ++ticksFound;
-            if (instancesFound != 1 || ticksFound != 1) return;
-            pointers[side * Joints + joint] = control.Ptr;
-            _joints[side, joint] = new Joint(control, bone, parent);
+            for (int joint = 0; joint < Joints; ++joint)
+            {
+                int bone = mesh.MatchRefBone(BoneName(side, joint));
+                int parent = mesh.MatchRefBone(BoneName(side, joint % 3 == 0 ? -1 : joint - 1));
+                if (bone < 0 || parent < 0 || tree.FindSkelControl(new FName(ControlName(side, joint))) is not SkelControlSingleBone control ||
+                    !control.IsValid || control.Outer != tree || control.ControlStrength != 0 || control.StrengthTarget != 0 ||
+                    control.bApplyRotation || control.bApplyTranslation || !string.IsNullOrEmpty(control.InitErrors.ToString())) break;
+                int instancesFound = 0, ticksFound = 0;
+                for (int i = 0; i < instances.Count; ++i)
+                    if (instances[i].MainBone == bone && instances[i].Control == control) ++instancesFound;
+                for (int i = 0; i < ticks.Count; ++i)
+                    if (ticks[i] == control) ++ticksFound;
+                if (instancesFound != 1 || ticksFound != 1) break;
+                pointers[side * Joints + joint] = control.Ptr;
+                _lastJointBone = Math.Max(_lastJointBone, Math.Max(bone, parent));
+                _joints[side, joint] = new Joint(control, bone, parent);
+            }
+            if (pointers[(side + 1) * Joints - 1] != 0) _boundHands |= 1u << side;
+            else new Span<nint>(pointers + side * Joints, Joints).Clear();
         }
-        if (bind(mesh.Ptr, pointers, 2 * Joints) != 1)
+        if (_boundHands == 0) return;
+        if (bind(mesh.Ptr, pointers, 2 * Joints, mesh.Outer is RPawnPlayer ? 1 : 0) != 1)
         {
             BmSDK.Framework.Debug.Log("AKVR hand gestures: skeletal evaluation unavailable");
             return;
         }
         _bind = bind;
         _publish = Marshal.GetDelegateForFunctionPointer<Publish>(publish);
+        var publishV2 = GetProcAddress(module, "akvr_finger_pose_publish_v2");
+        _publishV2 = publishV2 == 0 ? null : Marshal.GetDelegateForFunctionPointer<PublishV2>(publishV2);
         _release = Marshal.GetDelegateForFunctionPointer<ReleaseNative>(release);
         _mesh = mesh;
         _tree = tree;
+        BindCaptureSpace(mesh);
+        _checkWeaponMounts = mesh.Outer?.Class.GetPathName() != "BmScript.RPawnPlayerBm";
+        _leftWrist = BoneName(0, -1);
+        _rightWrist = BoneName(1, -1);
         Active = this;
-        BmSDK.Framework.Debug.Log("AKVR hand gestures: both finger chains verified; worker evaluation and per-finger surface probes ready");
+        BmSDK.Framework.Debug.Log($"AKVR hand gestures: verified hand mask={_boundHands}");
+    }
+
+    private void BindCaptureSpace(SkeletalMeshComponent mesh)
+    {
+        if (mesh.SkeletalMesh is not { IsValid: true } asset ||
+            asset.GetPathName() == "DLC_Batman_Gold_Symbol.Mesh.Batman_BM3_V2_Skin_Head_Gold_Symbol") return;
+        var reference = asset.RefBasesInvMatrix;
+        if (reference.Stride != 32 || reference.Count <= _lastJointBone || reference.Count > reference.Capacity) return;
+        for (int side = 0; side < 2; ++side)
+        {
+            if ((_boundHands & (1u << side)) == 0 || !Rotation(reference[_joints[side, 0].Parent], out var wristInverse))
+                continue;
+            for (int joint = 0; joint < Joints; ++joint)
+            {
+                var binding = _joints[side, joint];
+                if (!Rotation(reference[binding.Parent], out var parentInverse) ||
+                    !Rotation(reference[binding.Bone], out var childInverse)) continue;
+                binding.CaptureSpace = AKVRRoomscale.FingerCaptureSpace.Resolve(side, joint,
+                    wristInverse * Quaternion.Conjugate(parentInverse), wristInverse * Quaternion.Conjugate(childInverse));
+            }
+        }
     }
 
     internal void Release(int side)
     {
         _freeSince[side] = _lastPose[side] = 0;
+        _customLadderPoseReported &= ~(1u << side);
         _surfaceSolver.Reset(side);
         uint bit = 1u << side;
         if ((_armed & bit) == 0) return;
@@ -210,10 +299,11 @@ internal sealed class HandFingerRig
     {
         Release(0);
         Release(1);
-        if (_bind != null && _bind(0, null, 0) != 1) return;
+        if (_bind != null && _bind(0, null, 0, 0) != 1) return;
         _bind = null;
         if (Active == this) Active = null;
         _publish = null;
+        _publishV2 = null;
         _release = null;
         _mesh = null;
         _tree = null;
@@ -222,18 +312,29 @@ internal sealed class HandFingerRig
         _gadget = null;
         _vehicle = null;
         _cockpit = null;
+        ResetSideHandleBlend();
         _animationSlots.Clear();
         _workerSlots = [];
         _meshNodeCount = _treeNodeCount = _pawnSlotCount = -1;
         _animationGraphReady = false;
         _calibrated = false;
+        _boundHands = 0;
+        _mountSides.Clear();
+        _occupiedHands = 0;
+        _nextMountCheck = 0;
+        _mirroredFrom = _mirrored = null;
+        Array.Clear(_poses);
+        Array.Clear(_palmFacingLocal);
+        Array.Clear(_palmForwardLocal);
+        Array.Clear(_smokePoseBlend);
         _reportAgain = 0;
         Array.Clear(_joints);
     }
 
-    internal unsafe void Update(RPlayerController controller, RPawnPlayerBm pawn, SkeletalMeshComponent mesh,
+    internal unsafe void Update(RPlayerController controller, RPawnPlayerAnim pawn, SkeletalMeshComponent mesh,
         RVehicleBatmobileBase? vehicle, BatmobileHandles cockpit, uint tracked, uint free, long now,
-        AKVRRoomscale.HandContactSolver? contactSolver = null)
+        AKVRRoomscale.HandContactSolver? contactSolver = null, uint ladderHands = 0, uint ladderRails = 0,
+        AKVRRoomscale.ManualLadder? ladder = null)
     {
         if (_mesh != mesh || _read == null || _publish == null)
         {
@@ -243,38 +344,52 @@ internal sealed class HandFingerRig
             return;
         }
 
-        if (HandPoseTuning.NativeAnimation)
+        if (HandPoseTuning.NativeAnimation && ladderHands == 0)
         {
             contactSolver?.ResetFingerProbes(0);
             contactSolver?.ResetFingerProbes(1);
             Release(0);
             Release(1);
+            ResetSideHandleBlend();
             return;
         }
         if (controller != _controller || pawn != _pawn || vehicle != _vehicle)
         {
             Release(0);
             Release(1);
+            ResetSideHandleBlend();
         }
         _controller = controller;
         _pawn = pawn;
         _vehicle = vehicle;
         _cockpit = cockpit;
-        uint candidates = tracked & free;
+        if (vehicle != null)
+        {
+            long elapsed = _sideHandleBlendAt == 0 ? 0 : now - _sideHandleBlendAt;
+            _sideHandleBlendAt = now;
+            for (int side = 0; side < 2; side++)
+                _sideHandleWeights[side] = AdvanceSideHandleWeight(
+                    _sideHandleWeights[side], cockpit.IsHoldingSideHandle(side), elapsed);
+        }
+        uint enemyHoldHands = vehicle == null && AKVRRoomscale.DualTakedownGrab.IsHoldingEnemy ? 3u : 0u;
+        uint forcedHands = ladderHands | (HandPoseTuning.NativeAnimation ? 0u : enemyHoldHands);
+        uint candidates = tracked & free & ~OccupiedHands(pawn, mesh, now);
+        if (HandPoseTuning.NativeAnimation) candidates = 0;
+        candidates = (candidates | forcedHands) & _boundHands;
         uint samples = 0;
         Span<Pose> targets = stackalloc Pose[2];
         targets.Clear();
         for (uint side = 0; side < 2; ++side)
             if (_read(side, out targets[(int)side]) == 1) samples |= 1u << (int)side;
-        candidates &= samples;
+        candidates &= samples | forcedHands;
         string? owner = null;
         if (candidates != 0)
         {
             _gadget = controller.GetCurrentGadget();
             RefreshAnimationSlots(mesh, pawn);
             owner = NativeHandOwner();
-            if (owner != null) candidates = 0;
-            else if (!_calibrated) _calibrated = Calibrate(mesh.SpaceBases);
+            if (owner != null) candidates &= forcedHands;
+            if (candidates != 0 && !_calibrated) _calibrated = Calibrate(mesh.SpaceBases);
         }
         Rotator* rotations = stackalloc Rotator[2 * Joints];
         new Span<Rotator>(rotations, 2 * Joints).Clear();
@@ -289,11 +404,17 @@ internal sealed class HandFingerRig
                     (side == 0 ? HoldLeft : HoldRight))
                     contactSolver.ResetFingerProbes(side);
         }
-        uint smokePoseApplied = 0;
+        uint smokePoseApplied = 0, customLadderPoses = 0;
         for (int side = 0; side < 2; ++side)
         {
             uint bit = 1u << side;
-            if (!_calibrated || (candidates & bit) == 0) { _smokePoseBlend[side] = 0; Release(side); continue; }
+            float weight = _sideHandleWeights[side];
+            if (!_calibrated || (candidates & bit) == 0 || weight <= 0f)
+            {
+                _smokePoseBlend[side] = 0;
+                Release(side);
+                continue;
+            }
             if (_freeSince[side] == 0) _freeSince[side] = now;
             long previous = _lastPose[side];
             _lastPose[side] = now;
@@ -305,14 +426,29 @@ internal sealed class HandFingerRig
             if (holdingSmoke) smokePoseApplied |= bit;
             bool nativeHold = side == 1 ? HoldRight : HoldLeft;
             var target = posePreset >= 0 ? Corner(posePreset) : nativeHold && !holdingSmoke ? Corner(7) : targets[side];
+            bool ladderGrip = (ladderHands & bit) != 0;
+            bool enemyHoldGrip = !ladderGrip && (enemyHoldHands & bit) != 0;
+            if (ladderGrip)
+            {
+                posePreset = (ladderRails & bit) != 0 ? HandPoseLibrary.LadderRail : HandPoseLibrary.LadderRung;
+                target = Corner(posePreset);
+            }
+            else if (preview < 0 && enemyHoldGrip)
+            {
+                posePreset = HandPoseLibrary.EnemyHold;
+                target = Corner(posePreset);
+            }
             float t = previous == 0 ? 1 : 1 - MathF.Exp(-Math.Clamp(now - previous, 0, 100) / 45f);
+            bool customLadderPose = ladderGrip && HandPoseTuning.Presets[posePreset] != null;
+            if (customLadderPose) customLadderPoses |= bit;
             ref var pose = ref _poses[side];
             pose.Grip = Lerp(pose.Grip, target.Grip, t);
             pose.Index = Lerp(pose.Index, target.Index, t);
             pose.Thumb = Lerp(pose.Thumb, target.Thumb, t);
             float strength = Math.Clamp((now - _freeSince[side] + 16) / (float)BlendMs, 0, 1);
+            strength *= weight * weight * (3f - 2f * weight);
             _armed |= bit;
-            var hold = posePreset >= 0 || blend > 0 ? null : side == 1 && HoldRight ? HoldRightPose : side == 0 && HoldLeft ? MirroredHold(HoldLeftSource) : null;
+            var hold = ladderGrip || posePreset >= 0 || blend > 0 ? null : side == 1 && HoldRight ? HoldRightPose : side == 0 && HoldLeft ? MirroredHold(HoldLeftSource) : null;
             for (int joint = 0; joint < Joints; ++joint)
             {
                 var binding = _joints[side, joint];
@@ -321,14 +457,24 @@ internal sealed class HandFingerRig
                     : posePreset >= 0
                     ? PresetRotation(posePreset, side, joint)
                     : HandPoseTuning.HasPresets ? TunedRotation(pose, side, joint) : DefaultRotation(pose, binding, joint);
-                if (preview < 0 && blend > 0)
+                if (preview < 0 && !ladderGrip && blend > 0)
                     baseRots[joint] = Quaternion.Slerp(baseRots[joint], PresetRotation(HandPoseLibrary.SmokeBomb, side, joint),
                         blend * blend * (3f - 2f * blend));
             }
 
             contactBends.Clear();
             bool hasContactBends = false;
-            if (hold == null && posePreset < 0 && blend == 0 && vehicle == null && contactSolver is { Enabled: true })
+            // The default pose conforms to the bar. A saved pose owns its
+            // finger joints so the contact solver cannot replace the authored curl.
+            if (ladderGrip && !customLadderPose && ladder?.TryFingerContact(side, out var gripWrist, out var gripRotation, out var bar) == true)
+            {
+                _ladderFingerSurface[0] = bar;
+                var input = BuildFingerInput(side, pose, baseRots, gripWrist, gripRotation, true,
+                    mesh.LocalToWorldBoneAtom.Scale);
+                hasContactBends = _surfaceSolver.SolveHand(side, in input, [], [], _ladderFingerSurface, [],
+                    now, contactBends, fingerCaps, out _);
+            }
+            else if (hold == null && posePreset < 0 && blend == 0 && vehicle == null && contactSolver is { Enabled: true })
             {
                 var hState = contactSolver.GetHandState(side);
                 if (hState.Active)
@@ -374,13 +520,20 @@ internal sealed class HandFingerRig
                 Tree = _tree?.Ptr ?? 0, CombatMove = pawn.CombatMove?.Ptr ?? 0,
             };
             fixed (AnimationSlot* slots = _workerSlots)
-                if (_publish(mesh.Ptr, _armed, rotations, in owners, slots, (uint)_workerSlots.Length) != 1)
+                if ((_publishV2 != null
+                    ? _publishV2(mesh.Ptr, _armed, rotations, in owners, slots, (uint)_workerSlots.Length, ladderHands)
+                    : _publish(mesh.Ptr, _armed, rotations, in owners, slots, (uint)_workerSlots.Length)) != 1)
                 {
-                    smokePoseApplied = 0;
+                    smokePoseApplied = customLadderPoses = 0;
                     Release(0);
                     Release(1);
                 }
         }
+        uint startedLadderPoses = customLadderPoses & ~_customLadderPoseReported;
+        _customLadderPoseReported = customLadderPoses;
+        for (int side = 0; side < 2; side++)
+            if ((startedLadderPoses & (1u << side)) != 0)
+                BmSDK.Framework.Debug.Log($"AKVR ladder fingers: side={side} custom={((ladderRails & (1u << side)) != 0 ? "rail" : "rung")}");
         uint startedSmoke = smokePoseApplied & ~_smokePoseReported;
         uint releasedSmoke = _smokePoseReported & ~smokePoseApplied;
         _smokePoseReported = smokePoseApplied;
@@ -415,11 +568,23 @@ internal sealed class HandFingerRig
         move is RSpecialMoveInstance_LineLauncher or RSpecialMoveInstance_LineLauncherFlipAndAim or
             RSpecialMoveInstance_FireBatClaw or RSpecialMoveInstance_HarpoonFail or RSpecialMoveInstance_PlaceGooMine;
 
-    internal static bool IsFreeCrouch(RPlayerController controller, RPawnPlayerBm pawn) =>
+    internal static bool IsFreeCrouch(RPlayerController controller, RPawnPlayerAnim pawn) =>
         controller.Pawn == pawn && controller.CurrentHidePoint == null &&
         pawn.CurrentSpecialMove == null && pawn.DrivenVehicle == null &&
         pawn.Physics is Actor.EPhysics.PHYS_Walking or Actor.EPhysics.PHYS_None &&
         (pawn.bIsCrouched || controller.bForceCrouch);
+
+    private void ResetSideHandleBlend()
+    {
+        _sideHandleWeights[0] = _sideHandleWeights[1] = 1f;
+        _sideHandleBlendAt = 0;
+    }
+
+    private static float AdvanceSideHandleWeight(float weight, bool latched, long elapsed)
+    {
+        float step = Math.Clamp(elapsed, 0, BatmobileHandles.HandBlendMs) / (float)BatmobileHandles.HandBlendMs;
+        return Math.Clamp(weight + (latched ? -step : step), 0f, 1f);
+    }
 
     private string? NativeHandOwner()
     {
@@ -427,30 +592,37 @@ internal sealed class HandFingerRig
             _pawn is not { IsValid: true } pawn || pawn.Health <= 0 || pawn.Mesh != _mesh ||
             _mesh?.Animations != _tree || pawn.WorldInfo is not { IsValid: true, Pauser: null }) return "pawn or world";
         bool keepGadgetIk = _vehicle == null && AKVRRoomscale.GadgetPoseOverride.KeepIkActive;
+        // The seated cockpit view hands over when Batman reaches the seat; fingers follow at the same moment
+        // instead of waiting for the boarding move's cockpit flag or the transition camera to finish.
+        bool cockpitView = _vehicle != null && AKVRRoomscale.BatmobileCamera.IsCockpitView(_vehicle.Ptr);
         if (pawn.CurrentSpecialMove is { } move &&
             !(keepGadgetIk && AKVRRoomscale.GadgetPoseOverride.IsGadgetSpecialMove(move)) &&
-            (_vehicle == null || move is not RSpecialMoveInstance_DriveCar { bSwitchedControl: true, bInCockpit: true }))
+            (_vehicle == null || !(cockpitView && move is RSpecialMoveInstance_DriveCar) &&
+                move is not RSpecialMoveInstance_DriveCar { bSwitchedControl: true, bInCockpit: true }))
             return "special move";
         // GADGETFP: gadgets no longer hand the fingers back to the game. Their aim pose plays in an animation slot, so the
         // custom-animation checks below are skipped while one is in use.
         bool gadgetInUse = _vehicle == null && IsUsingGadget(controller, _gadget);
-        if (controller.AttackButtonHeld) return "attack input";
+        if (_vehicle == null && controller.AttackButtonHeld) return "attack input";
         if (_vehicle == null)
         {
             if (controller.Pawn != pawn || pawn.DrivenVehicle != null ||
                 (pawn.Physics != Actor.EPhysics.PHYS_Walking && !IsFreeCrouch(controller, pawn) && !keepGadgetIk) ||
-                pawn.IsGrappling || pawn.bGliding ||
-                pawn.GoingToHangFromVantagePoint || pawn.ClimbingBackToVantagePoint || pawn.bClimbingToShimmy ||
-                pawn.IsHangingFromGarg()) return "traversal";
+                (pawn is RPawnPlayer traversal && (traversal.IsGrappling || traversal.bGliding ||
+                traversal.GoingToHangFromVantagePoint || traversal.ClimbingBackToVantagePoint || traversal.bClimbingToShimmy ||
+                traversal.IsHangingFromGarg()))) return "traversal";
             if ((pawn.CombatMove != null || pawn.RemovingCombatMove != null) && pawn.IsAttacking()) return "attack";
         }
         else if (controller.Pawn != _vehicle || _vehicle.Driver != pawn || _vehicle.bRemoteDrive ||
             (_cockpit?.UsesCockpitBattle(_vehicle.Ptr, pawn.Ptr) != true &&
                 (_vehicle.ArmouredMode || _vehicle.bBattleModeControlled || controller.bAimingBatmobile ||
                  controller.bShowingBatmobileAim ||
-                 controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor })) ||
+                 (!cockpitView && controller.PlayerCamera is R3rdPersonCamera { ViewTarget.Target: RPlayerTransitionCameraActor }))) ||
             _cockpit is not { ExitPending: false, ExteriorBattle: false }) return "Batmobile";
 
+        // Steering, throttle and brake may drive authored animation slots, but the seated
+        // driver's fingers can follow the controllers independently of those animations.
+        if (_vehicle != null) return null;
         if (!_animationGraphReady || _tree == null || (_tree.bRebuildAnimTickArray && _meshNodeCount <= 0))
             return "animation graph";
         if (!gadgetInUse) foreach (var slot in _animationSlots)
@@ -473,7 +645,7 @@ internal sealed class HandFingerRig
         return null;
     }
 
-    private void RefreshAnimationSlots(SkeletalMeshComponent mesh, RPawnPlayerBm pawn)
+    private void RefreshAnimationSlots(SkeletalMeshComponent mesh, RPawnPlayerAnim pawn)
     {
         if (_tree == null) return;
         var meshNodes = mesh.AnimTickArray;
@@ -530,13 +702,14 @@ internal sealed class HandFingerRig
 
     private bool Calibrate(TArray<GameObject.FBoneAtom> atoms)
     {
-        if (atoms.Stride != 32 || atoms.Count != 473 || atoms.Count > atoms.Capacity) return false;
+        if (atoms.Stride != 32 || atoms.Count <= _lastJointBone || atoms.Count > 8192 || atoms.Count > atoms.Capacity) return false;
         Span<Palm> palms = stackalloc Palm[2];
         Span<Vector3> leftDirections = stackalloc Vector3[Joints];
         Span<Vector3> leftAxes = stackalloc Vector3[Joints];
         Span<Quaternion> corrected = stackalloc Quaternion[Joints];
         for (int side = 0; side < 2; ++side)
         {
+            if ((_boundHands & (1u << side)) == 0) continue;
             var wrist = atoms[_joints[side, 0].Parent];
             var thumb = atoms[_joints[side, 0].Bone].Translation - wrist.Translation;
             var fingers = atoms[_joints[side, 6].Bone].Translation - wrist.Translation;
@@ -552,13 +725,13 @@ internal sealed class HandFingerRig
                     atoms[_joints[side, joint + 1].Bone].Translation - atom.Translation;
                 if (!Unit(offset, out var direction)) return false;
                 Vector3 axis;
-                if (side == 0)
+                if (side == 0 || _boundHands == 2)
                 {
                     if (joint < 3)
                     {
-                        if (!Unit(Vector3.Cross(direction, forward - palms[0].Normal * .55f), out axis)) return false;
+                        if (!Unit(Vector3.Cross(direction, forward - palms[side].Normal * (side == 0 ? .55f : -.55f)), out axis)) return false;
                     }
-                    else axis = across;
+                    else axis = side == 0 ? across : -across;
                     leftDirections[joint] = palms[0].ToPalm(direction);
                     leftAxes[joint] = palms[0].ToPalm(axis);
                 }
@@ -607,35 +780,39 @@ internal sealed class HandFingerRig
         return true;
     }
 
-    internal float[]? CaptureNativePose(int side)
+    internal float[]? CaptureNativePose(int side, bool forPreset = true, bool useTracking = false)
     {
-        if (side is < 0 or > 1 || !_calibrated ||
+        if (side is < 0 or > 1 || !_calibrated || _boundHands != 3 ||
             _mesh is not { IsValid: true } mesh || mesh.Animations != _tree) return null;
         var controller = BmSDK.Framework.Game.GetPlayerController(0);
         var pawn = (controller.Pawn as RVehicleBatmobileBase)?.Driver ?? controller.Pawn;
-        if (pawn is not RPawnPlayerBm { IsValid: true } batman || batman.Mesh != mesh ||
+        if (pawn is not RPawnPlayerAnim { IsValid: true } batman || batman.Mesh != mesh ||
             batman.WorldInfo?.Pauser != null) return null;
+        Pose tracked = default;
+        if (useTracking && _read?.Invoke((uint)side, out tracked) != 1) return null;
         // Local animation atoms are parent-relative. SpaceBases includes the skeletal controls.
         var atoms = mesh.LocalAtoms;
-        if (atoms.Stride != 32 || atoms.Count != 473 || atoms.Count > atoms.Capacity) return null;
+        if (atoms.Stride != 32 || atoms.Count <= _lastJointBone || atoms.Count > 8192 || atoms.Count > atoms.Capacity) return null;
         var captures = new float[2 * Joints * 4];
         for (int joint = 0; joint < Joints; ++joint)
         {
             var source = _joints[side, joint];
             var other = _joints[1 - side, joint];
-            if (!Rotation(atoms[source.Bone], out var local)) return null;
+            Quaternion local;
+            if (useTracking) local = DefaultRotation(tracked, source, joint);
+            else if (!Rotation(atoms[source.Bone], out local)) return null;
             var delta = Quaternion.Conjugate(source.Neutral) * local;
             var anatomical = Quaternion.Conjugate(source.Basis) * delta * source.Basis;
             var mirrored = other.Neutral * other.Basis * Mirror(anatomical) * Quaternion.Conjugate(other.Basis);
-            WriteCapture(captures, side, joint, local);
-            WriteCapture(captures, 1 - side, joint, Quaternion.Normalize(mirrored));
+            WriteCapture(captures, side, joint, forPreset ? source.CaptureSpace.ToReference(local) : local);
+            WriteCapture(captures, 1 - side, joint, forPreset ? other.CaptureSpace.ToReference(Quaternion.Normalize(mirrored)) : Quaternion.Normalize(mirrored));
         }
         return captures;
     }
 
     private float[]? MirroredHold(float[]? right)
     {
-        if (right is not { Length: Joints * 4 } || !_calibrated) return null;
+        if (right is not { Length: Joints * 4 } || !_calibrated || _boundHands != 3) return null;
         if (ReferenceEquals(right, _mirroredFrom) && _mirrored != null) return _mirrored;
         var left = new float[Joints * 4];
         for (int joint = 0; joint < Joints; ++joint)
@@ -656,7 +833,7 @@ internal sealed class HandFingerRig
     // GADGETHOLD: the right hand's animated finger rotations right now (parent space, before our finger controls).
     internal float[]? CaptureRightHold()
     {
-        var both = CaptureNativePose(1);
+        var both = CaptureNativePose(1, forPreset: false);
         if (both == null) return null;
         var right = new float[Joints * 4];
         Array.Copy(both, Joints * 4, right, 0, Joints * 4);
@@ -673,13 +850,18 @@ internal sealed class HandFingerRig
     }
 
     private static Quaternion Mirror(Quaternion q) => new(-q.X, -q.Y, q.Z, q.W);
-    private static Pose Corner(int mask) => mask == HandPoseLibrary.SmokeBomb
-        ? new Pose { Index = .32f, Thumb = .55f, Grip = .64f }
-        : new Pose
+    private static Pose Corner(int mask) => mask switch
     {
-        Index = (mask & 1) != 0 ? 1 : 0,
-        Thumb = (mask & 2) != 0 ? 1 : 0,
-        Grip = (mask & 4) != 0 ? 1 : 0
+        HandPoseLibrary.SmokeBomb => new Pose { Index = .32f, Thumb = .55f, Grip = .64f },
+        HandPoseLibrary.LadderRail => new Pose { Grip = .76f, Index = .72f, Thumb = .88f },
+        HandPoseLibrary.LadderRung => new Pose { Grip = .86f, Index = .82f, Thumb = .70f },
+        HandPoseLibrary.EnemyHold => new Pose { Grip = .84f, Index = .78f, Thumb = .55f },
+        _ => new Pose
+        {
+            Index = (mask & 1) != 0 ? 1 : 0,
+            Thumb = (mask & 2) != 0 ? 1 : 0,
+            Grip = (mask & 4) != 0 ? 1 : 0
+        }
     };
     private static Quaternion DefaultRotation(Pose pose, Joint joint, int index) =>
         joint.Neutral * Quaternion.CreateFromAxisAngle(joint.Axis, JointAngle(pose, index) * (MathF.PI / 180f));
@@ -694,7 +876,7 @@ internal sealed class HandFingerRig
         if (preset.HasCapture(finger) && preset.Capture is { } capture)
         {
             int i = (side * Joints + joint) * 4;
-            rotation = new Quaternion(capture[i], capture[i + 1], capture[i + 2], capture[i + 3]);
+            rotation = binding.CaptureSpace.FromReference(new Quaternion(capture[i], capture[i + 1], capture[i + 2], capture[i + 3]));
         }
         int offset = joint * 3;
         const float radians = MathF.PI / 180f;
@@ -784,23 +966,29 @@ internal sealed class HandFingerRig
 
     private AKVRRoomscale.FingerSurfaceSolver.HandInput BuildFingerInput(
         int side, Pose pose, ReadOnlySpan<Quaternion> baseRots,
-        AKVRRoomscale.HandContactSolver.HandState handState, float scale)
+        AKVRRoomscale.HandContactSolver.HandState handState, float scale) =>
+        BuildFingerInput(side, pose, baseRots, handState.ConstrainedPos, handState.ConstrainedRot,
+            handState.IsTouching(handState.LastTick), scale);
+
+    private AKVRRoomscale.FingerSurfaceSolver.HandInput BuildFingerInput(
+        int side, Pose pose, ReadOnlySpan<Quaternion> baseRots, Vector3 wristPos,
+        Quaternion wristRot, bool touching, float scale)
     {
         Vector3 palmFacingWorld = _palmFacingLocal[side].LengthSquared() > 0.25f
-            ? Vector3.Transform(_palmFacingLocal[side], handState.ConstrainedRot)
-            : Vector3.Transform(side == 0 ? -Vector3.UnitZ : Vector3.UnitZ, handState.ConstrainedRot);
+            ? Vector3.Transform(_palmFacingLocal[side], wristRot)
+            : Vector3.Transform(side == 0 ? -Vector3.UnitZ : Vector3.UnitZ, wristRot);
         Vector3 palmForwardWorld = _palmForwardLocal[side].LengthSquared() > 0.25f
-            ? Vector3.Transform(_palmForwardLocal[side], handState.ConstrainedRot)
-            : Vector3.Transform(side == 0 ? Vector3.UnitX : -Vector3.UnitX, handState.ConstrainedRot);
+            ? Vector3.Transform(_palmForwardLocal[side], wristRot)
+            : Vector3.Transform(side == 0 ? Vector3.UnitX : -Vector3.UnitX, wristRot);
 
         return new AKVRRoomscale.FingerSurfaceSolver.HandInput
         {
-            WristPos = handState.ConstrainedPos,
-            WristRot = handState.ConstrainedRot,
+            WristPos = wristPos,
+            WristRot = wristRot,
             PalmFacingWorld = palmFacingWorld,
             PalmForwardWorld = palmForwardWorld,
             Scale = scale > 0.01f ? scale : 1f,
-            Touching = handState.IsTouching(handState.LastTick),
+            Touching = touching,
             Gripping = pose.Grip > 0.55f,
             HoldingEdge = false,
             F0 = MakeFingerChain(side, 0, pose, baseRots),

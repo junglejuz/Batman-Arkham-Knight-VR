@@ -21,8 +21,6 @@ internal sealed class ImportedPosePreview
     private const string Marker = "akvr_imported_pose_preview.enabled";
     private const string Tracks = "akvr_animation_import_probe.tracks.json";
     private const float BlendSeconds = 0.12f;
-    // Shadow blends hit reactions in almost instantly (0.01 s); keep a hair of smoothing for the rig.
-    private const float EntranceBlendSeconds = 0.05f;
     // The tuner places Stand_Idle_Combat in a frame with +X away from Batman
     // and +Y to his right. Its pelvis-to-chest cross shoulder axis points back.
     private const float TunerOpeningBackYaw = 41.00427f * MathF.PI / 180f;
@@ -60,6 +58,7 @@ internal sealed class ImportedPosePreview
     private float _startTrim, _endTrim;
     private bool _lockHorizontal;
     private bool _standingContact;
+    private bool _pelvisComponentSpace;
     private Vector3 _startPawnLocation;
     private float _maxPawnTravel;
     private bool _fixedPelvis;
@@ -67,6 +66,12 @@ internal sealed class ImportedPosePreview
     private Vector3? _openingPelvis;
     private string _recoveryMode = "";
     private RPawnCombat? _koAttacker;
+    private Action<RPawnVillain>? _onFloorKnockdown;
+    private bool _groundTakedownMode;
+    private bool _holdEndPose;
+    private float _groundTakedownBlendSeconds = 0.03f;
+    private Vector3 _groundTakedownForward = Vector3.UnitX;
+    private Vector3? _groundTakedownOpeningPelvis;
     private (Vector3 Point, Vector3 Normal)? _floor;
     private float _floorCorrection;
     private float _floorApplied;
@@ -77,6 +82,11 @@ internal sealed class ImportedPosePreview
     // Shadow-style root motion: the clip's horizontal travel moves the enemy's capsule (collision-checked)
     // instead of sliding the pelvis away from it, so a reaction that throws the enemy back carries them back.
     private bool _rootToCapsule;
+    private bool _savedDiscardRootMotion;
+    private bool _hadDiscardRootMotion;
+    private bool _savedGlobalAnimRate;
+    private float _hadGlobalAnimRate;
+    private float _batclawPullTravelScale = 1f;
     private Vector3 _anchorCorrection;
     // Output smoothing: last rotation written per bone and last pelvis position, filtered toward the
     // freshly computed pose so per-frame noise from stacked corrections never reaches the screen.
@@ -189,8 +199,11 @@ internal sealed class ImportedPosePreview
         !preview._settledBodies.Exists(body => body.Enemy.Ptr == enemy.Ptr) &&
         enemy.Mesh is { IsValid: true, PhysicsWeight: < 0.05f, Animations: AnimTree } && TrackPath(choice.Clip) is not null;
 
+    internal static bool IsActiveFor(RPawnVillain enemy) =>
+        enemy is { IsValid: true } && Active.ContainsKey(enemy.Ptr);
+
     internal static bool PlayReaction(RPawnVillain enemy, ClipChoice choice, RPawnCombat? koAttacker, Actor? facing, int cueSide,
-        bool vaultContact = false)
+        bool vaultContact = false, Action<RPawnVillain>? onFloorKnockdown = null, int travelSide = 0)
     {
         if (_instance is null || enemy is not { IsValid: true, bDeleteMe: false, Health: > 0 }) return false;
         nint key = enemy.Ptr;
@@ -209,15 +222,19 @@ internal sealed class ImportedPosePreview
                 {
                     openingPose = new Dictionary<int, Quaternion>();
                     foreach (var binding in preview._bindings)
-                        if (ReadLocalRotation(mesh,binding.Bone,binding.Parent) is Quaternion pose)
+                        if (binding.Name == Pelvis && preview._pelvisComponentSpace &&
+                            binding.Bone >= 0 && binding.Bone < mesh.SpaceBases.Count)
+                            openingPose[binding.Bone] = Quaternion.Normalize(FromQuat(mesh.SpaceBases[binding.Bone].Rotation));
+                        else if (ReadLocalRotation(mesh,binding.Bone,binding.Parent) is Quaternion pose)
                             openingPose[binding.Bone] = pose;
                     if (preview._fixedPelvis) basePelvisHeight = preview._pelvisAnchorLocal.Z;
                 }
                 preview.Stop();
             }
             else Active.Add(key, preview = new());
-            preview.Start(enemy, clip, choice, facing, cueSide, vaultContact, openingPose, basePelvisHeight);
+            preview.Start(enemy, clip, choice, facing, cueSide, vaultContact, openingPose, basePelvisHeight, travelSide);
             preview._koAttacker = koAttacker;
+            preview._onFloorKnockdown = koAttacker is null ? onFloorKnockdown : null;
             return true;
         }
         catch (Exception error)
@@ -226,6 +243,74 @@ internal sealed class ImportedPosePreview
             preview?.Stop();
             if (preview is not null) Active.Remove(key);
             return false;
+        }
+    }
+
+    internal static bool PlayGroundTakedownClip(RPawnVillain enemy, string clipName, Vector3 playerForward,
+        float blendSeconds, bool holdEndPose, RPawnCombat? koAttacker = null)
+    {
+        if (_instance is null || enemy is not { IsValid: true, bDeleteMe: false, Health: > 0 }) return false;
+        var choice = new ClipChoice(clipName, InPlace: true);
+        nint key = enemy.Ptr;
+        ImportedPosePreview? preview = null;
+        try
+        {
+            if (!CanPlayReaction(enemy, choice) || TrackPath(choice.Clip) is not string path) return false;
+            var clip = ReadTrack(path);
+            if (!string.Equals(clip.Name, choice.Clip, StringComparison.Ordinal))
+                throw new InvalidDataException($"Imported ground-takedown track {choice.Clip} is unavailable.");
+            Dictionary<int, Quaternion>? openingPose = null;
+            Vector3? openingPelvis = null;
+            if (Active.TryGetValue(key, out preview))
+            {
+                if (preview._mesh is { IsValid: true } mesh && enemy.Mesh?.Ptr == mesh.Ptr)
+                {
+                    openingPose = new Dictionary<int, Quaternion>();
+                    foreach (var binding in preview._bindings)
+                        if (binding.Name == Pelvis && preview._pelvisComponentSpace &&
+                            binding.Bone >= 0 && binding.Bone < mesh.SpaceBases.Count)
+                        {
+                            openingPose[binding.Bone] = Quaternion.Normalize(FromQuat(mesh.SpaceBases[binding.Bone].Rotation));
+                            var pt = mesh.SpaceBases[binding.Bone].Translation;
+                            if (float.IsFinite(pt.X) && float.IsFinite(pt.Y) && float.IsFinite(pt.Z) &&
+                                pt.Z is >= -10f and <= 65f && pt.X * pt.X + pt.Y * pt.Y <= 2025f)
+                                openingPelvis = pt;
+                        }
+                        else if (ReadLocalRotation(mesh, binding.Bone, binding.Parent) is Quaternion pose)
+                            openingPose[binding.Bone] = pose;
+                }
+                preview.Stop("ground takedown stage transition");
+            }
+            else Active.Add(key, preview = new());
+            Vector3 horizFwd = new(playerForward.X, playerForward.Y, 0f);
+            preview._groundTakedownForward = horizFwd.LengthSquared() > 0.001f ? Vector3.Normalize(horizFwd) : Vector3.UnitX;
+            preview._groundTakedownMode = true;
+            preview._groundTakedownOpeningPelvis = openingPelvis;
+            preview._holdEndPose = holdEndPose && koAttacker is null;
+            preview._groundTakedownBlendSeconds = Math.Clamp(blendSeconds, 0.01f, 0.25f);
+            float supineRefZ = (clip.RootReferenceZ ?? 105.34778f) - GroundTakedownMath.EnemySupineFloorSinkUu;
+            preview.Start(enemy, clip, choice, faceTarget: null, cueSide: 0, vaultContact: false,
+                openingPose: openingPose, basePelvisHeight: supineRefZ);
+            preview._koAttacker = koAttacker;
+            preview._onFloorKnockdown = null;
+            return true;
+        }
+        catch (Exception error)
+        {
+            Debug.Log($"AKVR ground takedown clip '{clipName}' failed: {error.Message}");
+            preview?.Stop("ground takedown failed");
+            if (preview is not null) Active.Remove(key);
+            return false;
+        }
+    }
+
+    internal static void StopForEnemy(RPawnVillain enemy, string reason = "stopped")
+    {
+        if (enemy is not { IsValid: true }) return;
+        if (Active.TryGetValue(enemy.Ptr, out var preview))
+        {
+            preview.Stop(reason);
+            Active.Remove(enemy.Ptr);
         }
     }
 
@@ -269,7 +354,7 @@ internal sealed class ImportedPosePreview
             bool down = (GetAsyncKeyState(PreviewKey) & 0x8000) != 0;
             bool pressed = down && !_keyWasDown;
             _keyWasDown = down;
-            if (!pressed || Active.Count != 0 ||
+            if (!pressed || DualTakedownGrab.IsActive || Active.Count != 0 ||
                 GetWindowThreadProcessId(GetForegroundWindow(), out uint pid) == 0 || pid != Environment.ProcessId) return;
             if (Game.GetPlayerController(0) is not { IsValid: true } controller || controller.IsPaused() ||
                 controller.Pawn is not RPawnPlayerBm { IsValid: true } player) return;
@@ -328,7 +413,7 @@ internal sealed class ImportedPosePreview
 
     private void Start(RPawnVillain enemy, ExternalAnimationTracks clip, ClipChoice? choice = null,
         Actor? faceTarget = null, int cueSide = 0, bool vaultContact = false,
-        Dictionary<int, Quaternion>? openingPose = null, float? basePelvisHeight = null)
+        Dictionary<int, Quaternion>? openingPose = null, float? basePelvisHeight = null, int travelSide = 0)
     {
         var mesh = enemy.Mesh;
         if (mesh.Animations is not AnimTree { IsValid: true } tree || tree.Ptr == mesh.AnimTreeTemplate?.Ptr ||
@@ -340,12 +425,22 @@ internal sealed class ImportedPosePreview
         for (int track = 1; track < clip.Bones.Length; track++)
         {
             FName name = new(clip.Bones[track]);
-            if (name != pelvis && !HasRotation(clip, track)) continue;
+            bool required = name == pelvis || HasRotation(clip, track);
+            if (!required && name != Spine1) continue;
             int bone = mesh.MatchRefBone(name);
-            if (bone < 0) throw new InvalidDataException($"Animated bone {name} is missing on the live mesh.");
+            if (bone < 0)
+            {
+                if (!required) continue;
+                throw new InvalidDataException($"Animated bone {name} is missing on the live mesh.");
+            }
+            bool owned = false;
             for (int i = 0; i < lists.Count; i++)
-                if (lists[i].BoneName == name)
-                    throw new InvalidOperationException($"A native control already owns {name}.");
+                if (lists[i].BoneName == name) { owned = true; break; }
+            if (owned)
+            {
+                if (!required) continue;
+                throw new InvalidOperationException($"A native control already owns {name}.");
+            }
             candidates.Add((track, bone, name));
         }
         if (candidates.Count is < 2 or > 64 || clip.Bones[0] != "Bip01" || mesh.MatchRefBone(pelvis) < 0)
@@ -369,9 +464,11 @@ internal sealed class ImportedPosePreview
         _endTrim = choice is { End: > 0f } ? Math.Clamp(choice.End, Math.Min(_startTrim + minDuration, clip.Duration), clip.Duration) : clip.Duration;
         // ImportedClipRootMotion (akvr_combat_tuning.json, default on) lets Shadow clips carry the enemy with their
         // own root motion even when the tuner variant is flagged inPlace; set it to 0 to honour inPlace again.
-        bool honourInPlace = CombatTuning.Current.ImportedClipRootMotion < 0.5f;
+        // Batclaw clips always honour inPlace so MotionCombat's pull & slow-mo standoff never fight HoldRootAnchor.
+        bool isBatclawClip = IsBatclawClip(clip.Name);
+        bool honourInPlace = CombatTuning.Current.ImportedClipRootMotion < 0.5f || isBatclawClip;
         _lockHorizontal = (choice?.InPlace == true && honourInPlace) || clip.IsCueKnockdown;
-        _standingContact = _lockHorizontal && !vaultContact && clip.GroundedContact &&
+        _standingContact = !vaultContact && clip.GroundedContact &&
             !clip.IsCueKnockdown && StaysUpright(clip,_startTrim,_endTrim);
         _vaultContact = vaultContact;
         _vaultRootOffset = Vector3.Zero;
@@ -384,7 +481,21 @@ internal sealed class ImportedPosePreview
         _wallTarget = Vector3.Zero;
         _nextWallSample = 0;
         _fixedPelvis = TryReadPelvisAnchor(mesh);
-        _openingPelvis = _fixedPelvis ? _pelvisAnchorLocal : null;
+        if (_groundTakedownMode)
+        {
+            // Supine Ground Takedown tracks are authored around component-space XY = (0, 0) with RootReferenceZ.
+            // Subtract EnemySupineFloorSinkUu (~SupportFloor 13.53cm) so the supine body rests flush on the asphalt.
+            float refZ = (clip.RootReferenceZ ?? 105.34778f) - GroundTakedownMath.EnemySupineFloorSinkUu;
+            _pelvisAnchorLocal = new Vector3(0f, 0f, refZ);
+            _fixedPelvis = true;
+            _lockHorizontal = true;
+            _standingContact = false;
+            _rootToCapsule = false;
+        }
+        float clipStartPelvisZ = clip.SampleKey(clip.SampleFrame(_startTrim), 0).Position.Z - GroundTakedownMath.EnemySupineFloorSinkUu;
+        _openingPelvis = _groundTakedownMode
+            ? (_groundTakedownOpeningPelvis ?? new Vector3(0f, 0f, float.IsFinite(clipStartPelvisZ) ? clipStartPelvisZ : 15.4f))
+            : (_fixedPelvis ? _pelvisAnchorLocal : null);
         // Continue from the rendered pelvis while retaining the stance height the first
         // clip started from. Using each previous hit's lowered pelvis as the next base
         // would stack authored crouches over a flurry.
@@ -411,20 +522,48 @@ internal sealed class ImportedPosePreview
             _playerSpace = HeadingRotation(Vector3.UnitX,Vector3.Normalize(awayFromPlayer));
             var previewBack = Vector3.Transform(Vector3.UnitX,
                 _playerSpace * Quaternion.CreateFromAxisAngle(Vector3.UnitZ,TunerOpeningBackYaw));
-            Vector3 openingForward = previewBack;
-            if (vaultContact && _liveOpeningForward is Vector3 liveBack)
+            // Align vaultContact cleanly to the player->enemy vault axis (previewBack) rather than a stale
+            // pre-snap chest bone so AKVR_Shadow_BsAi_ReDirect_Forward_JumpOff always stumbles along the push-off.
+            _authoredWorldFrame = HeadingRotation(opening.ComponentVector, previewBack);
+
+            // Directional arrows: make sure the clip's knockback travels to the side the fist swung. Measures the
+            // clip's own root travel in the player's frame and, if the tuned turn would send it the other way,
+            // mirrors the final throw angle onto the correct side (keeps the tuner's magnitude).
+            if (travelSide != 0 && choice is not null)
             {
-                var component = FromQuat(mesh.LocalToWorldBoneAtom.Rotation);
-                if (MathF.Abs(component.LengthSquared() - 1f) < 0.02f)
+                var from = clip.SampleKey(clip.SampleFrame(_startTrim), 0).Position;
+                var to = clip.SampleKey(clip.SampleFrame(_endTrim), 0).Position;
+                Vector3 travel = Vector3.Transform(new Vector3(to.X - from.X, to.Y - from.Y, 0f), _authoredWorldFrame.Value);
+                Vector3 away = Vector3.Normalize(awayFromPlayer);
+                Vector3 playerRight = new(-away.Y, away.X, 0f);
+                float lateral = Vector3.Dot(travel, playerRight), back = Vector3.Dot(travel, away);
+                float sidedTurn = EnemyReactionConfig.SidedTurn(lateral, back, _choice.Turn, travelSide);
+                if (sidedTurn != _choice.Turn)
                 {
-                    Vector3 worldBack = Vector3.Transform(liveBack, component);
-                    worldBack.Z = 0f;
-                    if (worldBack.LengthSquared() > 0.1f) openingForward = Vector3.Normalize(worldBack);
+                    Debug.Log($"AKVR reaction side fix: {clip.Name} side={(travelSide < 0 ? "left" : "right")} " +
+                        $"authored={MathF.Atan2(lateral, back) * 180f / MathF.PI:0}deg turn {_choice.Turn:0} -> {sidedTurn:0}");
+                    _choice = _choice with { Turn = sidedTurn };
                 }
             }
-            _authoredWorldFrame = HeadingRotation(opening.ComponentVector, openingForward);
         }
-        _rootToCapsule = !_lockHorizontal && !vaultContact && !clip.IsCueKnockdown && _authoredWorldFrame.HasValue;
+        bool batclawLaunchClip = clip.Name == BatclawLaunchClip;
+        bool batclawPullClip = clip.Name == BatclawPullClip;
+        _batclawPullTravelScale = 1f;
+        if (batclawPullClip && faceTarget is { IsValid: true })
+        {
+            float distToPlayer = new Vector2(enemy.Location.X - faceTarget.Location.X, enemy.Location.Y - faceTarget.Location.Y).Length();
+            _batclawPullTravelScale = Math.Clamp((distToPlayer - 180f) / 310f, 1.0f, 1.45f);
+        }
+        if (_groundTakedownMode)
+        {
+            // Baked supine Ground Takedown clips have Pelvis->Head along Component -Y and face along +Z.
+            // Rotate baked Component -Y directly onto world playerForward so the enemy always lies supine
+            // with head directly in front of Batman and feet behind, immune to prior ragdoll/mesh yaw.
+            _authoredWorldFrame = HeadingRotation(-Vector3.UnitY, _groundTakedownForward);
+            _playerSpace = HeadingRotation(Vector3.UnitX, _groundTakedownForward);
+        }
+        _pelvisComponentSpace = _authoredWorldFrame.HasValue;
+        _rootToCapsule = !_groundTakedownMode && !_lockHorizontal && !vaultContact && !clip.IsCueKnockdown && !batclawLaunchClip && _authoredWorldFrame.HasValue;
         _cueTravel = Vector3.Zero;
         _cueTravelApplied = _cueDistance = 0f;
         if (clip.IsCueKnockdown && cueSide != 0 && faceTarget is { IsValid: true })
@@ -452,7 +591,9 @@ internal sealed class ImportedPosePreview
                 bSetStrengthFromAnimNode = false,
                 bControlledByAnimMetada = false,
                 IgnoreAtOrAboveLOD = int.MaxValue,
-                BoneRotationSpace = SkelControlBase.EBoneControlSpace.BCS_ParentBoneSpace,
+                BoneRotationSpace = name == pelvis && _pelvisComponentSpace
+                    ? SkelControlBase.EBoneControlSpace.BCS_ComponentSpace
+                    : SkelControlBase.EBoneControlSpace.BCS_ParentBoneSpace,
                 BoneTranslationSpace = SkelControlBase.EBoneControlSpace.BCS_ComponentSpace,
                 bApplyRotation = true,
                 bAddRotation = false,
@@ -469,7 +610,10 @@ internal sealed class ImportedPosePreview
             var anchor = !clip.HasAnatomicalBake && distal ? ReadLocalRotation(mesh, bone, parent) : null;
             var source = clip.SampleKey(clip.SampleFrame(_startTrim), track).Rotation;
             var openingRotation = openingPose is not null && openingPose.TryGetValue(bone, out var prior)
-                ? prior : ReadLocalRotation(mesh,bone,parent);
+                ? prior
+                : (name == pelvis && _pelvisComponentSpace && bone >= 0 && bone < mesh.SpaceBases.Count
+                    ? Quaternion.Normalize(FromQuat(mesh.SpaceBases[bone].Rotation))
+                    : ReadLocalRotation(mesh,bone,parent));
             var binding = new Binding(track, bone, parent, name, control, anchor, source, DistalAxis(clip, boneName), openingRotation);
             _bindings.Add(binding);
             if (distal) _distalBindings.Add(binding);
@@ -485,6 +629,16 @@ internal sealed class ImportedPosePreview
             if (registered != 1) throw new InvalidOperationException($"Control registration failed on {binding.Name}.");
         }
         PrepareContactRig(mesh);
+        _hadDiscardRootMotion = mesh.bForceDiscardRootMotion;
+        _savedDiscardRootMotion = true;
+        mesh.bForceDiscardRootMotion = true;
+        if (batclawLaunchClip || batclawPullClip || _groundTakedownMode)
+        {
+            _hadGlobalAnimRate = mesh.GlobalAnimRateScale;
+            _savedGlobalAnimRate = true;
+            mesh.GlobalAnimRateScale = 0f;
+        }
+        else _savedGlobalAnimRate = false;
         _clip = clip;
         var clock = _bindings.Find(binding => binding.Name == Pelvis)?.Control;
         if (clock is { IsValid: true })
@@ -520,13 +674,13 @@ internal sealed class ImportedPosePreview
         }
         float elapsed = world.TimeSeconds - _started;
         float duration = _endTrim - _startTrim;
-        float tail = _koAttacker is not null ? 0.04f : clip.IsCueKnockdown ? 0.34f : 0.22f;
+        float tail = (_koAttacker is not null || _onFloorKnockdown is not null) ? 0.04f : clip.IsCueKnockdown ? 0.34f : 0.22f;
         if (_releaseAt is float release && elapsed >= release + BlendSeconds)
         {
             Stop("native handoff");
             return;
         }
-        if (!float.IsFinite(elapsed) || elapsed < 0f || elapsed > duration + tail)
+        if (!float.IsFinite(elapsed) || elapsed < 0f || (!_holdEndPose && elapsed > duration + tail))
         {
             Stop(elapsed > duration + tail ? "finished" : "world clock reset");
             return;
@@ -562,8 +716,10 @@ internal sealed class ImportedPosePreview
             var origin = clip.SampleKey(clip.SampleFrame(_startTrim),0).Position;
             var offset = clip.SampleKey(clip.SampleFrame(Math.Min(_startTrim + elapsed,_endTrim)),0).Position - origin;
             offset.Z = 0f;
-            var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitZ,_choice.Turn * (MathF.PI / 180f));
+            float turnEase = Smooth(Math.Clamp(elapsed / 0.14f, 0f, 1f));
+            var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, _choice.Turn * turnEase * (MathF.PI / 180f));
             rootTravel = Vector3.Transform(offset,turn * facing) * Smooth(Math.Clamp(elapsed / BlendSeconds,0f,1f));
+            if (_batclawPullTravelScale > 1.001f) rootTravel *= _batclawPullTravelScale;
             rootTravel.Z = 0f;
         }
         var target = _startPawnLocation + _anchorCorrection + rootTravel;
@@ -579,14 +735,15 @@ internal sealed class ImportedPosePreview
             // back, a per-frame back-and-forth that reads as jitter.
             var acceleration = enemy.Acceleration;
             if (acceleration.X != 0f || acceleration.Y != 0f) enemy.Acceleration = new Vector3(0f, 0f, acceleration.Z);
-            if (length <= 1.5f) return;
+            float deadzone = _rootToCapsule ? 0.05f : 0.25f;
+            if (length <= deadzone) return;
             float wantedStep = Math.Min(length, 40f);
             var before = enemy.Location;
             enemy.Move(drift * (wantedStep / length));
             var moved = enemy.Location - before;
             float movedLength = new Vector2(moved.X, moved.Y).Length();
             if (_rootToCapsule) _vaultTravel += movedLength;
-            if (length > 8f && movedLength < wantedStep * 0.25f)
+            if (clip.Name != BatclawPullClip && length > 8f && movedLength < wantedStep * 0.25f)
             {
                 var stuck = enemy.Location - target;
                 stuck.Z = 0f;
@@ -630,7 +787,7 @@ internal sealed class ImportedPosePreview
         float elapsed = world.TimeSeconds - preview._started;
         if (!float.IsFinite(elapsed) || elapsed < 0f) return;
         preview._nativePoseTickAt = Environment.TickCount64;
-        if (elapsed <= preview._lastPoseTime || elapsed > preview._endTrim - preview._startTrim + 0.34f) return;
+        if (elapsed <= preview._lastPoseTime || (!preview._holdEndPose && elapsed > preview._endTrim - preview._startTrim + 0.34f)) return;
         preview.ApplyVisualPose(clip,mesh,elapsed);
         preview._nativePoseSamples++;
     }
@@ -646,25 +803,33 @@ internal sealed class ImportedPosePreview
     private void ApplyVisualPose(ExternalAnimationTracks clip, SkeletalMeshComponent mesh, float elapsed)
     {
         float duration = _endTrim - _startTrim;
-        float tail = _koAttacker is not null ? 0.04f : clip.IsCueKnockdown ? 0.34f : 0.22f;
-        float poseTime = Math.Min(elapsed, _releaseAt ?? elapsed);
+        float tail = (_koAttacker is not null || _onFloorKnockdown is not null) ? 0.04f : clip.IsCueKnockdown ? 0.34f : 0.22f;
+        float poseTime = _holdEndPose ? Math.Min(elapsed, duration) : Math.Min(elapsed, _releaseAt ?? elapsed);
         var frame = clip.SampleFrame(MathF.Min(poseTime + _startTrim, _endTrim));
         var origin = clip.SampleKey(clip.SampleFrame(_startTrim), 0).Position;
-        if (!_standingContact && clip.PosePolicy == "KnightContactV6" && clip.RootReferenceZ is float floorReference)
+        if (!_standingContact && (_groundTakedownMode || clip.PosePolicy == "KnightContactV6") && clip.RootReferenceZ is float floorReference)
             origin.Z = floorReference;
         var rootKey = clip.SampleKey(frame, 0);
         var authoredOffset = rootKey.Position - origin;
+        // Success_Pull dips -26cm in Z at f25-f35; clamp pelvis dip so the enemy's legs never sink into the street
+        // while PHYS_Walking tracks live ground elevation cleanly (without stale-plane GroundCorrection lifting them into the air).
+        if (clip.Name == BatclawPullClip && authoredOffset.Z < -4f)
+            authoredOffset.Z = -4f;
         var rootOffset = Vector3.Transform(authoredOffset,_travelAlignment);
         if (_lockHorizontal || _vaultContact || _rootToCapsule) rootOffset = rootOffset.Z * Vector3.UnitZ;
         var pelvisAlignment = PelvisAlignment(mesh, clip.OpeningFacing);
         float manualHeight = 0f;
+        Quaternion? componentRot = null;
+        Quaternion worldToComponent = Quaternion.Identity;
         if (_authoredWorldFrame is Quaternion worldFrame && mesh.SpaceBases.Count > 0)
         {
             var component = FromQuat(mesh.LocalToWorldBoneAtom.Rotation);
             var liveRoot = FromQuat(mesh.SpaceBases[0].Rotation);
             if (MathF.Abs(component.LengthSquared()-1f) < 0.02f && MathF.Abs(liveRoot.LengthSquared()-1f) < 0.02f)
             {
-                var worldToComponent = Quaternion.Conjugate(Quaternion.Normalize(component));
+                var compNorm = Quaternion.Normalize(component);
+                componentRot = compNorm;
+                worldToComponent = Quaternion.Conjugate(compNorm);
                 var originalFrame = worldToComponent * worldFrame;
                 if (_lockHorizontal || _vaultContact || _rootToCapsule) authoredOffset = authoredOffset.Z * Vector3.UnitZ;
                 var authoredToComponent = originalFrame;
@@ -694,12 +859,20 @@ internal sealed class ImportedPosePreview
                     positionEdit += Vector3.Transform(offsets,worldToComponent * _playerSpace) /
                         MathF.Max(mesh.LocalToWorldBoneAtom.Scale,0.05f);
                 }
-                pelvisAlignment = Quaternion.Conjugate(Quaternion.Normalize(liveRoot)) * authoredToComponent * rootKey.Rotation;
+                pelvisAlignment = _pelvisComponentSpace
+                    ? authoredToComponent * rootKey.Rotation
+                    : Quaternion.Conjugate(Quaternion.Normalize(liveRoot)) * authoredToComponent * rootKey.Rotation;
                 rootOffset = Vector3.Transform(authoredOffset,authoredToComponent) + positionEdit;
             }
         }
-        float entrance = Math.Clamp(poseTime / EntranceBlendSeconds, 0f, 1f);
-        float exit = _koAttacker is not null ? 1f : 1f - Math.Clamp((elapsed - duration) / tail, 0f, 1f);
+        float entranceSeconds = _groundTakedownMode
+            ? _groundTakedownBlendSeconds
+            : (clip.Name == BatclawLaunchClip
+                ? BatclawLaunchEntranceSeconds
+                : Math.Clamp(CombatTuning.Current.ReactionEntranceBlendSeconds, 0.01f, 0.5f));
+        float entrance = Math.Clamp(poseTime / entranceSeconds, 0f, 1f);
+        float exit = (_koAttacker is not null || _onFloorKnockdown is not null || _holdEndPose)
+            ? 1f : 1f - Math.Clamp((elapsed - duration) / tail, 0f, 1f);
         float openingWeight = Smooth(entrance);
         float strength = Smooth(exit);
         if (_releaseAt is float release) strength *= 1f - Smooth(Math.Clamp((elapsed - release) / BlendSeconds, 0f, 1f));
@@ -710,7 +883,11 @@ internal sealed class ImportedPosePreview
         var pelvisBase = _fixedPelvis ? PelvisBase(mesh) : Vector3.Zero;
         _commandedContactRotations.Clear();
         // Critically damped output filter (ReactionPoseSmoothing seconds; 0 = off). Blend factor per frame.
+        // During BatclawLaunchClip's slow-mo hang (past f08 recoil), slightly higher smoothing keeps the
+        // almost-frozen pose silky-smooth (stepSeconds is already world-dilated).
         float smoothingSeconds = CombatTuning.Current.ReactionPoseSmoothing;
+        if (clip.Name == BatclawLaunchClip && poseTime >= BatclawLaunchHangStartSeconds)
+            smoothingSeconds = MathF.Max(smoothingSeconds, BatclawLaunchHangSmoothing);
         float smoothing = smoothingSeconds <= 0.001f || stepSeconds <= 0f
             ? 1f : 1f - MathF.Exp(-stepSeconds / smoothingSeconds);
         SkelControlSingleBone? pelvisControl = null;
@@ -728,7 +905,15 @@ internal sealed class ImportedPosePreview
             if (binding.OpeningPose is Quaternion opening)
                 rotation = Quaternion.Normalize(Quaternion.Slerp(opening,rotation,openingWeight));
             else controlWeight *= openingWeight;
-            rotation = SmoothRotation(binding.Bone, rotation, smoothing);
+            if (binding.Name == Pelvis && _pelvisComponentSpace && componentRot is Quaternion comp)
+            {
+                var worldRot = SmoothRotation(binding.Bone, Quaternion.Normalize(comp * rotation), smoothing);
+                rotation = Quaternion.Normalize(worldToComponent * worldRot);
+            }
+            else
+            {
+                rotation = SmoothRotation(binding.Bone, rotation, smoothing);
+            }
             control.BoneRotation = GadgetPoseOverride.ToRotator(rotation);
             if (control.bApplyTranslation) pelvisControl = control;
             if (_contactRig.Count > 0) _commandedContactRotations[binding.Bone] = rotation;
@@ -738,13 +923,31 @@ internal sealed class ImportedPosePreview
         }
         if (clip.IsCueKnockdown && elapsed >= duration * 0.48f)
             rootOffset += LandingWallOffset(mesh,stepSeconds);
-        var pelvisPosition = pelvisBase + rootOffset * openingWeight;
-        if (_fixedPelvis) pelvisPosition = Vector3.Lerp(_openingPelvis ?? _pelvisAnchorLocal,pelvisBase,openingWeight) + rootOffset * openingWeight;
-        pelvisPosition += GroundCorrection(mesh,strength*openingWeight,authoredContact,manualHeight,pelvisPosition,stepSeconds) *
-            openingWeight;
-        if (_smoothedPelvis is Vector3 lastPelvis && smoothing < 1f)
-            pelvisPosition = Vector3.Lerp(lastPelvis, pelvisPosition, smoothing);
-        _smoothedPelvis = pelvisPosition;
+        Vector3 pelvisPosition;
+        if (_groundTakedownMode)
+        {
+            // Blend directly between supine floor pelvis positions (never from standing RootReferenceZ = 105cm!)
+            // so punch transitions never pop the enemy upward into Batman's face.
+            Vector3 targetPelvis = _pelvisAnchorLocal + rootOffset;
+            if (_smoothedPelvis is Vector3 lastPelvis && smoothing < 1f)
+                targetPelvis = Vector3.Lerp(lastPelvis, targetPelvis, smoothing);
+            _smoothedPelvis = targetPelvis;
+            pelvisPosition = Vector3.Lerp(_openingPelvis ?? targetPelvis, targetPelvis, openingWeight);
+        }
+        else
+        {
+            var pelvisAnchor = _fixedPelvis
+                ? Vector3.Lerp(_openingPelvis ?? _pelvisAnchorLocal, pelvisBase, openingWeight)
+                : pelvisBase;
+            var pelvisOffset = rootOffset * openingWeight;
+            pelvisPosition = pelvisAnchor + pelvisOffset;
+            pelvisOffset += GroundCorrection(mesh, strength * openingWeight, authoredContact, manualHeight, pelvisPosition, stepSeconds) *
+                openingWeight;
+            if (_smoothedPelvis is Vector3 lastPelvis && smoothing < 1f)
+                pelvisOffset = Vector3.Lerp(lastPelvis, pelvisOffset, smoothing);
+            _smoothedPelvis = pelvisOffset;
+            pelvisPosition = pelvisAnchor + pelvisOffset;
+        }
         if (pelvisControl is not null) pelvisControl.BoneTranslation = pelvisPosition;
     }
 
@@ -787,9 +990,17 @@ internal sealed class ImportedPosePreview
         "Bip01_L_Hand" or "Bip01_R_Hand" or "Bip01_L_Foot" or "Bip01_R_Foot" or "Bip01_L_Toe0" or "Bip01_R_Toe0";
 
     private static readonly FName Pelvis = new("Bip01_Pelvis");
+    private static readonly FName Spine1 = new("Bip01_Spine1");
     private const string UppercutClip = "AKVR_Shadow_BsAi_Knockout_Uppercut_01";
     private const string HammerKoClip = "AKVR_Shadow_BsAi_020_Hammer_KO";
     private const string LeftHookKoClip = "AKVR_Shadow_BsAi_Knockout_LeftHook_01";
+    private const string BatclawPullClip = "AKVR_Shadow_BsAi_React_BatClaw_Success_Pull";
+    private const string BatclawLaunchClip = "AKVR_Shadow_BsAi_Batclaw_Followup_010_PunchTo";
+    private const float BatclawLaunchEntranceSeconds = 0.14f;
+    private const float BatclawLaunchHangStartSeconds = 0.20f;
+    private const float BatclawLaunchHangSmoothing = 0.035f;
+    private const string BatclawSlamClip = "AKVR_Shadow_BsAi_Batclaw_Followup_020_KDwn";
+    private static bool IsBatclawClip(string name) => name.Contains("Batclaw", StringComparison.OrdinalIgnoreCase);
 
     private static bool StaysUpright(ExternalAnimationTracks clip, float from, float to)
     {
@@ -865,7 +1076,8 @@ internal sealed class ImportedPosePreview
 
     private Vector3 PelvisBase(SkeletalMeshComponent mesh)
     {
-        if (!_lockHorizontal || _standingContact) return _pelvisAnchorLocal;
+        if (_groundTakedownMode || !_lockHorizontal || _standingContact || (_clip is { } active && IsBatclawClip(active.Name)))
+            return _pelvisAnchorLocal;
         var component = mesh.LocalToWorldBoneAtom;
         var rotation = FromQuat(component.Rotation);
         if (MathF.Abs(rotation.LengthSquared()-1f) > 0.02f || component.Scale < 0.05f) return _pelvisAnchorLocal;
@@ -898,9 +1110,9 @@ internal sealed class ImportedPosePreview
     private static Quaternion TunerClipRotation(ClipChoice choice, float ease)
     {
         const float radians = MathF.PI / 180f;
-        return Quaternion.CreateFromAxisAngle(Vector3.UnitZ,choice.Turn * radians) *
-            Quaternion.CreateFromAxisAngle(Vector3.UnitY,-choice.Pitch * ease * radians) *
-            Quaternion.CreateFromAxisAngle(Vector3.UnitX,choice.Roll * ease * radians);
+        return Quaternion.CreateFromAxisAngle(Vector3.UnitZ, choice.Turn * ease * radians) *
+            Quaternion.CreateFromAxisAngle(Vector3.UnitY, -choice.Pitch * ease * radians) *
+            Quaternion.CreateFromAxisAngle(Vector3.UnitX, choice.Roll * ease * radians);
     }
 
     private void Stop(string reason = "replaced or interrupted")
@@ -908,11 +1120,18 @@ internal sealed class ImportedPosePreview
         var clip = _clip;
         var enemy = _enemy;
         var attacker = _koAttacker;
+        var floorHandoff = _onFloorKnockdown;
         var world = _world;
         _clip = null;
         if (_poseClockControl != 0) PoseClocks.Remove(_poseClockControl);
         _poseClockControl = 0;
         _koAttacker = null;
+        _onFloorKnockdown = null;
+        _groundTakedownMode = false;
+        _groundTakedownOpeningPelvis = null;
+        _holdEndPose = false;
+        if (clip is not null && clip.Name == GroundTakedownMath.KoClipName && enemy is { IsValid: true })
+            GroundTakedownController.OnKoClipHandoff(enemy);
         try
         {
             if (clip is not null && enemy is { IsValid: true, bDeleteMe: false } &&
@@ -925,7 +1144,7 @@ internal sealed class ImportedPosePreview
                 _recoveryMode = "ragdoll handoff";
                 if (accepted && reason != "script unloaded" && enemy.Mesh is { IsValid: true } mesh)
                 {
-                    bool keepLanding = landed && clip.Name is (UppercutClip or HammerKoClip or LeftHookKoClip) &&
+                    bool keepLanding = landed && clip.Name is (UppercutClip or HammerKoClip or LeftHookKoClip or "AKVR_Shadow_BsAi_GT_080_KO") &&
                         _endTrim >= clip.Duration - 0.04f;
                     var body = new SettledBody(enemy,mesh,world,Environment.TickCount64,enemy.Location,
                         mesh.GetBoneLocation(Pelvis).Z,landed,keepLanding);
@@ -943,10 +1162,25 @@ internal sealed class ImportedPosePreview
                     GuardKoPhysics(body,body.QueuedAt);
                 }
             }
+            else if (clip is not null && floorHandoff is not null && reason == "finished" &&
+                enemy is { IsValid: true, bDeleteMe: false, Health: > 0 } &&
+                world is { IsValid: true } && Game.GetWorldInfo().Ptr == world.Ptr)
+            {
+                if (enemy.Mesh is { IsValid: true } floorMesh)
+                    floorMesh.UpdateRBBonesFromSpaceBases(true, true);
+                _recoveryMode = "floor knockdown handoff";
+                floorHandoff(enemy);
+            }
         }
         catch (Exception error) { Debug.Log($"AKVR imported pose ragdoll handoff: {error.Message}"); }
         try
         {
+            if (_savedDiscardRootMotion && _mesh is { IsValid: true } restoreMesh)
+                restoreMesh.bForceDiscardRootMotion = _hadDiscardRootMotion;
+            _savedDiscardRootMotion = false;
+            if (_savedGlobalAnimRate && _mesh is { IsValid: true } restoreRateMesh)
+                restoreRateMesh.GlobalAnimRateScale = _hadGlobalAnimRate;
+            _savedGlobalAnimRate = false;
             RemovePoseControls(_mesh,_tree,_bindings);
             if (clip is not null)
                 Debug.Log($"AKVR imported pose preview ended: {clip.Name}, samples={_samples}, forearmTravel={_observedDegrees:0.0}deg, " +
@@ -1165,8 +1399,11 @@ internal sealed class ImportedPosePreview
         Vector3 start = enemy.Location + 35f * Vector3.UnitZ;
         var hit = enemy.Trace(out Vector3 point, out Vector3 normal, start - 300f * Vector3.UnitZ, start,
             BmSDK.Component.ECollisionFilter.COF_TraceWorldActors, Vector3.Zero, out _, 0);
-        if (hit is not { IsValid: true } || normal.Z < 0.72f || !float.IsFinite(point.Z)) return;
-        _floor = (point, Vector3.Normalize(normal));
+        if (hit is { IsValid: true } && normal.Z >= 0.72f && float.IsFinite(point.Z))
+            _floor = (point, Vector3.Normalize(normal));
+        else if (_clip?.Name == BatclawPullClip || _batclawPullTravelScale > 0f)
+            _floor = (new Vector3(enemy.Location.X, enemy.Location.Y, enemy.Location.Z - enemy.GetCollisionHeight()), Vector3.UnitZ);
+        else return;
         foreach (var (name, radius) in new (string, float)[] {
             ("Bip01_Head", 13f), ("Bip01_Spine2", 14f), ("Bip01_Pelvis", 13f),
             ("Bip01_L_Hand", 4f), ("Bip01_R_Hand", 4f), ("Bip01_L_Forearm", 5f), ("Bip01_R_Forearm", 5f),
@@ -1231,7 +1468,10 @@ internal sealed class ImportedPosePreview
             var (parentPosition,parentRotation) = _contactPose[bone.Parent];
             var localRotation = _commandedContactRotations.GetValueOrDefault(bone.Bone,bone.Rotation);
             var position = bone.Bone == _contactPelvis ? pelvisPosition : parentPosition + Vector3.Transform(bone.Translation,parentRotation);
-            _contactPose[i] = (position,Quaternion.Normalize(parentRotation * localRotation));
+            var worldRot = bone.Bone == _contactPelvis && _pelvisComponentSpace
+                ? Quaternion.Normalize(localRotation)
+                : Quaternion.Normalize(parentRotation * localRotation);
+            _contactPose[i] = (position, worldRot);
             if (bone.Radius > 0f)
             {
                 var world = componentOrigin + Vector3.Transform(position * scale,componentRotation);
@@ -1244,7 +1484,23 @@ internal sealed class ImportedPosePreview
     private Vector3 GroundCorrection(SkeletalMeshComponent mesh, float strength, bool authoredContact, float manualHeight,
         Vector3 pelvisPosition, float stepSeconds)
     {
-        if (_floor is not { } floor || _floorBones.Count == 0) return Vector3.Zero;
+        bool isBatclawPull = _clip?.Name == BatclawPullClip;
+        bool isBatclawSlam = _clip?.Name == BatclawSlamClip;
+        if (_clip is { } activeClip && IsBatclawClip(activeClip.Name) && !isBatclawSlam && !isBatclawPull) return Vector3.Zero;
+        if (_floorBones.Count == 0) return Vector3.Zero;
+        (Vector3 Point, Vector3 Normal) floor;
+        if (isBatclawPull && _enemy is { IsValid: true } pullEnemy)
+        {
+            // Use the enemy's live capsule ground elevation every frame so long pulls across street slopes
+            // never use a stale start-position floor plane (no walk-on-air, no leg sinking).
+            float liveFloorZ = pullEnemy.Location.Z - pullEnemy.GetCollisionHeight();
+            floor = (new Vector3(pullEnemy.Location.X, pullEnemy.Location.Y, liveFloorZ), Vector3.UnitZ);
+        }
+        else if (_floor is { } sampledFloor)
+        {
+            floor = sampledFloor;
+        }
+        else return Vector3.Zero;
         var component = mesh.LocalToWorldBoneAtom;
         var rotation = FromQuat(component.Rotation);
         float scale = component.Scale;
@@ -1253,7 +1509,7 @@ internal sealed class ImportedPosePreview
         float previous = _floorApplied;
         if (strength >= 0.45f)
         {
-            float predicted = _contactRig.Count > 0 && strength >= 0.95f
+            float predicted = _contactRig.Count > 0
                 ? PredictFloorSupport(mesh,pelvisPosition,floor,component.Translation,rotation,scale)
                 : float.PositiveInfinity;
             bool usePrediction = float.IsFinite(predicted);
@@ -1266,7 +1522,8 @@ internal sealed class ImportedPosePreview
                 if (authoredContact) needed += manualHeight * (usePrediction ? 1f : strength);
                 if (usePrediction) _predictedFloorSamples++;
                 else needed = (needed + _floorApplied) / strength;
-                float target = _standingContact ? Math.Clamp(needed,-12f,20f) :
+                float target = isBatclawPull ? Math.Clamp(needed, 0f, 35f) :
+                    _standingContact ? Math.Clamp(needed,-12f,20f) :
                     Math.Clamp(needed,authoredContact ? -35f : 0f,95f);
                 _floorCorrection = SmoothClearance(_floorCorrection,target,stepSeconds);
             }

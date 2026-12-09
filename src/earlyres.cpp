@@ -3874,6 +3874,7 @@ namespace
     Layer   g_layers[2048];
     int     g_nLayers = 0;
     SRWLOCK g_layerLock = SRWLOCK_INIT;
+    uintptr_t g_detectiveLabelRoot = 0; // guarded by g_layerLock
     char    g_layerXf[4096] = "";               // ";key:size:x:y:hide:room:zoomhide:world" per adjusted layer
     // ROOMALL 2026-09-30 — JJ: ticking parts one by one "is pretty hard to sift through"; "have everything hang in the
     // room automatically, and just the ones that shouldn't be unticked". With g_roomAll the mod marks every MAXIMAL
@@ -4254,6 +4255,7 @@ namespace
                 ++nCarry;
             }
         g_nLayers = 0; g_layerAdjusted = 0; g_autoDirty = true;   // ROOMALL
+        g_detectiveLabelRoot = 0;
         int containers = 0, named = 0;
         int cFirst[16] = {}, cLast[16] = {};
         for (int i = 0; i < g_nContFps; ++i) g_contFps[i].taken = false;
@@ -4364,6 +4366,11 @@ namespace
         // The tree shows this count so "Attach..." never silently takes 732 parts for a 26-part compass.
         // Children always follow their parent in this list, so one backward pass sums every subtree.
         for (int i = 0; i < g_nLayers; ++i) g_layers[i].parts = 1;
+        for (int i = 0; i < g_nLayers; ++i)
+            if (strcmp(g_layers[i].key, "K1/0.0.0.0.3.0") == 0) {
+                g_detectiveLabelRoot = g_layers[i].node;
+                break;
+            }
         for (int i = g_nLayers - 1; i > 0; --i)
         {
             const int p = g_layers[i].parent;
@@ -4610,15 +4617,14 @@ namespace
         return 0;
     }
 
-    int health_child_nodes(uintptr_t root, uintptr_t (&pieces)[16])
+    int health_child_nodes(uintptr_t root, uintptr_t (&pieces)[16], uintptr_t (&sections)[16])
     {
         for (int i = 0; i < 3; ++i) {
             uintptr_t wrapper[2]{};
-            if (rt_node_children(root, wrapper, 2) != 1) return 0;
+            if (rt_node_children(root, wrapper, 2) != 1) return -1;
             root = wrapper[0];
         }
-        uintptr_t sections[16]{};
-        if (rt_node_children(root, sections, 16) != 12) return 0;
+        if (rt_node_children(root, sections, 16) != hud_attachments::kHealthAuditBranchCount) return -1;
         return rt_node_children(sections[1], pieces, 16);
     }
 
@@ -4926,12 +4932,29 @@ namespace
 
         hud_attachments::RouteKey keys[hud_attachments::slot_count];
         const int routes = hud_attachments::route_keys(keys);
-        const bool isolateReticle = !isolateBattle && akvr_gadget_reticle_active();
+        const bool gadgetReticleActive = akvr_gadget_reticle_active();
+        const bool replaceBatarangReticle = !isolateBattle && !akvr_gadget_native_reticle_only() &&
+            (akvr_batarang_focus_active() || (gadgetReticleActive && akvr_batarang_reticle()));
+        const bool isolateReticle = !isolateBattle && (gadgetReticleActive || replaceBatarangReticle);
         if (!routes && !isolateReticle && !isolateBattle) { g_origHalDraw(hal, rangePtr, r2d); return; }
 
         struct NodeRoute { uintptr_t node; int slot; int req; };
         NodeRoute map[64]{};
         int mapN = 0;
+        for (int k = 0; k < routes; ++k) {
+            if (strcmp(keys[k].key, hud_attachments::kDetectiveLabelId) != 0) continue;
+            const int req = ::akvr_hud_attachment_request(keys[k].slot);
+            if (req > 0 && TryAcquireSRWLockShared(&g_layerLock)) {
+                uintptr_t parts[16]{};
+                const int count = g_detectiveLabelRoot ? rt_node_children(g_detectiveLabelRoot, parts, 16) : 0;
+                // Verified label variants from the scan HUD. Leave its target
+                // bracket, line and decorative arcs on their native routes.
+                for (const int variant : {3, 4, 5, 8, 10})
+                    if (variant < count && parts[variant]) map[mapN++] = { parts[variant], keys[k].slot, req };
+                ReleaseSRWLockShared(&g_layerLock);
+            }
+            break;
+        }
         if (isolateBattle && TryAcquireSRWLockShared(&g_layerLock))
         {
             for (int i = 0; i < g_nLayers && mapN < 64; ++i)
@@ -4953,6 +4976,7 @@ namespace
         }
         AcquireSRWLockShared(&g_hudModLock);
         int health_widget_slot = -1;
+        int audited_health_branch = -1;
         int segmented_grapple_slot = -1;
         uintptr_t segmented_grapple_node = 0;
         for (int m = 0; m < g_nHudModules && mapN < 64; ++m)
@@ -4991,7 +5015,7 @@ namespace
                 uintptr_t tmp[48];
                 if (node_children(M.node, tmp, 48) < 48)
                 {
-                    map[mapN++] = { M.node, hud_attachments::kGadgetReticleSlot, 1 };
+                    map[mapN++] = { M.node, hud_attachments::kGadgetReticleSlot, replaceBatarangReticle ? 2 : 1 };
                     continue;
                 }
             }
@@ -5020,48 +5044,79 @@ namespace
                     health.placement.anchor == hud_attachments::Anchor::Headset) {
                     using namespace hud_attachments;
                     const auto adjusted = [&](int reserved_slot) {
-                        return health.health_children[reserved_slot - kHealthFrameSlot].adjusted();
+                        return health.health_children[reserved_slot - kHealthChildFirstSlot].adjusted();
                     };
                     uintptr_t pieces[16]{};
+                    uintptr_t sections[16]{};
                     const bool adjust_frame = adjusted(kHealthFrameSlot);
                     const bool adjust_fill = adjusted(kHealthFillSlot);
                     const bool adjust_xp = adjusted(kHealthXpSlot);
-                    const int count = (audit_index >= 0 || adjust_frame || adjust_fill || adjust_xp)
-                        ? health_child_nodes(M.node, pieces) : 0;
-                    if (audit_index >= 0 && audit_index < count) {
+                    const bool adjust_meter = adjusted(kHealthMeterSlot);
+                    const bool adjust_combo = adjusted(kHealthComboSlot);
+                    const int count = (audit_index >= 0 || adjust_frame || adjust_fill || adjust_xp ||
+                        adjust_meter || adjust_combo)
+                        ? health_child_nodes(M.node, pieces, sections) : 0;
+                    if (count >= 0 && audit_index >= kHealthAuditInnerCount && audit_index < kHealthAuditCount) {
+                        const auto branch = sections[audit_index - kHealthAuditInnerCount];
+                        if (branch) {
+                            map[mapN++] = { branch, kHealthXpSlot, req };
+                            audited_health_branch = audit_index;
+                        }
+                    } else if (audit_index >= 0 && audit_index < count) {
                         map[mapN++] = { pieces[audit_index], kHealthXpSlot, req };
-                    } else if (audit_index == -1) {
-                        // Audit images isolate: frame accents 2–4, health fill 5, and
-                        // the XP track/label and animated fill as two trailing siblings.
+                        audited_health_branch = audit_index;
+                    } else if (audit_index == -1 && count > 0) {
                         uintptr_t wrap[2]{}, fill[3]{}, art[8]{};
                         const bool known_fill = count >= 8 && rt_node_children(pieces[5], wrap, 2) == 1 &&
                             rt_node_children(wrap[0], fill, 3) == 2 &&
                             rt_node_children(fill[0], art, 8) == 1 &&
                             rt_node_children(fill[1], art, 8) == 3;
-                        if (known_fill && adjust_frame && mapN + 3 <= 64 &&
+                        const bool known_frame = known_fill &&
                             rt_node_children(pieces[2], art, 8) == 1 &&
                             rt_node_children(pieces[3], art, 8) == 1 &&
-                            rt_node_children(pieces[4], art, 8) == 1) {
-                            for (int part = 2; part <= 4; ++part) map[mapN++] = { pieces[part], kHealthFrameSlot, req };
-                        }
-                        if (known_fill && adjust_fill && mapN < 64)
-                            map[mapN++] = { pieces[5], kHealthFillSlot, req };
-                        if (adjust_xp && (count == 9 || count == 10) && mapN + 2 <= 64 &&
-                            rt_node_children(pieces[count - 1], art, 8) == 7) {
+                            rt_node_children(pieces[4], art, 8) == 1;
+                        const auto at_origin = [&](uintptr_t node, float x, float y) {
+                            float matrix[12]{};
+                            int flags = 0;
+                            return node_matrix(node, matrix, &flags) && !(flags & 0x200) &&
+                                std::abs(matrix[3] - x) < 2.0f && std::abs(matrix[7] - y) < 2.0f;
+                        };
+                        uintptr_t xp_fill = 0, xp_track = 0;
+                        if ((count == 9 || count == 10) && rt_node_children(pieces[count - 1], art, 8) == 7) {
                             bool xp_shape = true;
-                            uintptr_t xp_leaf[2]{};
                             for (int j = 0; j < 7; ++j)
-                                xp_shape &= rt_node_children(art[j], xp_leaf, 2) == 1;
+                                xp_shape &= rt_node_children(art[j], wrap, 2) == 1;
                             if (xp_shape) {
-                                map[mapN++] = { pieces[count - 1], kHealthXpSlot, req };
-                                float label_matrix[12]{};
-                                int label_flags = 0;
-                                if (rt_node_children(pieces[count - 2], art, 8) == 3 &&
-                                    node_matrix(pieces[count - 2], label_matrix, &label_flags) &&
-                                    !(label_flags & 0x200) && label_matrix[3] < -1000.0f)
-                                    map[mapN++] = { pieces[count - 2], kHealthXpSlot, req };
+                                xp_fill = pieces[count - 1];
+                                if (count == 10 && rt_node_children(pieces[count - 2], art, 8) == 3 &&
+                                    at_origin(pieces[count - 2], -5170.0f, -120.0f))
+                                    xp_track = pieces[count - 2];
                             }
                         }
+                        // One capture for the audited health branch includes its backing
+                        // draws. The deeper XP and frame routes preserve those groups.
+                        const bool route_backing = adjust_fill && known_frame && xp_fill &&
+                            (count == 9 || xp_track) && mapN + 6 <= 64;
+                        if (route_backing)
+                            map[mapN++] = { sections[1], kHealthFillSlot, req };
+                        else if (known_fill && adjust_fill && mapN < 64)
+                            map[mapN++] = { pieces[5], kHealthFillSlot, req };
+                        if (known_frame && (adjust_frame || route_backing) && mapN + 3 <= 64) {
+                            for (int part = 2; part <= 4; ++part)
+                                map[mapN++] = { pieces[part], adjust_frame ? kHealthFrameSlot : slot, req };
+                        }
+                        if (xp_fill && (adjust_xp || route_backing) && mapN + 2 <= 64) {
+                            const int xp_slot = adjust_xp ? kHealthXpSlot : slot;
+                            map[mapN++] = { xp_fill, xp_slot, req };
+                            if (xp_track) map[mapN++] = { xp_track, xp_slot, req };
+                        }
+                        if (adjust_combo && mapN < 64 && rt_node_children(sections[10], art, 8) == 3 &&
+                            at_origin(sections[10], 1252.0f, 3675.0f))
+                            map[mapN++] = { sections[10], kHealthComboSlot, req };
+                        const int meter_children = adjust_meter ? rt_node_children(sections[2], art, 8) : 0;
+                        if (mapN < 64 && (meter_children == 2 || meter_children == 6) &&
+                            at_origin(sections[2], -402.0f, 3180.0f))
+                            map[mapN++] = { sections[2], kHealthMeterSlot, req };
                     }
                 }
             }
@@ -5182,6 +5237,7 @@ namespace
             bool nullNode = false;
             int chainLen = 0, chainMatchSlot = -1;
             int grappleMembers = 0, grappleReq = 0, otherMembers = 0;
+            int auditMembers = 0, auditReq = 0, auditOtherMembers = 0;
             uintptr_t headTcn = 0, headNode = 0;
             __try
             {
@@ -5198,9 +5254,17 @@ namespace
                     bool cNull = false;
                     int cs = classify_tcn(*(const uintptr_t*)(ch + 0x38), cr, cNull);
                     if (cs >= 0 && chainMatchSlot < 0) chainMatchSlot = cs;
+                    if (audited_health_branch >= 0 && !cNull) {
+                        if (cs == hud_attachments::kHealthXpSlot) {
+                            ++auditMembers;
+                            auditReq = cr;
+                        } else {
+                            ++auditOtherMembers;
+                        }
+                    }
                     // Keep a mixed health/XP bundle on the parent rather than
                     // hiding health pixels with the child.
-                    if (slot >= hud_attachments::kHealthFrameSlot && slot <= hud_attachments::kHealthXpSlot &&
+                    if (slot >= hud_attachments::kHealthChildFirstSlot && slot <= hud_attachments::kHealthXpSlot &&
                         !cNull && cs != slot)
                         slot = health_widget_slot;
                     if (segmented_grapple_slot >= 0 && cs == segmented_grapple_slot) {
@@ -5218,6 +5282,11 @@ namespace
                     slot = segmented_grapple_slot;
                     req = grappleReq;
                 }
+                if (!ch && rootlessHead && auditMembers > 0 && !auditOtherMembers &&
+                    (slot < 0 || slot == health_widget_slot || slot == hud_attachments::kHealthXpSlot)) {
+                    slot = hud_attachments::kHealthXpSlot;
+                    req = auditReq;
+                }
             }
             __except (EXCEPTION_EXECUTE_HANDLER) { slot = -1; }
             if (slot == 3) ++slot3Entries;
@@ -5230,9 +5299,11 @@ namespace
                     entryIdx, (void*)e, (void*)headTcn, (void*)headNode, slot, chainLen, chainMatchSlot,
                     readable_ptr(e + 0x18) ? *(void**)(e + 0x18) : nullptr);
             }
-            if (widget_draws && (slot == health_widget_slot || chainMatchSlot == health_widget_slot)) {
-                fprintf(widget_draws, "  entry=%d node=%p batch=%d inherited=%d\n",
-                    entryIdx, (void*)headNode, chainLen, nullNode ? 1 : 0);
+            if (widget_draws && (slot == health_widget_slot || chainMatchSlot == health_widget_slot ||
+                (audited_health_branch >= 0 && (slot == hud_attachments::kHealthXpSlot || auditMembers)))) {
+                fprintf(widget_draws, "  entry=%d node=%p batch=%d inherited=%d audit=%d route=%d child_members=%d other_members=%d\n",
+                    entryIdx, (void*)headNode, chainLen, nullNode ? 1 : 0,
+                    audited_health_branch, slot, auditMembers, auditOtherMembers);
             }
             if (grapple_draws && (slot == segmented_grapple_slot || grappleMembers)) {
                 fprintf(grapple_draws, "  entry=%d head=%p route=%d batch=%d bar_members=%d other_members=%d inherited=%d\n",
@@ -6101,6 +6172,18 @@ extern "C" __declspec(dllexport) int akvr_hud_module_probe_end()
         strcpy_s(g_hudModules[idx].label, g_hudModProbeLabel);
         g_hudModules[idx].node = node;
         g_hudModules[idx].worldOnly = g_hudModProbeWorld;
+        if (strcmp(g_hudModProbeId, "mod/DetectiveMode") == 0) {
+            int label = -1;
+            for (int i = 0; i < g_nHudModules; ++i)
+                if (strcmp(g_hudModules[i].id, hud_attachments::kDetectiveLabelId) == 0) { label = i; break; }
+            if (label < 0 && g_nHudModules < 256) {
+                label = g_nHudModules++;
+                g_hudModules[label] = {};
+                strcpy_s(g_hudModules[label].id, hud_attachments::kDetectiveLabelId);
+                strcpy_s(g_hudModules[label].label, "Detective Scan Label");
+            }
+            if (label >= 0) g_hudModules[label].visible = true;
+        }
         // For TargetsModule, auto-expose its immediate Scaleform children so the Compass can be
         // attached independently while leaving the Grapple/world cursor siblings in 3D world space.
         if (strcmp(g_hudModProbeId, "mod/Targets") == 0)

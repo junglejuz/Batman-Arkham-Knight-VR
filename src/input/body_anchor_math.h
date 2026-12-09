@@ -13,9 +13,9 @@ inline void filter_anchor_offset(float filtered[3],const float wanted[3],float b
 }
 
 inline void anchor_eye(float eye[3],const float origin[3],const float offset[3],float yaw,
-    float forwardCm,float upCm,float unitsPerCm) {
-    eye[0]=origin[0]+offset[0]+std::cos(yaw)*forwardCm*unitsPerCm;
-    eye[1]=origin[1]+offset[1]+std::sin(yaw)*forwardCm*unitsPerCm;
+    float forwardCm,float upCm,float unitsPerCm,float sideCm=0.0f) {
+    eye[0]=origin[0]+offset[0]+(std::cos(yaw)*forwardCm-std::sin(yaw)*sideCm)*unitsPerCm;
+    eye[1]=origin[1]+offset[1]+(std::sin(yaw)*forwardCm+std::cos(yaw)*sideCm)*unitsPerCm;
     eye[2]=origin[2]+offset[2]+upCm*unitsPerCm;
 }
 }

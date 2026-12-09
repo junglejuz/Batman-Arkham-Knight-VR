@@ -638,7 +638,8 @@ void record_widget_previews() {
     static bool recorded_visible[slot_count]{};
     static uint64_t next_bar_pair = 0;
     static unsigned bar_pairs = 0;
-    static unsigned health_children_recorded = 0;
+    static_assert(hud_attachments::kHealthAuditCount <= 32);
+    static uint32_t health_children_recorded = 0;
     static int last_health_child = -1;
     static long health_child_first_sequence = 0;
     if (deadline != session) {
@@ -699,7 +700,7 @@ void record_widget_previews() {
     int child_index = -1;
     if (part_key(hud_attachments::kHealthXpSlot, child_key, sizeof(child_key)) &&
         sscanf_s(child_key, "mod/HUD/1/Child/%d", &child_index) == 1) {
-        if (child_index < 0 || child_index >= 10) return;
+        if (child_index < 0 || child_index >= hud_attachments::kHealthAuditCount) return;
         if (last_health_child != child_index) {
             last_health_child = child_index;
             health_child_first_sequence = g_hudSeq;
@@ -709,10 +710,13 @@ void record_widget_previews() {
             !(health_children_recorded & (1u << child_index)) && child.sequence == g_hudSeq &&
             child.draws && child.detached && !child.incomplete && child.texture) {
             wchar_t name[48];
-            swprintf_s(name, L"widget_health_child_%02d", child_index);
+            const bool branch = child_index >= hud_attachments::kHealthAuditInnerCount;
+            const int index = branch ? child_index - hud_attachments::kHealthAuditInnerCount : child_index;
+            swprintf_s(name, branch ? L"widget_health_branch_%02d" : L"widget_health_child_%02d", index);
             if (queue_widget_preview(child.texture.Get(), name)) {
                 health_children_recorded |= 1u << child_index;
-                logf("Health child preview: capture=%s child=%d draws=%u", tag, child_index, child.draws);
+                logf("HUD Extra 1 preview: capture=%s %s=%d draws=%u",
+                     tag, branch ? "branch" : "child", index, child.draws);
             }
         }
         return;

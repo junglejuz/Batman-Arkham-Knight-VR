@@ -31,6 +31,7 @@ CameraView   akvr_camera_read();     // snapshot of the live camera fields
 float        akvr_camera_game_fov(); // ZOOMVIG: the game's own FOV this frame (deg, before the headset lock)
 bool         akvr_camera_main_view_live();   // PAUSELOOK: main view still drawn through the player camera
 bool         akvr_camera_fp_wheel_held();
+bool         akvr_camera_native_pause_open();
 const char*  akvr_camera_main_view_diag();   // PAUSEFOV2: what the pause test saw last
 bool         akvr_camera_base_axes(float fwd[3], float right[3], float up[3]);   // NEARRAIN: game camera without the head
 bool         akvr_camera_live_axes(float fwd[3], float right[3], float up[3]);   // TARGETUP2: the drawn camera now (live fields)
@@ -104,6 +105,7 @@ bool           akvr_camera_base_yaw_deg(float& deg);
 // Present-thread query: recent positive first-person/on-foot identification,
 // with the camera's existing yaw-only OpenXR recenter reference in radians.
 bool           akvr_camera_locomotion_reference(float& referenceYaw);
+bool           akvr_grapple_rail_exit_heading(float& viewYaw, float& controlYaw, uint64_t& ticket);
 bool           akvr_camera_arm_reference(float& referenceYaw);
 bool           akvr_camera_cockpit_arm_reference(float& referenceYaw);
 bool           akvr_camera_roomscale_allowed();
@@ -184,6 +186,8 @@ void           akvr_projvr_diag2(float& origH, float& origV, float& postH, float
 // FIRSTPERSON 2026-10-11 (camera.cpp): the camera at Batman's head, like Batman City
 void        akvr_fp_set(bool on);
 bool        akvr_fp();
+void        akvr_dual_takedown_third_person_set(bool on);
+bool        akvr_dual_takedown_third_person();
 bool        akvr_fp_active();          // applied at the last camera update (Batman on foot, not a menu)
 bool        akvr_fp_level_view();      // fresh, ordinary first-person gameplay
 long        akvr_gadget_hand_frames();  // GADGETAIM: read-backs aimed at the hand ray
@@ -192,6 +196,8 @@ inline constexpr float kAkvrFpForwardMinCm = -40.0f, kAkvrFpForwardMaxCm = 80.0f
 inline constexpr float kAkvrFpUpMinCm = -60.0f, kAkvrFpUpMaxCm = 40.0f;
 inline constexpr float kAkvrFpCrouchOffsetMinCm = -30.0f, kAkvrFpCrouchOffsetMaxCm = 30.0f;
 float       akvr_fp_fwd();
+void        akvr_fp_side_set(float cm);
+float       akvr_fp_side();
 void        akvr_fp_up_set(float cm);
 float       akvr_fp_up();
 void        akvr_fp_crouch_fwd_set(float cm); // optional camera delta when crouched / perched

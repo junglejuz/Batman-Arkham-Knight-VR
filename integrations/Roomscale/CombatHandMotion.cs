@@ -28,6 +28,16 @@ internal enum StrikeZone { Chest, Head, LeftChest, RightChest }
 internal struct CombatHandMotion
 {
     private Vector3 previous, guard, lastVelocity, directionalRun;
+    // Per-axis peak |velocity| of the current directional run; an axis resets together with its run,
+    // so a wind-up in the opposite direction never counts toward the swing's weight.
+    private Vector3 runPeak;
+    // Best unmatched arrow attempt since the last reset (for the combo-expiry diagnostic only).
+    private float diagRunAlong, diagPeak, diagVelAlong;
+    private int diagNoFist, diagCooldown;
+    private long rejectLoggedAt;
+    // Set when a real-looking arrow swing was rejected; MotionCombat logs and clears it (rate-limited, rare).
+    internal string? PendingRejection;
+    internal long PendingRejectionAt;
     private long previousTick, lastTriggerTick, fistHeldUntil, lastMoveTick;
     private double previousSeconds; // high-resolution timestamp of the previous sample (0 = none)
     private uint origin;
@@ -88,7 +98,19 @@ internal struct CombatHandMotion
         PeakSpeed = speed;
         peakSpeed = 0f;
         directionalRun = default;
+        runPeak = default;
+        ResetArrowDiagnostics();
     }
+
+    internal void ResetArrowDiagnostics()
+    {
+        diagRunAlong = diagPeak = diagVelAlong = 0f;
+        diagNoFist = diagCooldown = 0;
+        PendingRejection = null;
+    }
+
+    internal string ArrowDiagnostics(long now) =>
+        $"run={diagRunAlong * 100f:F0}cm peak={diagPeak:F2} along={diagVelAlong:F2} noFist={diagNoFist} cdFrames={diagCooldown} sinceHit={(lastTriggerTick == 0 ? -1 : now - lastTriggerTick)}ms";
 
     internal static bool IsDirectionalPrompt(StrikePrompt prompt) => prompt is
         StrikePrompt.SwingLeft or StrikePrompt.SwingRight or
@@ -109,16 +131,48 @@ internal struct CombatHandMotion
         _ => (0f, 0f),
     };
 
+    // How far (uu) a fist path looks from the indicator as seen from the eye: both ends of the path are pushed
+    // along their eye rays to the indicator's depth, and the closest distance from the indicator to that
+    // projected line is returned (so a slash that crosses the arrow on screen reads as ~0).
+    internal static float PerceivedIndicatorError(Vector3 eye, Vector3 indicator, Vector3 handFrom, Vector3 handTo)
+    {
+        Vector3 toIndicator = indicator - eye;
+        float depth = toIndicator.Length();
+        if (!float.IsFinite(depth) || depth < 1f) return 0f;
+        // Project onto the screen plane through the indicator (perpendicular to the eye->indicator ray).
+        Vector3 n = toIndicator / depth;
+        Vector3 a = handFrom - eye, b = handTo - eye;
+        float da = Vector3.Dot(a, n), db = Vector3.Dot(b, n);
+        const float minAhead = 5f; // a point at or behind the eye has no screen position
+        if (da < minAhead && db < minAhead) return float.MaxValue;
+        if (da < minAhead) { a = b; da = db; } else if (db < minAhead) { b = a; db = da; }
+        Vector3 pa = eye + a * (depth / da), pb = eye + b * (depth / db);
+        return PathDistanceToIndicator(indicator, pa, pb);
+    }
+
+    // Closest 3D distance (uu) between this frame's fist path and the indicator: a physical slide-through.
+    internal static float PathDistanceToIndicator(Vector3 indicator, Vector3 handFrom, Vector3 handTo)
+    {
+        Vector3 seg = handTo - handFrom;
+        float lenSq = seg.LengthSquared();
+        float t = lenSq > 1e-4f ? Math.Clamp(Vector3.Dot(indicator - handFrom, seg) / lenSq, 0f, 1f) : 0f;
+        return Vector3.Distance(handFrom + seg * t, indicator);
+    }
+
     // Wind-up-proof directional arrow swing detector (supports all 4 cardinal + 4 diagonal 45-deg Arkham Shadow arrows!):
     // Projects fist velocity + monotonic directional run onto the exact arrow direction (dirRight, dirUp).
     // Moving your hand the opposite way to wind up NEVER triggers a false punch and NEVER locks out cooldown!
+    // `locationOk`: the fist path came near the indicator during this swing (full swings need it).
+    // `passThrough`: the fist just physically slid through the indicator (allows a shorter, lighter swipe).
+    // Both still require motion ALONG the arrow, so a swipe the wrong way never counts.
     internal bool TryMatchDirectionalArrow(long now, StrikePrompt prompt, Vector3 gazeForward,
-        out Vector3 matchedTravel, out float matchedSpeed)
+        out Vector3 matchedTravel, out float matchedSpeed, bool locationOk = true, bool passThrough = false)
     {
         matchedTravel = default;
         matchedSpeed = 0f;
-        if (!FistHeld || previousTick == 0 || !IsDirectionalPrompt(prompt)) return false;
-        if (lastTriggerTick != 0 && now - lastTriggerTick < NormalCooldownMs) return false;
+        if (previousTick == 0 || !IsDirectionalPrompt(prompt)) return false;
+        if (!FistHeld) { ++diagNoFist; return false; }
+        if (lastTriggerTick != 0 && now - lastTriggerTick < NormalCooldownMs) { ++diagCooldown; return false; }
 
         Vector2 fwd = new(gazeForward.X, gazeForward.Y);
         if (fwd.LengthSquared() < .0001f) return false;
@@ -136,14 +190,52 @@ internal struct CombatHandMotion
         float velAlong = velRight * dirRight + velUp * dirUp;
         float runAlong = runRight * dirRight + runUp * dirUp;
         float screenSpeed = MathF.Sqrt(velRight * velRight + velUp * velUp);
+        float runScreen = MathF.Sqrt(runRight * runRight + runUp * runUp);
+        // Weight of the whole swing so far (each axis peaks only within its current, same-direction run).
+        float swingPeak = runPeak.Length();
 
-        // Deliberate swipe in the exact arrow direction (Shadow PunchDetector: >= 1.0 m/s along the arrow over >= 15 cm).
+        // Deliberate swipe in the arrow direction, judged over the whole stroke (Shadow PunchDetector): >= 15 cm along
+        // the arrow, a swing that peaked at full punch speed, and a hand still carrying momentum along the arrow.
+        // The old single-frame rule (>= 2.0 m/s along the arrow at the exact frame 15 cm was reached) dropped real
+        // uppercuts and diagonals that were slightly off-axis or already slowing.
         var tuning = CombatTuning.Current;
-        bool matched = velAlong >= tuning.SwingMinSpeed &&
+        bool fullSwing = locationOk &&
             runAlong >= tuning.SwingMinTravel &&
+            runAlong >= runScreen * 0.60f &&
+            swingPeak >= tuning.SwingMinSpeed &&
+            velAlong >= tuning.SwingAlongMinSpeed &&
             velAlong >= screenSpeed * 0.50f &&
             velAlong >= MathF.Abs(velFwd) * 0.30f;
-        if (!matched) return false;
+        // Slide-through: shorter travel and no peak requirement, but a cleaner direction (within ~53 deg of the arrow).
+        bool slideThrough = passThrough &&
+            runAlong >= tuning.PassThroughMinTravel &&
+            runAlong >= runScreen * 0.60f &&
+            velAlong >= tuning.SwingAlongMinSpeed &&
+            velAlong >= screenSpeed * 0.60f &&
+            velAlong >= MathF.Abs(velFwd) * 0.30f;
+        bool matched = fullSwing || slideThrough;
+        if (!matched)
+        {
+            // A swing that clearly looks like an attempt at this arrow: remember the first rule it broke.
+            if (PendingRejection is null && runAlong >= tuning.SwingMinTravel && swingPeak >= tuning.SwingMinSpeed * 0.8f)
+            {
+                string reason = !locationOk && !passThrough ? "location"
+                    : swingPeak < tuning.SwingMinSpeed ? "peak"
+                    : velAlong < tuning.SwingAlongMinSpeed ? "slowAtEnd"
+                    : runAlong < runScreen * 0.60f || velAlong < screenSpeed * 0.50f ? "direction"
+                    : "forward";
+                if (now - rejectLoggedAt > 400)
+                {
+                    PendingRejection = $"reason={reason} run={runAlong * 100f:F0}cm peak={swingPeak:F2} along={velAlong:F2} " +
+                        $"screen={screenSpeed:F2} fwd={velFwd:F2} loc={locationOk} pass={passThrough}";
+                    rejectLoggedAt = PendingRejectionAt = now;
+                }
+            }
+            if (runAlong > diagRunAlong) diagRunAlong = runAlong;
+            if (runAlong > 0f && swingPeak > diagPeak) diagPeak = swingPeak;
+            if (velAlong > diagVelAlong) diagVelAlong = velAlong;
+            return false;
+        }
 
         matchedTravel = directionalRun;
         matchedSpeed = lastVelocity.Length();
@@ -153,7 +245,8 @@ internal struct CombatHandMotion
 
     // Direct physical forward punch detector for regular circles & Punch-To teleport openers.
     // Uses monotonic forward travel (`directionalRun.X >= 5.5cm`) instead of brittle `armed` guard pauses so quick jabs NEVER miss!
-    internal bool TryMatchDirectCircleHit(long now, Vector3 gazeForward, out Vector3 travel, out float speed)
+    internal bool TryMatchDirectCircleHit(long now, Vector3 gazeForward, out Vector3 travel, out float speed,
+        bool locationOk = true, bool passThrough = false)
     {
         travel = default;
         speed = 0f;
@@ -167,7 +260,10 @@ internal struct CombatHandMotion
         float runFwd = directionalRun.X * fwd.X + directionalRun.Y * fwd.Y;
         float speed3D = lastVelocity.Length();
         var tuning = CombatTuning.Current;
-        if (velFwd < tuning.PunchMinSpeed || runFwd < tuning.PunchMinTravel || velFwd < speed3D * 0.45f) return false;
+        bool fullPunch = locationOk && velFwd >= tuning.PunchMinSpeed && runFwd >= tuning.PunchMinTravel;
+        // Slide-through: the fist passed through the circle while still driving forward.
+        bool slideThrough = passThrough && velFwd >= tuning.SwingAlongMinSpeed && runFwd >= tuning.PassThroughMinTravel;
+        if (!(fullPunch || slideThrough) || velFwd < speed3D * 0.45f) return false;
 
         travel = directionalRun.LengthSquared() > 0.001f ? directionalRun : lastVelocity * 0.10f;
         speed = MathF.Max(speed3D, velFwd);
@@ -256,6 +352,9 @@ internal struct CombatHandMotion
             lastVelocity = Vector3.Lerp(lastVelocity, instVel, 0.65f);
             if (stepDist > 0.001f)
             {
+                if (directionalRun.X * stepVec.X < 0f) runPeak.X = 0f;
+                if (directionalRun.Y * stepVec.Y < 0f) runPeak.Y = 0f;
+                if (directionalRun.Z * stepVec.Z < 0f) runPeak.Z = 0f;
                 // Keep accumulating along axes moving in the same direction; reset immediately when hand reverses from wind-up to swing!
                 directionalRun.X = (directionalRun.X * stepVec.X >= 0f) ? directionalRun.X + stepVec.X : stepVec.X;
                 directionalRun.Y = (directionalRun.Y * stepVec.Y >= 0f) ? directionalRun.Y + stepVec.Y : stepVec.Y;
@@ -268,11 +367,13 @@ internal struct CombatHandMotion
             // Swing travel only counts while the hand carries momentum: a slow drift followed by a
             // quick flick must not add up to a full swing.
             if (speed3D < CombatTuning.Current.SwingRunMinSpeed) directionalRun = default;
+            runPeak = directionalRun == default ? default : Vector3.Max(runPeak, Vector3.Abs(lastVelocity));
         }
         else
         {
             lastVelocity = default;
             directionalRun = default;
+            runPeak = default;
         }
 
         LastSpeed3D = speed3D;

@@ -85,7 +85,7 @@ public sealed unsafe class BatarangHandThrow : Script
     {
         public Phase Phase;
         public Vector3 DrawLocal;
-        public long DrawTick, WorldTick;
+        public long DrawTick, WorldTick, ChestReadyUntil, RetryAttachAt;
         public readonly Queue<Sample> History = new();
         public Vector3 LastWorld, LastEye;
         public float Units;
@@ -109,6 +109,7 @@ public sealed unsafe class BatarangHandThrow : Script
     private nint _focusPawn, _focusGadget;
     private Actor? _focusTarget;
     private Vector3 _focusPoint;
+    private float _reticleDepth;
     internal static bool OwnsCombatReticle => _instance is { } active && active._focusPawn != 0;
     private static BatarangHandThrow? _instance;
     private static bool _selfSpawn;
@@ -122,6 +123,28 @@ public sealed unsafe class BatarangHandThrow : Script
     private RBatarang? _swapTo;
     private const long SwapHalfMs = 100;
     private const float SwapDipDegrees = 34f;
+    private const float SwapWristShare = .6f;
+    private nint _swapMesh;
+    private uint _swapSide;
+    private long _swapWristAppliedAt;
+
+    internal static bool TryCycleWristTwist(nint mesh, uint side, long now, out Quaternion twist)
+    {
+        twist = Quaternion.Identity;
+        if (_instance is not { _swapStarted: > 0 } owner ||
+            owner._swapMesh != mesh || owner._swapSide != side) return false;
+        long elapsed = now - owner._swapStarted;
+        if (elapsed < 0 || elapsed >= SwapHalfMs * 2) return false;
+        twist = SwapDipRotation(side, SwapDipAmount(elapsed) * SwapWristShare);
+        return true;
+    }
+
+    internal static int ConfirmCycleWristTwist(nint mesh, uint side, long now, int result)
+    {
+        if (result != 0 && _instance is { } owner && owner._swapMesh == mesh && owner._swapSide == side)
+            owner._swapWristAppliedAt = now;
+        return result;
+    }
     private readonly record struct SwapPart(nint Component, Vector3 Position, Rotator Rotation);
     private readonly SwapPart[] _swapParts = new SwapPart[4];
     private int _swapPartCount;
@@ -164,7 +187,7 @@ public sealed unsafe class BatarangHandThrow : Script
         ClearReticle();
         if (_aimHold != null && (_hands[0].Phase == Phase.Aiming || _hands[1].Phase == Phase.Aiming)) _aimHold(0);
         Unequip("reset", true);
-        foreach (var hand in _hands) { hand.Phase = Phase.Idle; hand.History.Clear(); hand.HaveWorld = false; }
+        foreach (var hand in _hands) { hand.Phase = Phase.Idle; hand.ChestReadyUntil = 0; hand.History.Clear(); hand.HaveWorld = false; }
     }
 
     private void TrackRemoteCamera(RPlayerController? pc, long now)
@@ -195,12 +218,12 @@ public sealed unsafe class BatarangHandThrow : Script
     // BATARANGCHEST: the drawn Batarang is held like the holster gadgets (GadgetPoseOverride.HolsterHold): the
     // gadget stance is blocked, the Batarang sits at its recorded native hand offset with the recorded native
     // finger hold, mirrored for the left hand. Only the Batarang is equipped: a holster gadget in either hand is
-    // sent back to its holster first. Falls back to the plain hand attach when the pawn is not an RPawnPlayerBm.
+    // sent back to its holster first. Falls back to the plain hand attach when the pawn is not an RPawnPlayer.
     private void Equip(RPawnPlayer pawn, RBatarang batarang, uint side)
     {
         try
         {
-            if (pawn is RPawnPlayerBm bm)
+            if (pawn is RPawnPlayer bm)
             {
                 if (GadgetPoseOverride.HolsterGadget is { } other && other.Ptr != batarang.Ptr)
                     GadgetHolsters.StowForOther("Batarang drawn at the chest");
@@ -217,8 +240,8 @@ public sealed unsafe class BatarangHandThrow : Script
                 _heldByGadgetHold = false;
             }
             if (batarang is RBatarang_MultiTarget multi) multi.UpdateTargetsFromUnlocks(false);
-            if (batarang is RBatarang_MultiTarget or RBatarang_Controllable)
-                batarang.AttachToHand(new FName(side == 0 ? "Gundummy02" : "Gundummy"));
+            if (PlayableCharacterProfile.Family != 0 || batarang is RBatarang_MultiTarget or RBatarang_Controllable)
+                batarang.AttachToHand(GadgetPoseOverride.EquipBone(pawn, (int)side));
             batarang.PlayGadgetAnim(new FName("Open"));
             SetMultiMeshesVisible(batarang, true);
             _equipped = batarang;
@@ -248,7 +271,7 @@ public sealed unsafe class BatarangHandThrow : Script
                 // Release only our own hold: a holster grab may have taken the hand since.
                 if (GadgetPoseOverride.HolsterGadget is { } held && held.Ptr == batarang.Ptr)
                     GadgetPoseOverride.HolsterRelease("Batarang " + why);
-                if (close && Game.GetPlayerController(0) is { IsValid: true } pc && pc.Pawn is RPawnPlayerBm bm)
+                if (close && Game.GetPlayerController(0) is { IsValid: true } pc && pc.Pawn is RPawnPlayer bm)
                     GadgetPoseOverride.PlayGadgetSound(bm, batarang, false);
             }
             else batarang.AttachToBelt();
@@ -304,6 +327,23 @@ public sealed unsafe class BatarangHandThrow : Script
         catch (Exception e) { _enabled = false; Write("disabled: " + e.Message); }
     }
 
+    private nint _inventoryPawn;
+    private RBatarang? _inventoryBatarang;
+    private long _nextInventoryCheck;
+    private RBatarang? ChestBatarang(RPawnPlayer pawn, long now)
+    {
+        if (pawn.Batarang is { IsValid: true } assigned) return assigned;
+        if (PlayableCharacterProfile.Family == 0) return null;
+        if (_inventoryPawn != pawn.Ptr) { _inventoryPawn = pawn.Ptr; _inventoryBatarang = null; _nextInventoryCheck = 0; }
+        if (_inventoryBatarang is { IsValid: true } known && known.Owner == pawn) return known;
+        if (now < _nextInventoryCheck) return null;
+        _nextInventoryCheck = now + 500;
+        if (pawn.InvManager is RInventoryManager { IsValid: true } inv &&
+            inv.GetGadgetByName(new FName("RBatarangBm"), true) is RBatarang { IsValid: true } owned && owned.Owner == pawn)
+            return _inventoryBatarang = owned;
+        return null;
+    }
+
     public override void OnTick()
     {
         try
@@ -315,7 +355,7 @@ public sealed unsafe class BatarangHandThrow : Script
             var pc = Game.GetPlayerController(0);
             TrackRemoteCamera(pc, now);
             var pawn = pc is { IsValid: true } ? pc.Pawn as RPawnPlayer : null;
-            var batarang = pawn is { IsValid: true } ? pawn.Batarang : null;
+            var batarang = pawn is { IsValid: true } ? ChestBatarang(pawn, now) : null;
             int drive = _driveActive();
             if (pc is not { IsValid: true } || pawn is not { IsValid: true } || batarang is not { IsValid: true } || drive == 0)
             {
@@ -324,6 +364,11 @@ public sealed unsafe class BatarangHandThrow : Script
                     _lastStatus = now;
                     Write($"waiting pc={ClassName(pc)} pawn={ClassName(pc?.Pawn)} batarang={ClassName(batarang)} drive={drive}");
                 }
+                Reset();
+                return;
+            }
+            if (EnemyGrabHandler.IsPlayerGrabbed || DualTakedownGrab.IsActive)
+            {
                 Reset();
                 return;
             }
@@ -377,6 +422,9 @@ public sealed unsafe class BatarangHandThrow : Script
         {
             _focusPoint = ResolveAim(pawn, batarang, hand.Units, eye, gaze, out _focusTarget, "", out _);
             if (!IsLiveAimTarget(_focusTarget)) _focusTarget = null;
+            float aimDistance = Vector3.Distance(eye, _focusPoint);
+            _reticleDepth = _focusTarget == null && !stockLocked
+                ? ReticleSurfaceDepth(pawn, eye, gaze, aimDistance, hand.Units) : aimDistance;
             _focusTick = now;
         }
 
@@ -387,8 +435,24 @@ public sealed unsafe class BatarangHandThrow : Script
 
         _focusPawn = pawn.Ptr;
         _focusGadget = batarang.Ptr;
-        Vector3 free = eye + gaze * Vector3.Distance(eye, point);
+        Vector3 free = eye + gaze * (target != null ? Vector3.Distance(eye, point) : _reticleDepth);
         _publishReticle(pawn.Ptr, target?.Ptr ?? 0, point.X, point.Y, point.Z, free.X, free.Y, free.Z);
+    }
+
+    private static float ReticleSurfaceDepth(RPawnPlayer pawn, Vector3 eye, Vector3 gaze, float far, float units)
+    {
+        // Use the native gadget's solid-world test, including surfaces inside the throw's minimum range.
+        const float NearMetres = .10f;
+        float near = NearMetres * units;
+        Vector3 start = eye + gaze * near;
+        if (far <= near || GadgetPoseOverride.SolidAimPathClear(pawn, start, eye + gaze * far)) return far;
+        for (int i = 0; i < 14; i++)
+        {
+            float mid = (near + far) * .5f;
+            if (GadgetPoseOverride.SolidAimPathClear(pawn, start, eye + gaze * mid)) near = mid;
+            else far = mid;
+        }
+        return far;
     }
 
     private static bool IsLiveAimTarget(Actor? target) => target is { IsValid: true, bDeleteMe: false } &&
@@ -436,17 +500,29 @@ public sealed unsafe class BatarangHandThrow : Script
         switch (hand.Phase)
         {
             case Phase.Idle:
-                if (!pressed) break;
+                if (!pressed) { hand.ChestReadyUntil = 0; break; }
                 if (_variantThrow != null) { hand.Phase = Phase.Blocked; break; }
-                if (inChest && _equipped == null && BatarangReady(batarang))
+                bool available = BatarangReady(batarang) || (PlayableCharacterProfile.Family != 0 &&
+                    pc.GetCurrentGadget() == batarang && batarang.IsGadgetAttachedToHand() &&
+                    !pc.bAimingWithBatarang && !batarang.bAiming);
+                if (inChest && _equipped == null && available)
                 {
+                    hand.ChestReadyUntil = 0;
                     hand.Phase = Phase.Drawn;
                     hand.DrawLocal = local;
                     hand.DrawTick = now;
                     Write($"draw side={side} chest={V(chestOffset * 100)}cm grip={fingers.Grip:F2}");
                     Equip(pawn, batarang, side);
+                    hand.RetryAttachAt = now + 120;
                     _triggerDown = _readTrigger != null && _readTrigger(side) != 0;
                     _triggerPressed = 0;
+                }
+                else if (PlayableCharacterProfile.Family != 0 && tracked && haveChest && _equipped == null &&
+                    (inChest || (MathF.Abs(chestOffset.Z) <= ChestHalfHeight + .04f &&
+                        new Vector2(chestOffset.X, chestOffset.Y).LengthSquared() <= (ChestRadius + .05f) * (ChestRadius + .05f))) &&
+                    (hand.ChestReadyUntil == 0 || now < hand.ChestReadyUntil))
+                {
+                    if (hand.ChestReadyUntil == 0) hand.ChestReadyUntil = now + (inChest ? 450 : 180);
                 }
                 else
                 {
@@ -458,7 +534,7 @@ public sealed unsafe class BatarangHandThrow : Script
                 }
                 break;
             case Phase.Blocked:
-                if (!pressed) hand.Phase = Phase.Idle;
+                if (!pressed) { hand.ChestReadyUntil = 0; hand.Phase = Phase.Idle; }
                 break;
             case Phase.Drawn:
                 if (_equipped is not { IsValid: true } heldBatarang ||
@@ -470,6 +546,12 @@ public sealed unsafe class BatarangHandThrow : Script
                 }
                 if (pressed)
                 {
+                    if (PlayableCharacterProfile.Family != 0 && now >= hand.RetryAttachAt &&
+                        now - hand.DrawTick < 450 && !heldBatarang.IsGadgetAttachedToHand())
+                    {
+                        hand.RetryAttachAt = now + 150;
+                        heldBatarang.AttachToHand(GadgetPoseOverride.EquipBone(pawn, (int)side));
+                    }
                     UpdateVariant(pawn, batarang, heldBatarang, side, now);
                     if (_equipped is RBatarang_MultiTarget { IsValid: true } multi && tracked &&
                         !pc.bCinematicMode && pawn.DrivenVehicle == null && pawn.Health > 0)
@@ -538,9 +620,11 @@ public sealed unsafe class BatarangHandThrow : Script
             _swapTo = NextVariant(pawn, regular, held);
             if (_swapTo != null)
             {
+                ClearSwapPose();
+                _swapMesh = pawn.Mesh?.Ptr ?? 0;
+                _swapSide = side;
                 _swapStarted = now;
                 _swapChanged = false;
-                ClearSwapPose();
             }
         }
         if (!down) _triggerPressed = 0;
@@ -566,10 +650,11 @@ public sealed unsafe class BatarangHandThrow : Script
             _swapChanged = true;
             held = next;
         }
-        float fraction = Math.Clamp(elapsed / (float)SwapHalfMs, 0, 2);
-        float dip = 1f - MathF.Abs(fraction - 1f);
-        ApplySwapDip(pawn, held, side, dip * dip * (3f - 2f * dip));
-        if (fraction >= 2)
+        float dip = SwapDipAmount(elapsed);
+        bool wristDriving = _swapWristAppliedAt >= _swapStarted &&
+            now - _swapWristAppliedAt is >= 0 and <= 50;
+        ApplySwapDip(pawn, held, side, dip * (wristDriving ? 1f - SwapWristShare : 1f));
+        if (elapsed >= SwapHalfMs * 2)
         {
             _swapStarted = 0;
             _swapTo = null;
@@ -719,6 +804,8 @@ public sealed unsafe class BatarangHandThrow : Script
         _swapPartCount = 0;
         _swapPoseGadget = 0;
         _swapGripPivot = null;
+        _swapMesh = 0;
+        _swapWristAppliedAt = 0;
     }
 
     private void ApplySwapDip(RPawnPlayer pawn, RBatarang held, uint side, float amount)
@@ -772,6 +859,12 @@ public sealed unsafe class BatarangHandThrow : Script
         var grip = (mesh.GetBoneLocation(thumb) + mesh.GetBoneLocation(index)) * .5f;
         mesh.TransformToBoneSpace(handBone, grip, default, out var local, out _);
         return float.IsFinite(local.LengthSquared()) && local.LengthSquared() < 400f ? local : fallback;
+    }
+
+    private static float SwapDipAmount(long elapsed)
+    {
+        float dip = 1f - MathF.Abs(Math.Clamp(elapsed / (float)SwapHalfMs, 0f, 2f) - 1f);
+        return dip * dip * (3f - 2f * dip);
     }
 
     private static Quaternion SwapDipRotation(uint side, float amount)

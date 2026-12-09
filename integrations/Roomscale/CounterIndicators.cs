@@ -40,6 +40,12 @@ public sealed unsafe class CounterIndicators : Script
     internal const int CuePunchRingAnim = 61;    // Rotating/breathing thin ring + shimmer cross overlay
     internal const int CueBatclawCable = 62;     // Braided steel Batclaw grappling cable
     internal const int CueBatclawPullArrow = 63; // Flat 3D cyan Arkham Shadow Pull-Back arrow on top of Batclaw
+    internal const int CueGrabBreakArc = 64;     // Arkham Shadow-style golden curved both-arms side-arc breakout cue
+    internal const int CueDualGrabBorder = 65;   // Arkham Shadow StealthTakedown bat-wing cyan border ring for Dual Grab
+    internal const int CueDualGrabHand = 66;     // Arkham Shadow Pull_Hand (Fill+Outline+Glow+Shadow) for open-hand reach
+    internal const int CueDualLiftUp = 67;       // Dual-hand upward lift chevrons + gripping hands for Team Takedown trigger
+    internal const int CueBeatdownRing = 68;     // Arkham Shadow Beatdown outer double ring + inner thin ring (fill-up phase)
+    internal const int CueBeatdownFill = 69;     // Arkham Shadow Beatdown expanding golden center fill disc
 
     internal const int HitStyleNormal = 0;
     internal const int HitStyleCritical = 1;
@@ -72,6 +78,78 @@ public sealed unsafe class CounterIndicators : Script
     private static Vector3 batclawCableStart;
     private static Vector3 batclawCableEnd;
 
+    // Tunable Arkham Shadow 1-to-1 Hammer-Down (Batclaw Slam) indicator placement & scale
+    private const float HammerDownSizeMult = 1.05f;
+    private const float HammerDownBoneOffsetZ = 4f;
+    private const float HammerDownTowardEyeOffset = 18f;
+    private const float HammerDownMaxReach = 74f;
+
+    // Tunable Arkham Shadow 1-to-1 Beatdown fill-up & countdown indicator scale & animation
+    private const float BeatdownSizeMult = 1.55f;
+    private const float BeatdownOverlaySpinSpeed = 0.0068f;
+
+    // Tunable Enemy Grab Break-Free (both-arms side-arc shake) indicator placement & motion
+    private const float GrabBreakForwardUu = 78f;
+    private const float GrabBreakVerticalOffsetUu = -7f;
+    private const float GrabBreakHalfSizeUu = 16.5f;
+    private const float GrabBreakRockAmplitudeUu = 3.2f;
+    private const float GrabBreakRockAngleRad = 0.085f;
+
+    private static bool grabBreakActive;
+    private static int grabBreakLastDir;
+    private static long grabBreakLastImpulseAt;
+
+    // Tunable Dual / Batmobile Takedown Grab & Upward Lift indicator spatial offsets
+    private const float DualGrabVerticalOffsetUu = 20f;
+    private const float DualGrabTowardEyeUu = 26f;
+    private const float DualGrabBorderSizeMult = 1.24f;
+    private const float DualGrabHandSizeMult = 0.62f;
+    private const float DualGrabHandSpreadUu = 8.4f;
+    private const float DualGrabHandDropUu = 2.6f;
+    private const float DualGrabHandInwardPulseUu = 1.2f;
+    private const float DualLiftVerticalOffsetUu = 36f;
+    private const float DualLiftTowardEyeUu = 26f;
+    private const float DualLiftMaxReachUu = 62f;
+    private const float DualLiftSizeMult = 1.32f;
+    private const float DualLiftCycleRiseUu = 7.5f;
+    private const float DualLiftProgressRiseUu = 11.0f;
+
+    // Tunable Arkham Shadow Combat Ground Takedown indicator placement, scale, and pulse
+    private const float GroundReticleTowardEyeUu = 18f;
+    private const float GroundReticleRingSizeMult = 1.06f;
+    private const float GroundReticleFistSizeMult = 1.00f;
+    private const float GroundMultiTowardEyeUu = 14f;
+    private const float GroundMultiMaxReachUu = 64f;
+    private const float GroundMultiSizeMult = 1.48f;
+    private const float GroundHammerTowardEyeUu = 14f;
+    private const float GroundHammerMaxReachUu = 64f;
+    private const float GroundHammerSizeMult = 1.12f;
+    private const float GroundHammerPulseDropUu = 4.5f;
+    private const float GroundHammerLatchedScale = 0.82f;
+
+    private static bool dualGrabReady;
+    private static bool dualGrabHolding;
+    private static RPawnVillain? dualGrabTarget;
+    private static float dualLiftProgress;
+    private static float dualStickBreakProgress;
+
+    internal static void SetDualTakedownCue(bool ready, bool holding, RPawnVillain? target,
+        float liftProgress, float stickBreakProgress)
+    {
+        dualGrabReady = ready;
+        dualGrabHolding = holding;
+        dualGrabTarget = target;
+        dualLiftProgress = Math.Clamp(liftProgress, 0f, 1f);
+        dualStickBreakProgress = Math.Clamp(stickBreakProgress, 0f, 1f);
+    }
+
+    internal static void SetGrabBreakCue(bool active, int lastDir, long lastImpulseAt)
+    {
+        grabBreakActive = active;
+        grabBreakLastDir = lastDir;
+        grabBreakLastImpulseAt = lastImpulseAt;
+    }
+
     internal static void SetBatclawVisual(bool cableActive, bool showPullOnHand, Vector3 startWorld, Vector3 endWorld,
         bool drawFallbackCable = true)
     {
@@ -97,6 +175,30 @@ public sealed unsafe class CounterIndicators : Script
         hitStyle = style;
     }
 
+    internal static void TriggerHitFlash(Vector3 contact, Vector3 swingDir, long startedAt, long durationMs, int style)
+    {
+        hitPoint = contact;
+        hitDirection = swingDir;
+        hitStartedAt = startedAt;
+        hitDurationMs = durationMs;
+        hitStyle = style;
+    }
+
+    internal static void ClearStandingPrompts()
+    {
+        reticleTarget = null;
+        strikeTarget = null;
+        activeStep = default;
+        batclawCableActive = false;
+        batclawShowPullOnHand = false;
+        grabBreakActive = false;
+        dualGrabReady = false;
+        dualGrabHolding = false;
+        dualGrabTarget = null;
+        dualLiftProgress = 0f;
+        dualStickBreakProgress = 0f;
+    }
+
     internal static void ClearCombatCues()
     {
         reticleTarget = null;
@@ -107,6 +209,12 @@ public sealed unsafe class CounterIndicators : Script
         hitStyle = 0;
         batclawCableActive = false;
         batclawShowPullOnHand = false;
+        grabBreakActive = false;
+        dualGrabReady = false;
+        dualGrabHolding = false;
+        dualGrabTarget = null;
+        dualLiftProgress = 0f;
+        dualStickBreakProgress = 0f;
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -131,12 +239,22 @@ public sealed unsafe class CounterIndicators : Script
     private nint _stableTargetPtr;
     private Vector3 _stableAnchor;
     private Vector3 _stableRight;
+    private nint _beatdownTargetPtr;
+    private int _beatdownLastRemaining;
+    private float _beatdownFillFrom;
+    private float _beatdownFillTo;
+    private long _beatdownFillChangedAt;
 
     private void Clear()
     {
         if (_publish != null && _hadCue) _publish(null, 0);
         _hadCue = false;
         _stableTargetPtr = 0;
+        _beatdownTargetPtr = 0;
+        _beatdownLastRemaining = 0;
+        _beatdownFillFrom = 0f;
+        _beatdownFillTo = 0f;
+        _beatdownFillChangedAt = 0;
     }
 
     public override void OnTick()
@@ -150,9 +268,9 @@ public sealed unsafe class CounterIndicators : Script
         }
         try
         {
-            if (_controller is not { IsValid: true, bCinematicMode: false, Pawn: RPawnPlayerBm player } ||
+            if (_controller is not { IsValid: true, bCinematicMode: false, Pawn: RPawnPlayer player } ||
                 _controller.IsPaused() || !player.IsValid || player.Health <= 0 ||
-                (player.Physics != Actor.EPhysics.PHYS_Walking && !MotionCombat.IsAerialVaulting) ||
+                (player.Physics != Actor.EPhysics.PHYS_Walking && !MotionCombat.IsAerialVaulting && !EnemyGrabHandler.IsPlayerGrabbed && !DualTakedownGrab.IsActive && !GroundTakedownController.IsActive) ||
                 player.CombatManager is not { IsValid: true } manager)
             { Clear(); return; }
 
@@ -180,6 +298,18 @@ public sealed unsafe class CounterIndicators : Script
                 var enemy = combatants[i].Pawn;
                 if (enemy is not { IsValid: true } || enemy.Health <= 0) continue;
                 int cueKind = ClassifyThreatCue(enemy, player);
+                if (WorldIndicatorCapture.Sampling && (cueKind >= 0 || enemy.bAttackingPSActive))
+                {
+                    var headFx = enemy.HeadPSC;
+                    uint flags = (uint)(cueKind + 1) | (enemy.bAttackingPSActive ? 0x100u : 0u);
+                    if (headFx is { IsValid: true })
+                        flags |= 0x200u | (headFx.bIsActive ? 0x400u : 0u) | (headFx.HiddenGame ? 0x800u : 0u);
+                    var actualForward = _controller.PlayerCamera is R3rdPersonCamera { IsValid: true } camera
+                        ? camera.ActualCameraRotation.ToDirection() : Vector3.Zero;
+                    WorldIndicatorCapture.Record("attack", enemy.Ptr,
+                        flags, enemy.Location, enemy.Location + Vector3.UnitZ * (enemy.BaseEyeHeight + 28f),
+                        fwdNorm, actualForward, _controller.Rotation.ToDirection());
+                }
                 if (cueKind < 0) continue;
 
                 Vector3 aboveHead = enemy.Location + Vector3.UnitZ * (enemy.BaseEyeHeight + 28f);
@@ -226,7 +356,10 @@ public sealed unsafe class CounterIndicators : Script
             }
 
             // 2. 1-to-1 Arkham Shadow Punch-To Reticle: rotating 3-arc hollow tech ring + STATIC upright center fist!
+            //    Suppressed on a target currently showing the Dual / Batmobile Takedown open-hand Pull_Hand indicator.
+            bool showDualGrabOnReticle = dualGrabReady && !dualGrabHolding && IsStandingTarget(dualGrabTarget);
             if (count < MaxCues && !BatarangHandThrow.OwnsCombatReticle && IsStandingTarget(reticleTarget) &&
+                !(showDualGrabOnReticle && reticleTarget!.Ptr == dualGrabTarget!.Ptr) &&
                 (strikeTarget == null || activeStep.Prompt == StrikePrompt.None || reticleTarget!.Ptr != strikeTarget.Ptr))
             {
                 float pulse = 1.0f + 0.04f * MathF.Sin(now * 0.007f);
@@ -236,6 +369,61 @@ public sealed unsafe class CounterIndicators : Script
                 AddWorldQuad(corners, ref count, eye, forward, chest, CueReticlePunchTo, 1.08f * pulse, rot);
                 if (count < MaxCues)
                     AddWorldQuad(corners, ref count, eye, forward, chest, CueHitFlash, 1.02f * pulse, 0f);
+            }
+
+            // 2.1. Grounded Enemy Punch-To Reticle (Arkham Shadow Ground Takedown acquisition prompt on floored enemy)
+            if (!GroundTakedownController.IsActive && count < MaxCues && !BatarangHandThrow.OwnsCombatReticle &&
+                !IsStandingTarget(reticleTarget) && !showDualGrabOnReticle &&
+                GroundTakedownController.FloorReticleTarget is { IsValid: true, bDeleteMe: false, Health: > 0 } floorTarget &&
+                floorTarget.IsFloorStrikeable())
+            {
+                float pulse = 1.0f + 0.04f * MathF.Sin(now * 0.007f);
+                float rot = (now % 100000L) * 0.0014f;
+                Vector3 chestBone = GroundTakedownController.SampleEnemyChestWorld(floorTarget);
+                Vector3 towardEye = TowardEyeHorizontal(eye, chestBone);
+                Vector3 reticlePos = chestBone + towardEye * GroundReticleTowardEyeUu;
+                AddWorldQuad(corners, ref count, eye, forward, reticlePos, CueReticlePunchTo, GroundReticleRingSizeMult * pulse, rot);
+                if (count < MaxCues)
+                    AddWorldQuad(corners, ref count, eye, forward, reticlePos, CueHitFlash, GroundReticleFistSizeMult * pulse, 0f);
+            }
+
+            // 2.2. Dual / Batmobile Takedown Predator-Style Reach Indicator (exact Arkham Shadow StealthTakedown arc + open hands)
+            if (showDualGrabOnReticle && count < MaxCues)
+            {
+                float pulse = 1.0f + 0.04f * MathF.Sin(now * 0.008f);
+                float inwardWave = 0.5f + 0.5f * MathF.Sin(now * 0.009f);
+                Vector3 towardEye = TowardEyeHorizontal(eye, dualGrabTarget!.Location);
+                Vector3 center = dualGrabTarget.Location + Vector3.UnitZ * DualGrabVerticalOffsetUu + towardEye * DualGrabTowardEyeUu;
+                // Keep top/bottom open-arc ring upright (angle = 0) matching Arkham Shadow's Stealth Takedown reticle.
+                AddWorldQuad(corners, ref count, eye, forward, center, CueDualGrabBorder, DualGrabBorderSizeMult * pulse, 0f);
+                if (count + 2 <= MaxCues && CounterCueGeometry.TryPlace(eye, forward, center,
+                    out var placedCenter, out var across, out var axis, out var baseSize) &&
+                    Vector3.DistanceSquared(placedCenter, center) <= 1f)
+                {
+                    float scaleFactor = baseSize / 16f;
+                    float spread = MathF.Max(4f, DualGrabHandSpreadUu - inwardWave * DualGrabHandInwardPulseUu) * scaleFactor;
+                    float drop = DualGrabHandDropUu * scaleFactor;
+                    float handHalfSize = baseSize * DualGrabHandSizeMult * (1.0f + 0.03f * inwardWave);
+                    Vector3 handCenter = placedCenter - axis * drop;
+                    // Left open hand (mirrored via -across) and right open hand (+across) tucked inside the open-arc ring
+                    WriteQuad(corners + count++ * 13, handCenter - across * spread, -across, axis, handHalfSize, CueDualGrabHand);
+                    WriteQuad(corners + count++ * 13, handCenter + across * spread, across, axis, handHalfSize, CueDualGrabHand);
+                }
+            }
+
+            // 2.3. Dual / Batmobile Takedown Upward Lift Indicator (while holding enemy's shoulders from the front)
+            if (dualGrabHolding && IsStandingTarget(dualGrabTarget) && count < MaxCues)
+            {
+                float cycle = (now % 760L) / 760f;
+                float smoothCycle = cycle * cycle * (3f - 2f * cycle);
+                float pulse = (1.0f + 0.08f * MathF.Sin(cycle * MathF.PI) + 0.22f * dualLiftProgress) *
+                    (1.0f - 0.18f * dualStickBreakProgress);
+                Vector3 towardEye = TowardEyeHorizontal(eye, dualGrabTarget!.Location);
+                Vector3 liftRaw = dualGrabTarget.Location
+                    + Vector3.UnitZ * (DualLiftVerticalOffsetUu + smoothCycle * DualLiftCycleRiseUu + dualLiftProgress * DualLiftProgressRiseUu)
+                    + towardEye * DualLiftTowardEyeUu;
+                Vector3 liftPos = FreeflowContact.ProjectWidgetToReach(eye, liftRaw, DualLiftMaxReachUu);
+                AddWorldQuad(corners, ref count, eye, forward, liftPos, CueDualLiftUp, DualLiftSizeMult * pulse, 0f);
             }
 
             // 2.5. Batclaw 3D braided steel cable (2 perpendicular ribbons for full 3D cylinder visibility!)
@@ -273,8 +461,89 @@ public sealed unsafe class CounterIndicators : Script
                 }
             }
 
+            // 2.7. Enemy Grab Break-Free indicator (both-arms side-arc shake, Arkham Shadow golden style)
+            if (grabBreakActive && count < MaxCues)
+            {
+                float wave = MathF.Sin(now * 0.011f);
+                long impulseAge = now - grabBreakLastImpulseAt;
+                float impulsePop = (grabBreakLastImpulseAt != 0 && impulseAge >= 0 && impulseAge < 160)
+                    ? 1f - impulseAge / 160f
+                    : 0f;
+                float pulse = 1.0f + 0.06f * MathF.Abs(wave) + 0.24f * impulsePop;
+                float rockShift = wave * GrabBreakRockAmplitudeUu + grabBreakLastDir * (impulsePop * 4.5f);
+                float rockAngle = -wave * GrabBreakRockAngleRad;
+                float c = MathF.Cos(rockAngle), s = MathF.Sin(rockAngle);
+                Vector3 arcAcross = viewRight * c + viewUp * s;
+                Vector3 arcUp = -viewRight * s + viewUp * c;
+                Vector3 center = eye + fwdNorm * GrabBreakForwardUu + viewUp * GrabBreakVerticalOffsetUu + viewRight * rockShift;
+                WriteQuad(corners + count * 13, center, arcAcross, arcUp, GrabBreakHalfSizeUu * pulse, CueGrabBreakArc);
+                ++count;
+            }
+
+            // 2.8. Arkham Shadow Combat Ground Takedown active cues:
+            //      - 5 -> 4 -> 3 -> 2 -> 1 MultiPunch countdown over the downed enemy's head
+            //      - Two mirrored downward Hammer cues (Left +170 deg roll, Right -170 deg roll) with independent offsets
+            if (GroundTakedownController.IsActive &&
+                GroundTakedownController.ActiveTarget is { IsValid: true, bDeleteMe: false } gtTarget &&
+                count < MaxCues)
+            {
+                Vector3 headWorld = GroundTakedownController.SampleEnemyHeadWorld(gtTarget);
+                Vector3 comboFwd = GroundTakedownController.ActiveComboForward;
+                Vector3 comboRight = GroundTakedownController.ActiveComboRight;
+
+                if (GroundTakedownController.MultiPromptVisible && GroundTakedownController.RemainingHits > 0)
+                {
+                    int rem = Math.Clamp(GroundTakedownController.RemainingHits, 1, 5);
+                    int cueKind = CueFlurry5 + (5 - rem);
+                    float scale = FreeflowContact.PromptScale(now - GroundTakedownController.PromptShownAt);
+                    float hitBounce = FreeflowContact.BeatdownHitPulse(now - GroundTakedownController.LastHitAt);
+                    float sizeMult = GroundMultiSizeMult * scale * hitBounce;
+                    Vector3 rawPos = GroundTakedownMath.ComputeMultiPunchWidgetWorld(headWorld, comboFwd, comboRight);
+                    Vector3 towardEye = TowardEyeHorizontal(eye, rawPos);
+                    Vector3 multiPos = FreeflowContact.ProjectWidgetToReach(eye, rawPos + towardEye * GroundMultiTowardEyeUu, GroundMultiMaxReachUu);
+                    MotionCombat.ActivePromptWorldPos = multiPos;
+                    MotionCombat.HasActivePromptPos = true;
+                    AddGroundWorldQuad(corners, ref count, eye, forward, multiPos, cueKind, sizeMult, 0f);
+                    if (count < MaxCues)
+                    {
+                        float spin = (now % 100000L) * 0.0068f;
+                        float breathe = 0.90f + 0.14f * MathF.Sin(now * 0.011f);
+                        AddGroundWorldQuad(corners, ref count, eye, forward, multiPos, CuePunchRingAnim, sizeMult * breathe, spin);
+                    }
+                }
+                else if (GroundTakedownController.CurrentPhase == GroundTakedownPhase.DualHammer)
+                {
+                    float cycle = ((now - GroundTakedownController.PromptShownAt) % 560L) / 560f;
+                    if (cycle < 0f) cycle += 1f;
+                    float arrowPulse = 1.0f + 0.06f * MathF.Sin(cycle * MathF.PI);
+                    float popScale = FreeflowContact.PromptScale(now - GroundTakedownController.PromptShownAt);
+                    Vector3 dropOffset = -Vector3.UnitZ * (cycle * GroundHammerPulseDropUu);
+
+                    Vector3 leftRaw = GroundTakedownMath.ComputeHammerWidgetWorld(false, headWorld, comboFwd, comboRight) + dropOffset;
+                    Vector3 leftPos = FreeflowContact.ProjectWidgetToReach(eye,
+                        leftRaw + TowardEyeHorizontal(eye, leftRaw) * GroundHammerTowardEyeUu, GroundHammerMaxReachUu);
+                    float leftScale = GroundHammerSizeMult * popScale * arrowPulse *
+                        (GroundTakedownController.LeftHammerLatched ? GroundHammerLatchedScale : 1f);
+                    float leftTilt = GroundTakedownMath.HammerRollToDownwardTiltRad(GroundTakedownMath.LeftHammerCueRollDeg);
+                    AddGroundWorldQuad(corners, ref count, eye, forward, leftPos, CueSwingDown, leftScale, leftTilt, mirrorHorizontal: false);
+
+                    if (count < MaxCues)
+                    {
+                        Vector3 rightRaw = GroundTakedownMath.ComputeHammerWidgetWorld(true, headWorld, comboFwd, comboRight) + dropOffset;
+                        Vector3 rightPos = FreeflowContact.ProjectWidgetToReach(eye,
+                            rightRaw + TowardEyeHorizontal(eye, rightRaw) * GroundHammerTowardEyeUu, GroundHammerMaxReachUu);
+                        float rightScale = GroundHammerSizeMult * popScale * arrowPulse *
+                            (GroundTakedownController.RightHammerLatched ? GroundHammerLatchedScale : 1f);
+                        float rightTilt = GroundTakedownMath.HammerRollToDownwardTiltRad(GroundTakedownMath.RightHammerCueRollDeg);
+                        AddGroundWorldQuad(corners, ref count, eye, forward, rightPos, CueSwingDown, rightScale, rightTilt, mirrorHorizontal: true);
+                    }
+                }
+            }
+
             // 3. Active Arkham Shadow multi-layer animated rhythm prompt anchored STABLY in world space!
-            if (count < MaxCues && IsPromptTargetValid(strikeTarget, activeStep.Prompt) &&
+            bool dualOwnsStrikeTarget = (showDualGrabOnReticle || dualGrabHolding) &&
+                dualGrabTarget != null && strikeTarget != null && strikeTarget.Ptr == dualGrabTarget.Ptr;
+            if (count < MaxCues && !dualOwnsStrikeTarget && IsPromptTargetValid(strikeTarget, activeStep.Prompt) &&
                 activeStep.Prompt != StrikePrompt.None && activeStep.Prompt != StrikePrompt.BatclawPull)
             {
                 var target = strikeTarget!;
@@ -323,7 +592,9 @@ public sealed unsafe class CounterIndicators : Script
                 if (sweepPhase < 0f) sweepPhase += 1f;
                 float sweep = sweepPhase - 0.5f;
                 float arrowPulse = 1.0f + 0.06f * MathF.Sin(sweepPhase * MathF.PI);
-                Vector3 promptPos = PromptWorldPosition(_stableAnchor, eye, targetRight, activeStep, sweep);
+                Vector3 promptPos = activeStep.Prompt == StrikePrompt.HammerDown
+                    ? HammerDownWorldPosition(target, _stableAnchor, eye, sweep)
+                    : PromptWorldPosition(_stableAnchor, eye, targetRight, activeStep, sweep);
                 MotionCombat.ActivePromptWorldPos = promptPos;
                 MotionCombat.HasActivePromptPos = true;
 
@@ -350,7 +621,7 @@ public sealed unsafe class CounterIndicators : Script
                         break;
                     case StrikePrompt.HammerDown:
                         promptKind = CueSwingDown;
-                        sizeMult = 1.44f * scale * arrowPulse;
+                        sizeMult = HammerDownSizeMult * scale * arrowPulse;
                         break;
                     case StrikePrompt.DiagUpRight:
                         // Diagonal ↗ (up-right 45 deg, matching Arkham Shadow diagonal swipe!)
@@ -384,19 +655,64 @@ public sealed unsafe class CounterIndicators : Script
                         overlaySpinSpeed = 0.0055f;
                         break;
                     case StrikePrompt.Flurry:
-                        int rem = Math.Clamp(activeStep.FlurryRemaining, 1, 5);
-                        promptKind = CueFlurry5 + (5 - rem);
                         // 1-to-1 Arkham Shadow Beatdown: 1.5x scale + 0.10s elastic hit-pulse bounce on every punch!
+                        // Fill-up phase (hits 1..4): golden center disc expands progressively inside the concentric ring;
+                        // Countdown phase (4->3->2->1): full luminous golden fill behind the countdown numeral!
                         float hitBounce = FreeflowContact.BeatdownHitPulse(now - hitStartedAt);
-                        sizeMult = 1.55f * scale * hitBounce;
+                        sizeMult = BeatdownSizeMult * scale * hitBounce;
+                        float targetFill = FreeflowContact.BeatdownFillTargetScale(activeStep);
+                        bool hasFillPhase = targetFill > 0f;
+                        bool inFillPhase = hasFillPhase && activeStep.FlurryRemaining > activeStep.FlurryCountdownStart;
+                        if (hasFillPhase)
+                        {
+                            if (_beatdownTargetPtr != target.Ptr)
+                            {
+                                _beatdownTargetPtr = target.Ptr;
+                                _beatdownLastRemaining = activeStep.FlurryRemaining;
+                                _beatdownFillFrom = targetFill;
+                                _beatdownFillTo = targetFill;
+                                _beatdownFillChangedAt = now;
+                            }
+                            else if (_beatdownLastRemaining != activeStep.FlurryRemaining)
+                            {
+                                _beatdownFillFrom = FreeflowContact.BeatdownFillAnimatedScale(
+                                    _beatdownFillFrom, _beatdownFillTo, now - _beatdownFillChangedAt);
+                                _beatdownFillTo = targetFill;
+                                _beatdownLastRemaining = activeStep.FlurryRemaining;
+                                _beatdownFillChangedAt = now;
+                            }
+                            float fillScale = FreeflowContact.BeatdownFillAnimatedScale(
+                                _beatdownFillFrom, _beatdownFillTo, now - _beatdownFillChangedAt);
+                            if (fillScale > 0.01f && count < MaxCues)
+                                AddWorldQuad(corners, ref count, eye, forward, promptPos, CueBeatdownFill, sizeMult * fillScale, 0f);
+                        }
+                        else
+                        {
+                            _beatdownTargetPtr = 0;
+                            _beatdownLastRemaining = 0;
+                        }
+                        if (inFillPhase)
+                        {
+                            promptKind = CueBeatdownRing;
+                        }
+                        else
+                        {
+                            int rem = Math.Clamp(activeStep.FlurryRemaining, 1, 5);
+                            promptKind = CueFlurry5 + (5 - rem);
+                        }
                         addAnimOverlay = true;
-                        overlaySpinSpeed = 0.0068f;
+                        overlaySpinSpeed = BeatdownOverlaySpinSpeed;
                         break;
                     default:
                         promptKind = CuePunchRing;
                         sizeMult = 1.28f * scale;
                         addAnimOverlay = true;
                         break;
+                }
+                if (activeStep.Prompt != StrikePrompt.Flurry)
+                {
+                    _beatdownTargetPtr = 0;
+                    _beatdownLastRemaining = 0;
                 }
                 AddWorldQuad(corners, ref count, eye, forward, promptPos, promptKind, sizeMult, promptAngleRad);
                 if (addAnimOverlay && count < MaxCues)
@@ -406,9 +722,11 @@ public sealed unsafe class CounterIndicators : Script
                     AddWorldQuad(corners, ref count, eye, forward, promptPos, CuePunchRingAnim, sizeMult * breathe, spin);
                 }
             }
-            else
+            else if (!GroundTakedownController.IsActive)
             {
                 _stableTargetPtr = 0;
+                _beatdownTargetPtr = 0;
+                _beatdownLastRemaining = 0;
                 MotionCombat.HasActivePromptPos = false;
             }
 
@@ -482,6 +800,33 @@ public sealed unsafe class CounterIndicators : Script
         return d.LengthSquared() > 1f ? Vector3.Normalize(d) : Vector3.UnitX;
     }
 
+    private static Vector3 HammerDownWorldPosition(RPawnVillain target, Vector3 fallbackAnchor, Vector3 eye, float wave)
+    {
+        // Anchor directly over the tilted enemy's upper chest / sternum (Bip01_Spine2, 1-to-1 Arkham Shadow).
+        Vector3 bonePos = fallbackAnchor + Vector3.UnitZ * 44f;
+        if (target.Mesh is { IsValid: true } mesh)
+        {
+            try
+            {
+                Vector3 chest = mesh.GetBoneLocation(new FName("Bip01_Spine2"), 0);
+                if (float.IsFinite(chest.X) && chest.LengthSquared() > 1f)
+                {
+                    bonePos = chest + Vector3.UnitZ * HammerDownBoneOffsetZ;
+                }
+                else
+                {
+                    Vector3 neck = mesh.GetBoneLocation(new FName("Bip01_Neck"), 0);
+                    if (float.IsFinite(neck.X) && neck.LengthSquared() > 1f)
+                        bonePos = neck - Vector3.UnitZ * 8f;
+                }
+            }
+            catch (Exception) { }
+        }
+        Vector3 towardEye = TowardEyeHorizontal(eye, bonePos);
+        Vector3 rawAnchor = bonePos + towardEye * HammerDownTowardEyeOffset - Vector3.UnitZ * (wave * 3.5f);
+        return FreeflowContact.ProjectWidgetToReach(eye, rawAnchor, HammerDownMaxReach);
+    }
+
     private static Vector3 PromptWorldPosition(Vector3 anchor, Vector3 eye, Vector3 targetRight,
         ComboPromptStep step, float wave)
     {
@@ -526,7 +871,7 @@ public sealed unsafe class CounterIndicators : Script
         enemy is { IsValid: true, bDeleteMe: false, Health: > 0 } &&
         !EnemyAnimPlayer.IsKoPending(enemy) &&
         (prompt == StrikePrompt.HammerDown
-            ? (enemy.Physics == Actor.EPhysics.PHYS_Walking || enemy.Physics == Actor.EPhysics.PHYS_Falling)
+            ? (enemy.Physics == Actor.EPhysics.PHYS_Walking || enemy.Physics == Actor.EPhysics.PHYS_Falling || enemy.Physics == Actor.EPhysics.PHYS_None)
             : (enemy.Physics == Actor.EPhysics.PHYS_Walking &&
                !enemy.IsIncapacitated() && !enemy.IsFloorStrikeable() && !enemy.IsFloorPickupable()));
 
@@ -542,10 +887,10 @@ public sealed unsafe class CounterIndicators : Script
         _ => anchor + Vector3.UnitZ * 24f,
     };
 
-    internal static bool Eligible(RPawnVillain enemy, RPawnPlayerBm player)
+    internal static bool Eligible(RPawnVillain enemy, RPawnPlayer player)
     {
         var move = enemy.CombatMove;
-        if (move is not { IsValid: true }) return false;
+        if (move is not { IsValid: true } || ShadowEnemyAi.IsDefended(enemy.Ptr)) return false;
         if (move is RCombatMove_VillainSimultaneousAttack group)
         {
             if (group.Target != player || !group.bCounterPromptOn) return false;
@@ -561,10 +906,10 @@ public sealed unsafe class CounterIndicators : Script
             attack.bCanCounter && (attack.bCounterIconOn || attack.bCounterPromptOn);
     }
 
-    private static int ClassifyThreatCue(RPawnVillain enemy, RPawnPlayerBm player)
+    private static int ClassifyThreatCue(RPawnVillain enemy, RPawnPlayer player)
     {
         var move = enemy.CombatMove;
-        if (move is not { IsValid: true }) return -1;
+        if (move is not { IsValid: true } || ShadowEnemyAi.IsDefended(enemy.Ptr)) return -1;
         if (move is RCombatMove_VillainSimultaneousAttack group)
         {
             if (group.Target != player || !group.bCounterPromptOn) return -1;
@@ -594,8 +939,41 @@ public sealed unsafe class CounterIndicators : Script
         return -1;
     }
 
+    // Wide-angle world quad placement for floor-level Ground Takedown cues (visible across full ~80 deg VR vertical FOV
+    // instead of being dropped by CounterCueGeometry's 34 deg standing-combat cone when looking down over a floored enemy).
+    private static void AddGroundWorldQuad(float* corners, ref uint count, Vector3 eye, Vector3 forward,
+        Vector3 position, int kind, float sizeMultiplier, float angleRad = 0f, bool mirrorHorizontal = false)
+    {
+        if (count >= MaxCues) return;
+        Vector3 delta = position - eye;
+        float range = delta.Length();
+        if (!float.IsFinite(range) || range < 5f || forward.LengthSquared() < 0.5f) return;
+        Vector3 fwd = Vector3.Normalize(forward);
+        float depth = Vector3.Dot(delta, fwd);
+        if (depth < 8f) return;
+        Vector3 toPos = delta / range;
+        Vector3 across = Vector3.Cross(Vector3.UnitZ, toPos);
+        if (across.LengthSquared() < 0.001f)
+            across = Vector3.Cross(Vector3.UnitZ, fwd);
+        if (across.LengthSquared() < 0.001f) return;
+        across = Vector3.Normalize(across);
+        Vector3 axis = Vector3.Normalize(Vector3.Cross(toPos, across));
+        float size = Math.Clamp(range * 0.065f, 10f, 22f);
+        if (angleRad != 0f)
+        {
+            float c = MathF.Cos(angleRad), s = MathF.Sin(angleRad);
+            Vector3 rotAcross = across * c + axis * s;
+            Vector3 rotAxis = -across * s + axis * c;
+            across = rotAcross;
+            axis = rotAxis;
+        }
+        if (mirrorHorizontal)
+            across = -across;
+        WriteQuad(corners + count++ * 13, position, across, axis, size * sizeMultiplier, kind);
+    }
+
     private static void AddWorldQuad(float* corners, ref uint count, Vector3 eye, Vector3 forward,
-        Vector3 position, int kind, float sizeMultiplier, float angleRad = 0f)
+        Vector3 position, int kind, float sizeMultiplier, float angleRad = 0f, bool mirrorHorizontal = false)
     {
         if (count >= MaxCues) return;
         if (CounterCueGeometry.TryPlace(eye, forward, position, out var center, out var across, out var axis,
@@ -609,6 +987,8 @@ public sealed unsafe class CounterIndicators : Script
                 across = rotAcross;
                 axis = rotAxis;
             }
+            if (mirrorHorizontal)
+                across = -across;
             WriteQuad(corners + count++ * 13, center, across, axis, size * sizeMultiplier, kind);
         }
     }

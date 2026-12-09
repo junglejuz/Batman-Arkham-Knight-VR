@@ -28,6 +28,19 @@ def slider_label(method_code):
     # Slider UIDs 32002–32004 map to the three readout callbacks at 32020–32022.
     instructions = '''
 getlex QName(PackageInternalNs("rs.ui"),"_UID")
+pushshort 32013
+ifne multiplier_label
+getlex QName(PackageNamespace(""),"name")
+pushstring "   "
+add
+getlocal0
+getproperty QName(PackageInternalNs("rs.ui"),"_Value")
+add
+pushstring "%"
+add
+returnvalue
+multiplier_label:
+getlex QName(PackageInternalNs("rs.ui"),"_UID")
 pushshort 32002
 subtract
 setlocal1
@@ -69,28 +82,38 @@ stock_label:
 
 
 def refresh_slider_label(method_code):
-    # The intro/outro frames also use GetLabel. Refresh the active text field
-    # after stock SetVariable, so both controller and mouse edits update it.
+    # The focused and unfocused animation frames wrap the label in another
+    # clip. Resolve the visible text field after XI_Set accepts the new value.
     instructions = '''
 getlocal0
 getproperty QName(PackageInternalNs("rs.ui"),"_Contents")
 getproperty QName(PackageNamespace(""),"Label")
+setlocal1
+getlocal1
 iffalse label_done
-getlocal0
-getproperty QName(PackageInternalNs("rs.ui"),"_Contents")
+getlocal1
 getproperty QName(PackageNamespace(""),"Label")
+iffalse text_field
+getlocal1
+getproperty QName(PackageNamespace(""),"Label")
+setlocal1
+text_field:
+getlocal1
 getproperty QName(PackageNamespace(""),"Text")
+setlocal1
+getlocal1
 iffalse label_done
-getlocal0
-getproperty QName(PackageInternalNs("rs.ui"),"_Contents")
-getproperty QName(PackageNamespace(""),"Label")
-getproperty QName(PackageNamespace(""),"Text")
+getlocal1
 getlocal0
 callproperty QName(PackageNamespace(""),"GetLabel"), 0
 setproperty QName(PackageNamespace(""),"text")
 label_done:
 '''
-    return method_code.replace('returnvoid\n', instructions + 'returnvoid\n', 1)
+    # Support rebuilding from either the stock method or a prior label patch.
+    callback = 'callpropvoid QName(PackageNamespace(""),"call"), 4\n'
+    before, after = method_code.split(callback, 1)
+    tail = after[after.index('returnvoid\n'):]
+    return before.replace('localcount 1', 'localcount 2') + callback + instructions + tail
 
 
 def main():

@@ -56,7 +56,16 @@ static_assert(sizeof(CalibratedGripPose) == 52);
 static_assert(sizeof(CalibratedGripPoseV2) == 72);
 static_assert(sizeof(CalibratedGripPoseV3) == 96);
 static_assert(sizeof(CalibratedGripPoseV4) == 108);
+struct DualHoldTuning {
+    float overallPos[3] = { 7.5f, 3.5f, 5.5f };
+    float overallRot[3] = { 0.f, 0.f, 0.f };
+    float handPos[2][3] = {};
+    float handRot[2][3] = {};
+    float standoffCm = 74.f;
+};
 }
+akvr::ik::DualHoldTuning akvr_dual_hold_tuning_get();
+void akvr_dual_hold_tuning_set(const akvr::ik::DualHoldTuning& value);
 bool akvr_arm_ik_enabled();
 void akvr_arm_ik_enable(bool value);
 bool akvr_arm_ik_drive_enabled();

@@ -61,6 +61,7 @@ add_library(akvr SHARED
     src/hudprobe.cpp
     src/hudsplit.cpp
     src/camera.cpp
+    src/world_view_trace.cpp
     src/cape_stun_skin.cpp
     src/akn_link.cpp
     src/xr.cpp

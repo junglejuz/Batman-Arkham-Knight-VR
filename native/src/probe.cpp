@@ -21,6 +21,7 @@ volatile LONG g_twMode = 2, g_twGameN = 0, g_twOtherN = 0; void* volatile g_twOt
 #include <intrin.h>
 #include <cstdio>
 #include <cstdint>
+#include <atomic>
 #include <cstring>
 #include <cmath>
 #include <vector>
@@ -35,6 +36,7 @@ volatile LONG g_twMode = 2, g_twGameN = 0, g_twOtherN = 0; void* volatile g_twOt
 #include "battle_panel.h"
 #include "../../src/hud_attachments.h"
 #include <wrl/client.h>
+#include <mutex>
 #include <optional>
 #include "dlss.h"   // DLSS D1
 #include <d3dcompiler.h>   // FLAREOFF
@@ -3825,6 +3827,8 @@ bool matches_head_eye_draw(ID3D11DeviceContext* c, const HeadEyeDraw& match)
     return true;
 }
 
+#include "playable_head_eye.inl"
+
 bool cowl_test_skip(ID3D11DeviceContext* c, UINT count, UINT instances, UINT start, INT base, bool deferred)
 {
     const LONG eye = g_cowlTestEye;
@@ -4119,7 +4123,7 @@ template <class F> void rain_mask_draw(ID3D11DeviceContext* c, F draw)
     for (auto* x : rt) if (x) x->Release(); if (ds) ds->Release();
 }
 void STDMETHODCALLTYPE hkd_Draw(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, true, 0, "Draw", false); ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_Draw(c, n, s0); rain_depth_post(c); }
-void STDMETHODCALLTYPE hkd_DrawIdx(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, true); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, true)) return; ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; od_DrawIdx(c, n, s0, b0); rain_depth_post(c); }
+void STDMETHODCALLTYPE hkd_DrawIdx(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, true); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, true)) return; ++c_defDraw; d0_draw(c, true); if (dlss_draw_skip(c, true)) return; if (skip_vs_d(c)) return; if (!playable_head::draw(c,s0,n,b0,true,[&](UINT count, UINT first){ od_DrawIdx(c,count,first,b0); })) od_DrawIdx(c,n,s0,b0); rain_depth_post(c); }
 bool mk2_wheel_color_draw(ID3D11DeviceContext* context, UINT count, UINT instances, UINT start, INT base, int eye)
 {
     if (eye < 0 || eye >= 2 || base || instances != 1) return false;
@@ -4234,7 +4238,7 @@ void STDMETHODCALLTYPE hkd_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b
         if (headSection && hideHeadFragments) {
             od_DrawII(c, kHeadFragmentFirstIndex, n, b, d, e);
             od_DrawII(c, a - kHeadFragmentEndIndex, n, kHeadFragmentEndIndex, d, e);
-        } else od_DrawII(c, a, n, b, d, e);
+        } else if (!playable_head::draw(c,b,a,d,true,[&](UINT count, UINT first){ od_DrawII(c,count,n,first,d,e); })) od_DrawII(c,a,n,b,d,e);
     };
     if (headSection && hideHeadFragments && g_cowlTraceEye == eye) {
         const auto captureId = static_cast<unsigned long long>(InterlockedCompareExchange64(&g_headTraceId, 0, 0));
@@ -4703,27 +4707,31 @@ void rain_depth_pre(ID3D11DeviceContext* c, int eye)
 // view^T, 3x3, on the graphics card from the game's own values) in a copy of cb0: both eyes get the same card, no head roll. "spriteaxes 0|1".
 volatile LONG c_charFace = 0; volatile LONG g_spriteAxes = 2, c_spriteAxes = 0; thread_local CbRing g_sp1Ring[2]; thread_local ID3D11Buffer* tl_sp1Orig = nullptr;   // SPRITEFACE: 5 (default) = each card upright, facing the head-free camera POSITION   // SPRITESTEEP: 4 (default) = upright, tilting in past 40 deg of camera pitch   // SPRITEPITCH: 3 (default) = tilt to where the eye looks, no roll   // SPRITEUP 2026-10-14 (JJ: "still tilting ... when you look up at it. It should just be completely facing outwards, perfectly vertical"): 2 = upright cards (world vertical + the camera's heading), 1 = the head-free camera's own axes   // JJ 2026-10-14: "I want always upright" (default 2)
 thread_local CbRing g_spRing[2]; thread_local ID3D11Buffer* tl_spOrig = nullptr;
-ID3D11ComputeShader* g_spCs = nullptr; ID3D11Buffer* g_spCb = nullptr; ID3D11Buffer* g_spOut = nullptr; ID3D11UnorderedAccessView* g_spUav = nullptr; bool g_spFailed = false;
-using SpRowsFn = int(*)(const void*, int*); SpRowsFn p_spRows = nullptr; bool p_spRowsTried = false;
-bool sprite_setup_once(ID3D11DeviceContext* c);
-// SETUPLOCK 2026-12-10 (fork crash at the main menu, JJ): draw hooks run on several game threads (deferred contexts). Two threads set this
-// up at once ("SPRITEAXES: ready" twice in one ms): one saw the shader already set while the constant buffer was still null and called
-// UpdateSubresource on it -> access violation in d3d11. One thread builds; the others wait and then see it complete.
+ID3D11ComputeShader* g_spCs = nullptr; ID3D11Buffer* g_spCb = nullptr; ID3D11Buffer* g_spOut = nullptr; ID3D11UnorderedAccessView* g_spUav = nullptr;
+enum class SpriteSetupState { cold, initializing, ready, failed };
+std::atomic<SpriteSetupState> g_spriteSetupState{SpriteSetupState::cold};
+using SpRowsFn = int(*)(const void*, int*);
+thread_local SpRowsFn p_spRows = nullptr;
+thread_local bool p_spRowsTried = false;
+
 bool sprite_setup(ID3D11DeviceContext* c)
 {
-    static volatile LONG s_ready = 0; static SRWLOCK s_lk = SRWLOCK_INIT;
-    if (s_ready) return true;
-    if (g_spFailed) return false;
-    AcquireSRWLockExclusive(&s_lk);
-    const bool ok = s_ready ? true : (g_spFailed ? false : sprite_setup_once(c));
-    if (ok) InterlockedExchange(&s_ready, 1);
-    ReleaseSRWLockExclusive(&s_lk);
-    return ok;
-}
-bool sprite_setup_once(ID3D11DeviceContext* c)
-{
-    if (g_spCs) return true; if (g_spFailed) return false;
-    ID3D11Device* dev = nullptr; c->GetDevice(&dev); if (!dev) return false;
+    auto state = g_spriteSetupState.load(std::memory_order_acquire);
+    if (state == SpriteSetupState::ready) return true;
+    if (state != SpriteSetupState::cold ||
+        !g_spriteSetupState.compare_exchange_strong(state, SpriteSetupState::initializing,
+            std::memory_order_acq_rel))
+        return state == SpriteSetupState::ready;
+
+    // A deferred draw can enter while another thread creates these resources.
+    // Publish readiness only after the shader, buffers and UAV are all valid.
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> dev;
+    c->GetDevice(dev.GetAddressOf());
+    if (!dev) {
+        g_spriteSetupState.store(SpriteSetupState::cold, std::memory_order_release);
+        return false;
+    }
     static const char cs[] =
         "cbuffer O : register(b0) { float4 r[64]; };\n"
         "cbuffer Q : register(b1) { float4 q0; float4 q1; float4 q2; uint4 rows; };\n"
@@ -4737,17 +4745,35 @@ bool sprite_setup_once(ID3D11DeviceContext* c)
         "}\n";
     using CompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
     HMODULE m = LoadLibraryW(L"d3dcompiler_47.dll"); CompileFn compile = m ? (CompileFn)GetProcAddress(m, "D3DCompile") : nullptr;
-    ID3DBlob* bl = nullptr; ID3DBlob* err = nullptr;
-    bool ok = compile && SUCCEEDED(compile(cs, sizeof(cs) - 1, "akn_spriteaxes", nullptr, nullptr, "main", "cs_5_0", 0, 0, &bl, &err)) && bl &&
-              SUCCEEDED(dev->CreateComputeShader(bl->GetBufferPointer(), bl->GetBufferSize(), nullptr, &g_spCs));
-    if (bl) bl->Release();
-    if (err) { logf("SPRITEAXES: shader: %s", (const char*)err->GetBufferPointer()); err->Release(); }
-    D3D11_BUFFER_DESC cd{ 64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-    D3D11_BUFFER_DESC od{ 32, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0 };
-    ok = ok && SUCCEEDED(dev->CreateBuffer(&cd, nullptr, &g_spCb)) && SUCCEEDED(dev->CreateBuffer(&od, nullptr, &g_spOut));
-    if (ok) { D3D11_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.Format = DXGI_FORMAT_R32_UINT; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = 8; ok = SUCCEEDED(dev->CreateUnorderedAccessView(g_spOut, &ud, &g_spUav)); }
-    dev->Release();
-    if (!ok) { g_spFailed = true; if (g_spCs) { g_spCs->Release(); g_spCs = nullptr; } logf("SPRITEAXES: setup FAILED - off"); return false; }
+    ComPtr<ID3DBlob> bl, err;
+    ComPtr<ID3D11ComputeShader> shader;
+    ComPtr<ID3D11Buffer> constants, output;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    bool ok = compile && SUCCEEDED(compile(cs, sizeof(cs) - 1, "akn_spriteaxes", nullptr, nullptr, "main", "cs_5_0",
+        0, 0, bl.GetAddressOf(), err.GetAddressOf())) && bl &&
+        SUCCEEDED(dev->CreateComputeShader(bl->GetBufferPointer(), bl->GetBufferSize(), nullptr, shader.GetAddressOf()));
+    if (err) logf("SPRITEAXES: shader: %s", static_cast<const char*>(err->GetBufferPointer()));
+    D3D11_BUFFER_DESC cd{64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC od{32, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+    ok = ok && SUCCEEDED(dev->CreateBuffer(&cd, nullptr, constants.GetAddressOf())) &&
+        SUCCEEDED(dev->CreateBuffer(&od, nullptr, output.GetAddressOf()));
+    if (ok) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_UINT;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = 8;
+        ok = SUCCEEDED(dev->CreateUnorderedAccessView(output.Get(), &ud, uav.GetAddressOf()));
+    }
+    if (!ok || !shader || !constants || !output || !uav) {
+        g_spriteSetupState.store(SpriteSetupState::failed, std::memory_order_release);
+        logf("SPRITEAXES: setup FAILED - off");
+        return false;
+    }
+    g_spCs = shader.Detach();
+    g_spCb = constants.Detach();
+    g_spOut = output.Detach();
+    g_spUav = uav.Detach();
+    g_spriteSetupState.store(SpriteSetupState::ready, std::memory_order_release);
     logf("SPRITEAXES: ready");
     return true;
 }
@@ -4798,14 +4824,55 @@ void vw_note_reader(ID3D11DeviceContext* c, int eye)
     r->Release();
     if (g_vwRes && GetTickCount64() > g_vwUntil + 1000) { g_vwRes->Release(); g_vwRes = nullptr; }   // done
 }
-void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred)
+// Use shader IDs the draw path already resolved. The trace does not query or
+// change graphics state. Sample one in four view families.
+volatile LONG64 g_worldTraceSpriteStamp = 0;
+void trace_sprite_view(uint64_t vertexHash, uint64_t pixelHash, int eye, const float (&basis)[3][3])
+{
+    using Enabled = int (*)();
+    using Event = void (*)(int, uint64_t, int, uint64_t, uint64_t, uint64_t, const float*);
+    const auto stamp = tl_renderStamp ? tl_renderStamp :
+        static_cast<uint64_t>(InterlockedCompareExchange64(&g_worldTraceSpriteStamp, 0, 0));
+    if (!stamp || (stamp & 3)) return;
+    struct Api { Enabled enabled; Event event; };
+    static thread_local Api api{};
+    if (!api.enabled || !api.event) {
+        const auto module = akvr_module();
+        if (!module) return;
+        api.enabled = reinterpret_cast<Enabled>(GetProcAddress(module, "akvr_world_trace_enabled_v1"));
+        api.event = reinterpret_cast<Event>(GetProcAddress(module, "akvr_world_trace_event_v1"));
+    }
+    if (!api.enabled || !api.event || !api.enabled()) return;
+    struct Key { uint64_t vs, ps; };
+    struct EyeTrace { uint64_t stamp; unsigned count; Key keys[16]; };
+    static thread_local EyeTrace eyes[2]{};
+    auto& seen = eyes[eye];
+    if (seen.stamp != stamp) { seen.stamp = stamp; seen.count = 0; }
+    if (seen.count >= _countof(seen.keys)) return;
+
+    const Key key{vertexHash, pixelHash};
+    for (unsigned i = 0; i < seen.count; ++i) {
+        const auto& prior = seen.keys[i];
+        if (prior.vs == key.vs && prior.ps == key.ps) return;
+    }
+    seen.keys[seen.count++] = key;
+    float values[12]{};
+    std::memcpy(values, basis, 9 * sizeof(float));
+    values[9] = static_cast<float>(g_spriteAxes);
+    values[10] = static_cast<float>(g_rendV.m[2][2]);
+    api.event(8, stamp, eye, key.vs, key.ps, 0, values);
+}
+
+void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred, uint64_t vertexHash, uint64_t pixelHash)
 {
     if (!g_spriteAxes || eye < 0 || eye > 1 || !g_mkBaseOk || !g_rendVPok) return;
     if (!p_spRowsTried) { HMODULE m = akvr_module(); p_spRows = m ? (SpRowsFn)GetProcAddress(m, "akvr_vs_sprite_rows") : nullptr; p_spRowsTried = m != nullptr; }
     if (!p_spRows) return;
     ID3D11VertexShader* vs = nullptr; const bool fast = g_drawFast != 0;   // DRAWFAST (read once)
     if (fast) vs = ds_vs(c); else c->VSGetShader(&vs, nullptr, nullptr);
-    int rows[3] = { -1, -1, -1 }; const bool sp = vs && p_spRows(vs, rows); if (vs && !fast) vs->Release();
+    int rows[3] = { -1, -1, -1 };
+    const bool sp = vs && p_spRows(vs, rows);
+    if (vs && !fast) vs->Release();
     if (!sp || rows[0] < 0 || rows[1] < 0 || rows[0] > 63 || rows[1] > 63) return;
     vw_note_reader(c, eye);   // VOLWATCH
     ID3D11Buffer* cb = nullptr; c->VSGetConstantBuffers(0, 1, &cb);
@@ -4819,6 +4886,7 @@ void sprite_pre(ID3D11DeviceContext* c, int eye, bool deferred)
     if (!ring_next(c, g_spRing[eye], d.ByteWidth, 16, copy, rbuf)) { cb->Release(); return; }
     // Q (row-vector): world vector a -> a . Meye . Mhf^T (into the eye's view frame, back out through the head-free camera's)
     float T[3][3]; sprite_frame(T);   // SPRITEUP / SPRITEAXES: the card frame
+    trace_sprite_view(vertexHash, pixelHash, eye, T);
     float Q[3][3];
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { double v = 0; for (int k = 0; k < 3; ++k) v += (double)g_rendV.m[i][k] * (double)T[j][k]; Q[i][j] = (float)v; }
     struct { float q[3][4]; UINT rows[4]; } qc = {};
@@ -4960,7 +5028,7 @@ void fxcb_end(int eye)
     for (int b = 1; b <= 3; ++b) { char w[48]; _snprintf_s(w, sizeof(w), _TRUNCATE, "head-free camera %d back", b); dumpM(w, g_mkVbaseHist[(g_mkHistHead - b) & 3]); }
     if (g_fxcbHave[0] == 2 && g_fxcbHave[1] == 2) { g_fxcbArm = 0; g_fxcbHave[0] = g_fxcbHave[1] = 0; logf("FXCB: done"); }
 }
-bool ps_note_skip(ID3D11DeviceContext* c, bool deferred)   // DETECTIVE: PS inventory / skip in the eye renders
+bool ps_note_skip(ID3D11DeviceContext* c, bool deferred, uint64_t& pixelHash)   // DETECTIVE: PS inventory / skip in the eye renders
 {
     if (!p_shHash || (deferred ? g_eyeNow < 0 : !tl_inEyeRender)) return false;   // DETHOLD: detection always runs (was only with detvig / psinv / skipps)
     unsigned long long h = 0;
@@ -4975,6 +5043,7 @@ bool ps_note_skip(ID3D11DeviceContext* c, bool deferred)   // DETECTIVE: PS inve
         ps->Release();
     }
     }
+    pixelHash = h;
     if (h == 0xce8b103bb56ebabeull)
     {   // DETVIG; DETHOLD: gaps between sightings while in detective mode
         const ULONGLONG now = GetTickCount64(), last = g_detSeenMs;
@@ -5010,7 +5079,8 @@ bool skip_vs_any(ID3D11DeviceContext* c, bool deferred)
     if (g_drawFast && tl_ds.c != c) ds_begin(c);   // DRAWFAST: draws that come here without dlss_draw_skip
     struct DsEnd { ~DsEnd() { ds_end(); } } dsEnd;   // the snapshot ends with this function, whatever it returns
     vs_inv_note(c, deferred);
-    if (ps_note_skip(c, deferred)) return true;   // (also DETVIG: detective mode's per-eye vignette)
+    uint64_t pixelHash = 0;
+    if (ps_note_skip(c, deferred, pixelHash)) return true;   // (also DETVIG: detective mode's per-eye vignette)
     if ((!g_skipVs && !g_skipHi && !g_rainView && g_rainDrawDump <= 0 && !g_rainDepth && !g_gloss && !g_spriteAxes) || !p_shHash || (deferred ? g_eyeNow < 0 : !tl_inEyeRender)) return false;
     unsigned long long h;
     if (g_drawFast) { ID3D11VertexShader* vs = ds_vs(c); h = vs ? sh_hash_c(vs) : 0; if (!h) h = (unsigned long long)(uintptr_t)vs; }   // DRAWFAST
@@ -5021,11 +5091,11 @@ bool skip_vs_any(ID3D11DeviceContext* c, bool deferred)
     if (h == kRainVs) rain_depth_pre(c, deferred ? (int)g_eyeNow : tl_eye_render);   // RAINDEPTH (undone after the draw)
     if (h == kRainVs && g_rainView != 1) { tl_rainMaskNow = true; tl_rainMaskEye = deferred ? (int)g_eyeNow : tl_eye_render; }   // RAINMASK
     gloss_pre(c, deferred ? (int)g_eyeNow : tl_eye_render);   // SUITGLOSS (undone after the draw)
-    if (h != kRainVs) sprite_pre(c, deferred ? (int)g_eyeNow : tl_eye_render, deferred);   // SPRITEAXES (undone after the draw)
+    if (h != kRainVs) sprite_pre(c, deferred ? (int)g_eyeNow : tl_eye_render, deferred, h, pixelHash);   // SPRITEAXES (undone after the draw)
     if (g_rainView == 2 && h != kRainVs) return true;
     return h && (h == g_skipVs || (g_skipHi && h >= g_skipLo && h <= g_skipHi));
 }
-void STDMETHODCALLTYPE hk_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, INT d, UINT e) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, false, n); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 3); o_DrawII(c, a, n, b, d, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawII(c, a, n, b, d, e); }); rain_depth_post(c); }
+void STDMETHODCALLTYPE hk_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, INT d, UINT e) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, false, n); if (skip_vs(c)) return; const auto draw = [&] { if (!playable_head::draw(c,b,a,d,false,[&](UINT count, UINT first){ o_DrawII(c,count,n,first,d,e); })) o_DrawII(c,a,n,b,d,e); }; inst_draw(c, n, 0); any_draw(c, a, n, 3); draw(); if (tl_rainMaskNow) rain_mask_draw(c, [&] { draw(); }); rain_depth_post(c); }
 void STDMETHODCALLTYPE hk_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, 0, false, n, "DrawInstanced", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 2); o_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
 void STDMETHODCALLTYPE hk_DrawIIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, 0, o, 0, false, 0, "DrawIndexedInstancedIndirect"); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 1); o_DrawIIInd(c, b, o); }
 void STDMETHODCALLTYPE hk_DrawIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, 0, o, 0, false, 0, "DrawInstancedIndirect", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 2); o_DrawIInd(c, b, o); }
@@ -6321,7 +6391,7 @@ void flat_rec(ID3D11DeviceContext* c)
     logf("FLATREC flat vs %016llx (%u B) markers %d (first %.3f %.3f) | r6.w %.3f r7.w %.3f | marks:%s%s", vh, e.bytes, g_mkCN, g_mkCN ? g_mkC[0][0] : 0.0f, g_mkCN ? g_mkC[0][1] : 0.0f, nf > 27 ? e.m[27] : 0.0f, nf > 31 ? e.m[31] : 0.0f, nm ? marks : " none", pcs);
 }
 void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, false, 0, "Draw", false); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_Draw11(c, n, s0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
-void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_DrawIdx11(c, n, s0, b0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
+void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_DrawIdx11(c, n, s0, b0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (playable_head::draw(c,s0,n,b0,false,[&](UINT count, UINT first){ o_DrawIdx11(c,count,first,b0); })) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
 // JJ's 2nd Quest test 2026-10-07: "the latest device" was Virtual Desktop's (created last, in-process) and its context
 // function table is NOT the game's (D3D11 keeps different tables, e.g. single-threaded vs thread-safe devices) -> the
 // hooks never saw the game (pairs 0, mono). Now: the device AKVR hands over (the one behind the game's swap chain); with
@@ -6895,6 +6965,7 @@ void __fastcall hk_RenderVF(void* r)
     for (auto& t : g_rtag) if (t.r == r)
     {
         eye = t.eye; stamp = t.stamp; t.r = nullptr; afw = t.afw; tl_recon = t.recon; tl_reconPost = t.recon && t.post;
+        InterlockedExchange64(&g_worldTraceSpriteStamp, static_cast<LONG64>(stamp));
         g_rendDOk = t.dOk ? 1 : 0; if (t.dOk) { g_rendDV = t.dv; g_rendDP = t.dp; }   // AFW: the warp's target view
         g_rendAxOk = t.axOk ? 1 : 0; for (int k = 0; k < 9; ++k) g_rendAx[k] = t.ax[k];   // PAIRAXES
         g_rendBVPok = t.bvpOk ? 1 : 0; if (t.bvpOk) g_rendBVP = t.bvp;   // MKEYE
@@ -6967,7 +7038,7 @@ void __fastcall hk_RenderVF(void* r)
     const bool firstPerson = eye >= 0 && (hideHead || headCaptureId) && cowl_test_first_person();
     const bool cockpitHead = eye >= 0 && cowl_test_cockpit();
     const bool cowlTest = (hideHead && firstPerson) || cockpitHead;
-    if (cowlTest) InterlockedExchange(&g_cowlTestEye, eye);
+    if (cowlTest) { playable_head::prepare(g_gameCtx); InterlockedExchange(&g_cowlTestEye, eye); }
     const bool headSectionSweep = g_headSectionSweep.begin_eye(eye, first, afw, stamp, cowlTest);
     static unsigned long long primitiveCaptureId = 0;
     static unsigned long long primitiveCaptureStamp = 0;
