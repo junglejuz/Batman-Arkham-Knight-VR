@@ -338,6 +338,7 @@ const char* akn_dlss_diag()
     return s;
 }
 void akn_dlss_reset() { for (auto& e : g_eye) { e.reset = true; e.prevOk = false; } }
+long akn_dlss_evals_total() { return g_eye[0].evals + g_eye[1].evals; }   // RECONPOST
 // AFW (afw.cpp): the eye's depth (render size, the game's own, valid right after that eye's render) and a view on it
 void akn_dlss_render_size(int eye, UINT& w, UINT& h) { w = h = 0; if (eye == 0 || eye == 1) { w = g_eye[eye].rw; h = g_eye[eye].rh; } }   // AFW: the drawn area (DLSS input)
 ID3D11Resource* akn_dlss_depth(int eye) { return eye == 0 || eye == 1 ? g_eye[eye].depth : nullptr; }

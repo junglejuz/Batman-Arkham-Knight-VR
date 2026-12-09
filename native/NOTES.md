@@ -3109,3 +3109,464 @@ then the recon build.
 - Minor: on capture frames the noted depth is f41 (R32F), so keep_real recreates the copies twice per capture (harmless churn; key on source).
 - Still open for acceptance: `recon cmp` (rebuilt vs native same frame, error by depth band + edges), Batman-close gap test, detective with merged depth,
   edge fill in native mode, pose-prediction measurement, three headset shapes + SteamVR runs, mode-off regression captures, JJ headset look.
+
+## FPARMS 2026-12-09 - first-person arms ghost in Fast mode (recon) (JJ: "when in first person Batman's arms have serious ghosting issues, which is to do with the infill")
+Looked up: references/Framework/Stereo Reconstruction/Invisible_Infill.pdf (RefMod 0.7.75, new 2026-12-08): rules 1-8, 0 upgrade path, 2.1-2.5
+(history placement 1.25 px, acceptance >= 1.02 x occluder / 0.98 with HiddenNear), 3, 4 (seam pass), 5 (Adaptive infill, CloseGap / SeenPast,
+gap reach "follows the eye distance"), 7.3 (shine-through), 7.4 (first person: view-locked occluders land at 0.75 px; outline beside a hand "the
+method's own limit"), 8.1 (reach 64 px at 1920 x world scale), 8.3 code, 8.4 do-not list, 8.5 limits. Our notes: RECON / RECON1 above (reach =
+64 px at 1920, history landing 0.75 px); memory recon-gap-fill-copies-occluder (Odyssey RIM). Doc 7.4 alone changes NOTHING here: AKN never had
+the adaptive (wider) landing - it already lands at 0.75 px.
+JJ's session (LIVE log, copied to re/jj_2026-12-06_recon_fp/): 23:29 recon ON, 23:30 first person on; rebuilt eye "own last frame" 3.7-4.0 %
+(street RECON1: 2.5 %).
+Cause (SOURCE + geometry): eyes 6.42 units (cm) apart, rebuilt P0 0.83 at 1520 wide -> focal ~630 px. The gap beside a surface at z cm is
+6.42 x 630 / z px wide: arm at 40 cm ~100 px, at 25 cm ~160 px. The resolve's gap search reaches only 64 x 1520/1920 = 51 px, so beside an
+arm it finds ONLY the arm's side (one-sided gap): the arm's depth becomes "the background" (key = that side, acceptance hw >= 0.85 x dist)
+-> this eye's last real frame AT ARM DEPTH is accepted = Batman's arm of two frames ago (it swings) pasted beside the real one; where that
+misses, GAPFILL 3 samples "the background beside the gap" = the arm's colours. Gaps running to the picture edge (arms reach the bottom /
+sides) accepted history at ANY depth with no check. Doc 2.4's depth rules cannot tell an old arm from a surface behind it (both ~arm depth).
+Fix (all three live switches, default ON). JJ wants it in BOTH versions (AKVR-Version-Switch.ps1: the live folder is overwritten from
+akvr_versions\<name>\ on every switch, so install INTO those folders): mine = AKN 0e7eb7b8 (akvr/native) in akvr_versions\mine;
+fork = AKN d47d658a (akvr_prmerge/native, branch recon-fast-mode-pr, same recon.cpp patch, uncommitted) in akvr_versionsork.
+Backups: akvr/diagnostics/before-FPARMS-20261209 (mine 0.4.0 3773e3de) and .../fork (PR build a0e2890c, CI 12-06 12:21 UTC = cc04bc8):
+- `recon nearcm N` (15): gap reach = eye separation x focal / N cm (doc 5 / 8.1 "reach follows the eye distance"; here 6.42 x 630 / 15 = ~270
+  px), never below the old 51, at most a third of the picture; 0 = old. Gaps beside the arm then find the real background on the far side.
+- `recon moved 0|1` (1): an accepted history pixel is REFUSED where the drawn eye sees PAST it (doc 5 SeenPast: all 3 depth taps > 2 %
+  farther) = the object moved away. Used only as an EXTRA refusal (doc 8.4: as a replacement acceptance rule it let too much in).
+- `recon shine 0|1` (1): doc 7.3 shine-through in the resolve - background specks inside a stretched close surface (arm at a flat angle)
+  re-taken from the eye's last frame at the near distance (8 %), else the two neighbours' drawn colours; depth out = the near surface.
+- Status line gains "FPARMS: gap reach N px (nearcm), old pixels refused as moved away %, shine-through re-taken %". fxc gate: forward /
+  resolve / lfmatch compile (cs_5_0, only the old X3556/X4000 warnings).
+- Not ported yet (doc 0 upgrade order, later if needed): seam pass (4), HiddenNear 0.98 cover acceptance (2.4), thin-object strips (7.1),
+  Adaptive infill (5), sub-cell pick (6.1 - n/a: recon runs at render size, rk = 1).
+
+## TEST PLAN FPARMS (ONE JJ headset launch; JJ drives, I send akn\command.txt (OVERWRITE, one command per tick) + spoken cues, read the log)
+Before: copy JJ's logs; settings backed up (above). JJ: normal VR launcher (Fast mode is his saved setting), city street on foot, first person
+on (panel VIEW or both sticks double-clicked), walk forward and turn with the right stick while looking at the arms. Answers: one word.
+| # | command(s) | what it proves | how to judge |
+|---|---|---|---|
+| 0 | (none) - log check | the fixes run | status line: reach ~270 px, "refused as moved away" > 0 in first person |
+| 1 | A/B x2, ~10 s each: "One" = defaults (nearcm 15, moved 1, shine 1); "Two" = `recon nearcm 0`, `recon moved 0`, `recon shine 0` | infill fix vs old | JJ: "One" or "Two" ghosts less |
+| 2 | each fix off alone from One: `recon nearcm 0` / `recon moved 0` / `recon shine 0` (back on after each) | which part carries it | JJ: worse / same per step |
+| 3 | `recon debug 1`, `capmk fp_dbg`, `recon debug 0` | where each fill sits beside the arms | capture: blue = old pixels, orange = picture fill, red = nothing |
+| 4 | `recon 0` (native), same walk, then `recon 1` | is any ghost left NOT the infill (DLSS) | JJ: ghost in native too? |
+| 5 | `dlssmv 2`, then `dlssmv 1` (only if 4 = ghost in native too) | DLSS motion on the arms | JJ: better / same |
+Outcomes of test 1 and the next switch in the SAME launch:
+- "One" clean -> step 2 (which part matters) -> 3 (capture for the record) -> done; defaults stay.
+- "One" better but ghost left -> 3 (debug capture names the fill under the ghost) -> blue there = history still leaking: `recon nearcm 30`
+  then `recon history 0` A/B; orange there = picture fill from the wrong side: `recon gapfill 1` A/B -> then 4.
+- No difference -> 4: ghost also in native = not the infill -> 5 (`dlssmv 2`); native clean -> `recon history 0` A/B (any old pixels at all?)
+  + 3 capture.
+
+### FPARMS - fork launch 2026-12-09 03:50-03:58: "couldn't use my gamepad", title screens in a 16:9 window (JJ; his own version fine)
+- Fork = andyalpa's fork (AKVR-Fork-Launch-VR.bat / AKVR-Version-Switch.ps1). Since its working 12-06 session only two things changed: my
+  AKN build (recon.cpp only; local build = CI flags, PR build was cc04bc8 at 12:21 UTC) and its saved settings (stereo=recon now at START;
+  on 12-06 JJ switched to Fast live). Logs (re/jj_2026-12-09_fparms/): pad 0 connected and read through AKN in every session, as on 12-06.
+- SOURCE: the fork ships `motiongamepad=1` (install/files/akvr_settings.ini; panel "Use OpenXR controllers as gamepad"): gamepad.cpp hkXIGS
+  then answers EVERY game read from gameplay_pad.h read() = an exclusive pad 0 built from the OpenXR controllers, empty (packet ^0x80000000)
+  whenever they are not usable / >250 ms stale - the real pad is never read. Why it worked on 12-06 with the same key: not known.
+- Change: fork settings `motiongamepad=0` (akvr_versions\fork\akvr_settings.ini; backup before-FPARMS-20261209/fork/
+  akvr_settings.ini.before-motiongamepad0). The fork then reads the pad like JJ's own version. 16:9 title window: not changed (observe).
+- REVISED (JJ: "he's done it for a motion control version ... but a gamepad should still be able to work as well"): motiongamepad back to 1
+  (original fork settings restored) and PADMERGE built into the fork's AKVR (akvr_prmerge src/gamepad.cpp motion_read / merge_into, hooks.cpp
+  setting `gamepadmerge=0|1` default 1 + panel "Motion controller gameplay" > "Gamepad works too" with "gamepad in use / idle"): pad 0 = the
+  controllers' pad + the real pad below us (buttons OR, larger trigger, per stick the one pushed further, packet changes when either does);
+  slots 1-3 pass through; the read below is RAW (tl_ourRead) so the Windows-XInput hook under the import wrap does not merge twice; the
+  panel's both-sticks shortcut reads the merged pad too.
+- Build: fork AKVR dinput8Hooked 685d0809 (worktree of recon-fast-mode-pr + the 3 changed files, built against the CI-PINNED minhook 8af6b4a /
+  imgui c9a52f4 - the workspace's references/ has other revisions: a build against those was 34 KB off; pinned 2825216 vs CI 2828800 bytes).
+  xr.cpp: `std::size(profileExts)` (a reference) is not a constant for this PC's MSVC -> std::size of the array itself (no behaviour change).
+  Installed into akvr_versions\fork (backup before-FPARMS-20261209/fork/dinput8Hooked.dll = CI 834deaee). Nothing committed.
+- 16:9 title window (JJ: "it shouldn't be a 16:9 window because that makes the menu screen lower resolution"): the fork's DESKTOP MIRROR
+  (src/desktop_mirror.cpp, default on, `desktop_mirror=1`): a separate 1280x720 "AKVRDesktopMirror" window that hides the game's own window
+  and forwards keys / mouse / focus to it; the game itself rendered 2288x1904 at the title (AKN log). Turned off in the fork's settings
+  (`desktop_mirror=0` = panel "Desktop mirror > Native Window"; backup .../fork/akvr_settings.ini.before-mirror0). It also takes the
+  foreground from the game window = a candidate for the dead pad (Arkham ignores input without focus) - next launch tells.
+- MIRROROFF (JJ: default it to off + a panel option): hooks.cpp g_desktopMirror default false, panel 'Desktop window' > 'Extra 16:9 desktop window (a copy of the game, for streaming)' (live), install/files/akvr_settings.ini desktop_mirror=0. Fork AKVR f5bc7772 installed into akvr_versions\fork.
+
+## KNIGHTPANEL 2026-12-09 (JJ: "redesign it to make it more like the Assassin's Creed ones ... uniquely suited to Arkham Knight. Include all
+## the VR panel options that we have in the Assassin's Creed mods ... and any other options that we have currently in this mod"; BOTH versions)
+Looked up: acodysseyvr/src/panel_ui.cpp + panel_theme.hpp + tools/panel_preview (AC layout: numbered sections, rows with help text, tiles,
+chips, footer, quiet TESTS); batman_city/src/game/arkhamcity/city_panel_ui.* + city_panel_look.hpp + kit (Batman kit: ONESTEP sliders via
+Look.stepF/stepI, Look.select, id-based PanelApi, TESTS = the old classic list via draw_classic); the 2026-11-26 Knight PROPOSAL above (look:
+graphite + white, steel-cyan accent, INVERTED white selection plate, rain on glass, city silhouette + angled HUD grid, radar rosette);
+memories panel-labels-plain-no-bad-switches, wwm-panel-ac-layout (1440 px square, D-pad, A picks), shared/README.md (kit source of truth).
+Inventories: JJ's panel = akvr/src/hooks.cpp draw_panel (11 drawers, ~190 calls); fork = akvr_prmerge/src/hooks.cpp (19 drawers, ~310 calls,
+8 fork-only drawers + motion editors + HUD attachment editor).
+Design (one shared layout, src/panel/ in both repos; preview first, then wiring):
+- knight_panel_ui.hpp/.cpp: id-based PanelApi (b / f / i / act / text / has / draw_raw / draw_classic). has(id) hides fork-only rows in mine.
+- Sections: 01 VIEW (re-centre, head tracking, 3D method tiles + its options incl. rebuilt-eye group, world scale) / 02 CAMERA (third
+  person, on foot, Batmobile) / 03 FIRST PERSON / 04 PICTURE & SPEED (DLSS, picture size, FOV scale [fork], frame rate [geo-11],
+  desktop window [fork], PhysX [fork]) / 05 HUD (+ zoom edges, HUD parts tree drawn raw) / 06 MENUS & SCREENS / 07 MOTION CONTROLS
+  [fork only: controllers, arms, room-scale, gadgets, forearm, Batmobile cockpit; editors drawn raw] / 08 HELP (capture now / in 3 s,
+  controls, version) / 09 TESTS (show test options + the old full list, unchanged).
+- AC options carried: re-centre, 3D method + rebuilt-eye options (fill gaps from last picture, match brightness, clean edges round close
+  objects = FPARMS, show rebuilt areas), DLSS mode tiles with sizes, picture size, HUD size / distance / hangs in place, menu + map size,
+  big screen (= AK "float as a screen"), capture now / in 3 s, controls list, chips (3D / DLSS / per second). Not carried (no AK
+  counterpart): 3D on/off (AK is always 3D), lens choice (AK lens mode settled, hidden PANELTIDY), OFXR switch, sun / water / object
+  detail / quest icons (AC engine fixes), water recording.
+- BUILT 2026-12-09 (preview only, not in either DLL): akvr/src/panel/{vr_panel_kit.hpp (Batman kit copy), knight_panel_look.hpp,
+  knight_panel_ui.hpp/.cpp}; preview akvr/tools/panel_preview (CMake + render.py) -> akvr/re/panel_preview/{mine,fork}_N(.png|_focus.png),
+  contact sheets mine_all.png / fork_all.png. NEXT after JJ's verdict: GamePanel in akvr/src/hooks.cpp and akvr_prmerge/src/hooks.cpp
+  (ids -> existing setters + settings_save; old drawers kept as draw_classic; editors as draw_raw), LB/RB section stepping in gamepad
+  feed, capture-in-3-s timer, recon_history / recon_lf / FPARMS keys saved via akvr_settings.ini; copy src/panel into the fork.
+- BUILT + INSTALLED 2026-12-10 (STATIC: both compile clean; not yet run). JJ's version: akvr/src/knight_panel_game.inl (GamePanel, ids ->
+  the old rows' setters; draw_knight_panel = LB/RB + PgUp/PgDn step sections, footer note fades 4 s, saves slider changes once released),
+  hooks.cpp draw_panel(bool embedded) = TESTS page, draw_hud_parts() / draw_frame_rate() split out, kp_style() replaces the 26 px default
+  font, g_capLaterAt (capture in 3 s), recon_history / recon_lf / recon_nearcm / recon_moved / recon_shine saved. Installed as dinput8.dll
+  in game root + akvr_versions\mine. Fork: same files in akvr_prmerge (its own knight_panel_game.inl: mono 3D tile via select_rendering,
+  DLSS model via DlssPresets index, mirror + rate, PhysX, cockpit seat/head/recenter, controllers-as-pad, pad merge, walking direction,
+  arms + gestures + calibration, body follow / room-scale / lean, gadget body / holsters / forearm rays / wrist wheel marker file, roof
+  options, cockpit calibrations via g_handleWizardRequest). Fine editors (gadget table, holster offsets, hand poses, cockpit switch
+  positions, controller readings, gaze test) stay on the TESTS page (has(K_R) false). Built in forkpin, installed as
+  akvr_versions\fork\dinput8Hooked.dll (NOT dinput8.dll = Ultimate ASI Loader; overwritten by mistake and restored from backup, md5
+  ac9db9af...). Backups: akvr/diagnostics/before-KNIGHTPANEL-20261210/. Build note: akvr build-dinput8 needs VS's cmake 3.31
+  (cmake 4.4 on PATH fails its configure); forkpin build needs C:/Program Files/CMake (4.4).
+
+## TEST PLAN KNIGHTPANEL-1 (one launch per version; mine first, then fork)
+Looked up: VR_HUD_GUIDE panel rules + memory wwm-panel-ac-layout / panel-labels-plain-no-bad-switches (layout facts reused, nothing new).
+| # | action | proves | judge |
+|---|---|---|---|
+| 1 | open the panel (both sticks), LB/RB through all sections | it draws, steps, fonts load | 8-9 sections, text inside cards, no overlap |
+| 2 | VIEW: 3D method tile Rebuilt, then Both drawn | tiles drive AKN | log "recon 1"/"afw 0"; picture changes |
+| 3 | Rebuilt group: Clean edges off/on, Show rebuilt areas = Gaps | recon keys live + FPARMS A/B | arm ghost back when off; tint shows |
+| 4 | PICTURE: DLSS tile + picture size tile | settings saved | akvr_settings.ini dlss= / engineres= change |
+| 5 | HUD size slider, MENUS map size | sliders step one notch per press | value moves by one step |
+| 6 | HELP: capture in 3 s | timer | new akvr_captures folder 3 s later |
+| 7 | TESTS: show test options -> old list | old drawers still work | expand FRAME RATE, HUD parts |
+| F | fork: MOTION CONTROLS rows (pad, gamepad works too, arms) + PICTURE desktop window | fork wiring | controllers + pad both drive; window toggles |
+Outcomes of 1: draws fine -> 2-7 in the same launch. Blank / crash on open -> TESTS fallback is the same build: command.txt
+`panel classic` is NOT built; instead close, switch slot to the backup DLL (before-KNIGHTPANEL-20261210/mine_dinput8.dll) and read
+akvr log + crash dump - and run the FPARMS A/B (recon nearcm 0 / moved 0 / shine 0, recon debug 1 via command.txt) in that launch
+so it is not wasted. Text clipped -> note which section, carry on with 2-7 (layout fix is offline in the preview tool).
+
+### KNIGHTPANEL-1 RESULTS (fork, 2026-12-10 02:01-02:04, JJ: "I can't seem to change the 3D method")
+- LIVE: akn_log has NO "command: AFW" / "recon: ON|off" line all session = GamePanel::set_i(I_Stereo) never ran (select_rendering
+  always logs through AKN). first_person 0 -> 1 did save (panel toggle or the stick double-click - can't tell which).
+- STATIC: offline preview with a simulated pad (now PRESS=1 LEFT=n env in tools/panel_preview, -DIMGUI=<dir> for the fork's
+  imgui 1.93.1; mine is 1.92.9): down to the tile row, left, A -> set_i fires in BOTH imgui versions. Toggles fire too. Pressing A on
+  the already-selected tile does nothing (by design). So the tile code is fine; the game's input path or JJ's route differs.
+- Built PANELLOG (both versions): akvr_panel_log.txt beside the settings = cursor row/tile name, every A/left/right/up/down/LB/RB
+  press with ImGui nav/active ids and the live 3D method, mouse clicks, every switch/choice/button call. Installed mine + fork.
+- RUN 2 (fork, 02:12-): LIVE - in the front-end menu the tiles DID switch (akn_log 02:13:20 / 23 / 25: AFW off -> ON -> off). JJ: in
+  gameplay the panel's buttons work from the Quest controllers but NOT the Xbox pad; the pad also can't open the panel (both sticks),
+  yet the pad's D-pad / stick navigate. CAUSE (SOURCE): fork gamepad.cpp akvr_gamepad_poll_menu - when the Quest controllers are
+  tracked it wipes A, B and both stick clicks from the real pad and takes the left stick from the controllers (original fork code; my
+  PADMERGE only merged the GAME's reads). FIX PADMERGE2: with gamepadmerge on, controller buttons are ADDED, the left stick is
+  whichever is pushed further; off = old behaviour. Also PANELLOG now opened shared (_wfsopen 0x40) so it can be read live.
+  Built; fork slot updated, game folder copy waits for the game to close.
+
+## BIGSCREEN3D 2026-12-10 (JJ: "yes, add the 3D big screen to both")
+
+Looked up: ac4vr/WINDOW_PORT_SPEC.md (parts 1 WINDOWVIEW, 2 window_compose, 5 WINDOWHUDSINGLE; 3/4 WINDOWFAST/WINLIVE); memory
+big-screen-lean-default-on (lean on by default, head turns never move the camera); ac4vr/src/core/vr/openxr_runtime.cpp
+get_stereo_pose (WINDOWVIEW + WINDOWLEAN maths) and window_compose (screen corners through each eye's real view);
+essentials/hud.md "Big 3D screen with lean: ONE fixed frustum covering the lean range" (WWMVR WINFIXED) -> used; AKVR xr.cpp
+SCREENROOM room_screen_draw (same drawing, reused), MENUFLAT (why the old screen was flat: a stereo picture FROZEN on a screen
+warps with head motion - not the case here, the screen is redrawn every pair through each eye's own pose); akvr_native probe.cpp
+eye_build (lens mode 2 = centred lens + DLSS jitter; mode 1 has no DLSS jitter -> not used).
+
+What it does (both versions, same code): "Play on a big screen now" (Pause key / panel) in engine stereo with "3D picture on the
+big screen" on = each eye sees its OWN picture on the screen. The game camera stays still (head turns never reach it); AKN renders
+each eye through the window lens (horizontal view = the game's own camera FOV, live, else 71.5 deg; zero parallax at the screen
+distance; eyes +-half eye distance at the normal world scale). Both eyes get ONE centred covering lens (AK's light culling needs a
+centred lens, TURNEDEYE; DLSS jitter only exists in lens mode 2), fixed for an ordinary lean (WINFIXED, 0.2 m); AKVR cuts each
+eye's exact window out of it (uv) and draws it onto the screen's four corners in the room through that eye's real view, black
+around (as SCREENROOM), and declares those views. Lean on: the head centre's move from where the screen was placed (screen frame,
+level, scaled room -> scene by T*C/half width, AC4 clamps) moves the game camera along the camera's own axes and each eye's window.
+- Screen: placed in front of the head (heading only) when the big screen switches on / on recentre; distance screen3ddist (3.0 m);
+  width = AK's existing "Big screen size" angle at that distance; shape = the existing screen-shape setting (JJ's ini: 16:9), or
+  the picture's own shape when that is 0. The eye picture keeps its size/shape: the lens is as tall as the picture and only the
+  middle 16:9 rows are shown (log line "shown rows NN %").
+- HUD (spec part 5): ONE quad, both eyes, on the screen pose + 2 cm, the screen's size, the HUD sheet cut to the window
+  (screen3dhud 1, default). 2 = whole sheet aligned with the picture (reaches past the screen's top/bottom), 0 = the old place.
+  No per-eye HUD pair; the FPSLOCK repeat no longer re-places it; TRANSFULL never paints into the room view.
+- No new pair (loads while on the big screen): the last 3D picture stays up to 30 frames, then the plain flat screen.
+- screen3d off = exactly today's flat screen (A/B). Not in engine stereo (geo-11) = unchanged.
+
+Built where (file:function):
+- JJ: akvr/src/xr.cpp - globals after g_scrPSdec; s3d_log; aknSbsUpdate (fresh pair -> s3d_draw, keep-last, fallback);
+  hud_layer_build (BIGSCREEN3D quad branch); s3d_command_poll, s3d_update, s3d_draw (after hud_layer_build); frame_begin views
+  block (`akvr_engine_stereo() && !s3d_update()`); recentre (g_s3dPlaced); FPSLOCK repeat + HUD pair + TRANSFULL guards;
+  sourceEye (two-image copy); views loop (BIGSCREEN3D views); akvr_xr_screen_frozen (true while wanted); accessors.
+  akvr/src/xr.h (accessors); akvr/src/camera.cpp (lean from akvr_xr_screen3d_lean, camera-frame lean); akvr/src/hooks.cpp
+  settings_save / settings_load (separate checks: the else-if chain hit C1061 again); akvr/src/knight_panel_game.inl;
+  akvr/src/panel/knight_panel_ui.hpp/.cpp (B_Screen3D, B_ScreenLean after B_ReconClean - fork range B_Mirror..B_RoofHide intact);
+  tools/panel_preview/preview.cpp (sample values on).
+- Fork: akvr_prmerge/src same functions (send block wrapped `if (!s3d_update()) { ... }` after its own half-fov code; fresh
+  branch keeps SHARPEN: the 3D screen draws from g_aknSbs after the sharpen copy); src/panel/* copied from akvr (identical).
+- Backups: akvr/diagnostics/before-BIGSCREEN3D-20261210/ (mine_*, fork_*).
+- Builds 2026-12-10: JJ build-dinput8 Release dinput8.dll OK (sha256 a1cd4ca9...); fork pinned repo build Release dinput8.dll
+  OK (39f5c70e...); panel preview OK (re/panel_preview/mine_5.png: the two new rows under "Big screen size"). STATIC only.
+
+Settings (akvr_settings.ini, panel saves): screen3d=1, screenlean=1, screen3ddist=3.00 (1-20). Panel MENUS & SCREENS: "3D picture
+on the big screen", "Lean to look around" (shown in engine stereo only). Live test words (not saved): Binaries\Win64\
+akvr_command.txt, re-read every 0.5 s on change, whole file replayed (overwrite it with only the new words; the file's state at
+game start is NOT replayed; a file created later is read at once): `bigscreen 0|1`, `screen3d 0|1`, `screenlean 0|1`, `screen3ddist M`, `screen3dhud 0|1|2`,
+`screen3dcover M` (0 = the lens follows every lean). Log: Binaries\Win64\akvr_captures\akvr_bigscreen3d.txt (full lines) + the
+mode timeline (short). Proof lines: "BIGSCREEN3D: on, lens .. deg (the game's own|default 71.5), screen C m away, W m wide x H m
+(shape A), render lens tan .. x .., shown rows NN% ..., lean on (fixed lens covers 0.20 m)", "BIGSCREEN3D: live - each eye's own
+picture drawn on the room screen", "BIGSCREEN3D: HUD as one quad on the screen (...)". AKN's own log shows the lens it got
+("eyes from AKVR ... asym 2", "eye N turned lens: yaw 0.00 pitch 0.00").
+
+Skipped / next:
+- WINFAST/WINLIVE (spec parts 3/4: render only the screen's 16:9 picture, live window resize): NOT built. AK renders the whole
+  near-square eye picture and shows ~half its rows -> the screen is softer and slower than it could be. Next step: tell AKN a 16:9
+  render rect (or resize the game window live) while the big screen is on.
+- Desktop mirror (spec part 7): JJ's build mirrors g_aknSbs = the room view (black around the screen) while the 3D screen is on;
+  the fork's desktop window only runs in gameplay (unchanged).
+- No HUD gamma path needed (HUD stays a quad, never painted into the eyes here).
+- Map / pause opened while on the big screen: the game's own stereo through the window lens (untested; screen3d 0 is the A/B).
+
+### TEST PLAN BIGSCREEN3D-1 (one launch, JJ drives; I write akvr_command.txt and read akvr_bigscreen3d.txt + AKN log live)
+Prep (me): copy logs aside; make sure akvr_command.txt exists BEFORE launch (its start state is not replayed), content `screen3d 1`.
+| # | command / switch | what it proves | how to judge |
+|---|---|---|---|
+| 1 | JJ in gameplay, standing still, presses Pause (big screen on) | the mode engages, each eye its own picture | log "BIGSCREEN3D: on" + "live"; JJ: "screen has depth / flat / broken" |
+| 2 | `screen3d 0` then `screen3d 1` (8 s each, spoken cue) | A/B against today's flat screen | JJ: "one or two" deeper; log setting lines |
+| 3 | lean left/right/forward 20 cm, then turn the head only | WINDOWLEAN: movement looks around, turns never move the camera | JJ: Batman stays put on turns; scene parallax on leans |
+| 4 | `screenlean 0` / `screenlean 1` | lean switch | fixed seat vs. look-around |
+| 5 | `screen3dhud 2`, then `0`, then `1` | HUD placement | HUD on the screen surface (1), whole sheet (2), old (0) |
+| 6 | `screen3ddist 2` then `5` then `3` | distance / size | screen re-hangs in front; same angle, different depth |
+| 7 | `screen3dcover 0` then `0.2` while leaning | fixed vs following lens | any edge swim / DLSS smear while leaning with 0 |
+| 8 | Map, then pause menu, on the big screen (last: risk of odd picture) | menus on the 3D screen | JJ: usable / odd -> `screen3d 0` keeps the flat path |
+Test 1 outcomes and the next switch in the SAME launch:
+- a) Depth, picture steady on the screen -> run 2-8 in order.
+- b) Screen flat or still one picture in both eyes (no "live" line) -> check the log for "on" without "live" (pairs not fresh /
+  s3d_draw failed: "FAILED" line); run `bigscreen 0` / `bigscreen 1` once; still flat -> `screen3d 0` (A/B baseline) and record
+  the AKN "pair does not fit" line; skip to 5 (HUD) and 6.
+- c) Picture stretched / cut wrong (e.g. squashed, top/bottom missing) -> `screen3dcover 0` (lens = window only), then
+  `screen3ddist 5`; note which changes the shape; then continue with 3.
+- d) Eyes don't fuse / depth reversed / double image -> `screenlean 0` (removes the lean path), then `screen3d 0`/`1` A/B; if still
+  wrong, the uv eye halves are suspect (swap) - record and stop the 3D tests, continue with 6 on `screen3d 0`.
+- e) Black screen in the headset -> `screen3d 0` at once (flat path back), log reasons, end the 3D part.
+
+## OLDFILL 2026-12-10 (JJ: "the version of my mod before we added this new infill ... as a separate launcher file")
+Third version in the switcher: akvr_versions\oldfill = today's AKVR dinput8.dll (mine slot, 8eb7377a) + the pre-FPARMS AKN
+XINPUT9_1_0.dll (akvr/diagnostics/before-FPARMS-20261209, de8beb5a, mine 0.4.0 era) + a copy of mine's akvr_settings.ini (stereo=recon)
++ akn\nvngx_dlss.dll. Launcher AKVR-Launch-VR-OldFill.bat (-To oldfill -Launch; mine is put back when the game closes).
+AKVR-Version-Switch.ps1 ValidateSet + header gained oldfill (source akvr/tools, copied to the game folder). STATIC: switched
+oldfill -> mine with the game closed, hashes right both ways. Found on the way: before that test the game folder's AKN (active = mine)
+was the FORK's AKN (3b40980b, 683520 bytes); the switch back put mine's (5fb832b1 = akvr/native build, FPARMS) in place.
+Note: in today's mine, "Clean edges round close objects" OFF = recon nearcm 0 / moved 0 / shine 0 = the same pre-FPARMS gap fill,
+live; oldfill is the whole old AKN for a clean A/B. The panel's Clean-edges row does nothing in oldfill (old AKN ignores the keys).
+
+## RECONPOST 2026-12-10 (JJ: optimize the rebuilt-eye mode; chose "DLSS once per frame")
+Looked up: Invisible_Infill (RefMod 0.7.75) ch. 4.3 + 6.1/6.2 (upscalers: key map at the DEPTH's size, picture at output size, rk = depth
+width / picture width, never from the preset name; band/ring by rk), 8 steps 1-6, 8.2 performance (no extra copies: "never copy a picture
+to keep it"), 8.4 do-not list (no seam unmixing, no 1.75 px landing tolerance, no "accept unless seen past" as acceptance), 8.6 checklist
+(RULE 0.7.66: test under a per-eye temporal accumulator; RULE 0.7.67: rank passes by a real log), 9.15 (RULE 0.7.72 presets: only measured
+settings, never a correctness fix, never the resolution; the shown preset follows the settings = Custom). GOTGVR 0.7.32 source recon.cpp
+(ProjFor: depth un-projected with the JITTERED lens `clipToWorld = inv(Vd x Pdj)`, the picture read through the UN-jittered lens
+`toDrawn = inv(VPo) x VPd`; JitReport: alternate eyes on a per-frame jitter sequence give each eye's upscaler HALF the pattern = "SPLIT").
+Our code: akvr/native/src recon.cpp (whole), dlss.cpp (akn_dlss_eval, CAMMV prevVP, jitter), probe.cpp (jitter_frame, stereo_calc AFW/recon
+branch, RTag, hk_RenderVF, after_eye_render), essentials/dlss.md (own feature per eye, same jitter index for both eyes of a pair, CAMMV),
+NOTES RECON / RECON BUILD 1 / FPARMS. Memory: stereo-recon-v2-0729, shader-compile-gate-before-launch.
+
+### Ledger (LIVE log akvr/diagnostics/knightpanel-run1/akn_log.txt 02:04:40-41, fork build, first person, rebuilt mode)
+72 pairs/s (stereo frames 9257 -> 9329), graphics card ~97 % busy, frame ~14 ms. "DLSS mode 3 scale 0.67 | eye evals L 9257 R 9256 |
+graphics card ms per evaluate 2.37" = DLSS on BOTH eyes every frame = ~4.7 ms a frame; "RECON ... rebuilt (0.61 / 0.55 ms GPU)"; one eye's
+game draw ~8.5 ms. The rebuild is small; the second DLSS evaluate is the biggest removable item.
+
+### Design as built (SOURCE + STATIC: both DLLs compile; NOT launched, NOT installed)
+- `recon post 0|1` (live) + ini `recon_post=`; default 0 = today's path exactly. 1 = only the drawn eye is DLSS'd; the other eye is rebuilt
+  AFTER DLSS from the drawn eye's finished picture.
+- Game thread (probe.cpp stereo_calc): `post` latched once per frame (g_reconPostFrame / g_fam1Post) and carried in the render tag
+  (RTag.post -> tl_reconPost), so jitter and render path always agree within one frame.
+- Jitter (probe.cpp jitter_frame): in post the index = frame / 2 as in AFW - each eye's feature is evaluated every 2nd frame and walks the
+  WHOLE Halton sequence (the GOTGVR "SPLIT" trap avoided); the two eyes of one pair still share an index (essentials/dlss.md rule kept).
+  Post 0 keeps index = frame. (The fork's dlss.cpp has jitter off by default, `dlss jiton`; then nothing changes here.)
+- Motion vectors / previous camera: unchanged code does the right thing - dlss.cpp keeps prevVP per eye and updates it only when that eye
+  is evaluated, so in post each feature's CAMMV is relative to its own previous EVALUATED frame (two frames ago). The game's own velocity
+  buffer (mvmode 0/2) would be one frame of object motion - not the default (mvmode 1), noted as a limit.
+- Reset: render thread (after_eye_render) sees the path change -> akn_dlss_reset() (both features reset + prevOk off) + akn_recon_forget()
+  (both eyes' real frames dropped) + log "recon: path changed to post N - DLSS histories reset, eye histories forgotten". No feature is
+  re-created (no NGX rebuild). The rebuilt-eye depth textures (g_od) are kept alive across a switch (the other eye's DLSS slot still names
+  one until its next render notes the game depth).
+- Render thread (probe.cpp after_eye_render): post 0 unchanged. Post 1: akn_dlss_eval(drawn) first, then
+  akn_recon_build_post(drawn, DLSS output, the drawn eye's render-size depth, V, P jittered, P without jitter, the other eye's view + UN-jittered
+  lens) -> the rebuilt eye at headset size goes straight into the pair. 3 failed rebuilds -> the usual 2 s native hold. No DLSS output
+  (feature still being made) -> the drawn eye in both, as before.
+- recon.cpp build_eye (one function for both paths; akn_recon_build = post 0 wrapper with PdJ = PdU):
+  - the drawn eye's real frame: post = its DLSS output VIEWED, not copied (keep_real ext; it is untouched until that eye is drawn again; doc
+    8.2 "never copy to keep"), depth copied as before; the view follows the texture pointer (DEPTHSRV rule). Lens kept = the picture's
+    (un-jittered) lens. A history kept in the other mode is never used (Real.post).
+  - matrices: ClipToWorld from the JITTERED lens (the depth was drawn with it), OtherToDrawn from the UN-jittered lens (the picture), as GOTGVR.
+  - key map = the depth's size (KSz), picture / output = headset size (OutSz): forward runs over depth px, resolve + LF match over output px.
+    Every size assumption checked: gap reach (FPARMS nearcm) is in KEY px from the depth width (unchanged, = the doc's rk handling); RIM,
+    clean 2, GAPFILL 3 taps, edge guard: key px; SHINE's "drawn pixels < 1.4 px apart" now in key px (was OutSz = the same before DLSS);
+    the history landing test (HistFind) = 0.75 history-DEPTH px expressed in output px (Opt6.z; exactly 0.75 before DLSS); LF map at output
+    size; edge fill period from the un-jittered lenses. Edge fill's 12 / 16 px cross-fade constants stay in picture px (1.5x narrower in angle
+    at Quality) - not changed.
+  - post writes no rebuilt-eye depth (nothing DLSS's that eye); OutDepth unbound.
+  - the drawn depth must be exactly the DLSS input area (akn_dlss_render_size), else "recon post: depth ... is not the drawn area" + native.
+- Shader (both paths): HistFind tolerance from Opt6.z; SHINE in KSz px; `histsharp 0` now SKIPS the 5-tap sharp history read (same
+  picture as lerp weight 0). Post 0 pictures are bit-identical in intent (all changed constants equal the old ones when sizes match).
+- Status line (1 s) now starts "RECONPOST post N, preset N (name), DLSS evaluates per frame X, rebuild ms X (forward X, LF match X, resolve
+  X)" (timestamps between the passes, RULE 0.7.67), then the old RECON line; DLSS line unchanged ("graphics card ms per evaluate").
+- Skipped and why: the doc's seam pass (4), sub-cell edge pick (6.1) and band/ring by rk were never ported to AKN (FPARMS "not ported yet") -
+  in post they now matter (key cells 1.5 output px at Quality): the expected cost is slightly stair-stepped / softer depth edges in the
+  rebuilt eye; port 6.1 + 4 next if JJ sees it. HUD, AFW, native, fallbacks untouched. Not changed by any preset: DLSS quality / render
+  size (a feature rebuild) - a possible later "Fastest+" step.
+
+### LENSPAIR (same build; the lead adds "Other eye's edge drawn" m on the AKVR side, Invisible_Infill 9.10 recon_aer_margin)
+With m < 1 the two eyes' lenses differ (mirror images, each centred + turned by lens mode 2). The rebuild was checked for "same lens"
+assumptions: forward / resolve / SeenPast / LF match / gap fill all go through the full matrices (each eye's own view + lens) = correct.
+Fixed: (1) HistFind's fixed-point step added the miss in THIS eye's uv to the history's uv ("same lens for both eyes") - now scaled by
+the history lens over this eye's (Opt7.xy; the history is this eye's own last frame, so 1 unless its lens changed); (2) the edge-fill
+period compared lens centres only (same turn assumed) - now the rebuilt eye's left / right edge at infinity is taken through
+OtherToDrawn into the drawn picture (lens AND turn). The outer strip the drawn view never saw already comes from the eye's own last frame
+(any depth, MOVED-checked) and then edge fill (doc 9.10 order). New log line once per change: "recon: lenses (tan l r u d) drawn L ... |
+rebuilt R ... | rebuilt eye turned yaw / pitch deg from the drawn | edge strip X of the drawn width". Same lenses: identical constants.
+Recommendation only (AKN does NOT set it; AK needs a restart for a render-size change): Balanced m 0.75, Fastest m 0.50 (doc 9.15:
+-6 % / -12 % game pixels, the largest lever; picture +8.3 % / +13.3 % error in the lab). The panel's preset row sets m via the dinput8
+side (akvr/src xr.cpp akn_lens_src, the lead's), and the preset number via `recon preset N`.
+
+### Presets (`recon preset 0|1|2|3`, ini `recon_preset=` read LAST at start; Invisible_Infill RULE 0.7.72)
+| preset | post | histsharp | lf | edgefill | history | cost / saving (source) |
+|---|---|---|---|---|---|---|
+| 0 Custom | - | - | - | - | - | touches nothing; shown whenever a preset switch is changed by hand |
+| 1 Best picture | 0 | 100 | 1 | 1 | 1 | today: 2 DLSS evaluates a frame (2 x 2.37 ms, LIVE log) + rebuild 0.55-0.61 ms (LIVE) |
+| 2 Balanced | 1 | 100 | 1 | 1 | 1 | -1 evaluate (-2.37 ms LIVE) - rebuilt-eye CAMMV pass + input copy (small); rebuild at headset size: forward same (depth size), resolve + LF ~2.2x pixels -> est. 1.0-1.3 ms (+0.5-0.7). Net est. -1.7 ms GPU = ~72 -> ~80 pairs/s if GPU-bound |
+| 3 Fastest | 1 | 0 | 0 | 1 | 1 | Balanced minus the sharp history read (doc 9.15 lab: resolve -6 %, +1.2 % error, softer infill) and the LF match pass (doc lab ~-1 %; AKN LF changes 10-14 % of pixels a little) - est. 0.05-0.15 ms more; to be ranked by the new per-pass line |
+Fixes are never touched by a preset (moved, shine, nearcm, rim, clean, gapfill, guard). Changing post / histsharp / lf / edgefill / history
+by hand to another value -> preset 0 ("recon: preset -> 0 'Custom' (key changed by hand)"). Each preset change logs what it set.
+Panel: `akn_query("akn_recon_preset")` -> 0..3; `akn_query("akn_recon_post")` -> 0/1; also akn_afw_state bits 8-9 = preset, bit 10 = post.
+Command to set: akn_command("recon preset N"). Save as `recon_preset=N` in akvr_settings.ini.
+
+Built: mine akvr/native/build/Release/XINPUT9_1_0.dll (564224 bytes, md5 1edf6da0); fork akvr_prmerge/native/build/Release/XINPUT9_1_0.dll
+(690176, md5 5898ffbf). fxc gate (cs_5_0 /O3, embedded HLSL extracted from each recon.cpp): forward / resolve / lfmatch compile in both,
+0 errors, only the old 3 resolve warnings (X3556 x2, X4000). Backups: akvr/diagnostics/before-RECONPOST-20261210/ (mine_ / fork_ recon.cpp,
+dlss.cpp, dlss.h, probe.cpp, NOTES.md). Nothing installed, nothing committed.
+
+## TEST PLAN RECONPOST-1 (ONE JJ headset launch; JJ drives, I send akn\command.txt (OVERWRITE, one command per tick) + spoken cues)
+Before: copy JJ's logs; install the new AKN into the version JJ uses (akvr_versions\<name>, backup first); his saved stereo=recon. JJ: VR
+launcher, a busy city street on foot (crowd / traffic, neon), then first person. Each phase 8-10 s, spoken cue at every change ("Phase N.
+Look around."), answers one word. Numbers per phase from the log: pairs/s (stereo frames delta), "DLSS evaluates per frame", "graphics card
+ms per evaluate", "rebuild ms" + passes, GPU busy (nvidia-smi 1 s sampler started with the launch).
+
+| # | command | what it proves | how to judge / next in the SAME launch |
+|---|---|---|---|
+| 0 | (start) | ini path | log "recon: at start ON ..., post 0, preset 0"; RECONPOST line "evaluates per frame 2.00" |
+| 1 | street, head turning slowly: `recon post 0` 10 s, `recon post 1` 10 s, `recon post 0` 10 s, `recon post 1` 10 s | speed + switch safety | log "path changed ... reset" at each switch, evaluates 2.00 / 1.00, pairs/s per phase. Outcomes: (a) post 1 faster, picture OK -> 2; (b) post 1 faster but JJ says "softer / stair edges" on edges beside close objects -> 2, then 6 (`recon debug 1` 8 s both modes: orange/blue share at the edges); (c) no gain -> 1b; (d) "nothing in one eye / flat" or "no input" counting -> 1c; (e) crash on the switch -> next launch with `recon_post=1` in the ini (start-up path) and no live switch |
+| 1b | `recon post 1` + read "rebuild ms (forward/LF/resolve)" + "graphics card ms per evaluate" | where the time went | resolve >> 1.3 ms -> 3 (Fastest) for the gap; evaluate ms rose (DLSS waits) -> note, compare GPU busy; frame still GPU-bound at 97 % -> the game draw dominates (expected ceiling) |
+| 1c | `recon debug 2` 8 s (rebuilt eye grey) then `recon debug 0`; `recon post 0` | is the rebuilt eye shown at all | grey eye present -> it is the picture (go on with 2); absent -> back to post 0, collect log ("recon post: depth ... not the drawn area" = size check), stop post tests |
+| 2 | street, standing still, look at neon signs / thin railings: post 0 10 s, post 1 10 s | shimmer, sharpness (doc RULE 0.7.66) | one word "One or Two" for the steadier eye picture; post 1 shimmer worse -> 2b |
+| 2b | post 1: `recon histsharp 0` 8 s, `recon histsharp 100` 8 s | is the softness the history read | no difference -> the DLSS-picture rebuild itself (seam pass / sub-cell pick port = next build) |
+| 3 | presets in a row, head turning: `recon preset 1` 10 s, `recon preset 2` 10 s, `recon preset 3` 10 s, `recon preset 2` 10 s | pairs/s per preset | log lines "preset N '...' set: ..." + pairs/s; Fastest < 1 pair/s over Balanced -> keep Fastest only if JJ sees no difference |
+| 4 | first person on (VIEW or both sticks), walk + turn looking at the arms: post 0 10 s, post 1 10 s | arm ghosting / edges in first person (FPARMS kept) | "old pixels refused as moved away" share similar in both; JJ "arm ghost worse in Two" -> 4b |
+| 4b | post 1: `recon nearcm 0` 8 s then `recon nearcm 15` | does the reach (key px) still cover the arm gap | worse with 0 = reach still working; no change = gap reach not the cause (seam / rk next build) |
+| 5 | fast turns with the stick, both modes 10 s each | edges when turning (the rebuilt eye's history is the other eye's DLSS picture 1 frame old) | "One or Two" for less edge flicker; post worse -> keep Balanced as an option, Best picture default |
+| 6 | (crash-prone last) `recon post 1` + `dlssmode` changes are NOT in this plan; last step: `recon post 1` -> `recon 0` -> `recon 1` | mode off/on with post | log clean, no hold; then `recon preset <JJ's choice>` saved |
+Verify: post 1 must show "DLSS evaluates per frame 1.00" and "eye evals" growing by ~half per eye; JJ's verdict decides the default
+(lead flips `g_post` / preset default after this test).
+
+## OTHEREDGE 2026-12-10 (JJ: add the "Other eye's edge drawn" slider; "don't let it go beneath one")
+Looked up: Invisible_Infill.pdf 9.10 (recon_aer_margin = the one large lever: 1.00 renders 4552 vs 3472 columns; 0.50 -12 % pixels /
++11 % frame error, 0.25 -18 %, 0 -24 % / +24 %), 9.11 (below 1 the view is off-centre; culling must get a covering frustum), 9.15
+presets (Balanced 0.75, Performance 0.50). Author (via JJ): "rebuild renders one eye at 1.5 the res of the VR per eye ... the slider
+reduces this central view res back to per eye or closer". Our numbers: VD eye 2602 wide, AKN output 3440 (x1.32 + the 3 % strip).
+JJ's "not beneath one" read as: never narrower than one eye's own lens (doc 0.00); range doc 0.00..1.00, default 1.00 = today.
+Also answered JJ (LIVE logs 02:38 new infill vs 02:44 oldfill): the Clean-edges switches took the rebuild 0.6 -> 0.45 ms only;
+the ~85 vs ~65-70 pairs/s gap came with DLSS per evaluate 2.4-3.2 vs 2.0-2.9 ms, VRAM 11.8-11.9 vs 11.0-11.3 GB of 12, and the new
+run starting in AFW and switching to recon live (engine shape not the union's until a restart) - not the infill. Fair A/B = launch
+each straight into recon, same spot.
+Built (AKVR side, both versions; AKN told via the RECONPOST agent to handle different drawn/rebuilt lenses):
+- xr.cpp akn_lens_src: m = g_reconOtherEdge; each eye = own runtime lens with the OTHER eye's outer side lerped toward the union by m
+  (tan space), 1.5 % strip x m; below 1 the eyes' lenses are mirror images, lens mode 2 centres + turns each (AK light culling stays
+  centred = TURNEDEYE route). Logged once per change to akvr_captures\akvr_otheredge.txt (tangents, width x own eye).
+- Saved recon_otheredge= (hooks.cpp); panel F_OtherEdge "Other eye's edge drawn" under ONE DRAWN, ONE REBUILT (0.00-1.00).
+- Pixel saving only after a restart (engine shape follows the lens at start); live = view only (pixels slightly narrow until then).
+- Builds: mine dinput8 5cbaf9ee (akvr/build-dinput8), fork dinput8Hooked (forkpin build) - NOT installed yet: waits for the
+  RECONPOST AKN (different per-eye lenses in the rebuild). Backups akvr/diagnostics/before-OTHEREDGE-20261210.
+- Risks to check in the headset: lights / shadows at the outer edge (TURNEDEYE history), rebuilt eye's outer strip softer on head turns.
+### RECONPOST + OTHEREDGE INSTALLED 2026-12-10 03:1x (game closed; backups akvr/diagnostics/before-RECONPOST-20261210/installed/{mine,fork,root})
+- mine slot + root (active = mine): dinput8 a7a0e6f6 (OTHEREDGE slider + "Rebuilt eye speed" preset row), AKN 1edf6da0 (RECONPOST).
+- fork slot: dinput8Hooked 35249931, AKN 5898ffbf; ASI loader dinput8 ac9db9af untouched. oldfill slot untouched (old AKN, comparison).
+- Panel row I_ReconPreset "Rebuilt eye speed" Custom / Best picture / Balanced / Fastest -> `recon preset N` + edge slider 1.00/1.00/0.75/0.50;
+  shows Custom when AKN's preset is 0 or the slider differs from the preset's edge; saved recon_preset= (AKN reads it last). Preview checked.
+- Added to TEST PLAN RECONPOST-1: step 7 (after 5, before 6): edge slider 0.50 live, look at street lights / shadows at each eye's OUTER
+  edge (lens mode 2 turned eyes; live = view only, so this tests the lighting risk, not the speed); then back to 1.00. Speed of 0.75 / 0.50
+  needs a restart: launch 2 = recon_otheredge=0.75 in the ini, same street, pairs/s vs launch 1's preset 2 numbers.
+### BALANCED DEFAULT 2026-12-10 03:2x (JJ: "make balanced the default", "for the fork version as well")
+Code defaults both versions: AKN recon.cpp g_post 1, g_preset 2; AKVR xr.cpp g_reconOtherEdge 0.75. An ini recon_preset= / recon_otheredge=
+still wins. Installed (active = mine): mine dinput8 c1d45a48 + AKN 8630b8d3 (slot + root); fork dinput8Hooked b785eba9 + AKN c245022c;
+ASI loader untouched. JJ's 03:0x run (he picked Balanced in the panel himself) copied to akvr/diagnostics/reconpost-run1/.
+
+## MKFREEZE 2026-12-10 (JJ HEADSET 03:09: "HUD distance markers falling off the world space onto the 2D HUD sheet again"; he was standing still, only looking around)
+Looked up: `tools/lookup.py marker target points frozen` (nothing direct); this file MKCARRY2 / MKCONT / MAPCONT / MKJUMP / FLIPREC, TABLEWATCH +
+TW1/TW2 + CTXTWIN2 + TEST PLAN MK1130 (no MK1130 results recorded); VR_WORLD_MARKERS_GUIDE; memory foreign-layer-thread-clears-hook-flags,
+marker-anchor-expected-offset, oscillating-flag-shows-per-eye. AKVR earlyres.cpp akvr_hud_target_points / discover_layers (target points =
+HUD-tree on-target parts, re-read only at 0.5 s / 3 s into gameplay and on a trigger hold).
+
+### Findings (LIVE logs: akvr/diagnostics/reconpost-run1/akn_log.txt, knightpanel-run1/akn_log.txt, game akn/akn_log_prev2.txt, re/akn_log_jj_20261117.txt)
+- The marker side goes idle, it does not break: from 03:09:09.840 the game's Canvas.Project list (RA 0x86DC0D) holds ONE point, W ~(-18800,
+  -113700, 3268), at layout R (-0.34 1.58) / (0.09 1.51) / (-0.57 1.34) - ABOVE the game camera's picture (|R| > 1.2). probe.cpp mk_eye_frame
+  skipped every such point ("off screen: edge arrows stay on the HUD sheet") -> markers placed 0 -> mk_route_begin `mkIdle` returned before any
+  marker logic -> "draws to the marker sheet/s 0, not routable 0, MKTAG marked 0" (those counters are only counted after the idle return, so
+  they read 0 even while marked pieces are drawn) and FLIPREC / MKMISS lines vanish.
+- The game meanwhile draws that marker clamped to the edge of ITS screen: AKVR's on-target point sits at sheet (0.000 0.515-0.520) (= layout
+  (0.00 0.73)) and stays there. Same signature, same object, same (0, 0.515) in knightpanel-run1 02:04:03 -> 02:04:56 (R y 1.7 - 2.55) and in
+  akn_log_prev2 02:41:00 / 02:41:53; the 11-17 log shows (0.000 0.514) too. It is the game's own off-screen placement, not a dead node.
+- Why it reads as "markers fell onto the HUD" in VR: the game camera is head-free, the headset sees much more (wider lens + head turns: MKPLACE
+  had markers at eye x 1.6 - 2.3 just before). An object above / beside the game's picture can be right in front of JJ's eyes while its marker
+  sits flat at the top of the HUD sheet. Head movement alone is enough - matches JJ's "just looking around".
+- Ruled out: TABLEWATCH switch 11 (03:09:10.145, 12 ms, back to the hooked table, CTXTWIN calls 0; swaps 1-10 and 13+ in the same run were
+  harmless and markers were already idle since 03:09:09.840); RECONPOST presets (switched 03:09:53+, after); MAPCONT (map unchanged all run);
+  MKCONT (250 ms limit); "not on foot 23" (first-person counter, cumulative, last rose at 03:08:59 in the loading screen; first person off).
+- From 03:09:18 (panel open to the end) Canvas.Project is not called at all (callers total frozen at 1983) - the panel, nothing to fix.
+
+### Fix (SOURCE; both versions: akvr/native/src/probe.cpp + akvr/src/xr.cpp, akvr_prmerge/native/src/probe.cpp + akvr_prmerge/src/xr.cpp)
+- MKOFFVIEW (AKN mk_eye_frame): an off-layout projected point whose object at least one EYE sees (|ndc| <= 1.05) and that is in front of the
+  game camera is anchored to the drawn widget - an AKVR on-target point (new dinput8 export `akvr_hud_target_pts`) not taken by an on-screen
+  marker, nearest the game's edge point toward R (within 0.6) - and placed at its object like every other marker (MKGS card, per eye). If no
+  eye sees the object it stays a flat edge arrow (today's behaviour). Command `mkoffview 0|1` (default 1; 0 = exactly today). `mkofflog N`
+  logs the next N decisions (W, R, both eye points, widget point, verdict).
+- MKFREEZE diag: marked marker pieces drawn while no marker is placed are now counted ("drawn flat with no marker placed/s"). Per-second line
+  "MKOFFVIEW mode N: ... placed at their object/s, no eye sees/s, no drawn widget/s, behind/s | MKFREEZE: ... flat/s, layout map holds released".
+- Self-recovery: (a) MAPCONT can no longer hold an old layout map for good - after 45 held HUD frames in a row the newest is taken (logged
+  "MKFREEZE recovery: the HUD layout map was held back ..."); (b) watchdog: marked pieces flat >= 30/s for 2 s in a row -> one line "MKFREEZE:
+  marked marker pieces drawn FLAT ... projected points now N (off the game's view K) ..." and our marker-point + layout-map holds are cleared
+  (logged "MKFREEZE recovery: marker point hold and layout map hold cleared"), at most every 10 s. Command `mkunstick` does the same by hand.
+- Fork note: its MKCONT is off by default (g_mkCont 0), so only the watchdog line / MKOFFVIEW matter there.
+- BUILT (not installed, no HLSL changed): mine dinput8 akvr/build-dinput8/Release/dinput8.dll 9689a860, AKN akvr/native/build/Release/
+  XINPUT9_1_0.dll e429639e; fork dinput8 (forkpin build) 8e129527, fork AKN akvr_prmerge/native/build/Release/XINPUT9_1_0.dll 614038e7.
+  dinput8 and AKN must go in TOGETHER (an old dinput8 = log line "no akvr_hud_target_pts" and today's behaviour). Backups of the sources:
+  akvr/diagnostics/before-MKFREEZE-20261210/.
+
+## TEST PLAN MKFREEZE-1 (ONE JJ headset launch, JJ drives, lead sends AKN command.txt lines and reads the log; spoken cues)
+How to reproduce (what JJ did at 03:09:10): his saved street (same save), on foot, standing still; the trigger object is the high marker at
+W ~(-18800, -113700, 3268) - above and ahead of the start spot. Stand still and look UP / around with the HEAD only (no stick) until the
+distance marker shows; then also tilt the game camera down with the stick so the object leaves the game's picture while the head looks at it.
+| # | command / switch | what it proves | how to judge |
+|---|---|---|---|
+| T0 | `mkofflog 60` at start | trigger fired? | log: MKOFFVIEW lines with "PLACED at the object" or the reason |
+| T1 | default (`mkoffview 1`); head-only look at the high marker, ~20 s | the fix | JJ: marker on its object, not flat at the top of the HUD; log "placed at their object/s" > 0, "drawn flat with no marker placed/s" ~0 |
+| T2 | `mkoffview 0` ~15 s, then `mkoffview 1` | control = today's build | JJ: marker flat on the HUD in 0, back on the object in 1; log flat/s jumps in 0 |
+| T3 | normal play 2 min: turn camera with the stick, markers on screen, detective on/off once | no regression for ordinary markers | MKPLACE / FLIPREC no higher than before (03:09:0x: FLIPREC ~30-170/s), "no drawn widget" stays low |
+| T4 | panel: Rebuilt eye speed Balanced <-> Best picture (post 1/0) with a marker in view, 10 s each | RECONPOST post 1 does not move markers | JJ: marker steady in both; log markers placed unchanged |
+| T5 | `mkunstick` (crash-proof, but last) | manual recovery path works | log "MKFREEZE recovery: ... cleared", markers keep working |
+Outcomes of T1 and next step in the same launch:
+- T1 good (on its object) -> T2 (A/B), T3, T4, T5.
+- T1 still flat, log "neither eye sees it" -> the head is not on the object: cue JJ to look straight at it; still flat -> `mkofflog 60` again and
+  read the eye points (eye projection wrong) -> T2, T3, T4.
+- T1 still flat, log "no drawn widget near the edge point" -> AKVR has no on-target point near the edge (other widget): read the logged widget
+  point; continue T2 (control) and T3/T4; next build widens / changes the anchor.
+- T1 log "placed" but JJ sees the marker in the wrong place / size -> `mkoffview 0` at once (today's behaviour), then T3, T4; next build anchors
+  by the drawn pieces instead.
+- T1 log shows NO MKOFFVIEW lines and "drawn flat ... /s" > 0 with projected points 0 -> the game stopped projecting (another cause): watchdog
+  line tells it; `mkunstick` (T5), then T3/T4; take a panel capture at the marker.
+
+## SETUPLOCK 2026-12-10 (JJ: fork "Fatal error!" twice at the main menu; "does it have something to do with the 16:9 window?" - no)
+- LIVE (akvr/diagnostics/fork-crash-20261210): crash dialog frames = d3d11 <- AKN fork sprite_pre +0x418 (probe.cpp, UpdateSubresource on
+  g_spCb) <- skip_vs_any <- hkd_DrawIdx (deferred-context draw hook). Load base found by matching all three frames to call sites
+  (scratchpad findbase.py: low 32 bits 9AFF0000; dialog prints truncated addresses). Log: "SPRITEAXES: ready" TWICE in the same ms
+  (03:23:39.279), 0.6 s later frames stop; same pair at 03:22:35 in the first crash.
+- Cause (SOURCE): sprite_setup / rain_light_setup / rain_l3_setup were lazy set-ups with no lock, run from several game threads (deferred
+  contexts). g_spCs was written by CreateComputeShader BEFORE the buffers existed -> another thread saw g_spCs set, skipped setup and
+  called UpdateSubresource(g_spCb = null). The double "ready" is in EVERY run of both versions (mine 02:44, 03:08; RAINLIGHT/RAINLIGHT3
+  03:09:01) - the crash is a timing race, the menu is just where the first sprite draws happen. Not the 16:9 window, not RECONPOST.
+- Fix: each set-up behind one SRWLOCK + a ready flag published only after every resource exists (wrapper <name> -> <name>_once).
+- Installed (game closed; backups akvr/diagnostics/before-SETUPLOCK-20261210/installed): mine dinput8 9689a860 (MKFREEZE export) + AKN
+  df2b0126 (RECONPOST Balanced + MKFREEZE + SETUPLOCK), slot + root; fork dinput8Hooked bd7a4f5d + AKN 4feb39c3; loader ac9db9af.
+- Verify: log shows each "...: ready" line ONCE; fork passes the main menu (both crashes were within ~6 s of the menu's first 3D frame).

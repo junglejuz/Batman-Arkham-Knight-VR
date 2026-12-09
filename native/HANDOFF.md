@@ -3,6 +3,11 @@
 Last updated 2026-10-09 22:50 (SteamVR route + suit gloss). Read this first, then the last sections of `NOTES.md` (full run log) and `DLSS_PLAN.md`.
 Workspace rules: `VR_ESSENTIALS.md`, `VR_HUD_GUIDE.md`, `VR_WORLD_MARKERS_GUIDE.md`.
 
+**2026-12-09: FPARMS - first-person arm ghosting in Fast mode (recon), FIX INSTALLED in both versions (mine AKN 0e7eb7b8, fork AKN d47d658a - into akvr_versions\mine|fork), JJ headset A/B pending** - the gap search
+(51 px) was far narrower than the gap beside an arm (100-160 px), so the arm counted as the background and its two-frame-old copy filled the gap.
+Now: reach from the eye distance (`recon nearcm 15`), old pixels the drawn eye sees past refused (`recon moved 1`), shine-through (`recon shine 1`)
+- from references/Framework/Stereo Reconstruction/Invisible_Infill.pdf. NOTES "FPARMS" + TEST PLAN FPARMS. Backup: akvr/diagnostics/before-FPARMS-20261209.
+
 **2026-12-06 late: RECON built + runs on the fake headset (NOT installed for JJ, not committed)** - `src/recon.cpp` (one eye drawn per
 frame, the other rebuilt from depth + its own last real frame + gap/edge fill, before each eye's DLSS), AKVR union lens + panel radio
 "Fast (one eye drawn per frame, the other rebuilt)" + ini `stereo=recon`. Sim: 89 vs 78 pairs/s, rebuilt eye 97.4 % moved pixels / 2.5 %

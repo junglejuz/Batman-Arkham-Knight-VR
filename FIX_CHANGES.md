@@ -1007,3 +1007,15 @@ baseline versions). Needs JJ: where the 2026-09-26 update came from, or an in-ga
 | 2026-10-06 | AAHIGH (JJ's game only) | GFXSettings store Anti-Aliasing 1 -> 2 and BmSystemSettings [SystemSettings] Antialiasing=1 -> 2 (VR profile live), to compare edges; backups diagnostics/before-AAHIGH-20261006 | 6 |
 | 2026-10-06 | DOFTEST (JJ's game only, TEST) | dofoff=0 in akvr_settings.ini + BmSystemSettings DepthOfField lines restored to the game's values (True in top + buckets 2-5) to test whether DOFOFF made the picture brighter; backups diagnostics/before-DOFTEST-20261006 | 6 |
 | 2026-10-06 | DOFBLUR | DoF setup CS bd67c92e94ebccd1 (ShaderFixesDM, the fix's geo-11 copy): the 4 blur amounts x (1 - cb13[0].x) via r29; .bin deleted; AKVR's 'distance blur kept' slider binds cb13 | 1t |
+
+## 2026-12-06 - andyalpa's fork installed beside JJ's version (JJ's request)
+- Source: CI package of PR andyalpa/Batman-Arkham-Knight-VR#1 (run 47648399098) = their main + the fast stereo mode.
+- Swapped files (each version's copy in Win64\akvr_versions\mine|fork, active one named in active.txt):
+  dinput8.dll, dinput8Hooked.dll (fork only), XINPUT9_1_0.dll, akvr_settings.ini, akn\nvngx_dlss.dll.
+  Switcher: Win64\AKVR-Version-Switch.ps1 (source akvr/tools/AKVR-Version-Switch.ps1).
+- Launcher: Win64\AKVR-Fork-Launch-VR.bat (switches to fork, starts VR, switches back to mine when the game closes).
+  JJ's AKVR-Launch-VR.bat / -SteamVR.bat got one line that makes "mine" active first (originals in akvr_versions\*.before-switch).
+- Left in place (only the fork's ASI loader reads them): openvr_api.dll, plugins\, sdk\, the fork's presets, clips, akvr_assets\,
+  akn\ cape/forearm/hand-pose files, BmGame\Scripts\AKVRRoomscale\. Full list: Win64\akvr_versions\fork_files_installed.txt.
+- BmGame\Localization\INT\GFxUI.int: four AkvrGrapnelPad lines added (their installer's helper); original GFxUI.int.akvr-original.
+- Fork settings start from their tested akvr_settings.ini with JJ's value for every key both versions share.

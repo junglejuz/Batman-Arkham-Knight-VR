@@ -52,6 +52,7 @@ add_library(akvr SHARED
     src/earlyres.cpp
     src/${AKVR_PROXY}_proxy.cpp
     src/hooks.cpp
+    src/panel/knight_panel_ui.cpp
     src/present_probe.cpp
     src/frameid.cpp
     src/geo11conv.cpp
