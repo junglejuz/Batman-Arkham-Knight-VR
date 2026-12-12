@@ -1073,3 +1073,13 @@ baseline versions). Needs JJ: where the 2026-09-26 update came from, or an in-ga
 - The AKN build also carries PINFLAT2 (built earlier as CE03B50F, never installed).
 - Backup: akvr/diagnostics/before-GRAPPLEAIM-20261213 (mine dinput8 59600fae, XINPUT f69617e6, ini). Installed into
   akvr_versions\mine: XINPUT9_1_0.dll b1fbed67, dinput8.dll 128c3ca5. Not committed (JJ tests first).
+
+## 2026-12-13 - GRAPPLEAIM final defaults in JJ's own version (JJ: "Yes, do that" after his headset test)
+- Grapple points found by head = the fork's method (headtick 6 + GUNVIEW 2: the game camera turned by the head only inside the
+  grapple target update, aim untouched) is now the DEFAULT. Panel TESTS "Grapple points found by head": Fork's way / JJ's / Neither,
+  saved as akvr_settings.ini grapple_aim=1/2/0 (command "grappleaim N"). FORKAIM (headtick 7) removed: it did nothing (HEADSET).
+- HUDSTEER default 0 (markers laid out from the game camera; 1 mirrored distance numbers over the shoulder - HEADSET JJ).
+- PINFLAT2 default 0 (1 made markers blink with head movement - HEADSET JJ).
+- JJ's akvr_settings.ini: grapple_aim=6 -> 1 (6 was the old value; the new loader ignores it anyway).
+- Backup: akvr/diagnostics/before-GRAPPLEDEFAULT-20261213. Installed in the game folder and akvr_versions\mine:
+  XINPUT9_1_0.dll a90244c2, dinput8.dll 5db9f15d (md5 verified).
