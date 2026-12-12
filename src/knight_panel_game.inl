@@ -297,7 +297,7 @@ struct GamePanel final : kp::PanelApi {
             snprintf(o, n, "%s", (akvr_xr_session_running() && akvr_xr_displaying()) ? "on" : (akvr_xr_session_running() ? "connected, not showing yet" : "not connected"));
             break;
         case kp::T_Rate: snprintf(o, n, "%.0f", ImGui::GetIO().Framerate); break;
-        case kp::T_Version: snprintf(o, n, "0.4.0  (" __DATE__ ")"); break;
+        case kp::T_Version: snprintf(o, n, "0.4.1  (" __DATE__ ")"); break;
         case kp::T_ResNow: { uint32_t bw = 0, bh = 0; akvr_xr_backbuffer_size(bw, bh); snprintf(o, n, "%u x %u per eye", bw, bh); break; }
         case kp::T_ResNext:
         {

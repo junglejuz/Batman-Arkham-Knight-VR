@@ -42,3 +42,6 @@ native/configure.log
 
 # Local source backups made before scripted edits
 backups/
+
+# HD grapple reticle pictures (made from the game's HUD textures by native/tools/hdret_*.py): in the package only, never committed
+install/files/hd/

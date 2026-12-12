@@ -31,6 +31,11 @@ FILES = {  # package path -> source path (relative to akvr/)
     'files/nvngx_dlss.dll': 'native/third_party/ngx/bin/nvngx_dlss.dll', # NVIDIA DLSS 310.9.1 (the tested copy)
     'files/akvr_settings.ini': 'install/files/akvr_settings.ini',       # the tested setup, first install only
     'files/README.txt': 'install/files/README.txt',
+    # 0.4.1 HD grapple reticle (akn\hd\; made by native/tools/hdret_*.py from the game's HUD textures; gitignored)
+    'files/hd/hdret_manifest.txt': 'install/files/hd/hdret_manifest.txt',
+    'files/hd/hdret_sheet.rgba': 'install/files/hd/hdret_sheet.rgba',
+    'files/hd/hdret_rb_hd.r8': 'install/files/hd/hdret_rb_hd.r8',
+    'files/hd/hdret_rb_ref.r8': 'install/files/hd/hdret_rb_ref.r8',
 }
 
 

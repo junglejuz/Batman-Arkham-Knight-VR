@@ -362,6 +362,12 @@ foreach ($n in $Game.ModFiles.Keys) {
 New-Item -ItemType Directory -Force -Path (Join-Path $GameDir 'akn') | Out-Null
 Copy-Item (Join-Path $files 'nvngx_dlss.dll') (Join-Path $GameDir 'akn\nvngx_dlss.dll') -Force
 Say '   dinput8.dll, XINPUT9_1_0.dll and NVIDIA DLSS (akn\nvngx_dlss.dll) copied' 'Green'
+# 0.4.1 HDRET: the HD grapple reticle pictures (without them the game's own reticle is drawn)
+if (Test-Path (Join-Path $files 'hd')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $GameDir 'akn\hd') | Out-Null
+    Copy-Item (Join-Path $files 'hd\*') (Join-Path $GameDir 'akn\hd') -Force
+    Say '   HD grapple reticle pictures copied (akn\hd)' 'Green'
+}
 
 # The uninstaller lives in the game folder, so players don't need to keep the download.
 foreach ($u in 'Uninstall-AKVR.bat', 'Uninstall-AKVR.ps1') {

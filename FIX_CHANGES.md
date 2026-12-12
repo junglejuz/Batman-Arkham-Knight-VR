@@ -1083,3 +1083,10 @@ baseline versions). Needs JJ: where the 2026-09-26 update came from, or an in-ga
 - JJ's akvr_settings.ini: grapple_aim=6 -> 1 (6 was the old value; the new loader ignores it anyway).
 - Backup: akvr/diagnostics/before-GRAPPLEDEFAULT-20261213. Installed in the game folder and akvr_versions\mine:
   XINPUT9_1_0.dll a90244c2, dinput8.dll 5db9f15d (md5 verified).
+
+## 2026-12-13 - RELEASE 0.4.1 (JJ: "Yes" to a player package with the HD reticle pictures)
+- Package now carries files/hd/ (hdret_manifest.txt, hdret_sheet.rgba, hdret_rb_hd.r8, hdret_rb_ref.r8: from JJ's akn\hd, made by
+  native/tools/hdret_*.py from the game's HUD textures; kept in install/files/hd/, gitignored). Install-AKVR.ps1 copies them to
+  akn\hd (the uninstaller already removes the whole akn folder). Version text 0.4.0 -> 0.4.1 (hooks.cpp, knight_panel_game.inl).
+- Installed in the game folder and akvr_versions\mine: dinput8.dll b6348cb4 (version text only), XINPUT9_1_0.dll a90244c2 (unchanged).
+  Backup: akvr/diagnostics/before-REL041-20261213.
