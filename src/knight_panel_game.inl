@@ -68,6 +68,7 @@ struct GamePanel final : kp::PanelApi {
         case kp::K_I: return true;
         case kp::K_A:
             if (id == kp::A_ResetArmCalib) { akvr::ik::ArmCalibration pr{}; return akvr_arm_calibration_get(pr); }
+            if (id == kp::A_RecordSeg) return akvr_engine_stereo();   // MKRREC: engine stereo only (the marker census lives in AKN)
             return true;
         case kp::K_R: return id == kp::R_HudParts || (id == kp::R_FrameRate && akvr_xr_native());
         }
@@ -357,6 +358,7 @@ struct GamePanel final : kp::PanelApi {
         case kp::A_Recentre: akvr_head_recenter(); break;
         case kp::A_Capture: capture_all(); break;
         case kp::A_CaptureLater: g_capLaterAt = GetTickCount64() + 3000; break;
+        case kp::A_RecordSeg: g_recSegAt = GetTickCount64() + 3000; g_recSegEnd = 0; break;   // MKRREC
         case kp::A_ResetCam: akvr_head_shoulder_set(0.0f); akvr_head_offset_up_set(0.0f); akvr_head_offset_fwd_set(0.0f); settings_save(); break;
         case kp::A_WorldScale1: set_world_scale(1.0f); if (akvr_xr_native() && !akvr_engine_stereo()) akvr_geo11conv_commit(); settings_save(); break;
         case kp::A_HudFar: akvr_geo11_hud_dist_set(0.0f); settings_save(); break;

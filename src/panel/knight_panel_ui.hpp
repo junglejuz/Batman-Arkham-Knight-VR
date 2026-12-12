@@ -49,6 +49,7 @@ enum A : int {
     A_Recentre, A_Capture, A_CaptureLater, A_ResetCam, A_WorldScale1, A_HudFar, A_FloatScreenToggle,
     A_ChestPreset, A_ResetCockpit, A_CalibrateArms, A_CancelCalib, A_ResetArmCalib,
     A_CalHandles, A_CalWheel, A_CalBattle, A_CalRoof,
+    A_RecordSeg,   // MKRREC (JJ 2026-12-10, ported from mine 2026-12-11)
     A_COUNT
 };
 enum T : int {   // live lines the game formats

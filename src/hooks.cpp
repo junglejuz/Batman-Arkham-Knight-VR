@@ -2281,6 +2281,7 @@ namespace
     // working copies of the traces into akvr_captures\. The game folder keeps only akvr_settings.ini and
     // akvr_startup_log.txt.
     ULONGLONG g_capLaterAt = 0;   // KNIGHTPANEL: "save a capture in 3 seconds"
+    ULONGLONG g_recSegAt = 0, g_recSegEnd = 0;   // MKRREC (JJ 2026-12-10: "add a record segment ... into the VR panel help section"): start, end capture
     std::wstring g_capDir;   // relative to the game folder, with a trailing backslash; the latest F2's folder
     wchar_t g_pairShotPath[80]{};
     ULONGLONG g_pairShotUntil = 0;
@@ -2354,6 +2355,11 @@ namespace
         // menu mode off, so the game can never be left with a blanked pad behind a
         // hidden panel â€” the invariant is "pad is blanked only while the panel shows."
         if (g_capLaterAt && GetTickCount64() >= g_capLaterAt) { g_capLaterAt = 0; capture_all(); }   // KNIGHTPANEL "capture in 3 s"
+        if (g_recSegAt && GetTickCount64() >= g_recSegAt)
+        {   // MKRREC: a capture now, every HUD draw's owner + decision for 3 s (akn\mkr\census_<time>.csv), a capture at the end
+            g_recSegAt = 0; capture_all(); akn_command("mkr rec 3"); g_recSegEnd = GetTickCount64() + 3100;
+        }
+        if (g_recSegEnd && GetTickCount64() >= g_recSegEnd) { g_recSegEnd = 0; capture_all(); }
         update_character_family();
         static bool f8Held = false;
         bool f8Down = key_down(VK_F8);

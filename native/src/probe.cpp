@@ -31,6 +31,8 @@ volatile LONG g_twMode = 2, g_twGameN = 0, g_twOtherN = 0; void* volatile g_twOt
 #include <d3d11_4.h>
 #include <tlhelp32.h>   // HWDET
 #include "MinHook.h"
+#include "mkr_shared.h"   // MKR M0 (marker redesign probes; same file as src/mkr_shared.h)
+#define MKR_AKVR_MODULE() akvr_module()
 #include "mk2_wheel.h"
 #include "cockpit_textures.h"
 #include "battle_panel.h"
@@ -262,6 +264,7 @@ extern void* volatile g_fam1; extern void* volatile g_fam2; extern volatile LONG
 extern volatile LONG g_shCacheGen;   // PERF1 (below)
 extern int g_mkScratchN;   // MKGLOW2 (below)
 void mk_scratch_set(ID3D11Resource* r, bool on, unsigned f);   // MKGLOW5 (below)
+int mk_reads_scratch_tag(ID3D11DeviceContext* c);   // MKR11 FILTEROWN (below)
 void aim_scratch_clear(ID3D11Resource* r);   // AIMHUD3 (below)
 extern int g_aimScratchN;
 extern unsigned g_mkHudFrame;   // MKGLOW5 (below)
@@ -663,9 +666,20 @@ float g_flipR = 0.12f;   // FLIPRAD 2026-10-14: FLIPREC's search radius (command
 volatile LONG g_recOn = 0;   // HR5 quiet: HUDCOVER readback, SCANREC / SCANPIECE / FLIPREC / MKMISS event lines only with "recorders 1" (counters stay)
 volatile LONG g_mkCarry2 = 1, c_mkCarry2 = 0;   // MKCARRY2 (mk_eye_frame)
 volatile LONG g_mkCont = 0, c_mkContHeld = 0, c_mkContTake = 0, g_mkContLines = 0;   // MKCONT (mk_eye_frame): off by default so grapple/world markers switch ledges immediately without a 2-frame HELDDROP blink
+volatile LONG g_mkContLive = 1, c_mkContLive = 0;
+volatile LONG g_mkMerge = 0, c_mkMerge = 0;   // MKMERGE (mkmerge 0|1)
+volatile LONG g_mkPinFlat = 0, c_pinFlat = 0, c_pinKept = 0, c_pinNoTag = 0;   // PINFLAT (mkpinflat 0|1)
+float g_pinFlatReach = 0.08f;   // PINFLAT2 (mkpinflat reach f)   // CONTLIVE: a held frame keeps the known points live (mkcont live 0|1)
+void sr_start(int frames);   // CAPREC
+volatile LONG g_mkScrKeep = 0, g_glowLog = 40, c_scrKeep = 0;   // SCRKEEP (mkscrkeep 0|1) / GLOWLOG (glowlog n)
+volatile LONG g_mkDrawTie = 0, c_mkDrawTie = 0;   // DRAWTIE: a draw's ownerless pieces share its first piece's marker point (mkdrawtie 0|1)
+volatile LONG g_mkEdgeTrue = 2, c_mkEdgeTrue = 0;   // EDGETRUE: off-layout point drawn by the game at its own spot = a normal marker (mkedgetrue 0|1)
+bool mkr_group_at(float cx, float cy, float reach);   // EDGETRUE (mkr_probe.inl)
 // MKOFFVIEW / MKFREEZE 2026-12-10 (mk_eye_frame, mk_route_begin, per-second log): command "mkoffview 0|1" (0 = before: a marker whose
 // object is outside the GAME camera's view stays flat on the HUD sheet); c_mkIdleMarked = marked marker pieces drawn while no marker is placed
-volatile LONG g_mkOffView = 1, c_mkOffPlaced = 0, c_mkOffUnseen = 0, c_mkOffNoTp = 0, c_mkOffBehind = 0, g_mkOffLines = 0;
+float g_scanTol = 1.0e-6f; volatile LONG g_scanOwnSkip = 1;   // SCANTOL
+volatile LONG c_mkPinned = 0, c_mkPinHidden = 0, c_mkPinFail = 0, c_mkPinGroup = 0;   // MKPIN (mkoffview 2 / 3)
+volatile LONG g_mkOffView = 2, c_mkOffPlaced = 0, c_mkOffUnseen = 0, c_mkOffNoTp = 0, c_mkOffBehind = 0, g_mkOffLines = 0;
 volatile LONG c_mkIdleMarked = 0, c_mkMapRelease = 0, g_mkUnstick = 0, c_mkUnstick = 0, g_mkOffProj = 0;
 volatile LONG g_mkHeldNow = 0, c_mkHeldDrop = 0;   // HELDDROP: this HUD frame's map / point was held back; marked pieces out of reach are left out, not drawn flat
 volatile LONG c_mkMissNone = 0, c_mkMissReach = 0, g_mkMissLines = 0;   // MKMISS
@@ -675,7 +689,7 @@ volatile LONG g_tagFade = 1, c_mkTagFaded = 0;   // TAGFADE (command "tagfade 0|
 volatile LONG g_mkStickyOn = 0;   // MKSTICKYOFF (mk_sticky)
 volatile LONG g_flipLines = 0, c_flipSingle = 0, c_flipBatch = 0, g_scanRecLines = 0, g_scanPieceLines = 0;   // FLIPREC / SCANREC / SCANPIECE
 volatile LONG g_bhStep = -1, g_bhWait = 0, g_bhMax = 0; float g_bhBase = -1.0f;   // BLACKHUNT
-volatile LONG g_hrOn = 0, g_hrDumps = 0; volatile LONGLONG g_hrDumpAt = 0; char g_hrWhy[48] = "";   // HUDRING
+volatile LONG g_hrOn = 0, g_hrDumps = 0, g_hrMax = 12, g_hrAutoMs = 0; ULONGLONG g_hrAutoLast = 0; volatile LONGLONG g_hrDumpAt = 0; char g_hrWhy[48] = "";   // HUDRING
 float g_scanWpub[3] = {}, g_scanSheet[2] = {}; volatile LONG g_scanWok = 0; char g_scanNearDiag[220] = "";   // SCANLINE: the box's world point this HUD frame (export akn_scan_point)   // SCANPROJ: detective projections head-free; box at the projected object point
 float g_scanMin = 600.0f; char g_scanDiag[400] = "";   // DETCALLOUT2: 300 -> 600 (JJ's run: hits at 311 / 435 units = Batman / the ledge)
 volatile LONG g_depthProbe = 0;   // DEPTHPROBE: frames left to compare the SMAA-time depth (DLSS's) with the pre-clear copy; "depthprobe N"
@@ -729,8 +743,77 @@ void log_vs(const char* n, void* vsp)
 // command file <game>kn\command.txt, read every 100 ms and deleted: "stereo 0|1", "vs 0|1|2", "ipd <units>"
 extern volatile LONG g_capDetBusy; DWORD WINAPI capdet_seq(LPVOID);   // CAPDET (below)
 extern volatile LONG g_drawFast;   // DRAWFAST (below)
+#define MKR_PROBE_PART 0
+#include "mkr_probe.inl"
+#undef MKR_PROBE_PART
+// HSFIND (2026-12-11, HS2: with the head in the camera rotation the game reads back, on foot neither the grapple pick nor walking
+// followed the head - they read an upstream rotation, most likely the PlayerController's own aim, City's LOOKSTEER target).
+// "hsfind": every rotator (pitch, yaw ints, 65536 = 360 deg) that equals the game's own camera pitch / yaw (akvr_game_rot, within
+// ~1 deg, modulo a full turn) in the PlayerController (local player +0x5C) and in every object its first 0x1000 bytes point at.
+// "hsnudge <ptr off hex|-1> <off hex> <deg>": adds deg of yaw once at that place (-1 = the controller itself); the rotlog
+// line shows whether the game camera turns with it (= the controller aim) or not.
+namespace hsf {
+    bool rd(uintptr_t a, void* o, size_t n) { if (a < 0x10000 || a > 0x7FFFFFFFFFFFull) return false; __try { memcpy(o, (void*)a, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+    bool wr32(uintptr_t a, int32_t v) { if (a < 0x10000 || a > 0x7FFFFFFFFFFFull) return false; __try { *(volatile int32_t*)a = v; return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+    bool game_rot(float yp[4]) { using GrFn = int(*)(float*); HMODULE hm = akvr_module(); GrFn g = hm ? (GrFn)GetProcAddress(hm, "akvr_game_rot") : nullptr; return g && g(yp) > 0; }
+    uintptr_t pc() { uintptr_t lp = (uintptr_t)akn_local_player(), p = 0; return lp && rd(lp + 0x5C, &p, 8) ? p : 0; }
+    int scan_obj(uintptr_t o, int P, int Y, int ptrOff, int found)
+    {
+        static int32_t buf[0x1000 / 4];
+        if (!rd(o, buf, sizeof buf)) return found;
+        for (int i = 0; i + 1 < 0x1000 / 4 && found < 40; ++i)
+        {
+            const int dp = (int16_t)(uint16_t)(buf[i] - P), dy = (int16_t)(uint16_t)(buf[i + 1] - Y);
+            if (abs(dp) < 190 && abs(dy) < 190 && (buf[i] != 0 || buf[i + 1] != 0))
+            { logf("  HSFIND candidate %s%X +0x%X: pitch %d yaw %d (%.2f / %.2f deg; diff %d %d units)", ptrOff < 0 ? "controller" : "controller ptr +0x", ptrOff < 0 ? 0 : ptrOff, i * 4, buf[i], buf[i + 1], buf[i] * (360.0f / 65536), buf[i + 1] * (360.0f / 65536), dp, dy); ++found; }
+        }
+        return found;
+    }
+    void find()
+    {
+        float yp[4] = {}; const uintptr_t p = pc();
+        if (!game_rot(yp) || !p) { logf("command: HSFIND - no game rotation (%d) or no controller (%llX)", (int)game_rot(yp), (unsigned long long)p); return; }
+        const int P = (int)lroundf(yp[1] * (65536.0f / 360)), Y = (int)lroundf(yp[0] * (65536.0f / 360));
+        logf("command: HSFIND game camera pitch %.2f yaw %.2f (units %d %d), controller %llX", yp[1], yp[0], P, Y, (unsigned long long)p);
+        int n = scan_obj(p, P, Y, -1, 0);
+        uintptr_t q[0x1000 / 8] = {};
+        if (rd(p, q, sizeof q)) for (int k = 1; k < 0x1000 / 8 && n < 40; ++k)
+        { uintptr_t v = 0; if ((q[k] & 7) || !rd(q[k], &v, 8) || v < 0x10000) continue; n = scan_obj(q[k], P, Y, k * 8, n); }
+        logf("  HSFIND done: %d candidates", n);
+    }
+    void nudge(int ptrOff, int off, float deg);
+    bool cmd(const char* line)
+    {
+        if (strncmp(line, "hsfind", 6) == 0) { find(); return true; }
+        if (strncmp(line, "hsnudge", 7) != 0) return false;
+        char a[16] = {}; int of = 0; float dg = 0;
+        if (sscanf_s(line + 7, "%15s %x %f", a, (unsigned)sizeof a, &of, &dg) == 3) nudge(strcmp(a, "-1") == 0 ? -1 : (int)strtol(a, nullptr, 16), of, dg);
+        else logf("command: HSNUDGE needs <ptr off hex|-1> <off hex> <deg>");
+        return true;
+    }
+    void nudge(int ptrOff, int off, float deg)
+    {
+        uintptr_t o = pc(); if (o && ptrOff >= 0 && !rd(o + ptrOff, &o, 8)) o = 0;
+        int32_t y = 0; float yp[4] = {}; game_rot(yp);
+        if (!o || !rd(o + off + 4, &y, 4)) { logf("command: HSNUDGE - not readable"); return; }
+        const int32_t ny = y + (int32_t)lroundf(deg * (65536.0f / 360));
+        const bool ok = wr32(o + off + 4, ny);
+        logf("command: HSNUDGE %s+0x%X yaw %d -> %d (%+.1f deg) %s | game camera yaw now %.2f", ptrOff < 0 ? "controller" : "ptr", off, y, ny, deg, ok ? "written" : "FAILED", yp[0]);
+    }
+}namespace htk { bool cmd(const char* line); bool hud_steer(float& pdeg, float& ydeg); }   // HEADTICK (head_tick.inl)
+namespace hdret { bool cmd(const char* line); extern volatile LONG g_on; bool remap(ID3D11DeviceContext* c, float* f, UINT bytes);
+                  void bind(ID3D11DeviceContext* c, ID3D11ShaderResourceView** old); void unbind(ID3D11DeviceContext* c, ID3D11ShaderResourceView* old); }   // hd_reticle.inl
 void do_command(char* line)
 {
+        if (hdret::cmd(line)) return;   // HDRET
+        if (hsf::cmd(line)) return;     // HSFIND
+        if (htk::cmd(line)) return;     // HEADTICK
+        if (mkr_cmd(line)) return;   // MKR M0 probes (mkr_probe.inl)
+        {   // POPREC (mine 2026-12-10), own if-chain: the else-if chain below is at MSVC's nesting limit
+            int rv = 0;
+            if (strncmp(line, "ringdump", 8) == 0) { g_hrOn = 1; if (g_hrMax < 60) g_hrMax = 60; strcpy_s(g_hrWhy, "now"); g_hrDumpAt = (LONGLONG)GetTickCount64() + 50; logf("command: HUD ring dump now (sheet + both marker layers + left eye, last 24 frames)"); return; }
+            if (sscanf_s(line, "ringauto %d", &rv) == 1) { g_hrAutoMs = rv; if (rv) { g_hrOn = 1; g_hrMax = 60; g_hrDumps = 0; } logf("command: HUD ring dump every %d ms while markers are placed (max %ld dumps)", rv, g_hrMax); return; }
+        }
         int v = 0; float x = 0;
         if (akn_recon_cmd(line)) return;   // RECON: recon 0|1, recon <key> N (recon.cpp)
         if (akn_afw_cmd(line)) return;   // AFW: afw / afwmode / afwwin / afwlum / afwdbg / afwlog (afw.cpp)
@@ -770,8 +853,18 @@ void do_command(char* line)
         if (sscanf_s(line, "rainmask %d", &v) == 1) { g_rainMask = v; logf("command: rain marked for DLSS %d (RAINMASK)", v); return; }
         if (sscanf_s(line, "rainlight2 %d", &v) == 1) { g_rainLight2 = v; logf("command: rain lit from the eye that drew the light picture %d (RAINLIGHT2)", v);  return; }
         if (sscanf_s(line, "rainlight %d", &v) == 1) { g_rainLight = v; logf("command: rain lit from the eye's own spot %d (RAINLIGHT)", v);  return; }
+        if (sscanf_s(line, "mkscrkeep %d", &v) == 1) { g_mkScrKeep = v; logf("command: glow side images keep their marker owner until redrawn %d (SCRKEEP)", v); return; }
+        if (sscanf_s(line, "glowlog %d", &v) == 1) { g_glowLog = v; logf("command: GLOWLOG %d lines", v); return; }
+        if (sscanf_s(line, "mkdrawtie %d", &v) == 1) { g_mkDrawTie = v; logf("command: pieces of one draw share its first piece's marker point %d (DRAWTIE; 0 = each piece its own nearest point as before)", v); return; }
+        { float f = 0.0f; if (sscanf_s(line, "mkpinflat reach %f", &f) == 1) { g_pinFlatReach = f < 0.01f ? 0.01f : f > 0.5f ? 0.5f : f; logf("command: PINFLAT reach %.3f", g_pinFlatReach); return; } }
+        if (sscanf_s(line, "mkpinflat %d", &v) == 1) { g_mkPinFlat = v ? 1 : 0; logf("command: PINFLAT %ld (the off-view grapple pointer flat on the HUD sheet; 0 = pinned in 3D as before)", g_mkPinFlat); return; }
+        if (sscanf_s(line, "mkmerge %d", &v) == 1) { g_mkMerge = v ? 1 : 0; logf("command: MKMERGE %ld (points of the other kept game frame missing from this one are added; 0 = off)", g_mkMerge); return; }
+        if (sscanf_s(line, "mkcont live %d", &v) == 1) { g_mkContLive = v; logf("command: held frames keep the known marker points live %d (CONTLIVE; 0 = freeze them all as before)", v); return; }
+        if (sscanf_s(line, "mkedgetrue %d", &v) == 1) { g_mkEdgeTrue = v; logf("command: off-layout points the game drew at their own spot stay normal markers %d (EDGETRUE; 2 = compare with the point's own last-frame spot, 1 = this frame's, 0 = edge route at layout 1.2 as before)", v); return; }
         if (sscanf_s(line, "mkcont %d", &v) == 1) { g_mkCont = v; g_mkContLines = 0; logf("command: marker points kept through one-off jumps %d (MKCONT)", v);  return; }
-        if (sscanf_s(line, "mkoffview %d", &v) == 1) { g_mkOffView = v ? 1 : 0; g_mkOffLines = 0; logf("command: markers outside the game camera's view placed at their object when an eye sees it %d (MKOFFVIEW; 0 = flat on the HUD as before)", v ? 1 : 0); return; }
+        { float f = 0.0f; if (sscanf_s(line, "scantol %f", &f) == 1) { g_scanTol = f; logf("command: SCANTOL scan callout mark tolerance %.7f (old 0.0002)", f); return; } }
+        if (sscanf_s(line, "scanownskip %d", &v) == 1) { g_scanOwnSkip = v ? 1 : 0; logf("command: SCANTOL owned pieces never take the scan callout path %d", (int)g_scanOwnSkip); return; }
+        if (sscanf_s(line, "mkoffview %d", &v) == 1) { g_mkOffView = v < 0 ? 0 : v > 3 ? 3 : v; g_mkOffLines = 0; logf("command: markers outside the game camera's view %ld (MKOFFVIEW 1 = at their object when an eye sees it, else flat; MKPIN 2 = unseen ones stay in 3D where the game drew them, at the object's distance; 3 = unseen ones at their object, out of view; 0 = flat on the HUD as before)", g_mkOffView); return; }
         if (strncmp(line, "mkunstick", 9) == 0) { InterlockedExchange(&g_mkUnstick, 1); logf("command: MKFREEZE manual reset of the marker point / layout map holds"); return; }
         if (sscanf_s(line, "mkofflog %d", &v) == 1) { g_mkOffProj = v < 0 ? 0 : v > 400 ? 400 : v; logf("command: MKOFFVIEW logs the next %d off-view marker decisions", (int)g_mkOffProj); return; }
         if (strncmp(line, "psnew list", 10) == 0) { ps_new_list(); return; }
@@ -918,6 +1011,7 @@ void do_command(char* line)
         else if (strncmp(line, "capmk", 5) == 0) {   // MK3: JJ's panel capture - both eyes + HUD + marker data in one go
             char t[16] = "c"; sscanf_s(line + 5, " %15s", t, (unsigned)sizeof(t)); strcpy_s(g_capTag, t); g_capWant = 4; g_capHud = 1; g_mkDump = 80; g_projLog = 40; g_mkPieces = 200;   // + MKPIECE log (marker routing)
             mk_census(t); hud_rec_dump(t); g_vsInv = 3; g_vwArm = 1; g_vcDumps = 0;
+            sr_start(300);   // CAPREC 2026-12-12: JJ's capture also records 300 HUD frames of per-piece placement (steerrec_*.csv)
             if (!g_fxCollect) { g_psN = 0; g_psInv = 3; }   // DIAGKIT: + akn\ps_inventory.txt (AKVR saves the drawn shaders' code into the capture)
             if (g_hrOn) akn_hudring_dump(t, 1);   // DIAGKIT replay: the last frames before the button
             if (g_pnOn) ps_new_list();   // DIAGKIT: effects that appeared since watching started
@@ -1119,6 +1213,61 @@ RaCount g_projRa[24] = {};
 M44 g_mkGameV, g_mkGameP; volatile LONG g_mkGameOk = 0;
 M44 g_mkVfull, g_mkVbase; volatile LONG g_mkBaseOk = 0;
 bool g_mkTrackedLayout = false;   // game thread, set with the current view family
+// HUDSTEER 2026-12-11 (JJ HT4 recordings 193715-193740: with the head steering the grapple aim, the reticle you look at shrinks and
+// squashes near the top edge and drops onto the flat sheet; hudrec: the game laid it out at y 0.31 while the eye saw it at 0.86-1.06).
+// Arkham City MARKERSTEER: the marker layout view (Canvas.Project answers + the card's reference view) = the head-free camera turned
+// by the SAME steer HEADTICK put into the aim, so the target the head picks sits where the game expects it - mid-screen, no edge shrink,
+// clamp or pin. Lighting / gloss / sprites keep g_mkVbase. "hudsteer 0|1|2" (2 = opposite pitch sign, a pre-built follow-up).
+M44 g_mkVhud; volatile LONG g_mkHudSteer = 0, c_mkHudSteered = 0;
+// HUDPUB 2026-12-12 (JJ: shown reticles bounce toward one that appears / moves / goes, only while the head finds points; logs CONEVIEW +
+// BIND2, MKJUMP consecutive HUD frames: the SAME world point's Canvas.Project answer flips to the MIRRORED spot and back, e.g. (0.878 0.732)
+// -> (-0.670 -0.733) -> (0.878 0.732) = projected through a view that has the point BEHIND it = the un-steered camera, while the head looks
+// far to the side / up). Two ways the HUD could get it: mk_build wrote g_mkVhud in two steps (copy of the base, THEN the steer) and
+// Canvas.Project read it in between from another thread; or a view whose mk_build failed (g_mkBaseOk 0) let the game's own projection
+// answer. Now the steered view is built locally and published whole with the game projection (lock); Canvas.Project always answers from
+// the last published pair (< 250 ms). Counters: answers that would have been the game's own / calls on another thread than the publisher.
+SRWLOCK g_hudPubLock = SRWLOCK_INIT; M44 g_hudPubV, g_hudPubP; volatile LONG g_hudPubOk = 0; ULONGLONG g_hudPubT = 0; DWORD g_hudPubTid = 0;
+volatile LONG c_projKept = 0, c_projOtherThr = 0, c_projPub = 0, c_projStale = 0, g_hudPubOn = 1;
+// STEERREC 2026-12-12 (JJ allowed a passive 20 s recording): the same world point's HUD answer swings by up to ~1 per HUD frame while
+// the head finds points (MKJUMP, not mirrored-by-race: HUDPUB counters 0). One file akn\steerrec_<time>.csv, rows by kind:
+// P = each put_in (head yaw/pitch read, aim pitch, steer put in after the clamp, in window), B = each mk_build (steer used for the
+// HUD view, base camera pitch/yaw, thread), H = each HUD frame (stamp hit, the frame's projected points W/R, markers placed, g_mkC).
+CRITICAL_SECTION g_srCs; volatile LONG g_srLeft = 0; FILE* g_srF = nullptr; LARGE_INTEGER g_srQ0 = {}, g_srQf = {};
+double sr_ms() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return (q.QuadPart - g_srQ0.QuadPart) * 1000.0 / (double)g_srQf.QuadPart; }
+void sr_start(int frames)
+{
+    static bool init = false; if (!init) { InitializeCriticalSection(&g_srCs); init = true; }
+    EnterCriticalSection(&g_srCs);
+    if (g_srF) { fclose(g_srF); g_srF = nullptr; }
+    SYSTEMTIME st; GetLocalTime(&st); wchar_t fn[MAX_PATH]; swprintf_s(fn, L"%ssteerrec_%02d%02d%02d.csv", g_dir, st.wHour, st.wMinute, st.wSecond);
+    g_srF = _wfopen(fn, L"w"); QueryPerformanceFrequency(&g_srQf); QueryPerformanceCounter(&g_srQ0);
+    if (g_srF) fprintf(g_srF, "# STEERREC: P,ms,thread,headYaw,headPitch,aimPitch,steerP,steerY,inWin | B,ms,thread,steerP,steerY,basePitch,baseYaw,steered | H,ms,thread,hudSeq,stampHit,points,placed,[W x y z R x y]...,|,[C x y]...\n");
+    InterlockedExchange(&g_srLeft, g_srF ? frames : 0);
+    LeaveCriticalSection(&g_srCs);
+    logf("command: STEERREC %d HUD frames -> %s", frames, g_srF ? "akn\\steerrec_<time>.csv" : "FAILED to open");
+}
+void sr_row(const char* text)
+{
+    if (!g_srF) return;
+    EnterCriticalSection(&g_srCs);
+    if (g_srF) fprintf(g_srF, "%s\n", text);
+    LeaveCriticalSection(&g_srCs);
+}
+void sr_frame_done()
+{
+    if (!g_srF) return;
+    if (InterlockedDecrement(&g_srLeft) <= 0)
+    {   EnterCriticalSection(&g_srCs); if (g_srF) { fclose(g_srF); g_srF = nullptr; } LeaveCriticalSection(&g_srCs); logf("STEERREC: done"); }
+}   // "hudpub 0|1" (0 = old path)
+// PINPULL 2026-12-12 (JJ: the off-screen indicator "at the top of the screen to tell you that it's up ... is off the field of view; you
+// can just see it at the very top through your peripheral vision"): MKPIN puts the game's edge widget on the layout view's ray through
+// the widget's spot - the game's screen edge, widened by WIDESTAGE = the rim of the headset view. The ray now goes through that spot
+// pulled toward the view's centre by this factor (pieces keep their layout offsets around it). "mkpinpull <0.3..1>" (1 = before).
+float g_mkPinPull = 0.62f;
+extern volatile LONG g_mkPinFlat, c_pinFlat, c_pinKept, c_pinNoTag;
+bool mkr_is_reticle(int tag); void mkr_set_flat(int tag); extern int g_edgeTag; int mkr_group_tag_at(float cx, float cy, float reach); extern float g_pinFlatReach;
+volatile LONG g_rbGlue = 1,   /* GLUEOWN 2026-12-12: 1 (was 2) - mode 2 glued the COMPASS box (owner 99, same text shader 5bf3ea04, steerrec_233123 rows owner 99 G routed) to a grapple point behind it; RB has its real owner 104 now */ c_rbGlue = 0, c_rbGlueMoved = 0; float g_rbGlueReach = 0.06f;   // RBGLUE ("rbglue 0|1", "rbglue reach f")
+volatile LONG g_mkRound = 2, c_mkRound = 0;   // MKROUND: cards keep the game's centre size and a perfect circle (1), also face the eyes (2, default: JJ HT5), old fit (0)
 // LIGHTLAG 2026-10-14 (JJ: smoke steady with head moves now, "but when you move the camera with the gamepad, it still changes colour"):
 // the sprite light directions are made a frame or more before the draw (UE3 thread lag) - LIGHTDIR can use the head-free camera of N
 // frames back. "lightlag 0..3" (panel "light delay"), default 1.
@@ -1242,9 +1391,18 @@ float* __fastcall hk_Proj(void* view, float* out, const float* world)
     float* r = o_Proj(view, out, world);
     const uintptr_t ra = (uintptr_t)_ReturnAddress() - g_base;
     const float own[4] = { r ? r[0] : 0.f, r ? r[1] : 0.f, r ? r[2] : 0.f, r ? r[3] : 0.f };
-    if (g_mkBase && r && world && ra == 0x86DC0D && g_mkBaseOk && g_mkGameOk)
-    {
-        float c[4]; mk_xform(world, g_mkTrackedLayout ? g_mkGameV : g_mkVbase, g_mkGameP, c);
+    if (!g_hudPubOn && g_mkBase && r && world && ra == 0x86DC0D && g_mkBaseOk && g_mkGameOk)
+    {   float c[4]; mk_xform(world, g_mkVhud, g_mkGameP, c);   // the old path (A/B)
+        if (fabsf(c[3]) > 1e-4f) { const float rw = 1.0f / c[3]; r[0] = c[0] * rw; r[1] = c[1] * rw; r[2] = c[2] * rw; r[3] = c[3]; } }
+    else if (g_hudPubOn && g_mkBase && r && world && ra == 0x86DC0D)
+    {   // HUDPUB: the last whole published (steered view, game projection)
+        M44 pv, pp; bool okp = false; DWORD tid = 0;
+        AcquireSRWLockShared(&g_hudPubLock);
+        if (g_hudPubOk) { if (GetTickCount64() - g_hudPubT < 250) { pv = g_hudPubV; pp = g_hudPubP; okp = true; tid = g_hudPubTid; } else InterlockedIncrement(&c_projStale); }
+        ReleaseSRWLockShared(&g_hudPubLock);
+        if (okp && !(g_mkBaseOk && g_mkGameOk)) InterlockedIncrement(&c_projKept);
+        if (okp && tid != GetCurrentThreadId()) InterlockedIncrement(&c_projOtherThr);
+        float c[4] = {}; if (okp) mk_xform(world, pv, pp, c);   // HUDSTEER: = g_mkVbase unless the head steers the aim
         if (fabsf(c[3]) > 1e-4f) { const float rw = 1.0f / c[3]; r[0] = c[0] * rw; r[1] = c[1] * rw; r[2] = c[2] * rw; r[3] = c[3]; }   // UE3 FSceneView::Project
     }
     // SCANPROJ 2026-10-12 (JJ: the scan box + line "moving all around the place with your head movements and camera movements";
@@ -1260,8 +1418,10 @@ float* __fastcall hk_Proj(void* view, float* out, const float* world)
         }
         scan_proj_note(world, r);
     }
+    if (r && ra == 0x86DC0D && g_mkrWide > 1.0f) { r[0] /= g_mkrWide; r[1] /= g_mkrWide; InterlockedIncrement(&c_mkrWideCalls); }   // WIDESTAGE
     if (g_mkForce && r && ra == 0x86DC0D) { r[0] = g_mkForceXY[0]; r[1] = g_mkForceXY[1]; }   // MK2 calibration: a known screen point
     if (r && world && ra == 0x86DC0D) mc_note(world, r);   // MARKERCUT
+    if (r && world && ra == 0x86DC0D) mkr_proj_note(world, r);   // MKR M0 PROJSEQ
     InterlockedIncrement(&c_projCalls);
     for (auto& e : g_projRa) { if (e.ra == ra) { InterlockedIncrement(&e.n); break; } if (!e.ra) { e.ra = ra; InterlockedIncrement(&e.n); break; } }
     if (g_projLog > 0 && InterlockedDecrement(&g_projLog) >= 0 && r && world)
@@ -1477,7 +1637,40 @@ void mk_build(const float* loc)
         g_mkAx[6 + k] = g_mkTrackedLayout ? g_mkSignU * g_mkGameV.m[k][1] : bu[k];
     }
     g_mkAxOk = 1;
+    M44 vh = g_mkVbase;   // HUDPUB: built locally, published whole below
+    {   // HUDSTEER: turn the head-free axes by the steer in the aim (UE3 rotator: yaw about world z, pitch toward +z)
+        float sp = 0.0f, sy = 0.0f; const LONG hs = g_mkHudSteer;
+        const bool hsOk = hs && htk::hud_steer(sp, sy);
+        if (g_srF) { char t[200]; const float bz0 = bf[2] > 1.0f ? 1.0f : bf[2] < -1.0f ? -1.0f : bf[2];
+                     _snprintf_s(t, sizeof(t), _TRUNCATE, "B,%.2f,%lu,%.2f,%.2f,%.2f,%.2f,%d", sr_ms(), GetCurrentThreadId(), sp, sy, asinf(bz0) * 57.29578f, atan2f(bf[1], bf[0]) * 57.29578f, (int)hsOk); sr_row(t); }
+        if (hsOk)
+        {
+            const float D = 3.14159265f / 180.0f;
+            const float bz = bf[2] > 1.0f ? 1.0f : bf[2] < -1.0f ? -1.0f : bf[2];
+            float p1 = asinf(bz) + (hs == 2 ? -sp : sp) * D; const float lim = 85.0f * D; if (p1 > lim) p1 = lim; if (p1 < -lim) p1 = -lim;
+            const float y1 = atan2f(bf[1], bf[0]) + sy * D;
+            const float nf[3] = { cosf(p1) * cosf(y1), cosf(p1) * sinf(y1), sinf(p1) };
+            const float c = cosf(sy * D), s = sinf(sy * D);
+            float nr[3] = { c * br[0] - s * br[1], s * br[0] + c * br[1], br[2] }, uu[3] = { c * bu[0] - s * bu[1], s * bu[0] + c * bu[1], bu[2] };
+            const float d = nr[0] * nf[0] + nr[1] * nf[1] + nr[2] * nf[2]; for (int k = 0; k < 3; ++k) nr[k] -= d * nf[k];
+            const float rl = sqrtf(nr[0] * nr[0] + nr[1] * nr[1] + nr[2] * nr[2]);
+            if (rl > 1e-3f)
+            {
+                for (int k = 0; k < 3; ++k) nr[k] /= rl;
+                float nu[3] = { nf[1] * nr[2] - nf[2] * nr[1], nf[2] * nr[0] - nf[0] * nr[2], nf[0] * nr[1] - nf[1] * nr[0] };
+                if (nu[0] * uu[0] + nu[1] * uu[1] + nu[2] * uu[2] < 0.0f) for (int k = 0; k < 3; ++k) nu[k] = -nu[k];
+                mk_view(g_calcBase, nf, nr, nu, g_mkSignR, g_mkSignU, vh);
+                InterlockedIncrement(&c_mkHudSteered);
+            }
+        }
+    }
+    if (g_mkTrackedLayout) vh = g_mkGameV;   // FORKMERGE: the fork's first-person tracked prompts lay markers out in the game's own view
     { const LONG h = (g_mkHistHead + 1) & 3; g_mkVbaseHist[h] = g_mkVbase; g_mkHistHead = h; }   // LIGHTLAG
+    g_mkVhud = vh;
+    if (g_mkGameOk)
+    {   AcquireSRWLockExclusive(&g_hudPubLock);
+        g_hudPubV = vh; g_hudPubP = g_mkGameP; g_hudPubOk = 1; g_hudPubT = GetTickCount64(); g_hudPubTid = GetCurrentThreadId();
+        ReleaseSRWLockExclusive(&g_hudPubLock); InterlockedIncrement(&c_projPub); }
     g_mkBaseOk = 1;
 }
 void* stereo_calc(void* p, void* fam, void* loc, void* rot, void* vp, void* drawer)
@@ -1665,8 +1858,7 @@ void* __fastcall hk_RCtor(void* self, void* fam, void* hp, void* xf, U a5)
         g_rtag[i].vpOk = g_eyeVPok[eye] != 0; g_rtag[i].v = g_eyeVP[eye][0]; g_rtag[i].p = g_eyeVP[eye][1];   // RAINDEPTH
         g_rtag[i].jit[0] = g_eyeJit[eye][0]; g_rtag[i].jit[1] = g_eyeJit[eye][1];   // DLSS D1
         g_rtag[i].axOk = g_mkAxOk != 0; for (int k = 0; k < 9; ++k) g_rtag[i].ax[k] = g_mkAx[k];   // PAIRAXES
-        g_rtag[i].bvpOk = g_mkBaseOk && g_mkGameOk;
-        if (g_rtag[i].bvpOk) g_rtag[i].bvp = mul44(g_mkTrackedLayout ? g_mkGameV : g_mkVbase, g_mkGameP);
+        g_rtag[i].bvpOk = g_mkBaseOk && g_mkGameOk; if (g_rtag[i].bvpOk) g_rtag[i].bvp = mul44(g_mkVhud, g_mkGameP);   // MKEYE (HUDSTEER: the layout's view)
         g_rtag[i].afw = afw; g_rtag[i].recon = afw && g_fam1Recon; g_rtag[i].post = afw && g_fam1Recon && g_fam1Post; g_rtag[i].dOk = afw && g_afwDstOk; if (afw) { g_rtag[i].dv = g_afwDstV; g_rtag[i].dp = g_afwDstP; }   // AFW
     }
     if (g_trace10 > 0) logf("TRACE10 renderer ctor %p fam %p -> eye %d", self, fam, eye);
@@ -1825,6 +2017,7 @@ ID3D11Texture2D* g_mkTex = nullptr; ID3D11RenderTargetView* g_mkRTV = nullptr;
 // AKVR's aim mark and go to their own AIM SHEET, unmoved; AKVR hangs that sheet on the head while the head aims. Command "aimhud 0|1".
 ID3D11Texture2D* g_aimTex = nullptr; ID3D11RenderTargetView* g_aimRTV = nullptr; ID3D11RenderTargetView* g_splitRTV = nullptr;
 float g_mkC[8][2] = {}; int g_mkCN = 0;   // (MARKSHEET switches: next to VSSPLIT, above the commands)
+float g_mkW[8][3] = {}; bool g_mkWv[8] = {};   // MKR route 4 (BIND): each marker point's world position (mk_eye_frame only)
 // MKEYE 2026-10-11 (RETHINK MARKERS 2, NOTES.md; JJ: "This all feels very hacky" ... "look at how we did it in the Geo11
 // version because they were rock solid" ... "They were at object distance"): a marker piece is never cut out of a sheet
 // and re-placed later. Inside its own draw it is drawn twice - into a left-eye and a right-eye marker layer - each time
@@ -1980,6 +2173,19 @@ float g_mkCardN[3] = {};   // MKREC: marker 0's card facing (world, toward the v
 // sized by the game's layout scale, its sheet window centred on this frame's marker point.
 struct MkCardD { float w[3], ax[3], ay[3], c[2]; };
 float g_mkK[8][2][12] = {};   // MKGS: per marker and eye, K0 / Kx / Ky (4 floats each)   // W, world half-axes per unit of sheet NDC, sheet centre
+
+// PLACEREC (STEERREC Q rows, 2026-12-12; JJ: shown reticles bounce toward one that appears / moves / goes, and reticles "fall off"
+// their 3D position - log: marked pieces left on the flat sheet "out of reach" 70-160/s): each marker piece's decision this HUD frame -
+// owner, sheet point, marker chosen + why, routed or not, and where it lands in the left eye (MKGS map of that marker).
+void sr_piece(char kind, unsigned long long vh, int owner, bool tagged, float x, float y, int best, float d, bool routed)
+{
+    if (!g_srF) return;
+    char t[400]; int o = _snprintf_s(t, sizeof(t), _TRUNCATE, "Q,%.2f,%ld,%c,%08llx,%d,%d,%.4f,%.4f,%d,%.4f,%d,%c,%.3f,%.0f", sr_ms(), g_hudSeq, kind, vh & 0xffffffffull, owner, (int)tagged, x, y, best, d, (int)routed, g_gpWhy, g_gpLostD, g_gpLostW);
+    if (best >= 0 && best < 8)
+    {   const float* K = g_mkK[best][0]; float c[4]; for (int j = 0; j < 4; ++j) c[j] = K[j] + x * K[4 + j] + y * K[8 + j];
+        o += _snprintf_s(t + o, sizeof(t) - o, _TRUNCATE, ",W %.0f %.0f %.0f,C %.4f %.4f,L %.4f %.4f", g_mkW[best][0], g_mkW[best][1], g_mkW[best][2], g_mkC[best][0], g_mkC[best][1], fabsf(c[3]) > 1e-6f ? c[0] / c[3] : 0.0f, fabsf(c[3]) > 1e-6f ? c[1] / c[3] : 0.0f); }
+    sr_row(t);
+}
 MkCardD g_mkCardD[8] = {}; int g_mkCardDN = 0; M44 g_mkCardEv[2];
 // MKFACE: an eye's camera position from its view x lens (row vectors): the point with clip x = y = w = 0
 bool mk_cam_centre(const M44& M, float C[3])
@@ -2070,6 +2276,7 @@ void scan_pass(ID3D11DeviceContext* c, const M44& vp);   // DETCALLOUT: defined 
 // akn\hudrec_<tag>.txt by the panel capture - JJ presses capture right after a flicker and the frames before it are on file.
 struct HudRec { ULONGLONG t; LONG seq; int n; float c[2], c1[2], w[3], e0[2], e1[2], xf[4]; LONG routed, eyePieces, flat, missReach, missNone, held, drop, tagLost; int heldNow, det; };
 HudRec g_hrec[400]; volatile LONG g_hrecN = 0;
+McPt g_epPrev[16]; int g_epPrevN = 0;   // EDGETRUE2: last HUD frame's marker points (world + layout)
 bool mk_eye_frame()
 {
     using MapFn = int (*)(float*); static MapFn p_map = nullptr; static bool s_tried = false;
@@ -2112,6 +2319,13 @@ bool mk_eye_frame()
     n = g_mcN[sb]; for (int i = 0; i < n; ++i) pts[i] = g_mcPts[sb][i];
     no = g_mcN[sb ^ 1]; for (int i = 0; i < no; ++i) oth[i] = g_mcPts[sb ^ 1][i];   // MKLAG: the other kept frame
     ReleaseSRWLockShared(&g_mcLock);
+    // RAWPTS 2026-12-12 (inst2 steerrec_233631 4284-4306: the selected reticle's point -17979 in the list every other frame only, always
+    // listed FIRST when present): the H row records the game's raw points of the chosen buffer (A) and the other buffer (O)
+    McPt rawA[16], rawO[16]; const int rawAn = n, rawOn = no; for (int i = 0; i < n; ++i) rawA[i] = pts[i]; for (int i = 0; i < no; ++i) rawO[i] = oth[i];
+    if (g_mkMerge && n > 0)
+    {   // MKMERGE (off by default, A/B): a point in the other kept buffer but not in this one is added
+        for (int i = 0; i < no && n < 16; ++i) { bool d = false; for (int j = 0; j < n && !d; ++j) d = fabsf(pts[j].w[0] - oth[i].w[0]) + fabsf(pts[j].w[1] - oth[i].w[1]) + fabsf(pts[j].w[2] - oth[i].w[2]) < 0.5f; if (!d) { pts[n++] = oth[i]; InterlockedIncrement(&c_mkMerge); } }
+    }
     {   // MKCARRY2 2026-10-13 (JJ: "a duplicate copy of the distance marker and its surrounding box flickering off to the side every
         // three or four seconds"; NOTES MKGLOW: ~9 % of seconds with no matched marker point = the whole marker flat on the HUD sheet
         // that frame): a HUD frame with no projected marker points keeps the game's last ones for 250 ms - the pieces (still marked
@@ -2143,7 +2357,18 @@ bool mk_eye_frame()
                 {
                     InterlockedIncrement(&c_mkContHeld); g_mkHeldNow = 1;
                     if (g_recOn && g_mkContLines < 60) { InterlockedIncrement(&g_mkContLines); logf("MKCONT: new point %.3f %.3f (world %.0f %.0f %.0f) held back (frame %d of 3) - kept %.3f %.3f (world %.0f %.0f %.0f)", pts[0].r[0], pts[0].r[1], pts[0].w[0], pts[0].w[1], pts[0].w[2], s_candRun, s_acc[0].r[0], s_acc[0].r[1], s_acc[0].w[0], s_acc[0].w[1], s_acc[0].w[2]); }
-                    n = s_accN; for (int i = 0; i < n; ++i) pts[i] = s_acc[i];
+                    if (g_mkContLive)
+                    {   // CONTLIVE 2026-12-12 (PLACEREC 212913/212941: 91 of 92 and 32 of 33 same-point reticle jumps fell on these held
+                        // frames or the release - the hold froze EVERY point's layout spot R for 2 frames while the game kept drawing its
+                        // reticles where the camera now put them, so each reticle's offset from its frozen spot grew and snapped back = JJ's
+                        // "bounce whenever a reticle appears or disappears"): only the NEW point is held back; known points keep this
+                        // frame's own values, and a known point missing this frame is carried as before
+                        McPt kp[16]; int kn = 0;
+                        for (int i = 0; i < n && kn < 16; ++i) { bool k = false; for (int j = 0; j < s_accN && !k; ++j) k = sameW(pts[i], s_acc[j]); if (k) kp[kn++] = pts[i]; }
+                        for (int j = 0; j < s_accN && kn < 16; ++j) { bool k = false; for (int i = 0; i < n && !k; ++i) k = sameW(pts[i], s_acc[j]); if (!k) kp[kn++] = s_acc[j]; }
+                        n = kn; for (int i = 0; i < n; ++i) pts[i] = kp[i]; InterlockedIncrement(&c_mkContLive);
+                    }
+                    else { n = s_accN; for (int i = 0; i < n; ++i) pts[i] = s_acc[i]; }
                 }
             }
         }
@@ -2223,8 +2448,8 @@ bool mk_eye_frame()
     if (g_mkOffView)
     {
         using TpFn = int (*)(float*, int); static TpFn p_tp = nullptr; static bool s_tpTried = false;
-        if (!s_tpTried) { HMODULE hm = GetModuleHandleW(L"dinput8.dll"); p_tp = hm ? (TpFn)GetProcAddress(hm, "akvr_hud_target_pts") : nullptr; s_tpTried = hm != nullptr;
-                          if (hm && !p_tp) logf("MKOFFVIEW: dinput8.dll has no akvr_hud_target_pts (older AKVR) - markers off the game's view stay flat"); }
+        if (!s_tpTried) { HMODULE hm = akvr_module(); p_tp = hm ? (TpFn)GetProcAddress(hm, "akvr_hud_target_pts") : nullptr; s_tpTried = hm != nullptr;
+                          if (hm && !p_tp) logf("MKOFFVIEW: AKVR has no akvr_hud_target_pts (older AKVR) - markers off the game's view stay flat"); }
         notp = p_tp ? p_tp(otp, 8) : 0; if (notp < 0) notp = 0; if (notp > 8) notp = 8;
         for (int j = 0; j < notp; ++j)
         {   // sheet -> the game's layout; taken when an on-layout projected point sits on it
@@ -2234,16 +2459,35 @@ bool mk_eye_frame()
         }
     }
     int m = 0;
+    mkr_edge_reset();   // MKPIN2
     for (int i = 0; i < n && m < 8; ++i)
     {
         const float* W = pts[i].w; float R[2] = { pts[i].r[0], pts[i].r[1] };
+        float Wpin[3] = {}, grpR[2] = {};   // MKPIN; MKPIN2 group spot (layout) (mkoffview 2): the edge widget's own spot at the object's distance
         float R1[2] = { R[0], R[1] };   // MKLAG: the same marker in the other kept frame (nearest world point)
         { float bd = 300.0f * 300.0f; for (int j = 0; j < no; ++j) { const float dx = oth[j].w[0] - W[0], dy = oth[j].w[1] - W[1], dz = oth[j].w[2] - W[2], d2 = dx * dx + dy * dy + dz * dz; if (d2 < bd) { bd = d2; R1[0] = oth[j].r[0]; R1[1] = oth[j].r[1]; } } }
         const int lagUse = g_mkLagMode == 2 ? g_mkLagUse : g_mkLagMode;
         const float R0[2] = { R[0], R[1] };
         if (m == 0) { g_mkLagC[0][0] = (R0[0] - xf[2]) / sx; g_mkLagC[0][1] = (R0[1] - xf[3]) / sy; g_mkLagC[1][0] = (R1[0] - xf[2]) / sx; g_mkLagC[1][1] = (R1[1] - xf[3]) / sy; g_mkLagCOk = true; }
         float cb[4]; for (int k = 0; k < 4; ++k) cb[k] = W[0] * bvp.m[0][k] + W[1] * bvp.m[1][k] + W[2] * bvp.m[2][k] + bvp.m[3][k];
-        if (fabsf(R[0]) > 1.2f || fabsf(R[1]) > 1.2f)
+        bool drawnHere = false;
+        if (g_mkEdgeTrue && (fabsf(R[0]) > 1.2f || fabsf(R[1]) > 1.2f) && g_mkrRoute)
+        {   // EDGETRUE 2026-12-12 (PLACEREC 212913 seq 3688-3696: a grapple point at layout x 1.201 was drawn by the game at sheet 0.718 -
+            // exactly where R maps, NOT clamped to an edge - yet crossing 1.2 sent it down the edge-arrow route: its spot became the pulled
+            // pin ray and its world point a made-up one, the reticle jumped to another 3D place each time x crossed 1.2 = JJ's "drops to a
+            // different, incorrect 3D position for some frames"). A point whose marker group the game drew at R's own sheet spot is normal.
+            // EDGETRUE2 (steerrec_213717: every 1-3 frame switch to the made-up point came during a fast turn - the group spot is LAST
+            // HUD frame's drawing, compared with THIS frame's R: 0.1 apart, reach 0.03): compare with this point's own R of last frame
+            float Rp[2] = { R[0], R[1] };
+            if (g_mkEdgeTrue >= 2)
+            {
+                float bd = 300.0f * 300.0f;
+                for (int j = 0; j < g_epPrevN; ++j) { const float dx = g_epPrev[j].w[0] - W[0], dy = g_epPrev[j].w[1] - W[1], dz = g_epPrev[j].w[2] - W[2], d2 = dx * dx + dy * dy + dz * dz; if (d2 < bd) { bd = d2; Rp[0] = g_epPrev[j].r[0]; Rp[1] = g_epPrev[j].r[1]; } }
+            }
+            drawnHere = mkr_group_at((Rp[0] - xf[2]) / sx, (Rp[1] - xf[3]) / sy, 0.03f);
+            if (drawnHere) InterlockedIncrement(&c_mkEdgeTrue);
+        }
+        if (!drawnHere && (fabsf(R[0]) > 1.2f || fabsf(R[1]) > 1.2f))
         {   // off the game's screen: an edge-clamped widget (before MKOFFVIEW always left flat on the HUD sheet)
             if (!g_mkOffView) continue;
             const char* why = nullptr; int bj = -1; float eye[2][2] = {};
@@ -2253,8 +2497,12 @@ bool mk_eye_frame()
                 float c4[4]; for (int k = 0; k < 4; ++k) c4[k] = W[0] * ev[e].m[0][k] + W[1] * ev[e].m[1][k] + W[2] * ev[e].m[2][k] + ev[e].m[3][k];
                 if (c4[3] > 1e-3f) { eye[e][0] = c4[0] / c4[3]; eye[e][1] = c4[1] / c4[3]; if (fabsf(eye[e][0]) <= 1.05f && fabsf(eye[e][1]) <= 1.05f) seen = true; }
             }
+            // MKPIN 2026-12-10 (JJ: markers on the right "mostly on the 3D, but flickering back onto the 2D"; census r4a: the 518 m
+            // diamond flat at the sheet edge, its point at layout x 2.72; log: "no eye sees the object" 50-270/s): mode 2 = such an edge
+            // widget stays in 3D where the game drew it, at the object's distance; mode 3 = placed at its object (out of view = unseen)
+            const bool pinMode = g_mkOffView >= 2 && cb[3] > 1e-3f && !seen;
             if (cb[3] <= 1e-3f) { why = "behind the game camera"; InterlockedIncrement(&c_mkOffBehind); }
-            else if (!seen) { why = "neither eye sees it (edge arrow stays flat)"; InterlockedIncrement(&c_mkOffUnseen); }
+            else if (!seen && !pinMode) { why = "neither eye sees it (edge arrow stays flat)"; InterlockedIncrement(&c_mkOffUnseen); }
             else
             {
                 const float big = fabsf(R[0]) > fabsf(R[1]) ? fabsf(R[0]) : fabsf(R[1]);
@@ -2267,13 +2515,57 @@ bool mk_eye_frame()
                     const float dx = Tx - ex, dy = Ty - ey, d2 = dx * dx + dy * dy;
                     if (d2 < bd) { bd = d2; bj = j; }
                 }
+                if (g_mkOffView >= 2 && g_mkrRoute)
+                {   // MKPIN2: the marker's own drawn pieces (owner group at the edge) first - AKVR's on-target points missed them
+                    float gs[2];
+                    g_edgeTag = -1;
+                    if (mkr_group_edge(ex, ey, xf, sx, sy, gs)) { bj = 100; grpR[0] = gs[0] * sx + xf[2]; grpR[1] = gs[1] * sy + xf[3]; InterlockedIncrement(&c_mkPinGroup); }
+                    if (pinMode && g_mkPinFlat)
+                    {   // PINFLAT: the pinned marker is a grapple reticle -> flat on the HUD sheet where the game drew it (under the compass)
+                        if (bj == 100 && mkr_is_reticle(g_edgeTag)) { mkr_set_flat(g_edgeTag); InterlockedIncrement(&c_pinFlat); continue; }
+                        // PINFLAT2 2026-12-13 (JJ: pointer still in 3D; log: flat 4-21/s, "pinned without a known marker" 21-37/s, MKPIN2 "none at
+                        // the sheet edge" 14-29/s - the game draws it under the compass, not at the sheet edge): the drawn widget AKVR reports
+                        // (its sheet spot) -> the marker group the game drew there
+                        if (bj >= 0 && bj < 100) { const int t = mkr_group_tag_at(otp[bj * 2], otp[bj * 2 + 1], g_pinFlatReach); if (mkr_is_reticle(t)) { mkr_set_flat(t); InterlockedIncrement(&c_pinFlat); continue; } }
+                        InterlockedIncrement(bj == 100 ? &c_pinKept : &c_pinNoTag);
+                    }
+                }
                 if (bj < 0) { why = "no drawn widget near the edge point"; InterlockedIncrement(&c_mkOffNoTp); }
             }
             if (g_mkOffProj > 0 && InterlockedDecrement(&g_mkOffProj) >= 0)
                 logf("MKOFFVIEW: W %.0f %.0f %.0f layout R %.3f %.3f | eyes L %.3f %.3f R %.3f %.3f | widget points %d (first %.3f %.3f) -> %s", W[0], W[1], W[2], R[0], R[1], eye[0][0], eye[0][1], eye[1][0], eye[1][1], notp, notp ? otp[0] : 0.0f, notp ? otp[1] : 0.0f, why ? why : "PLACED at the object");
             if (bj < 0) continue;
-            otpUsed[bj] = true;
-            R[0] = otp[bj * 2] * sx + xf[2]; R[1] = otp[bj * 2 + 1] * sy + xf[3];   // the widget's own layout point = the card's centre
+            if (bj == 100) { R[0] = grpR[0]; R[1] = grpR[1]; }   // MKPIN2: the group's drawn spot
+            else { otpUsed[bj] = true; R[0] = otp[bj * 2] * sx + xf[2]; R[1] = otp[bj * 2 + 1] * sy + xf[3]; }   // the widget's own layout point = the card's centre
+            if (pinMode)
+            {
+                InterlockedIncrement(g_mkOffView == 2 ? &c_mkPinned : &c_mkPinHidden);
+                if (g_mkOffView == 2)
+                {   // the game camera's ray through the widget's layout point, at the object's distance from the camera
+                    M44 iv; bool okp = inv44(bvp, iv);
+                    float P0[3] = {}, P1[3] = {};
+                    auto un = [&](float z, float* o) { float c4[4]; const float in[4] = { R[0] * g_mkPinPull, R[1] * g_mkPinPull, z, 1.0f };   // PINPULL
+                        for (int k = 0; k < 4; ++k) c4[k] = in[0] * iv.m[0][k] + in[1] * iv.m[1][k] + in[2] * iv.m[2][k] + in[3] * iv.m[3][k];
+                        if (fabsf(c4[3]) < 1e-9f) return false; for (int k = 0; k < 3; ++k) o[k] = c4[k] / c4[3]; return true; };
+                    float Cg[3] = {};
+                    okp = okp && un(0.5f, P0) && un(0.9f, P1);
+                    if (okp)
+                    {   // camera centre: where the ray meets... the near/far pair's line; the object's distance along the game's forward
+                        float d[3] = { P1[0] - P0[0], P1[1] - P0[1], P1[2] - P0[2] }; const float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                        okp = dl > 1e-6f && mk_cam_centre(bvp, Cg);
+                        if (okp)
+                        {
+                            const float wx = W[0] - Cg[0], wy = W[1] - Cg[1], wz = W[2] - Cg[2], dist = sqrtf(wx * wx + wy * wy + wz * wz);
+                            float r[3] = { P0[0] - Cg[0], P0[1] - Cg[1], P0[2] - Cg[2] }; const float rl = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+                            okp = rl > 1e-6f;
+                            if (okp) for (int k = 0; k < 3; ++k) Wpin[k] = Cg[k] + r[k] / rl * dist;
+                        }
+                    }
+                    if (!okp) { InterlockedIncrement(&c_mkPinFail); continue; }
+                    W = Wpin;
+                    for (int k = 0; k < 4; ++k) cb[k] = W[0] * bvp.m[0][k] + W[1] * bvp.m[1][k] + W[2] * bvp.m[2][k] + bvp.m[3][k];
+                }
+            }
             InterlockedIncrement(&c_mkOffPlaced);
             if (g_mkOffLines < 20) { InterlockedIncrement(&g_mkOffLines); logf("MKOFFVIEW: marker off the game's view placed at its object - W %.0f %.0f %.0f, game point %.3f %.3f, drawn widget %.3f %.3f, left eye %.3f %.3f", W[0], W[1], W[2], R0[0], R0[1], R[0], R[1], eye[0][0], eye[0][1]); }
         }
@@ -2334,7 +2626,10 @@ bool mk_eye_frame()
             const float fl = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]), fh = sqrtf(ax[0] * ax[0] + ax[1] * ax[1]);
             if (mk_cam_centre(bvp, C) && fl > 1e-4f && fh > 0.2f * fl)
             {
-                float n[3] = { C[0] - W[0], C[1] - W[1], C[2] - W[2] };
+                const LONG rnd = g_mkRound;
+                const float* Cf = C; float Ce[3] = { 0.5f * (ce[0][0] + ce[1][0]), 0.5f * (ce[0][1] + ce[1][1]), 0.5f * (ce[0][2] + ce[1][2]) };
+                if (rnd == 2) Cf = Ce;   // MKROUND 2: face the eyes (camera AND head moves turn it; a point, so head turns do not)
+                float n[3] = { Cf[0] - W[0], Cf[1] - W[1], Cf[2] - W[2] };
                 const float nl = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), nh = sqrtf(n[0] * n[0] + n[1] * n[1]);
                 if (nl > 1.0f && nh > 0.2f * nl)   // not with the camera almost straight above / below the marker
                 {
@@ -2352,7 +2647,21 @@ bool mk_eye_frame()
                     if (u0[2] < 0.0f) { u0[0] = -u0[0]; u0[1] = -u0[1]; u0[2] = -u0[2]; }
                     const float d[3] = { W[0] - C[0], W[1] - C[1], W[2] - C[2] };
                     const float X = d[0] * r0[0] + d[1] * r0[1] + d[2] * r0[2], Y = d[0] * u0[0] + d[1] * u0[1] + d[2] * u0[2], Z = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
-                    if (Z > 1.0f)
+                    if (rnd && Z > -0.5f * nl)
+                    {   // MKROUND 2026-12-11 (JJ: "the reticle has to be a perfect circle no matter which way I look"; HT4 193736: 0.59 as
+                        // tall as wide near the top): the old fit copied the flat game's off-centre stretch (height x cos, width x cos^2
+                        // ... of the angle from the view's centre) onto the card. Now: the size the game gives a marker at the centre of
+                        // its view at this distance, equal both ways - a card facing the viewer is then a perfect circle in every eye.
+                        const float p00 = fabsf(g_mkGameP.m[0][0]), p11 = fabsf(g_mkGameP.m[1][1]);
+                        if (p00 > 1e-4f && p11 > 1e-4f)
+                        {
+                            for (int k = 0; k < 3; ++k) { cn[k] = n[k]; crt[k] = rt[k]; cup[k] = u[k]; }
+                            fsx = nl / p00; fsy = nl / p11;
+                            if (m == 0) { g_mkCardN[0] = cn[0]; g_mkCardN[1] = cn[1]; g_mkCardN[2] = cn[2]; }
+                            InterlockedIncrement(&c_mkFaced); InterlockedIncrement(&c_mkRound);
+                        }
+                    }
+                    else if (Z > 1.0f)
                     {   // layout NDC change per world unit along the card's right / up at W (x = P00 X / Z, y = P11 Y / Z)
                         const float p00 = fabsf(g_mkGameP.m[0][0]), p11 = fabsf(g_mkGameP.m[1][1]);
                         const float rf = rt[0] * f[0] + rt[1] * f[1] + rt[2] * f[2], uf = u[0] * f[0] + u[1] * f[1] + u[2] * f[2];
@@ -2411,6 +2720,7 @@ bool mk_eye_frame()
                         R[0], R[1], rb[0], rb[1], pe[0][0], pe[0][1], g_mkT[0][0].a[0], g_mkT[0][0].a[1], g_mkT[0][0].a[2], g_mkT[0][0].a[3], g_mkT[0][0].t[0], g_mkT[0][0].t[1], pe[1][0], pe[1][1], g_mkT[0][1].t[0], g_mkT[0][1].t[1]);
         }
         g_mkC[m][0] = (R[0] - xf[2]) / sx; g_mkC[m][1] = (R[1] - xf[3]) / sy;
+        g_mkW[m][0] = W[0]; g_mkW[m][1] = W[1]; g_mkW[m][2] = W[2]; g_mkWv[m] = true;   // MKR BIND
         g_mkAncSlot[m] = mk_anc_slot(W); g_mkAncDone[m] = false;   // MKANCHOR
         if (m == 0 && g_mkRecFrames > 0)
         {   // MKREC 2026-10-11 (JJ will run the test himself): per HUD frame, per eye - W's eye point, the map, and the picture
@@ -2512,6 +2822,16 @@ bool mk_eye_frame()
             logf("%s", a);
         }
         s_pn = n < 16 ? n : 16; for (int i = 0; i < s_pn; ++i) s_pv[i] = pts[i];
+        g_epPrevN = s_pn; for (int i = 0; i < s_pn; ++i) g_epPrev[i] = pts[i];   // EDGETRUE2: next frame's comparison
+    }
+    if (g_srF)
+    {   char t[1400]; int o = _snprintf_s(t, sizeof(t), _TRUNCATE, "H,%.2f,%lu,%ld,%d,%d,%d", sr_ms(), GetCurrentThreadId(), g_hudSeq, stampHit, n, m);
+        for (int i = 0; i < n && i < 10; ++i) o += _snprintf_s(t + o, sizeof(t) - o, _TRUNCATE, ",W %.0f %.0f %.0f R %.4f %.4f", pts[i].w[0], pts[i].w[1], pts[i].w[2], pts[i].r[0], pts[i].r[1]);
+        o += _snprintf_s(t + o, sizeof(t) - o, _TRUNCATE, ",|");
+        for (int i = 0; i < m && i < 8; ++i) o += _snprintf_s(t + o, sizeof(t) - o, _TRUNCATE, ",C %.4f %.4f", g_mkC[i][0], g_mkC[i][1]);
+        for (int i = 0; i < rawAn && i < 8; ++i) o += _snprintf_s(t + o, sizeof(t) - o, _TRUNCATE, ",A %.0f %.0f %.0f %.4f %.4f", rawA[i].w[0], rawA[i].w[1], rawA[i].w[2], rawA[i].r[0], rawA[i].r[1]);   // RAWPTS
+        for (int i = 0; i < rawOn && i < 8; ++i) o += _snprintf_s(t + o, sizeof(t) - o, _TRUNCATE, ",O %.0f %.0f %.0f %.4f %.4f", rawO[i].w[0], rawO[i].w[1], rawO[i].w[2], rawO[i].r[0], rawO[i].r[1]);
+        sr_row(t); sr_frame_done();
     }
     g_mkCN = m; InterlockedIncrement(&c_mkEyeFrames); InterlockedAdd(&c_mkEyeMarkers, m);
     {   // HUDREC: this HUD frame
@@ -2553,7 +2873,7 @@ void mk_frame_start()
     if (g_mkEye && g_mkEyeRTV[0] && g_mkEyeRTV[1]) { if (!mk_eye_frame()) g_mkCN = 0; return; }   // MKEYE: this frame's own points
     float xy[16] = {}; const int n = p_mkCentres ? p_mkCentres(xy, 8) : 0;
     g_mkCN = n < 0 ? 0 : n > 8 ? 8 : n;
-    for (int i = 0; i < g_mkCN; ++i) { g_mkC[i][0] = xy[i * 2]; g_mkC[i][1] = xy[i * 2 + 1]; }
+    for (int i = 0; i < g_mkCN; ++i) { g_mkC[i][0] = xy[i * 2]; g_mkC[i][1] = xy[i * 2 + 1]; g_mkWv[i] = false; }
 }
 bool hud_ready(ID3D11DeviceContext* c)
 {
@@ -2584,6 +2904,7 @@ bool hud_ready(ID3D11DeviceContext* c)
     if (g_hudClearPending)
     {
         g_hudClearPending = false;
+        mkr_pop_sample(c);   // MKR11 POPCNT: the finished HUD frame's marker patches, before the clear
         const FLOAT z[4] = { 0, 0, 0, 0 };
         (o_ClearRTV ? o_ClearRTV : nullptr) ? o_ClearRTV(c, g_hudRTV, z) : c->ClearRenderTargetView(g_hudRTV, z);
         InterlockedIncrement(&c_hudClear); InterlockedIncrement(&g_hudSeq); InterlockedExchange(&f_hudIdx, 0);   // HUDSKIPIDX
@@ -2592,6 +2913,7 @@ bool hud_ready(ID3D11DeviceContext* c)
         if (g_aimRTV) { o_ClearRTV ? o_ClearRTV(c, g_aimRTV, z) : c->ClearRenderTargetView(g_aimRTV, z); }   // AIMHUD
         for (int e = 0; e < 2; ++e) if (g_mkEyeRTV[e]) { o_ClearRTV ? o_ClearRTV(c, g_mkEyeRTV[e], z) : c->ClearRenderTargetView(g_mkEyeRTV[e], z); }   // MKEYE
         g_mkCtx = c;   // DETCALLOUT
+        mkr_frame_boundary(c);   // MKR M0: the census frame ends here
         mk_frame_start();
     }
     return true;
@@ -5095,8 +5417,8 @@ bool skip_vs_any(ID3D11DeviceContext* c, bool deferred)
     if (g_rainView == 2 && h != kRainVs) return true;
     return h && (h == g_skipVs || (g_skipHi && h >= g_skipLo && h <= g_skipHi));
 }
-void STDMETHODCALLTYPE hk_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, INT d, UINT e) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, false, n); if (skip_vs(c)) return; const auto draw = [&] { if (!playable_head::draw(c,b,a,d,false,[&](UINT count, UINT first){ o_DrawII(c,count,n,first,d,e); })) o_DrawII(c,a,n,b,d,e); }; inst_draw(c, n, 0); any_draw(c, a, n, 3); draw(); if (tl_rainMaskNow) rain_mask_draw(c, [&] { draw(); }); rain_depth_post(c); }
-void STDMETHODCALLTYPE hk_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, 0, false, n, "DrawInstanced", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (skip_vs(c)) return; inst_draw(c, n, 0); any_draw(c, a, n, 2); o_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
+void STDMETHODCALLTYPE hk_DrawII(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, INT d, UINT e) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, d, false, n); if (skip_vs(c)) return; if (g_hudBound) mkr_pop_note(c, -1, 3, a); const auto draw = [&] { if (!playable_head::draw(c,b,a,d,false,[&](UINT count, UINT first){ o_DrawII(c,count,n,first,d,e); })) o_DrawII(c,a,n,b,d,e); }; inst_draw(c, n, 0); any_draw(c, a, n, 3); draw(); if (tl_rainMaskNow) rain_mask_draw(c, [&] { draw(); }); rain_depth_post(c); }
+void STDMETHODCALLTYPE hk_DrawI(ID3D11DeviceContext* c, UINT a, UINT n, UINT b, UINT e) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, a, b, 0, false, n, "DrawInstanced", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); if (skip_vs(c)) return; if (g_hudBound) mkr_pop_note(c, -1, 2, a); inst_draw(c, n, 0); any_draw(c, a, n, 2); o_DrawI(c, a, n, b, e); if (tl_rainMaskNow) rain_mask_draw(c, [&] { o_DrawI(c, a, n, b, e); }); rain_depth_post(c); }
 void STDMETHODCALLTYPE hk_DrawIIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, 0, o, 0, false, 0, "DrawIndexedInstancedIndirect"); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 1); o_DrawIIInd(c, b, o); }
 void STDMETHODCALLTYPE hk_DrawIInd(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) { if (g_cowlTraceEye >= 0) trace_cowl_draw(c, 0, o, 0, false, 0, "DrawInstancedIndirect", false); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) attachment_capture::track_filter(c, false); inst_draw(c, 0, 2); o_DrawIInd(c, b, o); }
 ID3D11Buffer* g_mkStage = nullptr;
@@ -5240,7 +5562,7 @@ void hud_ring_write(ID3D11DeviceContext* c)
 }
 void hud_ring_frame(ID3D11DeviceContext* c)   // at a stereo frame's start: the previous HUD sheet is complete
 {
-    if (!g_hrOn || !g_hudTex || !g_dev || g_hrDumps >= 12) return;
+    if (!g_hrOn || !g_hudTex || !g_dev || g_hrDumps >= g_hrMax) return;
     D3D11_TEXTURE2D_DESC d{}; g_hudTex->GetDesc(&d);
     if (d.SampleDesc.Count != 1 || !(d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
         d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) return;
@@ -5256,8 +5578,12 @@ void hud_ring_frame(ID3D11DeviceContext* c)   // at a stereo frame's start: the 
     {   // DETRING 2026-10-13 (JJ, watching the fake run: "i saw the distance marker flicker to the wrong location when you exited detective
         // mode"): the ring is written 0.5 s after detective mode switches on or off - the HUD sheet frames around the switch
         static int s_det = -1; const ULONGLONG ds = g_detSeenMs; const int d = ds && GetTickCount64() - ds < 80 ? 1 : 0;   // RINGRAW 2026-10-14: the composite itself (no 600 ms hold) - the real exit
-        if (false && s_det >= 0 && d != s_det && !g_hrDumpAt && g_hrDumps < 12) { strcpy_s(g_hrWhy, d ? "detective_on" : "detective_off"); g_hrDumpAt = (LONGLONG)GetTickCount64() + 200; logf("DETRING: detective %s (right eye's view state swapped now) - HUD sheet ring written in 0.2 s", d ? "on" : "off"); }
+        if (false && s_det >= 0 && d != s_det && !g_hrDumpAt && g_hrDumps < g_hrMax) { strcpy_s(g_hrWhy, d ? "detective_on" : "detective_off"); g_hrDumpAt = (LONGLONG)GetTickCount64() + 200; logf("DETRING: detective %s (right eye's view state swapped now) - HUD sheet ring written in 0.2 s", d ? "on" : "off"); }
         s_det = d;
+    }
+    if (g_hrAutoMs > 0 && !g_hrDumpAt && g_mkCN > 0 && g_hrFill >= kHrN && GetTickCount64() - g_hrAutoLast > (ULONGLONG)g_hrAutoMs && g_hrDumps < g_hrMax)
+    {   // POPREC 2026-12-10 (JJ: "measure what's being delivered to the headset"): the ring written every N ms while markers are placed
+        g_hrAutoLast = GetTickCount64(); strcpy_s(g_hrWhy, "auto"); g_hrDumpAt = (LONGLONG)GetTickCount64();
     }
     const LONGLONG at = g_hrDumpAt;
     if (at && (LONGLONG)GetTickCount64() >= at) { g_hrDumpAt = 0; hud_ring_write(c); g_hrFill = 0; }
@@ -5429,8 +5755,9 @@ constexpr int kCbShCount = 4096;
 constexpr int kCbShMask = kCbShCount - 1;
 struct CbShadow { ID3D11Buffer* b; UINT bytes; uint32_t stamp; float m[kCbShBytes / 4]; };   // rows 6 / 7: one-piece placement
 CbShadow g_cbSh[kCbShCount] = {}; uint32_t g_cbShStamp = 0; ID3D11Buffer* g_vsCb0 = nullptr;
+volatile LONG c_cbNoSlot = 0, c_cbEvict = 0;   // CBSHADOW2 counters (mine); the fork keeps its own 4096-slot probing shadow
 struct MapSwap { ID3D11Resource* r; void* real; UINT bytes; std::vector<uint8_t> mem; };
-thread_local MapSwap tl_maps[4] = {};
+thread_local MapSwap tl_maps[16] = {};
 thread_local ID3D11Resource* tl_mapRes = nullptr; thread_local void* tl_mapPtr = nullptr;
 CbShadow& cb_slot(ID3D11Buffer* b)
 {
@@ -5445,7 +5772,7 @@ CbShadow& cb_slot(ID3D11Buffer* b)
         if (!g_cbSh[idx].b && empty < 0) empty = idx;
         if (g_cbSh[idx].stamp < oldestStamp) { oldestStamp = g_cbSh[idx].stamp; oldest = idx; }
     }
-    const int pick = empty >= 0 ? empty : oldest;
+    const int pick = empty >= 0 ? empty : oldest; if (empty < 0) InterlockedIncrement(&c_cbEvict);
     g_cbSh[pick].stamp = ++g_cbShStamp;
     return g_cbSh[pick];
 }
@@ -5475,7 +5802,7 @@ HRESULT STDMETHODCALLTYPE hk_Map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT
         MapSwap* ms = nullptr;   // MKBATCH: the game writes into our (cached) memory; Unmap forwards it
         for (MapSwap& x : tl_maps) if (!x.r) { ms = &x; break; }
         if (ms && w <= 65536) { ms->r = r; ms->real = m->pData; ms->bytes = w; if (ms->mem.size() < w) ms->mem.resize(w); m->pData = ms->mem.data(); }
-        else { tl_mapRes = r; tl_mapPtr = m->pData; }   // no free slot: the first 128 bytes, read back
+        else { tl_mapRes = r; tl_mapPtr = m->pData; InterlockedIncrement(&c_cbNoSlot); }   // no free slot: the first 128 bytes, read back
     }
     return hr;
 }
@@ -5557,38 +5884,65 @@ bool mk_tag_in(const float* f, int n)
 // frames, so FEAR's glow paste read a still-marked target and went whole into the card. Now each mark carries the HUD
 // frame of the marker drawing it came from; a paste counts as the marker's only within 30 HUD frames of it, any clear of
 // the target unmarks it, and targets are tracked even while no marker is on screen (their own redraws unmark them).
-struct MkScr { ID3D11Resource* r; unsigned f; };
+struct MkScr { ID3D11Resource* r; unsigned f; int tag = 0; };   // FILTEROWN: tag = the world marker whose pieces were drawn into it (>= 100), 0 = by colour mark only
 MkScr g_mkScratch[8] = {}; int g_mkScratchN = 0; volatile LONG c_mkGlow = 0; unsigned g_mkHudFrame = 0;
 int mk_scratch_find(ID3D11Resource* r) { for (int i = 0; i < g_mkScratchN; ++i) if (g_mkScratch[i].r == r) return i; return -1; }
-void mk_scratch_set(ID3D11Resource* r, bool on, unsigned f)
+void mk_scratch_set(ID3D11Resource* r, bool on, unsigned f, int tag)
 {
     const int i = mk_scratch_find(r);
     if (!on) { if (i >= 0) g_mkScratch[i] = g_mkScratch[--g_mkScratchN]; return; }
-    if (i >= 0) g_mkScratch[i].f = f;
-    else if (g_mkScratchN < 8) g_mkScratch[g_mkScratchN++] = MkScr{ r, f };
+    if (i >= 0) { g_mkScratch[i].f = f; g_mkScratch[i].tag = tag; }
+    else if (g_mkScratchN < 8) g_mkScratch[g_mkScratchN++] = MkScr{ r, f, tag };
 }
+void mk_scratch_set(ID3D11Resource* r, bool on, unsigned f) { mk_scratch_set(r, on, f, 0); }
 // the newest marker frame among the marked targets the pixel shader reads, or -1
-long long mk_reads_scratch_f(ID3D11DeviceContext* c)
+long long mk_reads_scratch_f(ID3D11DeviceContext* c, int* tagOut = nullptr)
 {
+    if (tagOut) *tagOut = 0;
     if (!g_mkScratchN) return -1;
     ID3D11ShaderResourceView* v[4] = {}; c->PSGetShaderResources(0, 1, v);
     long long best = -1;
     for (int i = 0; i < 4; ++i) if (v[i])
     {
         ID3D11Resource* r = nullptr; v[i]->GetResource(&r);
-        if (r) { const int k = mk_scratch_find(r); if (k >= 0 && (long long)g_mkScratch[k].f > best) best = g_mkScratch[k].f; r->Release(); }
+        if (r) { const int k = mk_scratch_find(r); if (k >= 0 && (long long)g_mkScratch[k].f > best) { best = g_mkScratch[k].f; if (tagOut) *tagOut = g_mkScratch[k].tag; } r->Release(); }
         v[i]->Release();
     }
     return best;
 }
+
 bool mk_scratch_fresh(long long f) { return f >= 0 && g_mkHudFrame - (unsigned)f <= 30; }
 bool mk_reads_scratch(ID3D11DeviceContext* c) { return mk_scratch_fresh(mk_reads_scratch_f(c)); }
+// FILTEROWN: the world marker owning the fresh scratch this draw reads (>= 100), else 0
+int mk_reads_scratch_tag(ID3D11DeviceContext* c)
+{   // SCRKEEP 2026-12-12 (JJ: the reticle's ring "splitting off to a part lower than the interior"; capture hud_rgb_ring: the soft ring is on
+    // the FLAT HUD sheet at the selected reticle; log: FILTEROWN scratch owned 11 once, then 0, pastes routed 0 while the ring stayed): Flash
+    // caches a filter result and re-pastes it without redrawing the scratch; a scratch with a world-marker OWNER keeps that owner until the
+    // scratch is drawn again or cleared (the 30-frame expiry stays for colour-mark-only scratch - MKGLOW5's FEAR case)
+    int t = 0; const long long f = mk_reads_scratch_f(c, &t);
+    if (t >= 100 && f >= 0 && !mk_scratch_fresh(f) && g_mkScrKeep) { InterlockedIncrement(&c_scrKeep); return t; }
+    return mk_scratch_fresh(f) && t >= 100 ? t : 0;
+}
 // a draw into target res: marked by the marker's own (tagged) pieces, or by copying a fresh marked target; else unmarked
 void mk_scratch_write(ID3D11Resource* res, bool tagged, ID3D11DeviceContext* c)
 {
-    if (tagged) { mk_scratch_set(res, true, g_mkHudFrame); return; }
-    const long long rf = mk_reads_scratch_f(c);
-    if (mk_scratch_fresh(rf)) mk_scratch_set(res, true, (unsigned)rf); else mk_scratch_set(res, false, 0);
+    int rt = 0; const long long rf = mk_reads_scratch_f(c, &rt);
+    if (tagged) { mk_scratch_set(res, true, g_mkHudFrame, mk_scratch_fresh(rf) ? rt : 0); return; }
+    if (mk_scratch_fresh(rf)) mk_scratch_set(res, true, (unsigned)rf, rt); else mk_scratch_set(res, false, 0);   // FILTEROWN: a filter pass inherits the owner it reads
+}
+// FILTEROWN (MKR11): a Flash filter (the distance number's glow) draws its object into a scratch target, then the filter code pastes
+// the result onto the HUD sheet (RE: 0x6A8F80 "GFxDrawFilter", 0x6A9970 "GFxDrawCachedFilter", Draw(6) or DrawInstanced). The scratch
+// counted as the marker's only while its LAST draw carried AKVR's colour mark - the number's glyphs often carry none (MKR-7) -> the
+// paste went flat. Now the scratch takes the exact OWNER of the pieces drawn into it (Scaleform bundle entries, as the 3D routing).
+void mk_scratch_note(ID3D11Resource* res, bool tagged, ID3D11DeviceContext* c)
+{
+    int otag = 0; int nOwnS = -1;
+    if (g_mkrRoute && g_mkrFilterOwn) { int own[64]; nOwnS = mkr_owner_pieces(own, 64); for (int k = 0; k < nOwnS && k < 64; ++k) if (own[k] >= 100) { otag = own[k]; break; } }
+    const int si = mk_scratch_find(res);
+    if (g_glowLog > 0 && (otag >= 100 || tagged || nOwnS > 0)) logf("GLOWLOG scratch draw into %p: owner %d (pieces with owners %d), colour mark %d, HUD frame %u", (void*)res, otag, nOwnS, (int)tagged, g_mkHudFrame);
+    if (otag >= 100) { mk_scratch_set(res, true, g_mkHudFrame, otag); InterlockedIncrement(&c_mkrFilterSet); }
+    else if (nOwnS > 0 && si >= 0 && g_mkScratch[si].tag >= 100 && g_mkScratch[si].f == g_mkHudFrame) InterlockedIncrement(&c_mkrFilterKeep);   // another piece of the same filtered object (owner unresolved): keep
+    else mk_scratch_write(res, tagged, c);
 }
 // AIMHUD3 2026-10-18 (JJ: "one element of the reticle, not the very central one, but the one just outside of that, which is still
 // fixed to the rest of the HUD"; log: "left flat (unknown layout)" 2/s steady, 86-133/s at aim starts): a reticle piece with a Flash
@@ -5640,7 +5994,7 @@ void mk_scratch_track(ID3D11DeviceContext* c)
         {
             bool tagged = false, aimT = false;
             if (g_vsCb0) { const CbShadow& e = cb_slot(g_vsCb0); if (e.b == g_vsCb0) { tagged = mk_tag_in(e.m, (int)(e.bytes / 4)); aimT = g_aimOn && aim_tag_in(e.m, (int)(e.bytes / 4)); } }
-            mk_scratch_write(res, tagged, c);   // MKGLOW5
+            mk_scratch_note(res, tagged, c);   // MKGLOW5 + FILTEROWN
             if (g_aimOn) aim_scratch_write(res, aimT, c);   // AIMHUD3
             res->Release();
         }
@@ -5675,6 +6029,7 @@ struct MkSplit { UINT bytes; float hud[kCbShBytes / 4], mk[kCbShBytes / 4]; } g_
 int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
 {
     g_splitRTV = nullptr;   // AIMHUD: mk_split_draw's second target (null = the marker sheet)
+    tl_mkrN = -1; tl_mkrPieces = -1; tl_splitKnown = false; tl_splitDrop = 0;   // MKR7: this draw's owners not read yet
     if (!g_markSheet || !g_mkRTV || !g_hudBound) return 0;
     const float s_aimV = aim_tag_v();   // AIMHUD: the turret reticle's mark (AKVR earlyres kAimTag)
     const bool aimOn = g_aimOn && s_aimV != 0.0f && g_aimRTV;
@@ -5684,7 +6039,7 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
         const CbShadow& ei = cb_slot(g_vsCb0);
         if (ei.b == g_vsCb0 && mk_tag_in(ei.m, (int)(ei.bytes / 4))) InterlockedIncrement(&c_mkIdleMarked);
     }
-    if (mkIdle && !aimOn) return 0;
+    if (mkIdle && !aimOn && !g_mkrRoute) return 0;   // M2: with owner routing an owned piece is decided below even with no marker point
     const CbShadow& e = cb_slot(g_vsCb0);
     if (!g_vsCb0 || e.b != g_vsCb0) { InterlockedIncrement(&c_mkNoCb); return 0; }
     // Never let marker/aim scratch heuristics steal a draw exclusively owned by an attached HUD widget.
@@ -5707,11 +6062,15 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
         if (!onSheet && rt && (g_mkCN > 0 || aimOn))
         {   // MKGLOW2: the glow scratch chain (marked piece -> scratch, blur reads a scratch -> its target; anything else clears)
             ID3D11Resource* res = nullptr; rt->GetResource(&res);
-            if (res) { if (g_mkCN > 0) mk_scratch_write(res, mk_tag_in(e.m, (int)(e.bytes / 4)), c); if (aimOn) aim_scratch_write(res, aim_tag_in(e.m, (int)(e.bytes / 4)), c); res->Release(); }   // MKGLOW5; AIMHUD3
+            if (res) { if (g_mkCN > 0) mk_scratch_note(res, mk_tag_in(e.m, (int)(e.bytes / 4)), c); if (aimOn) aim_scratch_write(res, aim_tag_in(e.m, (int)(e.bytes / 4)), c); res->Release(); }   // MKGLOW5; AIMHUD3
         }
         if (rt) rt->Release();
         if (!onSheet) { InterlockedIncrement(&c_mkOffSheet); return 0; }
     }
+    // M2 (mkr route): the exact owner of every piece (Scaleform bundle entries -> AKVR marker tree nodes); >= 100 = a marker's piece
+    int own[64]; int nOwn = -1; bool anyOwn = false;
+    if (g_mkrRoute) { nOwn = mkr_owner_pieces(own, 64); for (int k = 0; k < nOwn && k < 64; ++k) anyOwn |= own[k] >= 100; }
+    const bool byOwn = g_mkrRoute && nOwn > 0;
     const float* m = e.m;
     unsigned long long vh = 0;
     {   ID3D11VertexShader* vsh = nullptr; c->VSGetShader(&vsh, nullptr, nullptr);
@@ -5823,7 +6182,39 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
             logf("AIMNEAR flat vs %016llx %s at %.3f %.3f | %u bytes, mark-like values %d, reads marker scratch %d, aim scratch targets %d", vh, kind, px, py, e.bytes, marks, (int)mk_reads_scratch(c), g_aimScratchN);
         }
     }
-    if (mkIdle) return 0;   // (no marker on screen: as before AIMHUD)
+    if ((vh >> 32) == 0xc9b47e60ull && g_glowLog > 0 && InterlockedDecrement(&g_glowLog) >= 0)
+    {   // GLOWLOG: every glow paste on the sheet - what it reads (scratch known? owner, age in HUD frames), its owners, its spot
+        ID3D11ShaderResourceView* sv[4] = {}; c->PSGetShaderResources(0, 4, sv); char t[400] = ""; int o = 0;
+        for (int i = 0; i < 4; ++i) if (sv[i]) { ID3D11Resource* r = nullptr; sv[i]->GetResource(&r); const int k = r ? mk_scratch_find(r) : -1;
+            o += _snprintf_s(t + o, sizeof(t) - o, _TRUNCATE, " srv%d %p %s tag %d age %ld;", i, (void*)r, k >= 0 ? "SCRATCH" : "-", k >= 0 ? g_mkScratch[k].tag : 0, k >= 0 ? (long)(g_mkHudFrame - g_mkScratch[k].f) : -1L); if (r) r->Release(); sv[i]->Release(); }
+        logf("GLOWLOG paste vs %016llx at %.3f %.3f, own pieces %d, scratch known %d |%s", vh, e.bytes >= 192 ? m[35] : 0.0f, e.bytes >= 192 ? m[39] : 0.0f, nOwn, g_mkScratchN, t);
+    }
+    if (g_mkrRoute && g_mkrFilterOwn && nOwn <= 0)
+    {   // MKR11 FILTEROWN: the paste of a Flash filter whose scratch holds a world marker's pieces (the number + its glow) = that marker's,
+        // whole, at that marker's point (as GLOWOWN); no point this frame -> the owned no-point rule (left out), never flat
+        const int st = mk_reads_scratch_tag(c);
+        if (st >= 100)
+        {
+            InterlockedIncrement(&c_mkrFilterPaste);
+            const bool c9 = (vh >> 32) == 0xc9b47e60ull && e.bytes >= 192;
+            const float px = c9 ? m[35] : (e.bytes >= 128 ? m[27] : 0.0f), py = c9 ? m[39] : (e.bytes >= 128 ? m[31] : 0.0f);
+            float d2 = 0.0f; const int o = g_mkCN > 0 ? mkr_group_point(st, px, py, d2) : -1;
+            if (o < 0) { InterlockedIncrement(&c_mkrFilterLeft); return mkr_leave_out(st) ? 4 : 0; }
+            ID3D11RenderTargetView* cur = nullptr; c->OMGetRenderTargets(1, &cur, dsv); if (cur) cur->Release();
+            InterlockedIncrement(&f_mkRouted); InterlockedIncrement(&c_mkRouted);
+            if (g_mkEye && !g_mkCard && g_mkEyeRTV[0])
+            {
+                D3D11_BUFFER_DESC bd{}; g_vsCb0->GetDesc(&bd);
+                g_mkPlan.kind = 3; g_mkPlan.mk1 = o; g_mkPlan.nFar = 0; g_mkLastMk = o;
+                if (c9 && bd.ByteWidth <= kCbShBytes && e.bytes >= bd.ByteWidth) { g_mkPlan.kind = 1; g_mkPlan.rowX = 8; g_mkPlan.rowY = 9; g_mkPlan.bytes = bd.ByteWidth; }   // MKEYE2 rows
+                InterlockedIncrement(&c_mkEyeWhole);
+                return 3;
+            }
+            o_OMSetRT(c, 1, &g_mkRTV, *dsv);
+            return 1;
+        }
+    }
+    if (mkIdle && !(byOwn && anyOwn)) return 0;   // (no marker on screen: as before AIMHUD; M2: an owned piece goes on to the no-point rule)
     // MKTAG 2026-10-09 (JJ: "do you need to rethink your strategy?"): AKVR puts its own invisible colour mark on the HUD
     // parts marked "stays on its target"; every piece drawn from them carries it in its colour rows (VS cb0, per piece in
     // a batch) or in the pixel shader's constants. A piece goes to the marker sheet only if it carries the mark - position
@@ -5842,8 +6233,13 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
     static float s_scanV = 0.0f; static bool s_scanTried = false;
     if (!s_scanTried) { HMODULE hm = akvr_module(); s_scanTried = hm != nullptr; using SvFn = float(*)(); SvFn f = hm ? (SvFn)GetProcAddress(hm, "akvr_scan_tag_value") : nullptr; s_scanV = f ? f() : 0.0f; }
     // SCANHUD: the callout's pieces go to the MARKER SHEET unmoved (AKVR draws that sheet on the HUD plane, shifted to the object)
-    const int scanMk = g_scanOn && s_scanV != 0.0f && g_mkRTV ? 0 : -1;
-    auto scanHits = [&](const float* f, int n) { int h = 0; if (scanMk >= 0) for (int i = 0; i < n; ++i) if (fabsf(f[i] - s_scanV) < 2.0e-4f) ++h; return h; };
+    // SCANTOL 2026-12-10 (JJ: "everything is still flickering onto the 2D HUD sheet"; census_163101: 2-frame bursts of ~15 unrelated
+    // pieces - text, the objective "!" box - all sent to the marker sheet by THIS rule): the HUD's own fades step the colour adds
+    // smoothly through -3/512, and +-2e-4 caught every fading piece for a frame or two. Now near-exact ("scantol <x>", old 0.0002);
+    // with owner routing an OWNED piece never takes the callout path (the scan callout has no owner)
+    const bool ownedNow = g_mkrRoute && nOwn > 0 && own[0] >= 0;
+    const int scanMk = g_scanOn && s_scanV != 0.0f && g_mkRTV && !(ownedNow && g_scanOwnSkip) ? 0 : -1;
+    auto scanHits = [&](const float* f, int n) { int h = 0; if (scanMk >= 0) for (int i = 0; i < n; ++i) if (fabsf(f[i] - s_scanV) < g_scanTol) ++h; return h; };
     int psHits = 0, psWhere[4] = { -1, -1, -1, -1 };
     {   ID3D11Buffer* pb = nullptr; c->PSGetConstantBuffers(0, 1, &pb);
         if (pb) { const CbShadow& x = cb_slot(pb); if (x.b == pb) psHits = scanTag(x.m, (int)(x.bytes / 4), psWhere); pb->Release(); } }
@@ -5853,6 +6249,7 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
     int best = -1; float bd = 0.0f;
     if (one)
     {
+        tl_mkrPieces = 1;   // MKR9 recorder
         if (e.bytes < 128) return 0;
         const float tx = m[27], ty = m[31];
         int vsWhere[4] = { -1, -1, -1, -1 };
@@ -5862,8 +6259,26 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
         bool faded = false;   // TAGFADE: any (row, row + 1) colour pair outside the placement rows 6 / 7
         if (vsHits == 0 && sHits == 0) { const int nr = (int)(e.bytes / 16); for (int r = 0; r + 1 < nr && r < 64 && !faded; ++r) if (r != 5 && r != 6 && r != 7) faded = fadedTag(m + r * 4, m + (r + 1) * 4); }
         if (faded) InterlockedIncrement(&c_mkTagFaded);
-        const bool tagged = vsHits > 0 || sHits > 0 || faded;   // MKPSOFF: the PS cb0 can be the previous (marker) draw's, unused by this shader
-        best = nearest(tx, ty, bd);
+        const bool tagOld = vsHits > 0 || sHits > 0 || faded;   // MKPSOFF: the PS cb0 can be the previous (marker) draw's, unused by this shader
+        const bool tagged = byOwn ? (own[0] >= 100 || (g_mkrUnkMark && own[0] < 0 && tagOld)) : tagOld;   // M2: the owner decides; MKR10 UNKMARK: owner unknown -> the colour mark
+        if (byOwn && tagOld && !tagged && sHits == 0) InterlockedIncrement(&c_mkrUnownedTag);
+        if (byOwn && tagged && !tagOld) InterlockedIncrement(&c_mkrOwnUntag);
+        if (byOwn && tagged && own[0] >= 100) best = mkr_group_point(own[0], tx, ty, bd); else best = nearest(tx, ty, bd);
+        if (byOwn && tagged && own[0] < 0) { if (best >= 0 && bd > g_mkrUnkReach * g_mkrUnkReach) best = -1; InterlockedIncrement(best >= 0 ? &c_mkrUnkMarkIn : &c_mkrUnkMarkFar); }
+        bool glue = false;
+        if (g_rbGlue && (g_rbGlue == 2 || (byOwn && own[0] < 0)) && vh == 0x91e2b2225bf3ea04ull)   // 2 = every RB/text piece
+        {   // RBGLUE 2026-12-12 (JJ: "the RB is not attached"; census 194145 / 194159: RB = an unowned text piece drawn beside the reticle,
+            // matched to a marker by its distance to the marker's PROJECTED point - the reticle is drawn up to ~0.08 away from that point
+            // while it animates, so RB could miss its reticle). Now: the marker whose pieces were DRAWN nearest this HUD frame (box distance).
+            int gb = -1; float gd = g_rbGlueReach;
+            for (int i = 0; i < g_mkCN && i < 8; ++i)
+            {
+                const MkDrawn& dw = g_mkDrawn[i]; if (!dw.n) continue;
+                const float ddx = tx < dw.x0 ? dw.x0 - tx : tx > dw.x1 ? tx - dw.x1 : 0.0f, ddy = ty < dw.y0 ? dw.y0 - ty : ty > dw.y1 ? ty - dw.y1 : 0.0f;
+                const float dd = sqrtf(ddx * ddx + ddy * ddy); if (dd < gd) { gd = dd; gb = i; }
+            }
+            if (gb >= 0) { if (gb != best) InterlockedIncrement(&c_rbGlueMoved); best = gb; const float ex = tx - g_mkC[gb][0], ey = ty - g_mkC[gb][1]; bd = ex * ex + ey * ey; glue = true; InterlockedIncrement(&c_rbGlue); }
+        }
         if (sHits > 0)
         {   // SCANHUD: a callout piece - the whole draw to the marker sheet, unmoved
             InterlockedIncrement(&c_scanPieces);
@@ -5874,14 +6289,16 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
             InterlockedIncrement(&f_mkRouted); InterlockedIncrement(&c_mkRouted);
             return 1;
         }
-        const bool sticky = !tagged && byTag && best >= 0 && bd <= g_mkStickyReach * g_mkStickyReach && mk_sticky(vh);   // MKSTICKY
+        const bool sticky = !byOwn && !tagged && byTag && best >= 0 && bd <= g_mkStickyReach * g_mkStickyReach && mk_sticky(vh);   // MKSTICKY
         if (sticky) InterlockedIncrement(&c_mkSticky);
         if (sticky && g_recOn && g_heldLines < 300)   // HELDREC (HR2 measurement): an unmarked piece kept with the marker - what the game did to the mark
         { InterlockedIncrement(&g_heldLines); logf("HELDREC single vs %016llx t %.3f %.3f d %.3f | r12 %.8f %.8f %.8f %.8f | r13 %.8f %.8f %.8f %.8f | mark %.8f", vh, tx, ty, sqrtf(bd), e.bytes >= 224 ? m[48] : 0.0f, e.bytes >= 224 ? m[49] : 0.0f, e.bytes >= 224 ? m[50] : 0.0f, e.bytes >= 224 ? m[51] : 0.0f, e.bytes >= 224 ? m[52] : 0.0f, e.bytes >= 224 ? m[53] : 0.0f, e.bytes >= 224 ? m[54] : 0.0f, e.bytes >= 224 ? m[55] : 0.0f, tag); }
         if (tagged && g_recOn && g_markedLines < 120)   // HELDREC: a MARKED piece of the same shaders for comparison
         { InterlockedIncrement(&g_markedLines); logf("MARKEDREC single vs %016llx t %.3f %.3f | r12 %.8f %.8f %.8f %.8f | r13 %.8f %.8f %.8f %.8f", vh, tx, ty, e.bytes >= 224 ? m[48] : 0.0f, e.bytes >= 224 ? m[49] : 0.0f, e.bytes >= 224 ? m[50] : 0.0f, e.bytes >= 224 ? m[51] : 0.0f, e.bytes >= 224 ? m[52] : 0.0f, e.bytes >= 224 ? m[53] : 0.0f, e.bytes >= 224 ? m[54] : 0.0f, e.bytes >= 224 ? m[55] : 0.0f); }
-        const bool route = best >= 0 && (!byTag || tagged || sticky);
-        if (route) mk_drawn_add(best, tx, ty);   // MKDRAWN
+        const bool route = byOwn ? (best >= 0 && (tagged || glue)) : (best >= 0 && (!byTag || tagged || sticky));
+        if (g_srF && (tagged || glue)) { if (!(byOwn && own[0] >= 100)) g_gpWhy = '-'; sr_piece(glue ? 'G' : 'S', vh, own[0], tagged, tx, ty, best, best >= 0 ? sqrtf(bd) : -1.0f, route); }   // PLACEREC
+        if (byOwn && route) InterlockedIncrement(&c_mkrOwnPlaced);
+        if (route && !glue) mk_drawn_add(best, tx, ty);   // MKDRAWN (RBGLUE: the text itself does not grow the reticle's box)
         if (route) mk_lag_piece(best, tx, ty);   // MKLAG
         if (route && g_mkEye) mk_anchor_piece(best, tx, ty, m + 24, m + 28);   // MKANCHOR
         if (tagged && best >= 0) mk_sticky_note(vh);
@@ -5899,7 +6316,8 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
         {   // MKMISS 2026-10-13 (JJ: the distance marker flickers "to another location for one frame"; MKJUMP: the game's marker point
             // never changed): a piece carrying the MARKER mark that stays on the flat sheet this HUD frame - no marker placed, or none in reach
             if (g_mkCN == 0) InterlockedIncrement(&c_mkMissNone); else InterlockedIncrement(&c_mkMissReach);
-            if (g_mkHeldNow && g_mkCont) { InterlockedIncrement(&c_mkHeldDrop); return 4; }   // HELDDROP: left out this frame, never flat
+            if (byOwn) { if (mkr_leave_out(own[0])) return 4; }   // M2: left out (placed in the last 0.4 s) or room HUD
+            else if (g_mkHeldNow && g_mkCont) { InterlockedIncrement(&c_mkHeldDrop); return 4; }   // HELDDROP: left out this frame, never flat
             if (g_recOn && g_mkMissLines < 300) { InterlockedIncrement(&g_mkMissLines); logf("MKMISS single vs %016llx t %.3f %.3f: markers this HUD frame %d (first %.3f %.3f), nearest %d d %.3f (reach %.3f), HUD seq %ld", vh, tx, ty, g_mkCN, g_mkC[0][0], g_mkC[0][1], best, best >= 0 ? sqrtf(bd) : -1.0f, g_mkReach, g_hudSeq); }
         }
         if (!route) return 0;
@@ -5927,13 +6345,21 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
             // filter pasting its blurred copy, mark at row 6) is the marker's own: whole draw to the marker sheet
             const bool glow = g_mkCN > 0 && mk_reads_scratch(c);   // MKGLOW2: reads the marker's glow scratch
             if (glow) InterlockedIncrement(&c_mkGlow);
-            const bool whole = (byTag && vsHits > 0 && g_mkCN > 0) || glow;
+            const bool whole = (byOwn ? (anyOwn && g_mkCN > 0) : (byTag && vsHits > 0 && g_mkCN > 0)) || glow;   // M2: owner instead of the mark
             if (g_mkPieces > 0) { InterlockedDecrement(&g_mkPieces); logf("MKPIECE vs %016llx other (layout %d, shadow %u of %u bytes) | tag vs %d (at %d %d) ps %d -> %s", vh, layOk ? 1 : 0, e.bytes, bdsc.ByteWidth, vsHits, w[0], w[1], psHits, whole ? "MARKER SHEET (whole)" : "hud sheet"); }
             if (vsHits) InterlockedIncrement(&c_mkTagged);
             if (!whole) { if (vsHits) InterlockedIncrement(&c_mkTagLost); InterlockedIncrement(&c_mkFlat); return 0; }
             if (g_mkEye && !g_mkCard && g_mkEyeRTV[0])
             {   // MKEYE: a whole draw (the glow paste) - moved per eye by the viewport, with the marker drawn last
-                const int o = g_mkLastMk >= 0 && g_mkLastMk < g_mkCN ? g_mkLastMk : (g_mkCN == 1 ? 0 : -1);
+                int o = g_mkLastMk >= 0 && g_mkLastMk < g_mkCN ? g_mkLastMk : (g_mkCN == 1 ? 0 : -1);
+                if (byOwn && g_mkrGlowOwn && own[0] >= 0)
+                {   // GLOWOWN 2026-12-10 (JJ: the green square "flickering onto a different location ... at a different angle"): the glow
+                    // paste was placed with the LAST marker drawn before it - when the draw order changed, another marker's spot and facing.
+                    // It carries its own owner (census: 204 / 102 / 302): its own marker's point this HUD frame; none -> left out, never flat
+                    o = own[0] >= 100 ? mkr_group_cur(own[0]) : -1;
+                    if (o < 0) { InterlockedIncrement(&c_mkrGlowLeft); return own[0] >= 100 ? 4 : 0; }
+                    InterlockedIncrement(&c_mkrGlowOwn);
+                }
                 if (o < 0) { InterlockedIncrement(&c_mkFlat); return 0; }
                 g_mkPlan.kind = 3; g_mkPlan.mk1 = o; g_mkPlan.nFar = 0;
                 if ((vh >> 32) == 0xc9b47e60ull && e.bytes >= 192 && bdsc.ByteWidth <= kCbShBytes && e.bytes >= bdsc.ByteWidth)
@@ -5955,17 +6381,47 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
         const int lim = (int)(bdsc.ByteWidth / 16) < lay[3] ? (int)(bdsc.ByteWidth / 16) : lay[3];
         unsigned long long nearM = 0, scanM = 0, missM = 0; int nNear = 0, nFar = 0, nTag = 0, firstNear = -1, nAll = 0; float fx = 0.0f, fy = 0.0f;
         const bool stickyV = byTag && mk_sticky(vh);   // MKSTICKY
+        bool byOwnB = byOwn, sameB = false;   // M2: entry k = used piece k; the counts must agree, else the old rule for this draw
+        auto ownAt = [&](int j) { return sameB ? own[0] : (j < nOwn && j < 64 ? own[j] : -1); };
+        if (byOwnB)
+        {
+            int used = 0;
+            for (int k = 0; k < 64; ++k)
+            {
+                bool inside = rowX + k * st < lim && rowY + k * st < lim && (rowW < 0 || rowW + k * st < lim);
+                for (int q = 0; q < np && inside; ++q) inside = lay[7 + q] + k * lay[19 + q] < lim;
+                if (!inside) break;
+                const float* X = m + (rowX + k * st) * 4; const float* Y = m + (rowY + k * st) * 4;
+                if (!X[0] && !X[1] && !X[3] && !Y[0] && !Y[1] && !Y[3]) continue;
+                ++used;
+            }
+            if (used != nOwn && !g_mkrEntries)   // MKR7 ENTRIES: the count of USED slots includes leftovers - the entries are the pieces
+            {   // MKRSAME 2026-12-10 (census r4: one piece of a marker's draw flat while its siblings were placed): when every entry has
+                // the same marker owner the draw is that marker's whole - keep the owner rule for all its pieces
+                bool same = g_mkrSame && nOwn > 0 && own[0] >= 100;
+                for (int k = 1; k < nOwn && k < 64 && same; ++k) same = own[k] == own[0];
+                if (same) { sameB = true; InterlockedIncrement(&c_mkrSameKept); }
+                else { byOwnB = false; InterlockedIncrement(&c_mkrMismatch); }
+            }
+        }
+        unsigned long long ownDropM = 0;
         memset(g_mkPlan.mk, -1, sizeof(g_mkPlan.mk));   // MKEYE: each piece's marker
+        const bool entriesB = g_mkrEntries && byOwnB && nOwn > 0;   // MKR7 ENTRIES: slot k = entry k; a slot past the last entry belongs to the last entry
+        // (leftovers of earlier batches draw nothing; 54cd897e: 1 entry drawing 3 slots, census 4 of 4 recordings, always one owner)
+        int capB = 0;   // MKR9 OVERFLOW: slots this batch can hold
+        int dtB = -1; float dtX = 0.0f, dtY = 0.0f;   // DRAWTIE: this draw's first ownerless marked piece and its marker point
         for (int k = 0; k < 64; ++k)
         {
             bool inside = rowX + k * st < lim && rowY + k * st < lim && (rowW < 0 || rowW + k * st < lim);
             for (int q = 0; q < np && inside; ++q) inside = lay[7 + q] + k * lay[19 + q] < lim;
             if (!inside) break;
+            capB = k + 1;
             const float* X = m + (rowX + k * st) * 4; const float* Y = m + (rowY + k * st) * 4;
             if (!X[0] && !X[1] && !X[3] && !Y[0] && !Y[1] && !Y[3]) continue;   // unused slot
             ++nAll;
             float px = X[3], py = Y[3];
             if (rowW >= 0) { const float W = m[(rowW + k * st) * 4 + 3]; if (fabsf(W) > 1e-6f) { px /= W; py /= W; } }
+            const int pj = entriesB ? (k < nOwn ? k : nOwn - 1) : nAll - 1;   // M2: this piece's entry (MKR7: slot k = entry k, past the end the last entry)
             bool tagged = false;   // MKPSOFF (see above): only the piece's own rows
             for (int q = 0; q < np && !tagged; ++q)   // colour / uv rows only, not the placement
                 if (lay[7 + q] != rowX && lay[7 + q] != rowY && lay[7 + q] != rowW) tagged = scanTag(m + (lay[7 + q] + k * lay[19 + q]) * 4, 4, nullptr) > 0;
@@ -5982,9 +6438,27 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
                      X[0], X[1], X[2], X[3], Y[0], Y[1], Y[2], Y[3], px, py, g_scanSheet[0], g_scanSheet[1]);
             }
             if (sTag) { scanM |= 1ull << k; InterlockedIncrement(&c_scanPieces); continue; }   // SCANHUD: to the marker sheet below
+            if (byOwnB)
+            {   // M2: the owner decides
+                const bool o = ownAt(pj) >= 100;
+                const bool unk = g_mkrUnkMark && ownAt(pj) < 0 && tagged;   // MKR10 UNKMARK: owner unknown -> the colour mark decides
+                if (tagged && !o && !unk) InterlockedIncrement(&c_mkrUnownedTag);
+                if (o && !tagged) InterlockedIncrement(&c_mkrOwnUntag);
+                tagged = o || unk;
+            }
             if (tagged) ++nTag;
-            float d2 = 0.0f; int b = nearest(px, py, d2);
-            const bool held = !tagged && stickyV && b >= 0 && d2 <= g_mkStickyReach * g_mkStickyReach;   // MKSTICKY2
+            float d2 = 0.0f; int b = (byOwnB && tagged && ownAt(pj) >= 100) ? mkr_group_point(ownAt(pj), px, py, d2) : nearest(px, py, d2);
+            if (g_mkDrawTie && tagged && !(byOwnB && ownAt(pj) >= 100))
+            {   // DRAWTIE 2026-12-12 (steerrec_225554 seq 3431: three grapple points 0.03 apart on the game's sheet; one draw = one reticle (centre
+                // twice + 4 arms within 0.035) but each ownerless piece took its OWN nearest point - arms of one circle went to a neighbour's
+                // point thousands of units away and swapped as points moved = the circle and its RB text flickering to another 3D place):
+                // the pieces of a draw near its first piece take that piece's point
+                if (dtB < 0) { if (b >= 0) { dtB = b; dtX = px; dtY = py; } }
+                else if ((px - dtX) * (px - dtX) + (py - dtY) * (py - dtY) < 0.05f * 0.05f && dtB < g_mkCN)
+                { if (b != dtB) InterlockedIncrement(&c_mkDrawTie); b = dtB; const float ex = px - g_mkC[b][0], ey = py - g_mkC[b][1]; d2 = ex * ex + ey * ey; }
+            }
+            if (byOwnB && tagged && ownAt(pj) < 0) { if (b >= 0 && d2 > g_mkrUnkReach * g_mkrUnkReach) b = -1; InterlockedIncrement(b >= 0 ? &c_mkrUnkMarkIn : &c_mkrUnkMarkFar); }
+            const bool held = !byOwnB && !tagged && stickyV && b >= 0 && d2 <= g_mkStickyReach * g_mkStickyReach;   // MKSTICKY2
             if (held) InterlockedIncrement(&c_mkSticky);
             if ((held || tagged) && g_recOn && (held ? g_heldLines < 300 : g_markedLines < 120))   // HELDREC: held (unmarked) vs marked batch pieces
             {
@@ -5993,7 +6467,10 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
                 for (int q = 0; q < np && q < 4; ++q) { const int r = lay[7 + q] + k * lay[19 + q]; if (r < lim && lay[7 + q] != rowX && lay[7 + q] != rowY && lay[7 + q] != rowW) o += _snprintf_s(rows + o, sizeof(rows) - o, _TRUNCATE, " | row %d: %.8f %.8f %.8f %.8f", r, m[r * 4], m[r * 4 + 1], m[r * 4 + 2], m[r * 4 + 3]); }
                 logf("%s batch vs %016llx piece %d, t %.3f %.3f d %.3f%s", held ? "HELDREC" : "MARKEDREC", vh, k, px, py, sqrtf(d2), rows);
             }
-            const bool isNear = b >= 0 && (!byTag || tagged || held);
+            const bool isNear = byOwnB ? (b >= 0 && tagged) : (b >= 0 && (!byTag || tagged || held));
+            if (g_srF && tagged) { if (!(byOwnB && ownAt(pj) >= 100)) g_gpWhy = '-'; sr_piece('B', vh, ownAt(pj), tagged, px, py, b, b >= 0 ? sqrtf(d2) : -1.0f, isNear); }   // PLACEREC
+            if (byOwnB && isNear) InterlockedIncrement(&c_mkrOwnPlaced);
+            if (byOwnB && tagged && !isNear && mkr_leave_out(ownAt(pj))) ownDropM |= 1ull << k;
             if (!isNear && b >= 0 && d2 < g_flipR * g_flipR)
             {   // FLIPREC: a batched piece next to a marker point left on the HUD sheet - its colour rows
                 InterlockedIncrement(&c_flipBatch);
@@ -6008,6 +6485,8 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
             if (tagged && !isNear) missM |= 1ull << k;   // HELDDROP
             if (isNear) { nearM |= 1ull << k; ++nNear; g_mkPlan.mk[k] = (signed char)b; if (firstNear < 0) { firstNear = k; best = b; bd = d2; fx = px; fy = py; } } else ++nFar;
         }
+        tl_mkrPieces = nAll;   // MKR9 recorder
+        if (entriesB && capB > 0 && nAll >= capB && nOwn > nAll) tl_mkrBase += nAll;   // MKR9 OVERFLOW: a full batch with entries left - the next draw of this bundle starts after them
         if (scanM && !nearM)
         {   // SCANHUD: the callout's pieces in a batch - the legacy split: the rest on the HUD sheet, these on the marker sheet
             const bool all = (int)__popcnt64(scanM) == nAll;
@@ -6032,17 +6511,19 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
         if (nTag > 0 && nNear < nTag)
         {   // MKMISS: marked pieces of a batch left on the flat sheet
             if (g_mkCN == 0) InterlockedIncrement(&c_mkMissNone); else InterlockedIncrement(&c_mkMissReach);
-            if (g_mkHeldNow && g_mkCont && nNear == 0 && missM && bdsc.ByteWidth <= kCbShBytes)
+            const unsigned long long dropNow = byOwnB ? ownDropM : ((g_mkHeldNow && g_mkCont) ? missM : 0ull);   // M2: owner rule
+            if (nNear == 0 && dropNow && bdsc.ByteWidth <= kCbShBytes)
             {   // HELDDROP: the batch's other pieces on the HUD sheet as usual, its marked pieces left out this frame (nothing to the marker sheet)
                 g_mkSplit.bytes = bdsc.ByteWidth; memcpy(g_mkSplit.hud, m, bdsc.ByteWidth); memcpy(g_mkSplit.mk, m, bdsc.ByteWidth);
                 for (int k = 0; k < 64; ++k)
                 {
                     const int rx = rowX + k * st, ry = rowY + k * st; if (rx >= lim || ry >= lim) break;
                     memset(g_mkSplit.mk + rx * 4, 0, 16); memset(g_mkSplit.mk + ry * 4, 0, 16);
-                    if (missM >> k & 1) { memset(g_mkSplit.hud + rx * 4, 0, 16); memset(g_mkSplit.hud + ry * 4, 0, 16); }
+                    if (dropNow >> k & 1) { memset(g_mkSplit.hud + rx * 4, 0, 16); memset(g_mkSplit.hud + ry * 4, 0, 16); }
                 }
                 ID3D11RenderTargetView* cur = nullptr; c->OMGetRenderTargets(1, &cur, dsv); if (cur) cur->Release();
                 InterlockedIncrement(&c_mkHeldDrop); InterlockedIncrement(&c_mkSplit);
+                tl_splitDrop = dropNow; tl_splitKnown = true;   // MKR9 recorder
                 return 2;
             }
             if (g_recOn && g_mkMissLines < 300) { InterlockedIncrement(&g_mkMissLines); logf("MKMISS batch vs %016llx: marked %d, placed with a marker %d, markers this HUD frame %d (first %.3f %.3f), HUD seq %ld", vh, nTag, nNear, g_mkCN, g_mkC[0][0], g_mkC[0][1], g_hudSeq); }
@@ -6053,7 +6534,7 @@ int mk_route_begin(ID3D11DeviceContext* c, ID3D11DepthStencilView** dsv)
         {   // MKEYE: each marker piece's rows moved per eye by its own marker; the rest stays on the HUD sheet
             g_mkPlan.kind = 2; g_mkPlan.bytes = bdsc.ByteWidth; g_mkPlan.rowX = rowX; g_mkPlan.rowY = rowY; g_mkPlan.rowW = rowW;
             g_mkPlan.st = st; g_mkPlan.lim = lim; g_mkPlan.nearM = nearM; g_mkPlan.nFar = nFar; g_mkLastMk = best;
-            g_mkPlan.dropM = (g_mkHeldNow && g_mkCont) ? missM : 0ull; if (g_mkPlan.dropM) InterlockedIncrement(&c_mkHeldDrop);   // HELDDROP2: marked pieces out of reach on a held frame - left out, not on the HUD sheet
+            g_mkPlan.dropM = byOwnB ? ownDropM : ((g_mkHeldNow && g_mkCont) ? missM : 0ull); if (g_mkPlan.dropM) InterlockedIncrement(&c_mkHeldDrop);   // M2: owner rule   // HELDDROP2: marked pieces out of reach on a held frame - left out, not on the HUD sheet
             ID3D11RenderTargetView* cur = nullptr; c->OMGetRenderTargets(1, &cur, dsv); if (cur) cur->Release();
             InterlockedAdd(&c_mkEyePieces, nNear); InterlockedIncrement(&f_mkRouted); InterlockedIncrement(&c_mkRouted);
             return 3;
@@ -6126,10 +6607,10 @@ ID3D11Buffer* mk_sub_buffer_old(ID3D11DeviceContext* c, UINT bytes, int which)
 template <class F> void mk_split_draw(ID3D11DeviceContext* c, ID3D11DepthStencilView* dsv, F draw)
 {
     ID3D11Buffer* game = g_vsCb0; ID3D11Buffer* a = mk_sub_buffer(c, g_mkSplit.bytes, 0); ID3D11Buffer* b = mk_sub_buffer(c, g_mkSplit.bytes, 1);
-    if (!a || !b) { draw(); if (dsv) dsv->Release(); return; }
+    if (!a || !b) { POP_PATH(0); draw(); if (dsv) dsv->Release(); return; }   // MKR11 POPCNT
     o_UpdSub(c, a, 0, nullptr, g_mkSplit.hud, 0, 0);   // (g_mkSplit's arrays are kCbShBytes long: MKEYE2 buffers may be bigger than .bytes)
     o_UpdSub(c, b, 0, nullptr, g_mkSplit.mk, 0, 0);
-    o_VSCB(c, 0, 1, &a);
+    o_VSCB(c, 0, 1, &a); POP_PATH(4);
     if (!attachment_capture::draw(c, true, draw, a, g_mkSplit.hud, g_mkSplit.bytes)) draw();
     ID3D11RenderTargetView* second = g_splitRTV ? g_splitRTV : g_mkRTV; g_splitRTV = nullptr;   // AIMHUD: or the aim sheet
     o_OMSetRT(c, 1, &second, dsv); o_VSCB(c, 0, 1, &b); draw();   // marker sheet: only the marker
@@ -6166,7 +6647,7 @@ template <class F> void mk_eye_exec(ID3D11DeviceContext* c, ID3D11DepthStencilVi
             D3D11_TEXTURE2D_DESC hd{}; if (g_hudTex) g_hudTex->GetDesc(&hd);
             const D3D11_RECT full{ 0, 0, (LONG)hd.Width, (LONG)hd.Height };
             auto eyeDraw = [&](int b) {
-                if (b < 0 || b >= g_mkCN) return;
+                if (b < 0 || b >= g_mkCN) { POP_PATH(5); return; }   // MKR11 POPCNT
                 if (sc) c->RSSetScissorRects(1, &full);
                 c->GSSetShader(gs, nullptr, 0);
                 for (int eye = 0; eye < 2; ++eye)
@@ -6186,6 +6667,7 @@ template <class F> void mk_eye_exec(ID3D11DeviceContext* c, ID3D11DepthStencilVi
                 const CbShadow& e = cb_slot(game);
                 static float tmp[kCbShBytes / 4];
                 const UINT bytes = P.bytes;
+                bool s_hd = false;
                 if (e.b == game && bytes <= kCbShBytes)
                 {
                     auto copyKeep = [&](int keep, int which) {   // keep: marker index to keep, -1 = keep the non-marker pieces
@@ -6198,21 +6680,37 @@ template <class F> void mk_eye_exec(ID3D11DeviceContext* c, ID3D11DepthStencilVi
                             const bool kept = keep < 0 ? (!pnear && !(P.dropM >> k & 1)) : (pnear && P.mk[k] == keep);   // HELDDROP2
                             if (!kept) { memset(tmp + rx * 4, 0, 16); memset(tmp + ry * 4, 0, 16); }
                         }
+                        s_hd = keep >= 0 && hdret::remap(c, tmp, bytes);   // HDRET S3a: the reticle's entries read the 8x sheet
                         ID3D11Buffer* bb = mk_sub_buffer(c, bytes, which);
                         if (bb) { o_UpdSub(c, bb, 0, nullptr, tmp, 0, 0); o_VSCB(c, 0, 1, &bb); }
                         return bb;
                     };
                     if (P.nFar > 0)
-                        if (auto* flat = copyKeep(-1, 0); flat && !attachment_capture::draw(c, true, draw, flat, tmp, bytes)) draw();
+                        if (auto* flat = copyKeep(-1, 0)) { POP_PATH(2); if (!attachment_capture::draw(c, true, draw, flat, tmp, bytes)) draw(); }
                     bool seen[8] = {};
                     for (int k = 0; k < 64; ++k)
                         if ((P.nearM >> k & 1) && P.mk[k] >= 0 && P.mk[k] < 8 && !seen[P.mk[k]])
-                        { seen[P.mk[k]] = true; if (copyKeep(P.mk[k], 1)) eyeDraw(P.mk[k]); }
+                        { seen[P.mk[k]] = true;
+                          if (copyKeep(P.mk[k], 1))
+                          { ID3D11ShaderResourceView* o0 = nullptr; const bool hd = s_hd; if (hd) hdret::bind(c, &o0);
+                            eyeDraw(P.mk[k]); if (hd) hdret::unbind(c, o0); } }
                     o_VSCB(c, 0, 1, &game);
                 }
-                else draw();
+                else { POP_PATH(1); draw(); }   // MKR11 POPCNT: shadow unknown - the whole batch on the HUD sheet
             }
-            else eyeDraw(P.mk1);   // one piece or a whole draw (glow paste): the game's own constants, placed per vertex
+            else
+            {   // one piece or a whole draw (glow paste): the game's own constants, placed per vertex
+                // HDRET S3a: a whole reticle batch sent to one marker -> a copy of its constants with the entries reading the 8x sheet
+                const CbShadow& e1 = cb_slot(game); static float t1[kCbShBytes / 4]; bool hd = false; ID3D11Buffer* hb = nullptr;
+                if (hdret::g_on && e1.b == game && e1.bytes >= 16 * 20 && e1.bytes <= kCbShBytes)
+                {
+                    memcpy(t1, e1.m, e1.bytes);
+                    if (hdret::remap(c, t1, e1.bytes) && (hb = mk_sub_buffer(c, e1.bytes, 1)) != nullptr) { o_UpdSub(c, hb, 0, nullptr, t1, 0, 0); o_VSCB(c, 0, 1, &hb); hd = true; }
+                }
+                ID3D11ShaderResourceView* o0 = nullptr; if (hd) hdret::bind(c, &o0);
+                eyeDraw(P.mk1);
+                if (hd) { hdret::unbind(c, o0); o_VSCB(c, 0, 1, &game); }
+            }
             c->GSSetConstantBuffers(13, 1, &ocb); if (ocb) ocb->Release(); if (ogs) ogs->Release();
             if (dsv) dsv->Release();
             return;
@@ -6262,7 +6760,7 @@ template <class F> void mk_eye_exec(ID3D11DeviceContext* c, ID3D11DepthStencilVi
                     if (rx >= P.lim || ry >= P.lim) break;
                     if ((P.nearM | P.dropM) >> k & 1) { memset(tmp + rx * 4, 0, 16); memset(tmp + ry * 4, 0, 16); }   // HELDDROP2
                 }
-                o_UpdSub(c, bh, 0, nullptr, tmp, 0, 0); o_VSCB(c, 0, 1, &bh);
+                o_UpdSub(c, bh, 0, nullptr, tmp, 0, 0); o_VSCB(c, 0, 1, &bh); POP_PATH(3);
                 if (!attachment_capture::draw(c, true, draw, bh, tmp, bytes)) draw();
             }
             if (sc) c->RSSetScissorRects(1, &full);
@@ -6284,7 +6782,7 @@ template <class F> void mk_eye_exec(ID3D11DeviceContext* c, ID3D11DepthStencilVi
             }
             o_VSCB(c, 0, 1, &game);
         }
-        else { draw(); InterlockedIncrement(&c_mkEyeFail); }   // nothing known to move: the HUD sheet as before
+        else { POP_PATH(0); draw(); InterlockedIncrement(&c_mkEyeFail); }   // nothing known to move: the HUD sheet as before
         if (bh && be[0] && be[1] && bytes <= kCbShBytes && e.b == game) InterlockedIncrement(&c_mkEyeK[P.kind & 3]);
     }
     if (sc && nrc) c->RSSetScissorRects(nrc, orc);
@@ -6390,8 +6888,13 @@ void flat_rec(ID3D11DeviceContext* c)
     }
     logf("FLATREC flat vs %016llx (%u B) markers %d (first %.3f %.3f) | r6.w %.3f r7.w %.3f | marks:%s%s", vh, e.bytes, g_mkCN, g_mkCN ? g_mkC[0][0] : 0.0f, g_mkCN ? g_mkC[0][1] : 0.0f, nf > 27 ? e.m[27] : 0.0f, nf > 31 ? e.m[31] : 0.0f, nm ? marks : " none", pcs);
 }
-void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, false, 0, "Draw", false); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_Draw11(c, n, s0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
-void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_DrawIdx11(c, n, s0, b0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (playable_head::draw(c,s0,n,b0,false,[&](UINT count, UINT first){ o_DrawIdx11(c,count,first,b0); })) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; const int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
+#define MKR_PROBE_PART 1
+#include "mkr_probe.inl"
+#include "hd_reticle.inl"   // HDRET 2026-12-11: hddump <frames> (reticle / RB textures + shapes for the HD redraw)
+#include "head_tick.inl"    // HEADTICK 2026-12-11: the head steers the controller aim between camera updates
+#undef MKR_PROBE_PART
+void STDMETHODCALLTYPE hk_Draw11(ID3D11DeviceContext* c, UINT n, UINT s0) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, 0, false, 0, "Draw", false); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_Draw11(c, n, s0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "Draw", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "Draw", n); any_draw(c, n, 0, 0); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (mk == 0 && g_hudBound && g_mkrRoute && c == g_gameCtx && !tl_inEyeRender) mk = mkr_flat_guard(); if (g_hudBound && g_mkrRoute) mkr::outcome(c, mk); if (g_hudBound) mkr_pop_note(c, mk, 0, n); if (hdret::g_frames > 0) hdret::draw(c, mk, 0, n, s0, 0); if (mkr::g_census | mkr::g_stack) mkr::census_draw(c, mk, [&] { o_Draw11(c, n, s0); }); if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_Draw11(c, n, s0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_Draw11(c, n, s0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_Draw11(c, n, s0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_Draw11(c, n, s0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
+void STDMETHODCALLTYPE hk_DrawIdx11(ID3D11DeviceContext* c, UINT n, UINT s0, INT b0) { if (g_pmOn && c == g_gameCtx) pm_draw(c); if (g_inAttachPass && c == g_gameCtx && !tl_inEyeRender) { ++g_attachPassDraws; o_DrawIdx11(c, n, s0, b0); return; } if (g_hudBound && battle_panel::sample_hud_feed(c)) return; if (g_cowlTraceEye >= 0) trace_cowl_draw(c, n, s0, b0, false); if (g_cowlTestEye >= 0 && cowl_test_skip(c, n, 0, s0, b0, false)) return; if (playable_head::draw(c,s0,n,b0,false,[&](UINT count, UINT first){ o_DrawIdx11(c,count,first,b0); })) return; if (g_hudBound) { InterlockedIncrement(&f_hudDraws); InterlockedIncrement(&f_hudFrameDraws); if (hud_skip_draw(c)) return; } mk_dump_draw(c, "DrawIndexed", n); d0_draw(c, false); if (dlss_draw_skip(c, false)) return; if (skip_vs(c)) return; log_draw(c, "DrawIndexed", n); any_draw(c, n, 0, 1); if (!g_hudBound && g_hudPhase && c == g_gameCtx && !tl_inEyeRender) { if (g_markSheet) mk_scratch_track(c); attachment_capture::track_filter(c); } ID3D11DepthStencilView* mkd = nullptr; int mk = g_hudBound ? mk_route_begin(c, &mkd) : 0; if (mk == 0 && g_hudBound && g_mkrRoute && c == g_gameCtx && !tl_inEyeRender) mk = mkr_flat_guard(); if (g_hudBound && g_mkrRoute) mkr::outcome(c, mk); if (g_hudBound) mkr_pop_note(c, mk, 1, n); if (hdret::g_frames > 0) hdret::draw(c, mk, 1, n, s0, b0); if (mk && g_hudBound) hdret::rb_note(c, mk, 1, n, s0); hdret::RbSwap rbs(c, g_hudBound ? mk : 0, n); if (mkr::g_census | mkr::g_stack) mkr::census_draw(c, mk, [&] { o_DrawIdx11(c, n, s0, b0); }); if (g_hudBound && mk != 2 && mk != 3 && attachment_capture::draw(c, mk == 0, [&] { o_DrawIdx11(c, n, s0, b0); })) { rain_depth_post(c); return; } if (mk == 4) { rain_depth_post(c); return; } if (mk == 3) mk_eye_exec(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else if (mk == 2) mk_split_draw(c, mkd, [&] { o_DrawIdx11(c, n, s0, b0); }); else { if (mk == 0 && g_hudBound) flat_rec(c); o_DrawIdx11(c, n, s0, b0); if (mk == 1) mk_route_end(c, mkd); } rain_depth_post(c); }   // FLATREC
 // JJ's 2nd Quest test 2026-10-07: "the latest device" was Virtual Desktop's (created last, in-process) and its context
 // function table is NOT the game's (D3D11 keeps different tables, e.g. single-threaded vs thread-safe devices) -> the
 // hooks never saw the game (pairs 0, mono). Now: the device AKVR hands over (the one behind the game's swap chain); with
@@ -6560,9 +7063,15 @@ static void table_watch()
             void* f = g_twVt[i]; if (f == g_twBase[i] || !g_twThunk[i][0]) continue;
             bool seen = false; for (int k = 0; k < g_twHookedN[i]; ++k) seen |= g_twHooked[i][k] == f;
             if (seen || g_twHookedN[i] >= 4) continue;
+            // MKR11h 2026-12-11 (JJ: the distance number pops flat every 5-10 frames): since CTXTWIN2 (11-30) this passed g_twThunk[i] -
+            // the ADDRESS OF THE SLOT'S ARRAY of 4 thunks, i.e. data - so MinHook refused every swapped-in function (MH_ERROR_NOT_EXECUTABLE,
+            // logged as "could NOT be hooked" in every log since) and g_twOrig stayed empty: each table swap let HUD draws past the marker
+            // routing onto the flat sheet again (POPPIC pictures: "290" / "m" alone on the sheet for one frame). Now: thunk k + its own original.
+            const int k = g_twHookedN[i];
             g_twHooked[i][g_twHookedN[i]++] = f;
-            if (MH_CreateHook(f, g_twThunk[i], nullptr) == MH_OK && MH_QueueEnableHook(f) == MH_OK) { ++q; if (qn < 280) qn += snprintf(ql + qn, sizeof ql - qn, " %d", i); }
-            else logf("CTXTWIN: slot %d new function %p could NOT be hooked", i, f);
+            const MH_STATUS cs = MH_CreateHook(f, g_twThunk[i][k], &g_twOrig[i][k]); const MH_STATUS es = cs == MH_OK ? MH_QueueEnableHook(f) : cs;
+            if (cs == MH_OK && es == MH_OK) { ++q; if (qn < 280) qn += snprintf(ql + qn, sizeof ql - qn, " %d", i); }
+            else logf("CTXTWIN: slot %d new function %p could NOT be hooked (MinHook create %d, enable %d)", i, f, (int)cs, (int)es);
         }
         if (q) { const LONG64 t0 = qpc(); const MH_STATUS st = MH_ApplyQueued(); g_twNewHooks += q;
             logf("CTXTWIN: %d new context functions hooked (%s, %.0f ms) in slots%s", q, st == MH_OK ? "ok" : "FAILED", (qpc() - t0) * 1000.0 / g_qpf, qn ? ql : ""); }
@@ -7401,6 +7910,9 @@ void queue()
     logf("MENUSTATE: %d of 4 menu natives queued", ok);
 }
 }   // namespace ms
+#define MKR_PROBE_PART 2
+#include "mkr_probe.inl"
+#undef MKR_PROBE_PART
 bool hook(uintptr_t rva, const char* sig, void* det, void** orig, const char* name)
 {
     if (!sig_ok(rva, sig)) { logf("SIGNATURE MISMATCH %s at %llX - not hooked", name, (unsigned long long)rva); return false; }
@@ -7504,6 +8016,11 @@ DWORD WINAPI worker(LPVOID)
     ok &= hook(0x81B3C0, "488bc455488bec4883ec6048c745c0fe", (void*)&hk_RenderVF, (void**)&o_RenderVF, "RenderViewFamily (render thread)");
     ok &= hook(0x82EB30, "48894c2408574883ec3048c7442420fe", (void*)&hk_Ctor, (void**)&o_Ctor, "FSceneView ctor");
     hook(0x81FF10, "4883ec384c8bca488d542420e8afd3ff", (void*)&hk_Proj, (void**)&o_Proj, "FSceneView::Project (markers)");   // MARKERPROBE (optional)
+    hook(0xAA9960, "488bc448894808555356574154415541", (void*)&htk::hk_tick, (void**)&htk::o_tick, "UWorld::Tick (HEADTICK short window)");   // optional
+    hook(0x129720, "48895c2408574883ec20488bfa488bd9", (void*)&htk::hk_fcc, (void**)&htk::o_fcc, "FillCameraCache (HTFIX)");   // optional
+    hook(0xF79150, "48895c2408574883ec20488b01498bf8", (void*)&htk::hk, (void**)&htk::o_ev, "CallEvent (HEADTICK: head into the aim between camera updates)");   // optional
+    htk::win_grapple();   // HT6b: head only inside the grapple search, on by default
+    mkr::queue_hooks();   // MKR M0 PROJSEQ (execProject + GFx natives, pass-through until "mkr projseq N")
     { const wchar_t* c = wcsstr(GetCommandLineW(), L"aknipd="); if (c) g_ipd = (float)_wtof(c + 7); }
     if (wcsstr(GetCommandLineW(), L"-aknstereo")) g_stereo = 1;
     { const wchar_t* c = wcsstr(GetCommandLineW(), L"aknvs="); if (c) g_vsMode = _wtoi(c + 6); }
@@ -7580,6 +8097,9 @@ DWORD WINAPI worker(LPVOID)
                     if (d1 || d2) logf("  FLIPREC: pieces next to a marker left on the HUD sheet/s - single %ld, batched %ld", d1, d2);
                     { static LONG lc = 0; const LONG dc = c_mkCarry2 - lc; lc = c_mkCarry2; if (dc) logf("  MKCARRY2: HUD frames with no marker point that kept the last ones/s %ld", dc); }
                     { static LONG lh = 0, lt = 0; const LONG dh = c_mkContHeld - lh, dt = c_mkContTake - lt; lh = c_mkContHeld; lt = c_mkContTake; static LONG ld = 0; const LONG dd = c_mkHeldDrop - ld; ld = c_mkHeldDrop; if (dh || dt || dd) logf("  MKCONT: one-off marker point / HUD map jumps held back/s %ld, new ones taken after 3 frames/s %ld, marked pieces left out on held frames/s %ld", dh, dt, dd); }
+                    { static LONG lv = 0, le = 0; const LONG dv = c_mkContLive - lv, de = c_mkEdgeTrue - le; lv = c_mkContLive; le = c_mkEdgeTrue; { static LONG xf1 = 0, xk = 0, xn = 0; logf("  PINFLAT %ld: off-view grapple pointers left flat/s %ld | other pinned markers kept in 3D/s %ld, pinned without a known marker/s %ld", g_mkPinFlat, c_pinFlat - xf1, c_pinKept - xk, c_pinNoTag - xn); xf1 = c_pinFlat; xk = c_pinKept; xn = c_pinNoTag; } { static LONG xg = 0; logf("  MKMERGE %ld: points added from the other kept frame/s %ld", g_mkMerge, c_mkMerge - xg); xg = c_mkMerge; } logf("  CONTLIVE %ld: held frames with known points kept live/s %ld | EDGETRUE %ld: past-edge points the game drew in place, kept normal/s %ld", g_mkContLive, dv, g_mkEdgeTrue, de); }
+                    { static LONG lk = 0; logf("  SCRKEEP %ld: glow pastes kept on their marker after the 30-frame mark/s %ld", g_mkScrKeep, c_scrKeep - lk); lk = c_scrKeep; }
+                    { static LONG lt2 = 0; const LONG dt2 = c_mkDrawTie - lt2; lt2 = c_mkDrawTie; logf("  DRAWTIE %ld: pieces kept on their draw's marker point instead of a neighbour's/s %ld", g_mkDrawTie, dt2); }
                     { static LONG lf = 0; const LONG df = c_mkTagFaded - lf; lf = c_mkTagFaded; if (df) logf("  TAGFADE: marker pieces recognised by their faded mark/s %ld", df); }
                     { static LONG lj = 0; const LONG dj = c_mkPlaceJump - lj; lj = c_mkPlaceJump; if (dj) logf("  MKPLACE: frames where the marker jumped off its own path/s %ld", dj); }
                     { static LONG ln = 0, lr = 0; const LONG dn = c_mkMissNone - ln, dr = c_mkMissReach - lr; ln = c_mkMissNone; lr = c_mkMissReach; if (dn || dr) logf("  MKMISS: marked marker pieces left on the flat sheet/s - no marker this frame %ld, out of reach %ld", dn, dr); }
@@ -7612,6 +8132,7 @@ DWORD WINAPI worker(LPVOID)
                                   static LONG b4 = 0, b5 = 0; const LONG r4 = c_aimPaste - b4, r5 = c_aimScrMarked - b5; b4 = c_aimPaste; b5 = c_aimScrMarked;
                                   logf("  AIMHUD: reticle draws to the aim sheet/s %ld (split %ld, glow pastes %ld; scratch draws marked %ld), marked draws left flat (unknown layout)/s %ld | %s", r1, r2, r4, r5, r3, f ? f() : "AKVR diag missing"); } }
                           if (s1 || s3) logf("  DETCALLOUT: scan box seen/s %ld, placed as a marker/s %ld (at the projected object point/s %ld, match %.3f), callout pieces routed/s %ld | depth passes/s %ld, answers %ld (sky %ld), distance %.0f units (hit %.0f), skip nearer than %.0f | %s | %s", s1, s2, s7, g_scanMatchD, s3, s4, s5, s6, g_scanDist, g_scanRaw, g_scanMin, g_scanDiag, g_scanNearDiag); }
+                      htk::status();   // HEADTICK
                       {   // HEADSTEER test: the game's own camera yaw / pitch each second (drift = the head feeding back)
                           using GrFn = int(*)(float*); static GrFn gr = nullptr; static bool grLooked = false;
                           if (!grLooked) { grLooked = true; HMODULE hm = akvr_module(); gr = hm ? (GrFn)GetProcAddress(hm, "akvr_game_rot") : nullptr; }
@@ -7649,6 +8170,17 @@ DWORD WINAPI worker(LPVOID)
                         if (p1 || p2 || p3 || p4 || p5 || p6)
                             logf("  MKOFFVIEW mode %ld: markers outside the game's view placed at their object/s %ld, left flat - no eye sees the object/s %ld, no drawn widget to anchor/s %ld, behind the game camera/s %ld | MKFREEZE: marked marker pieces drawn flat with no marker placed/s %ld, layout map holds released %ld",
                                  g_mkOffView, p1, p2, p3, p4, p5, p6);
+                        { static LONG q1 = 0, q2 = 0, q3 = 0, q4 = 0; const LONG d1 = c_mkPinned - q1, d2 = c_mkPinHidden - q2, d3 = c_mkPinFail - q3, d4 = c_mkPinGroup - q4; q1 = c_mkPinned; q2 = c_mkPinHidden; q3 = c_mkPinFail; q4 = c_mkPinGroup;
+                          if (d1 || d2 || d3 || d4) logf("  MKPIN: unseen edge markers kept in 3D at the object's distance/s %ld, placed at their object out of view/s %ld, pin failed/s %ld | anchored to the marker's own drawn pieces/s %ld", d1, d2, d3, d4); }
+                        { static LONG w[4] = {}; const LONG v[4] = { c_pinNoGroup, c_pinNoEdge, c_pinTaken, c_pinDir }; LONG dd[4]; for (int k = 0; k < 4; ++k) { dd[k] = v[k] - w[k]; w[k] = v[k]; }
+                          if (dd[0] || dd[1] || dd[2] || dd[3]) logf("  MKPIN2 misses/s: no marker group drawn lately %ld, none at the sheet edge %ld, all taken %ld, direction too far off %ld", dd[0], dd[1], dd[2], dd[3]); }
+                        { static LONG g1 = 0, g2 = 0; const LONG a1 = c_mkrGlowOwn - g1, a2 = c_mkrGlowLeft - g2; g1 = c_mkrGlowOwn; g2 = c_mkrGlowLeft;
+                          if (a1 || a2) logf("  GLOWOWN: glow pastes placed with their own marker/s %ld, left out or flat (owner had no point / not a marker)/s %ld", a1, a2); }
+                        { static LONG wq = 0; const LONG wd = c_mkrWideCalls - wq; wq = c_mkrWideCalls; if (wd) logf("  WIDESTAGE: Canvas.Project answers squeezed by %.2f /s %ld", g_mkrWide, wd); }
+                        { static LONG q1 = 0, q2 = 0, q3 = 0, q4 = 0; const LONG a1 = c_projPub - q1, a2 = c_projKept - q2, a3 = c_projOtherThr - q3, a4 = c_projStale - q4; q1 = c_projPub; q2 = c_projKept; q3 = c_projOtherThr; q4 = c_projStale;
+                          if (a1 || a2 || a3 || a4) logf("  HUDPUB: steered views published/s %ld | marker projections that were the game's own before (no base this view)/s %ld, on another thread than the publisher/s %ld, view too old/s %ld", a1, a2, a3, a4); }
+                        { static LONG q5 = 0, q6 = 0; const LONG d5 = c_cbNoSlot - q5, d6 = c_cbEvict - q6; q5 = c_cbNoSlot; q6 = c_cbEvict;
+                          if (d5 || d6) logf("  CBSHADOW2: HUD constant writes with no free Map slot (first 128 bytes only)/s %ld, shadow slots evicted/s %ld", d5, d6); }
                         s_flatRun = p5 >= 30 ? s_flatRun + 1 : 0;
                         const ULONGLONG nowW = GetTickCount64();
                         if (s_flatRun >= 2 && nowW - s_lastFix > 10000)
@@ -7765,7 +8297,7 @@ extern "C" __declspec(dllexport) int akn_scan_point(float* w3) { if (!w3 || !g_s
 extern "C" __declspec(dllexport) int akn_scan_box(float* out5) { if (!out5 || !g_scanWok) return 0; for (int k = 0; k < 3; ++k) out5[k] = g_scanWpub[k]; out5[3] = g_scanSheet[0]; out5[4] = g_scanSheet[1]; return 1; }
 extern "C" __declspec(dllexport) long akn_hud_draws_last() { return g_hudDrawsLast; }
 extern "C" __declspec(dllexport) void akn_hudsig_reset(const char* why) { AcquireSRWLockExclusive(&g_hsigLock); g_hsigN = 0; g_hsigLines = 0; ReleaseSRWLockExclusive(&g_hsigLock); logf("HUDSIG reset (%s): every draw kind is new again - the bat transition's kinds come and go within ~1.5 s", why ? why : "?"); }   // BATREC
-extern "C" __declspec(dllexport) void akn_hudring_dump(const char* why, int delayMs) { if (!g_hrOn || g_hrDumps >= 12 || g_hrDumpAt) return; strncpy_s(g_hrWhy, why ? why : "x", _TRUNCATE); for (char* p = g_hrWhy; *p; ++p) if (!isalnum((unsigned char)*p)) *p = '_'; g_hrDumpAt = (LONGLONG)GetTickCount64() + (delayMs > 0 ? delayMs : 400); }   // HUDRING   // MENUSOUND (AKVR audiosync)
+extern "C" __declspec(dllexport) void akn_hudring_dump(const char* why, int delayMs) { if (!g_hrOn || g_hrDumps >= g_hrMax || g_hrDumpAt) return; strncpy_s(g_hrWhy, why ? why : "x", _TRUNCATE); for (char* p = g_hrWhy; *p; ++p) if (!isalnum((unsigned char)*p)) *p = '_'; g_hrDumpAt = (LONGLONG)GetTickCount64() + (delayMs > 0 ? delayMs : 400); }   // HUDRING   // MENUSOUND (AKVR audiosync)
 extern "C" __declspec(dllexport) void akn_set_hud(int on) { g_hudOn = on; if (!on) g_hudPhase = false; }
 // per-eye lens (tangents l, r, u, d for eye 0 then eye 1; left/down negative) and eye offsets along view x (game units)
 extern "C" __declspec(dllexport) void akn_set_eyes(const float* tan8, const float* off2, int asym)

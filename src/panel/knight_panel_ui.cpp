@@ -275,6 +275,7 @@ void section_help(PanelApi& a, int n) {
     focus_next();
     btn(a, A_Capture, "Save a capture now", "Both eyes, the HUD and the settings, into the captures folder.  Key: F2", "Save", "CAPTURE SAVED");
     btn(a, A_CaptureLater, "Save a capture in 3 seconds", "Close the panel and look at the problem.", "In 3 s", "CAPTURE IN 3 S");
+    btn(a, A_RecordSeg, "Record 3 seconds of a flicker", "Starts in 3 s: close the panel and look at it. A capture at the start and at the end.", "Record", "RECORDING IN 3 S");
     if (*a.text(T_CaptureLast)) th::info_row("Last capture", a.text(T_CaptureLast));
     th::group("CONTROLS");
     th::info_row("Open or close this panel", "Hold both sticks  /  F8");
