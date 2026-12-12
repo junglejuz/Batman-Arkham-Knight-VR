@@ -3570,3 +3570,1479 @@ Outcomes of T1 and next step in the same launch:
 - Installed (game closed; backups akvr/diagnostics/before-SETUPLOCK-20261210/installed): mine dinput8 9689a860 (MKFREEZE export) + AKN
   df2b0126 (RECONPOST Balanced + MKFREEZE + SETUPLOCK), slot + root; fork dinput8Hooked bd7a4f5d + AKN 4feb39c3; loader ac9db9af.
 - Verify: log shows each "...: ready" line ONCE; fork passes the main menu (both crashes were within ~6 s of the menu's first 3D frame).
+
+### COMMITS + PR 2026-12-10 (JJ: "commit these changes to both versions and open a pull request for the owner of the fork")
+- Mine: branch vr-panel-rebuild-speed-mine, commit 7f85ba9 (local, not pushed).
+- Fork: branch vr-panel-rebuild-speed (d4d6df8 + merge of andyalpa/main 500b778 = bf065d7), pushed to andyalpa; PR #3
+  https://github.com/andyalpa/Batman-Arkham-Knight-VR/pull/3 . Conflicts: probe.cpp sprite setup = THEIR SpriteSetupState (same race fixed
+  upstream), tl_reconPost + their world-trace stamp; hooks.cpp their atomic head-hide + update_character_family; xr.cpp their
+  nativePause in the BIGSCREEN3D HUD conditions. Merged tree builds (build-fork, native/build); NOT run in the headset; the fork slot
+  installed for JJ is still the pre-merge build.
+
+## MARKER REDESIGN PLAN MKR 2026-12-10 (JJ: "we will need to redesign it. Currently we've just patched it with band-aids and it's not working 100% well")
+Plan only: no code, no build, no launch yet. Applies to BOTH versions (mine akvr + fork akvr_prmerge, same marker code).
+Looked up: `tools/lookup.py marker ownership flat hud sheet` (nothing new beyond the files below); VR_WORLD_MARKERS_GUIDE (all: §2 world point
+from the game first, §5b MKGS per-vertex card = the part that WORKS, §6 off-screen arrows stay flat); essentials/hud.md (VR wider than the
+HUD stage; census every HUD draw before matching); VR_HUD_GUIDE §8 (route by the movie/owner, not by guesses; new pieces start as world;
+SKVR REC20 rolling recorder); this file MK1, MKBATCH, RETHINK MKTAG, MKTAG/MKSHEETONLY RESULTS, RETHINK MARKERS 2, MKEYE..MKGS2, REC1
+RESULTS, RB1 (option B disproved: cb0 rows 0-3 are leftovers), RB4-RB13, MKCONT/MAPCONT (did NOT fix in the headset), TABLEWATCH/TW1/TW2,
+MK1130 (CTXTWIN2), MKFREEZE; HUD_REBUILD_PLAN "Root causes found" + "Principles" (identify by tree part; a misjudged piece may cost depth,
+never place; hold state like the game); AKVR earlyres.cpp Scaleform 4 render-tree notes (~3369) + SetCxform/kMkTag (~3916); AC4_PLAN 3.7,
+RINGJUMP 1-4, PLAN HUDOWNER + "HUDOWNER H1-H3 progress" (owners from the game's widget objects; H4 never finished) + HANDOVER; memories
+marker-anchor-expected-offset, draw-args-read-after-own-reissue (ARGSLOCK), foreign-layer-thread-clears-hook-flags (OFXRMK), oscillating-
+flag-shows-per-eye, billboards-face-game-camera (+ face camera POSITION), vr-sees-past-the-huds-stage-edge, scaleform-batched-hud-markers,
+akn-marker-pieces-by-tag (+TAGFADE, MAPROOT), ak-markers-face-the-eye, d3d11-context-table-swap, batman-city-hud-overlays (RETICLERUN:
+texture fingerprints), asylum-grapple-ring-target (rings drawn with NO projection call), ak-markers-redesign-decision; playbook @ b955f224
+04 #ui-not-one-class ("element positions live in the vertex buffers"; classify by geometry/ownership, not shader), #single-native-hud-draw
++ FAIL-HUD-014 (filter passes stay native), FAIL-HUD-006, pattern HUD-005 (carry the owner); vrframework guide 11 (keep the engine HUD
+screen-space, world quads for own UI - nothing on per-marker ownership). Evidence: akvr/diagnostics/mkrework-baseline-20261210/
+akn_log_fork_0328.txt.
+
+### For JJ (plain)
+- Today the mod looks at every little piece the game draws for its HUD and GUESSES whether it belongs to a world marker, from how close
+  it sits to the marker's spot and from a hidden colour tag. When a guess fails, that piece falls onto the flat HUD = the flicker.
+- The new design asks the game which marker each piece belongs to, and keeps each marker as ONE object (box, glow, numbers, arrow
+  together). A piece the mod knows is part of a marker is never drawn on the flat HUD again: at worst it is held at its last spot.
+- The part that already works (markers on their objects, at their depth, turning only with the game camera) stays exactly as it is.
+- Markers the game thinks are "off its screen" but you can see in the headset get handled on purpose, not left flat.
+- First one launch of measuring (you just play and look around; nothing changes on screen), then the new path behind an on/off switch so
+  you can compare old and new in the same session.
+
+### Engine facts (what the game gives us) - status, and the probe that settles each open one
+| # | fact | status |
+|---|---|---|
+| E1 | World point W + screen point R per marker: UCanvas::execProject -> FSceneView::Project 0x81FF10, RA 0x86DC0D, game thread; we can rewrite R (MKBASE head-free answer, MK2 forced points) | LIVE (MK1, MK2, MKFREEZE) |
+| E2 | HUD = Scaleform 4 (GFx) movies under UE3 UGFxMoviePlayer (Start/Close RVA 5E7CD0/5E8080); render tree pages: node 0x38 B, data+0x10 2x4 matrix (twips), +0x0a flags (0x200 = 3D), children +0x90; DisplayObjectBase::SetCxform 0x1411eedf0. AKVR reads and edits this tree (ROOTSHRINK, PARTTAG, MKTAG) | STATIC + LIVE |
+| E3 | Marker = HUD-tree parts flagged "stays on its target" (AKVR L.world); their points (akvr_hud_target_points) are read at 0.5 s / 3 s and on triggers, NOT per frame; MKOFFVIEW log 03:30:04 "widget points 0" | SOURCE + LIVE |
+| E4 | Pieces: one-piece VS 91e2b222, fd60f2d7, 9938094a, 94f88871; batched 05154232, 4b432a87, 54cd897e, 599bd060, 5c9618a3, 97657b85 (per-piece rows, vslayout.h); glow = Scaleform filter: scratch draws (60x92) + paste c9b47e60 (placement rows 8/9) | STATIC (fxc) + LIVE. NOTE: the notes disagree which of fd60f2d7 / 91e2b222 is text vs border (1071 vs 1459) -> census with pictures (P1) |
+| E5 | A piece's PLACE today = the translation in its constants (t). For text, glyph quads carry their positions in the vertex buffer (playbook #ui-not-one-class), so t is the text field's origin, not where it shows: numerals fd60f2d7 "t (0.751, -0.325)" while JJ saw them beside the marker at (0.24, 0.13) | ASSUMED (strong) -> P1 drawn bounds |
+| E6 | The colour mark is not a reliable owner: 03:30:11-03:30:41 markers placed 90/s but marked draws 0/s, not routable 75-90/s for 30 s; numerals marked ("tag vs 4") yet unrouted (position) | LIVE (baseline log) |
+| E7 | Is one marker drawn as one contiguous run of draws (Scaleform depth order) or interleaved with other HUD by batching? | UNKNOWN -> P1 census order |
+| E8 | Which object owns a draw inside Scaleform's renderer (tree cache node per bundle entry / primitive)? | UNKNOWN (not RE'd in AK) -> S0 static + P5 |
+| E9 | Does AK's HUD script write each projected point into a widget object right after Project (AC4 HUDOWNER: widget holds world point + flash handle)? | UNKNOWN -> P4 PROJSEQ |
+| E10 | The game pins a marker to ITS stage edge (sheet (0, 0.515)) when R is off its picture; the headset sees much wider | LIVE (MKFREEZE) |
+| E11 | Some markers may be drawn with no Project call (Asylum grapple rings A2h) | UNKNOWN for AK -> P1 (owner with no W) |
+| E12 | cb0 rows 0-3 world point = leftover, not read by the HUD shaders | STATIC, disproved - do not use |
+| E13 | Re-rendering the game's movie per marker: not available (no safe Scaleform re-entry) and not needed - we re-draw the game's own draws (MKGS) | SOURCE |
+
+### Why the current design fails (structural, not one bug)
+1. Ownership is INFERRED per draw from two weak carriers: distance of t to the projected point (mkreach 0.09; marker pieces sit 0.01-0.6
+   away, other HUD 0.11 away, and t is not even the drawn place for text - E5) and a colour mark riding the channel the game animates
+   (fades, pulses, batches, filter pastes - E6; TAGFADE fixed one case). Each miss is a new patch (MKSTICKY, MKGLOW2-5, TAGFADE, mkreach).
+2. Wrong polarity: an unrecognised marker piece goes to the flat sheet = a wrong PLACE (a jump), the most visible failure possible.
+3. Per-frame dependence: a piece is routable only if THIS HUD frame has a projected point near it -> holds layered on top (MKCARRY2,
+   MKCONT, MAPCONT, HELDDROP, MKFREEZE watchdog, mkunstick). The game itself keeps a widget where its script last put it.
+4. The game's stage is smaller than the headset view (E10): clamped markers are deliberately left flat; MKOFFVIEW patches one case.
+5. Blind measurement: FLIPREC / MKMISS look only within 0.12 of a marker point, are line-capped per session, and the status counters run
+   after the `mkIdle` return - so the 12-10 flicker produced 0 lines. Nothing counts "a marker piece drawn flat" per marker.
+6. Global per-draw state (g_mkPlan, sticky tables) touched from any context/thread made CTXTWIN look like a marker bug (fixed by
+   CTXTWIN2, but the design invites it).
+
+### New design (MKR)
+A. Ownership, exact, chosen by M0 measurement (position is NEVER an owner signal):
+   O1 renderer owner - hook the Scaleform 4 render step that turns tree (cache) nodes into draw calls; each draw gets its node, walk up to
+      the marker INSTANCE (the child of the "stays on its target" part). Same moment as the draw. Needs S0 static RE.
+   O2 geometry mark - AKVR writes an instance id into the UNUSED z column of a static child node's 2x4 matrix of each marker instance
+      (2D HUD vertices have z = 0, so nothing moves); every piece then carries it in its placement rows (single rows 6/7 .z; batch X/Y
+      rows .z; glow paste rows 8/9 .z?). The game never animates that column; the id also says WHICH marker. Only nodes without the 3D
+      flag. M0 P3 checks it survives composition, batching, text and filter pastes.
+   O3 colour mark (MKTAG + TAGFADE, today) - kept only as a cross-check counter.
+B. Marker record per instance (id, W, R, piece list, state, last seen): W is linked to the instance by P4 (the widget written right after
+   its Project call) or, failing that, once by the instance's own anchor translation vs R with the learned per-type offset (AC4 MKEXPECT)
+   and then kept by instance identity. W is held until the game sends a new one (HUD_REBUILD principle 3); the record lives while the
+   instance's pieces are drawn. States: PLACED | EDGE (game pinned it) | WAIT (no W yet) | GONE.
+C. Placement = today's working method, per marker as one unit: MKGS per-vertex card (K0/Kx/Ky per marker per eye, mk_eye_frame), upright,
+   facing the GAME camera POSITION (MKFACEPOS; billboards rule), size = game's layout scale at W, depth = each eye's own projection of W,
+   drawn into the eye marker layers. Text/numerals through the same GS (fd60f2d7 / 91e2b222 GS build OK). Glow: Scaleform's private
+   filter passes stay native (#single-native-hud-draw, FAIL-HUD-014); the paste inherits the owner of the filtered node and is placed by
+   its rows 8/9 with the same K. Arrows/pointer pieces: part of the instance, placed with it.
+D. Off-view: WIDESTAGE - for marker callers, answer Canvas.Project from the head-free camera with a reference lens widened to the
+   headset's whole view (runtime FOV tangents incl. head-turn margin, factor k), so the game pins a marker only when the headset cannot
+   see it either; the card uses the widened lens for position and the game lens for size. EDGE state then = truly out of view = the
+   game's edge arrow stays on the room HUD on purpose. Fallback if the script misbehaves: MKOFFVIEW (anchor the pinned widget at W).
+E. Polarity: a piece with a known marker owner is NEVER drawn on the room sheet. No W yet / record stale > 0.5 s -> left out that frame
+   (counted), never flat. Unknown owner -> room sheet (ordinary HUD). The only remaining way to a flat marker piece is a missing carrier,
+   and that is counted per piece.
+F. Hygiene: every routing decision only on the game's immediate context and HUD thread (CTXTWIN2 mode 2, OFXRMK per-thread rule); draw
+   args/constants snapshotted at hook entry (ARGSLOCK); state per HUD frame in one struct, no globals written by other threads.
+
+### Measurement built in (from M1 on, cheap, always on)
+- Per marker instance per second: HUD frames whole in 3D / frames with any piece flat / frames left out / EDGE frames, and the flat pieces
+  by shader + carrier. Global: "owned pieces drawn flat" (target 0), "pieces with no carrier drawn inside a marker's drawn box" (target 0),
+  "records without W", "carrier disagreement O1/O2/O3".
+- MKBLACKBOX: rolling 2 s per-frame record (instances, W, R, every piece's carrier + destination + drawn box), saved automatically with
+  both eye marker layers + sheet at the FIRST flat owned piece or EDGE<->PLACED change, max one per 10 s; counted before any early
+  return; never line-capped. JJ never has to report from inside the headset.
+- Counters say "ran / fell back / not found" for every new path (MKGS lesson).
+
+### Kept / removed
+Kept: Canvas.Project hook + MKBASE; MKGS generator (akvr/src/hudsplit.cpp mkgs_*), K map + card (mk_eye_frame), eye marker layers + mk_eye_exec
+draw path, MKFACEPOS; cb0 shadow + vslayout batch reader; HUD sheet; CTXTWIN2; SETUPLOCK; MAPROOT layout map; detective SCANBOX and AIMHUD
+paths untouched until M5. Removed after JJ accepts M2-M3 (behind `mkold 1` until then): mkreach / tag-reach routing, MKSTICKY, MKCARRY2,
+MKCONT/MAPCONT/HELDDROP, MKDRAWN, MKLAG, MKANCHOR, MKGLOW scratch tracking, FLIPREC/MKMISS/HELDREC/MARKEDREC, MKPLACE outliers,
+MKFREEZE watchdog + mkunstick, MKOFFVIEW (if WIDESTAGE holds), MKTAG as a router.
+
+### Stages (each with its live switch; old path stays the default until JJ picks)
+| stage | what | live switch | done when |
+|---|---|---|---|
+| S0 static | Ghidra/REA on BatmanAK.exe: Scaleform 4 render step with the node per draw (O1); script callers of Canvas.Project and the GFx natives they call next (native names via the table AKVR already reads: UGFxObject SetPosition / SetDisplayInfo / SetFloat / Invoke); build the M0 probes; fxc gate; sim run only for "no crash, probes write" | - | probes built in both versions, sim self-check clean |
+| M0 probes | TEST PLAN MKR-0, one JJ launch, nothing visible changes except P3 (invisible by design) and P6 (last) | `mkr census/tree/zmark/projseq/owner/wide` | each unknown E5, E7-E11 answered |
+| M1 shadow | records + ownership computed beside the old path, routing unchanged; per-marker counters + MKBLACKBOX | `mkr 1` | owners found for 100 % of marker pieces in JJ's normal play log; disagreements listed |
+| M2 route | routing by ownership, MKGS placement per instance, polarity E | `mkr 2` (new) / `mkold 1` (old), A/B in one launch with spoken cues | JJ: no flat flicker, numerals with their box; owned-flat 0 |
+| M3 off-view | WIDESTAGE vs MKOFFVIEW | `mkr wide <k>` / `mkr wide 0` | JJ: high/side markers stay on objects; arrows only when really out of view |
+| M4 clean-up | delete the removed list, mkr default on, both versions | - | two normal JJ sessions without a flat marker |
+| M5 | detective callout + aim reticle onto the same ownership | later plan | - |
+
+Porting: new code in shared files akvr/native/src/mkr.cpp + mkr.h (AKN) and akvr/src/mkr_tree.cpp (AKVR tree side, new dinput8 exports),
+copied byte-identical into akvr_prmerge (hash check in the build script). Only the call sites differ: fork probe.cpp is 8231 lines vs
+7316 (its MKCONT default 0) - hk_DrawIdx11 / hk_Draw11 HUD branch, the Project hook, HUD frame start, per-second status. dinput8 and AKN
+always install together (an old dinput8 = no tree exports = mkr reports "no tree" and stays off).
+
+### Risks
+- S0 may not find O1 quickly -> O2 needs no new RE (AKVR already edits node matrices); if O2 also fails (column dropped by Scaleform),
+  O1 becomes mandatory - say so to JJ, no new patches meanwhile.
+- O2 mark vs our own "3D piece" tests (row.z != 0 marks 4x4 pieces in MK1) - the marker id range must be excluded from those tests.
+- WIDESTAGE: Canvas.Project is shared (detective SCANPROJ, aim, other scripts) and the game may use R for fades or size -> restrict to
+  marker callers found in S0/P4; A/B live; crash-prone, so last.
+- Render tree read on the GFx thread vs draws on the render thread one capture later: O2 marks go on static nodes (timing-free); O1 is
+  same-moment.
+- Recorders cost fps (memory evidence-recorders-cost-fps): census/tree/projseq are bounded bursts; MKBLACKBOX event-triggered.
+- The fake headset never showed JJ's flicker: sim runs are crash/self-checks only; acceptance is JJ's headset.
+
+## TEST PLAN MKR-0 (ONE JJ headset launch, his saved street spot: distance marker + objective markers + grapple points; JJ drives; I send
+## AKN command.txt lines (overwrite, one command per tick) with one short spoken cue per step and read the log live)
+Before: copy JJ's logs; check no other Steam game; both DLL hashes; captures folder free space.
+| # | command / switch | what it proves | how to judge |
+|---|---|---|---|
+| T0 | (automatic) status line `MKR probes:` | build + dinput8 exports loaded, Project calls/s > 0, tree parts N | line present every second; else stop and fix (no launch wasted: T1-T5 need it) |
+| T1 | JJ stands still, distance marker in view: `mkr census 300` + `mkr tree 300` | E4, E5, E7, E11: every HUD draw in 300 frames with shader, kind, t, DRAWN box (from the shadowed vertex buffer), colour mark, z column, old-path decision; the marker parts' subtrees (node, composed matrix, flags) of the same frames; one picture of sheet + both eye layers | offline: each piece JJ sees mapped to a draw; numerals' drawn box beside the border? runs contiguous? owners with no W? |
+| T2 | JJ looks around with the HEAD only, 20 s: `mkr census 600` + `mkr blackbox 1` | the flicker caught with full per-piece data | blackbox files at flat events; which carrier stayed exact |
+| T3 | `mkr zmark 1`, 15 s, + `mkr census 300`; then `mkr zmark 0` | O2 viable? | z id present on 100 % of marker pieces (singles, batches, text, glow paste) and on nothing else; JJ notices no change |
+| T4 | `mkr projseq 200` (JJ turns the camera with the stick slowly) | E9: link W -> widget object -> tree node | each Project followed by a GFx write on one object whose node is a marker instance |
+| T5 | `mkr owner 1` + `mkr census 300`, then `mkr owner 0` (only if S0 found the render step) | O1 viable? | an owner node on every HUD draw; marker pieces map to their instance |
+| T6 | crash-prone LAST: JJ at the MKFREEZE spot looking up at the high marker; `mkr wide 1.6` 15 s, `mkr wide 0` | WIDESTAGE: the game stops pinning markers the headset sees | JJ: marker on its object; log: R inside the stage, no other HUD element moved |
+Outcomes of T1 and the next live switch in the same launch:
+- T1 numerals' drawn box sits beside the border (t far) -> E5 confirmed -> T2 (catch the flicker), then T3, T4, T5, T6.
+- T1 numerals' drawn box really is far from the marker -> they are another element or a second copy -> `mkr census 300 pic` (adds a
+  picture per draw group) while JJ keeps still, then T2..T6.
+- T1 census has 0 HUD draws or 0 marker parts in the tree -> hook/context outage: `ctxtwin 1` 10 s then `ctxtwin 2`, `mkr tree 300` again;
+  still 0 -> skip T3/T5, run T4 (game thread, independent) and T6.
+Outcomes of T2:
+- blackbox saved with owned-but-flat pieces -> carriers named in it; go T3.
+- JJ reports flicker but no blackbox fired -> the flat copy is not our routing: `mkr blackbox xr` (AKVR composite: sheet vs eye-layer
+  frame pairing) for 20 s, then T3.
+Outcomes of T3: all marker pieces carry the id -> O2 chosen for M1 (T5 is then a comparison); missing on text or glow paste only ->
+O2 + O1 for those; anything visibly moved -> `mkr zmark 0` at once, rely on O1 (T5).
+Outcomes of T4: exact link -> M1 links W by the widget; no link -> M1 links once by anchor translation (MKEXPECT style) and keeps it by
+instance. Outcomes of T6: works with nothing else moved -> M3 uses WIDESTAGE; other HUD moved -> `mkr wide 0`, M3 restricts callers;
+crash -> M3 = MKOFFVIEW, note in RESULTS.
+After: restore settings + DLLs; `### MKR-0 RESULTS` (SOURCE / STATIC / LIVE / HEADSET), then the M1 build plan.
+
+## MKR S0 2026-12-10 ~04:30 (JJ: "start the marker redesign, stage S0 ... You are free to proceed with this plan using the fake headset"; JJ asleep)
+Looked up: this session read HANDOVER_2026-12-10, NOTES MKR plan / MKR-0 / MKFREEZE / SETUPLOCK, memories ak-markers-redesign-decision,
+akvr-andyalpa-fork, fake-headset-not-proof-for-marker-flicker, jj-no-fake-tests-ask-him (overridden tonight by JJ's explicit go),
+never-send-keys-into-gameplay, sim-never-touch-running-game; the MKR plan's own "Looked up" line covers the rest (no new search words yet).
+### S0 static RE (BatmanAK.exe, ak.py)
+- AK has a HUD projection REGISTRY: ARPlayerController natives AddHUDProjectCall 0x4DBA90 / RemoveHUDProjectCall 0x4DBBB0 take one
+  object and AddUnique it into the controller's array at +0xE40 (0x24470 -> TArray add 0x2622A0). No native code iterates +0xE40 (offset
+  scan): the list is walked by UnrealScript, each registered object calls Canvas.Project itself (UCanvas::execProject 0x86DB70 ->
+  FSceneView::Project at RA 0x86DC0D) and then talks to its widget. FFrame layout confirmed from both functions: +0x0C running function,
+  +0x14 its object, +0x1C code, +0x24 locals. execProject returns canvas pixels: (X+1)/2 * ClipX (+0x6C), ClipY (+0x70).
+- GFx natives present (find_native): UGFxObject SetDisplayInfo / SetDisplayMatrix(3D) / SetFloat / SetVisible / SetElement* / ActionScriptVoid
+  / Invoke / SetText / GotoAndStopI, UGFxMoviePlayer ActionScriptVoid / Invoke / SetVariableNumber; ModularHud has XI_PushDeferredCallsToGame
+  (deferred AS calls). => PROJSEQ hooks execProject (caller object + function) and those natives.
+- O1 (Scaleform render step with the tree node per draw): NOT found in S0 - deferred; O2 (z mark) needs no RE and is the owner probe.
+- HUD vertex shaders (dumps akvr/diagnostics/before-EDGEBAND-20260929/ShaderFixesDM): position = dp4(v_pos, cb0 row) with 4-float rows
+  (fd60f2d7 / 9938094a rows 6/7, 05154232 batch rows 16/17+6k from v0.z, 4b432a87 v2). The z column multiplies the vertex z; a 2D vertex
+  format gives z = 0, so the z mark should not move anything - the census MEASURES it (drawn boxes z0 vs z1).
+### Probes built (SOURCE, both DLLs build; mine only so far, fork after the sim check)
+- AKVR `src/mkr_shared.h` + `src/mkr_tree.inl` (included twice by earlyres.cpp; hkMovieSlot27 calls mkr_tree_frame after apply_layers):
+  instance table per movie (each visible child of a list part / a single part's first branching node), stable ids, anchor + composed 2x2;
+  ZMARK writes kMkrZ (20 twips) x (cos, sin)(0.37 + 0.61 id) into the z column of each 2D child of each instance via TreeNode::
+  GetWritableData(node, 1) and publishes the expected piece z (zexp). Exports akvr_mkr_set / akvr_mkr_instances / akvr_mkr_stats.
+- AKN `native/src/mkr_probe.inl` (+ copy of mkr_shared.h; three include points in probe.cpp): `mkr census N` (every HUD draw of N HUD
+  frames -> akn\mkr\census_HHMMSS.csv: target, VS/PS, kind, colour mark, OLD-PATH decision, piece rows incl. z column + z owner, and the
+  DRAWN box = the same draw re-rasterised alone into a 1/16-size stencil slice, read back at the next HUD clear; frame rows with the
+  projected points and the instance table), `mkr zmark 0|1`, `mkr tree 0|1`, `mkr projseq N` (PROJSEQ project / gfx lines), per-second
+  `MKR probes:` status. `mkr owner` / `mkr wide` answer "not built in M0".
+### TEST PLAN MKR-0S (fake headset, akvr_native/tools/Run-MKR0S.ps1; head-only moves via xrsim; JJ's save "Continue")
+| # | step | what it proves | how to judge |
+|---|---|---|---|
+| T0 | `mkr tree 1` + head sweep 8 yaws x 2 pitches | exports load, markers exist, best heading | log "MKR: AKVR exports found"; status instances > 0 |
+| T1 | still, census 240 (z0) | control: E4/E5/E7/E11 data | offline mkr0score.py |
+| T2 | spin +-40 deg, census 480 (z0) | old-path decisions while the head moves (flat marker pieces) | marked/near pieces with decision 0 |
+| T3/T4 | zmark 1, census 240 still + 480 spin | O2: z on every marker piece, nothing else, nothing moved | z owner on pieces; drawn boxes same as T1/T2 |
+| T5 | zmark 0, census 120 | marks cleared | z seen 0 |
+| T6 | projseq 300 while spinning | E9: who projects, which natives follow | PROJSEQ lines |
+| T7 | zmark 1, census 600, spin +-90 | edge / behind cases | as T4 |
+Outcomes of T0 and the next step in the same run: instances > 0 -> T1..T7 at the best heading; 0 everywhere -> one 1.2 s walk forward and
+sweep again, then T1..T7 anyway (census still lists every HUD draw); exports missing -> the run still records the census without z (build
+problem noted). Sim results are crash/self-checks + data; acceptance stays JJ's headset (memory fake-headset-not-proof-for-marker-flicker).
+
+### MKR-0S RESULTS (2026-12-10 04:23-05:15, fake headset, JJ asleep; all LIVE (sim) unless marked SOURCE/STATIC)
+Runs (each: JJ's logs/settings/DLLs backed up, builds put in for the run only, restored after; root DLLs checked back to 9689a860/df2b0126):
+`re/run_2026-12-10_mkr0s` (census + z mark + projseq), `_mkr0s2` (call stacks), `_mkr0s3`..`_mkr0s10` (owner probe, mine),
+`_mkr0sF`..`_mkr0sF4` (owner probe, FORK: fork slot backed up to akvr/diagnostics/before-MKR0SF-20261210, fork builds put in as
+akvr_versions\fork\dinput8Hooked.dll + XINPUT9_1_0.dll, switched with AKVR-Version-Switch.ps1, switched back to mine + slot restored).
+- **O2 z mark: DEAD.** AKVR wrote the id into the z column and it stayed in the tree (kept ~18.7k, sets 218, cleared 9), but z = 0 on ALL
+  ~80k recorded pieces in every phase: Scaleform drops the matrix z column when it builds the draw constants. Nothing moved (harmless).
+- **O1 renderer owner: FOUND and working, both versions.** Call stacks (`mkr stack`) gave the Scaleform render chain (exe RVAs):
+  display-list loop 0x11D28B0 calls item->+0x18 interface vtbl+0x28 with (iface, item+0x20, item, ctx) = the bundle draws
+  0x127A510 (shapes), 0x127A5B0 (9938094a shapes), 0x12E7B40 (text); each calls ctx+0x50 (HAL) vtbl+0x108 -> HAL draw 0x6A9970 /
+  0x6A7190 / 0x6A8750 / 0x6A8F80 -> RHI -> D3D11. Hooked the three bundle draws (thread-local current item); a bounded pointer search
+  from the item to AKVR's marker tree nodes found the path, then fixed: **item+0x28 = bundle, bundle+0x10 = entry array, +0x18 = count,
+  entry+0x38 = tree cache node, cache node+0x20 = TreeNode** (a shape's sub-layer cache node has 0 there; its **+0x30** link holds the
+  cache node that has it). **Entry count = piece count of the D3D draw in every draw seen (1, 2, 3, 6, 8, 12): entry k = piece k.**
+  Results with AKVR's instance table (nodes tagged instance x 100 + 1 + child index):
+  - unmarked draws owned by a marker instance: **0** in every phase of every run (both versions) -> no false owners.
+  - the marker's pieces (12-16: 9938094a, fd60f2d7, 05154232 batch x3, 91e2b222 x2) all owned, by child: 101 / 102 / 103 103 103 / 104.
+  - with the game camera turned (mouse), a second part (K2/0.0.0.0.1.0.0.1) held four separate markers in one batch: owners
+    `201 201 201 201 201 201 | 202 202 202 202 202 202 | 203 ... | 204 x8` - **mixed batches split per piece and per marker.**
+  - the old colour mark (MKTAG) wrongly marks 2 compass batches per frame (draws 17/21, cbmark 1, no owner): the owner probe is cleaner
+    than the router it replaces.
+  - FORK only: its old aim rule (AIMHUD) tags the marker container K2/0.0.0.0.1.0.0.0 as the turret reticle; the new table keeps aim
+    layers (key suffix "(aim)"), and then the fork resolves exactly like mine (101..104). The fork's mouse did not turn its camera
+    (roomscale?), so the fork saw only that marker group.
+- E5 (numerals far from their box): disproved for single pieces - fd60f2d7 text t = drawn-box top-left (glyph quads), within ~0.03.
+- E7: a marker's pieces are contiguous draws (12-16), all old decision 3.
+- The sim marker at the start heading is an EDGE case: projected R (-0.0704, 1.1016) is above the picture; the game pins it on the compass
+  at (0, 0.515).
+- PROJSEQ (E9): two projecting script objects; object 45A65860 calls UGFxMoviePlayer.ActionScriptVoid on movie 447D2310 right after each
+  Project (in function F2ED8A4) = it pushes the point to the movie through an AS call (execActionScriptVoid 0x5CB460 -> arg builder
+  0x5CA600). Names unresolved: ms::describe returns raw pointers in AK (GNames finder fails; parked).
+- Cost: owner + census are bounded bursts (6-30 HUD frames); frames/s stayed 89-91 between bursts.
+
+### Owner probe commands (SOURCE, akvr/native/src/mkr_probe.inl + akvr/src/mkr_tree.inl, byte-identical in akvr_prmerge)
+`mkr owner <frames>` = census of N HUD frames + an `O,frame,draw,bundlekind,item,searchId,searchPath,marked,n:owner owner ...` row per
+draw (owner = instance x 100 + 1 + child, ^k = found k parents up, -1 = not under a marker part) and a summary line "owner fixed path:
+marked draws with a marker instance / without | unmarked with / without". `mkr ownerkeys <n>` = name the AKVR layer of the next n
+unowned pieces in bundles with marker pieces or in marked draws. Each report also prints "AKVR marker parts: <key> used / skipped (why)".
+New AKVR exports: akvr_mkr_nodes, akvr_mkr_keyof, akvr_mkr_why. Runners: tools/Run-MKR0S10.ps1 (mine), Run-MKR0SF4.ps1 (fork).
+
+### What this changes in the plan
+- M1 uses O1 (renderer owner) as THE carrier; O2 removed from the design; O3 (colour mark) only as the comparison counter.
+- TEST PLAN MKR-0 (JJ headset) revised: T3 (zmark) dropped; T5 (owner) becomes T1b right after T1; see the revision below.
+
+## TEST PLAN MKR-0 rev 2 (ONE JJ headset launch, mine first; JJ drives; I send command.txt lines, one per tick, spoken cue per step)
+Before: copy JJ's logs; no other Steam game; install mine dinput8 + AKN (backup first, also into akvr_versions\mine); hashes.
+| # | command | what it proves | how to judge |
+|---|---|---|---|
+| T0 | (automatic) `MKR probes:` + "3 of 3 Scaleform bundle draws hooked" + "AKVR exports found" | build loaded | lines present; else stop |
+| T1 | JJ still at his street spot (distance marker + objectives + grapple points): `mkr owner 30` | owners on the HEADSET path (DLSS/HUD-in-eyes on), several marker kinds | summary: unmarked-with-owner 0; every marked piece of a marker owned; owners per child |
+| T2 | JJ looks around with the head only, 20 s: `mkr owner 300` in 10 bursts of 30 | owners stay exact while the old path flickers | same counters every burst; any marked piece without owner -> `mkr ownerkeys 20` names its layer |
+| T3 | JJ turns with the stick slowly: `mkr projseq 200` | E9 link (needs names later) | PROJSEQ lines |
+| T4 | crash-prone LAST, still not built: `mkr wide` (M3) | - | skipped in rev 2 |
+Outcomes of T1 and the next switch in the same launch:
+- owners as in the sim (0 false, all marker pieces owned) -> T2 then T3; M1 build plan next.
+- marked pieces without owner -> `mkr ownerkeys 30` at once (names the layers), then T2.
+- 0 owned pieces but marker draws present -> the instance table misses the part: the report's "AKVR marker parts" line says why; `mkr tree 1`
+  and repeat T1; still 0 -> T3 only, fix offline.
+- "bundle draws hooked 0" -> signature changed (other exe?): T3 only.
+Outcomes of T2: stable -> done; counts change with head turns -> note which (owner lost when the marker goes EDGE?), then T3.
+
+## MKR M2 route 2026-12-10 ~15:40 (JJ: markers "still falling off the 3D world onto the 2D sheet" - nothing had been installed; "Yes, build it")
+SOURCE: `mkr route 0|1|2` (mkr_probe.inl PART 0/1 + probe.cpp mk_route_begin, marked "M2"). The owner (bundle entries -> AKVR marker tree
+node, MKR-0S RESULTS) replaces the colour mark as "is this a marker piece": owned -> its marker (first piece of each owner tag picks the
+nearest marker point within `mkr ownreach` 0.35, the rest of that marker follows the same point this HUD frame); not owned -> room HUD even
+if colour-marked; owned with no point -> mode 1 left out if placed in the last `mkr ownhold` 400 ms, else room HUD (edge arrow), mode 2 room
+HUD. Placement = today's MKEYE/MKGS path unchanged. Route 0 = old code path unchanged (default). Mine only; fork port after JJ's verdict.
+Installed mine 82e4cac5 (dinput8) / 396817a4 (AKN), root + akvr_versions\mine; backup akvr/diagnostics/before-MKR2-20261210 (old 9689a860 / df2b0126).
+Not run anywhere yet (JJ: no fake runs while he is at the PC).
+
+## TEST PLAN MKR-2 (JJ headset, his street spot with markers in view; JJ drives; I send command.txt, spoken cue per step)
+| # | command | what it proves | how to judge |
+|---|---|---|---|
+| T0 | (start) log: "3 of 3 Scaleform bundle draws hooked", "AKVR exports found" | build loaded | lines present |
+| T1 | `mkr route 1`, JJ looks around 20 s | owner routing keeps every marker piece in 3D | JJ: no piece drops flat; log "MKR route 1" line: room-HUD (no point) ~0, mismatch 0 |
+| T2 | `mkr route 0` / `mkr route 1` every 10 s x3, spoken "one"/"two" | A/B against today | JJ says which holds |
+| T3 | `mkr route 2` 15 s | the no-point rule (left out vs room HUD) | JJ: flat drops back = the no-point case is the cause -> keep 1 |
+| T4 | JJ at the high-marker spot, `mkr route 1` | EDGE case | marker on the object or the game's edge arrow, no flat jumping |
+Outcomes of T1 and the next switch in the same launch:
+- holds -> T2, T3, T4.
+- pieces still drop flat, log shows "on the room HUD (no point)" > 0 -> the marker point is missing that frame: `mkr ownhold 1500` 15 s, then T2.
+- drop flat with "no point" 0 but "piece count mismatch" or "no bundle" > 0 -> that draw kind uses the old rule: `mkr ownerkeys 20` + `mkr owner 30`
+  names it, then `mkr route 2` to compare, then T4.
+- markers vanish/blink -> `mkr route 2` (no leaving out) for 15 s, then `mkr ownreach 0.6` (point picked too strictly), then T2.
+- crash -> next start is route 0 (default); log tail names the draw.
+
+## MKR M2 live results + MKPIN build (2026-12-10 afternoon)
+
+### MKR-2 RESULTS (HEADSET, JJ)
+- Route 1: "even worse" (it was still route 0 at that look); then M2b (room parts in the owner set): "Looks no different" / "more stable, but still on the 2D sheet". Route 3: compass icons left out (~2000 pieces/s skipped) -> back to route 1. "Neither of them work."
+- r4a-c (re/jj_mkr2_2026-12-10, census_153430/35/41 with owner rows): (1) r4a the 518 m diamond (owner 203) flat at sheet x 0.86 while its projected point is at layout x 2.72 = an EDGE-PINNED widget; akn log: "MKOFFVIEW left flat - no eye sees the object" 50-270/s and MKFREEZE flat pieces 200-785/s = by design of MKOFFVIEW mode 1, and the swap 3D-at-object <-> flat-at-edge is the flicker on the right. (2) single pieces of one marker flat while siblings placed (batch piece-count mismatch -> old rule). (3) the objective distance digits ("292", VS 5b5ea57f, draws 10/11) have no owner -> always flat while their box goes 3D (open).
+
+### Build MKPIN (dinput8 a39ccd34, XINPUT9_1_0 e8214cc3; backups akvr/diagnostics/before-MKR2-20261210 *_m2b / *_route3)
+- `mkoffview 2` MKPIN: an unseen edge widget is placed in 3D where the game drew it, at the object's distance (game-camera ray through the widget point, W' = camera + ray * |W - camera|). `mkoffview 3`: placed at its object (out of view = not seen). 1 = old, 0 = flat. Log "  MKPIN: ..." per second.
+- `mkr same 0|1` MKRSAME (default 1, only with route != 0): a batch whose owner entries are all one marker keeps the owner rule for every piece even when the piece count differs.
+- `mkr rec <s>` MKRREC + panel Help "Record 3 seconds of a flicker": starts 3 s after the press, capture at start and end, census + owners every HUD frame, no drawn boxes (no GPU readback stall).
+- g_mkW/g_mkWv: each marker point's world position (for a later bind-by-identity, unused yet).
+
+## TEST PLAN MKR-3 (one launch, JJ drives, my version)
+| # | command | proves | judge |
+|---|---|---|---|
+| 0 | `mkr route 1`, `mkoffview 2` at once when JJ is in game | switches live | log lines "command: MKR route 1", "markers outside ... 2" |
+| 1 | JJ turns so markers sit at the right/left edge | edge markers stay 3D | JJ verdict; log MKPIN pinned/s > 0, MKOFFVIEW "left flat" ~0, MKFREEZE flat/s low |
+| 1a | if still flicker: JJ presses Record | which pieces go flat, why | census: dec0 rows with owner >= 200 + their point |
+| 2 | `mkoffview 3` | hide-out-of-view variant | JJ: which is better, pin (2) or hidden (3) |
+| 2a | if pins jump/misplaced in 2: stay on 3 | | |
+| 3 | `mkr same 0` vs 1 | single-piece drops | census dec mix within a group |
+Outcomes T1: (a) fixed -> T2 preference; (b) flicker remains -> Record (1a), then from the log: no-point drops -> `mkr ownhold 800`; pin-related -> T2; (c) pins misplaced -> T2.
+
+### MKR-3 RESULTS so far (LIVE, JJ in game 16:00-16:05)
+- MKPIN (mkoffview 2) never fired: "no drawn widget to anchor" 270/s - AKVR's on-target points: 2 for 3 edge diamonds, first at sheet 1.088 (off target). The panel Record button was hidden: knight_panel_game.inl has() K_A only showed ids < A_ChestPreset (fixed).
+- JJ: "the number go[es] to its 3D location, but it's still flickering a copy back onto the 2D HUD sheet - the same flickering as the diamonds". census_160322 (mkr rec 3, 227 HUD frames): the number's glyph batch (VS 97657b85, unowned) split to the marker in most frames, but in 2-frame glitches (frames 72-73, 151-152, 196-199) read as EMPTY (n0) and flat, while the nearby fd60f2d7 texts were read as callout pieces (dec 1) = a stale / partial cb shadow. Compass: owner 801 (objective icon on the compass) dec 3 every frame, 802 flat (0/M alternating).
+### Build MKPIN2 + CBSHADOW2 (dinput8 59600fae, XINPUT9_1_0 d56f9740)
+- MKPIN2: an off-view point (mkoffview >= 2, route != 0) anchors to the owner group drawn at the sheet edge in its direction (last HUD frame's first-piece spot, within ~20 deg), before AKVR's on-target points. Log "anchored to the marker's own drawn pieces/s".
+- CBSHADOW2: cb shadow 1024 probed slots (was 128 direct-mapped), 16 Map slots per thread (was 4). Log "  CBSHADOW2: ... no free Map slot/s, evicted/s".
+- Panel Record button visible (engine stereo).
+## TEST PLAN MKR-4 (one launch)
+| # | command | proves | judge |
+|---|---|---|---|
+| 0 | `mkr route 1`, `mkoffview 2` | live | log |
+| 1 | JJ watches the number + the right-edge diamonds | CBSHADOW2 + MKPIN2 | JJ; log CBSHADOW2 no-slot ~0, MKPIN anchored/s > 0 |
+| 1b | number still flickers -> Record | which frames | census n0 / dec1 frames |
+| 1c | diamonds still flat + anchored 0/s -> `mkr ownreach 0.6`; anchored > 0 -> `mkoffview 3` | | |
+| 2 | `mkoffview 3` vs 2 | preference | JJ "One or Two" |
+| 3 | `mkr same 0` / 1 | single-piece drops | JJ / census |
+
+### MKR-4 RESULTS (LIVE, JJ 16:08-16:12; census_160920 number, 160934 + 161123 diamonds)
+- CBSHADOW2: no-slot / evict counters never fired = NOT the cause of the number flicker.
+- MKPIN2 works in part: anchored to the marker's own drawn pieces 5-30/s, "no drawn widget" still 26-290/s.
+- Diamond SHAPES (201/202) and the number BOX (204/704) dec 3 in every frame of all three recordings. The flicker = TEXT: the glyph batches (VS 97657b85, 26-32 glyphs, own -1 for every entry) carry the number and the diamonds' distance labels; their per-piece marks are IDENTICAL across the 4 batches of a frame = the shadow reads the buffer start, not each batch's own constants (likely VSSetConstantBuffers1 offsets) -> the split is a guess; all flat in 3-frame runs (160920 frames 103-105, 161123 ~58-60). JJ: "I think the first one captured the flicker".
+- Compass (JJ: "some compass elements are flickering"): the glow paste VS c9b47e60 (unknown layout, whole draw) owned by 302 (instance K2/0.0.0.0.1.0.0.2 = compass / room group) goes dec 3 (MKEYE whole) every other frame; 301 (compass objective icon) dec 3 in 160920/160934, dec 0 in 161123.
+### NEXT BUILD (offline)
+1. Only owners of the world-marker instance (K2/0.0.0.0.1.0.0.1, by key, not id) may route to 3D; compass/room owners always flat (whole-draw glow included).
+2. Text glyph owners: why do the glyph batch entries map to no tagged node (-1)? walk their bundle paths (O rows 0>38>30>50>20) in mkr_tree; tag text nodes under the marker instance.
+3. Read each batch's own constants: hook VSSetConstantBuffers1 (first constant / count) and offset the shadow.
+4. MKPIN2 misses: log the closest group dot / edge distance when no anchor.
+
+### MKR-5 RESULTS (LIVE, JJ 16:29-16:36; rec163/census_1630*-163427)
+- MKPIN2 with the group anchor: every edge marker anchored (174-180/s, 0 misses). Compass owners kept flat (MKRCOMPASS, ~3000 pieces/s).
+- JJ: "everything is still flickering onto the 2D HUD sheet, including the green box with an exclamation mark on the compass".
+- census_163101: 2-frame bursts (3 in 3 s) of ~15 unrelated single draws (fd60f2d7 texts, 9938094a, owners 101/102) -> dec 1 = SCANHUD callout
+  path; cause: scanHits matched kScanTag (-3/512) within +-2e-4 while HUD fades stepped colour adds through it. Fixed in source (SCANTOL:
+  near-exact 1e-6, owned pieces skip the callout path) - built, not installed separately (in 643193ca).
+- `scan 0` live: bursts gone (census_163427: 173 frames, NO decision other than 0/3, every owner constant) but JJ still saw flicker =
+  the remaining flicker is not our routing. My claim of a second colour-mark room split was WRONG: JJ runs hudroomall=1 + hudineye=1.
+- Remaining explanation: the GAME swaps marker presentation (float / edge pin / dock the objective "!" on the compass) from Canvas.Project
+  with its narrower view -> WIDESTAGE (`mkr wide <k>`, squeezes RA 0x86DC0D answers in hk_Proj before MARKERCUT/MKR notes; T map stays
+  consistent). XINPUT9_1_0 643193ca installed (backup *_800a1bfa_compass).
+## TEST PLAN MKR-6 (one launch)
+| # | command | proves | judge |
+|---|---|---|---|
+| 0 | `mkr route 1`, `mkoffview 2` | baseline | log |
+| 1 | `mkr wide 1.6` while JJ looks at the objective "!" near the edge of view | the game stops docking / pinning | JJ: "!" stays floating; log WIDESTAGE /s > 0 |
+| 1a | works -> `mkr wide 1` then `1.6` again (A/B, spoken "One"/"Two") | | JJ picks |
+| 1b | no change -> `mkr wide 2.5` | stronger squeeze | JJ |
+| 1c | other HUD moved wrongly (grapple / enemy bars) -> `mkr wide 1`, note which | WIDESTAGE needs caller restriction | |
+| 2 | `scantol 0.0002` vs default 1e-6 (scan 1) | SCANTOL bursts | JJ / mkr rec |
+
+## MKR-7 2026-12-10 evening (fresh session, JJ: "fix the root cause, RE it, build a recorder that catches it without me")
+Looked up: HANDOFF_MKR_2026-12-10_evening.md; NOTES MKR M2..MKR-6; memories ak-markers-redesign-decision, scaleform-draw-owner-bundle-entries,
+ghidra-launch-if-down; saved shader rec163/97657b85916f6399.txt; AKVR vslayout.h, mkr_tree.inl, earlyres.cpp node walk.
+
+### RE + recording analysis (SOURCE / STATIC from Ghidra + capstone, census_160920 / 161123 / 160322 / rec163 163427)
+- Glyph VS 97657b85: slot i = vertex colour z (x255); slot i's 4x4 at cb0[16+4i..19+4i], colours at cb0[112+4i..115+4i]. AKVR's layout parse
+  is RIGHT (x16 y17 w19 stride 4). Text in markers is drawn with a full 3D (perspective) matrix; the marker GS divides by w (fine).
+- The "26-32 glyph pieces" are 2-4 real pieces (= bundle entries) + LEFTOVER slots from earlier, bigger batches in the same buffer
+  (identical across the frame's batches). The leftovers carried the colour marks and the nearest points that routed the text: the real
+  glyph slots had no mark at all. All four recordings: used slots > entries only for 97657b85 (every draw) and 54cd897e (1 entry drawing
+  3 slots, always one owner); never fewer except unreadable shadows.
+- Text bundle (0x12E7B40 -> HAL vtbl+0x108 with bundle+0x38): bundle entry is embedded at TreeCacheText+0x70 (entry+0x38 = the
+  TreeCacheText, linked +0xB8 in the pending list, FUN_1412e87d0); TreeCacheText+0x20 = the TreeText node, +0xC0 its mesh provider
+  (FUN_1412e2630, flag +0xE0 bit 5), FUN_1412e8360 builds one 0x80 layer object per text layer.
+- Every draw kind that resolves to a marker owner goes to 3D in every frame; the ones that NEVER resolve (owner -1 in every frame):
+  fd60f2d7 single text (~13 / frame), 97657b85 glyph batches, f64197f1 3D singles = exactly the number + the diamonds' labels. Their
+  TreeNode parent walk (+0x20) never reaches a listed marker node. Why is still open (TEXTRE dump below answers it).
+### Build MKR7 (XINPUT9_1_0 md5 6863e3d0, 630272 B; dinput8 unchanged 59600fae) - all ON at start, all live switches
+- ENTRIES (`mkr entries 0|1`): slot k = entry k; a slot past the last entry = the last entry's owner; no more "count mismatch -> old
+  colour/nearest rule" for owned draws.
+- CACHEUP (`mkr cacheup 0|1`): an entry with no tree owner walks the RENDER CACHE tree's parent link; the link offset (+28/+18/+30/+10/+8)
+  is learned from entries whose owner IS known (agree / disagree; needs >= 30 agree, <= 1/50 disagree). Log "MKR7 CACHEUP" per second.
+- BIND (`mkr bind 0|1`): an owner keeps its marker point by WORLD position (150 units) from frame to frame; nearest only when it is gone.
+- MKRFLICK (always with route != 0): per HUD frame and owner: pieces eye / flat / left out / point; every change = a "MKRFLICK frame ..."
+  line (`mkr flicklog n`, 80 at start); per second "MKRFLICK/s" (frames, flat frames, left-out frames, switches, point changes, gone) and
+  "no-owner pieces while markers shown" by bundle kind. Census rows get ",P:" per piece owner(c = cache walk) + E<point>/F/X/M/S.
+- TEXTRE (`mkr textre n`, 24 at start): for each unresolved cache node with markers on screen: its 16 words, TreeNode chain (LISTED?),
+  AKVR layer key, every cache-walk result.
+Installed root + akvr_versions\mine; backup akvr/diagnostics/before-MKR2-20261210/XINPUT9_1_0_fa4de590_before_mkr7.dll. JJ's logs before
+the launch: re/jj_mkr7_2026-12-10/. Not run anywhere yet.
+
+## TEST PLAN MKR-7 (one launch, JJ drives, my version; I send command.txt + spoken cue, read the log live)
+| # | command | proves | judge |
+|---|---|---|---|
+| T0 | (start, in game at the street spot, markers in view) | build + auto RE | log: 3 of 3 bundle draws hooked; TEXTRE blocks; "MKR7 CACHEUP: parent link +X" |
+| T1 | none (defaults), JJ head still 10 s, then looks around 20 s | the root-cause fix | JJ: number + labels stay in 3D; MKRFLICK/s 201-204: flat frames 0, switches 0, point changes 0; no-owner text flat ~0 |
+| T2 | `mkr cacheup 0` / `1` 10 s each, spoken "One"/"Two"; then `mkr bind 0`/`1`; then `mkr entries 0`/`1` | each part's share | JJ: One or Two; MKRFLICK numbers per phase |
+| T3 | `mkr rec 3` | per piece outcome (P column) | census: no F for 2xx owners |
+| T4 | JJ turns so diamonds sit at the view edge | edge pinning with the fix | JJ; MKRFLICK; MKPIN anchored/s |
+Outcomes of T1 and the next switch in the SAME launch:
+- (a) link learned, text resolved, JJ steady -> T2, T3, T4.
+- (b) "parent link none yet" and no-owner text flat > 0 (number flat, steady) -> `mkr entries 0` at once (old routing for text, JJ not
+  left with a flat number), `mkr textre 40` (more dumps), then T4; the resolver is built from the dump after the launch.
+- (c) resolved but MKRFLICK switches remain -> the MKRFLICK lines name it: flat frames -> `mkr rec 3` (which piece, P column);
+  point changes -> `mkr ownreach 0.6`; left-out frames -> `mkr route 2` 15 s; then T2.
+- (d) markers vanish / blink -> `mkr cacheup 0`, then `mkr entries 0` (isolate which), then T3.
+- (e) crash -> log tail; next start with `mkr cacheup 0` sent at once (the only new memory walk).
+
+### MKR-7 RESULTS (LIVE (sim), fake headset, JJ AFK; re/run_2026-12-10_mkr7, _mkr7b)
+- Sim spot: only owner 204 (objective box, off the game's view, MKPIN edge path) in view; no diamonds / glyph text there.
+- CACHEUP learned link +30 (27,646 agree / 0 disagree); unresolved pieces at the spot are all non-marker HUD (correct).
+- MKRFLICK caught the flicker without pictures: the game HIDES the box ~1.2 s every ~5 s. On the FIRST frame it is drawn again
+  the decision runs before it has a point: MKPIN2 needs the group drawn in the last 3 frames ("no marker group drawn lately"),
+  and the 400 ms hold had expired (placed ~1.25 s ago = the hidden time, not a bug) -> FLAT for 1 frame, 3D again the next.
+
+## MKR-8 2026-12-10 - root fix: a reappearing marker waits for its point (never flat)
+- NEWOUT (`mkr newout 0|1`, ON): every owner group records the HUD frames it was drawn in (any route, `mkr_seen`); drawn after a gap
+  = reappearing. Until it has a point again, for at most `mkr newframes n` (6) frames, its pieces are LEFT OUT, never flat. After 6
+  frames without a point the old rule applies (a marker with no world point is never hidden for good).
+- GUARD (same switch): one rule after EVERY route (`mkr_flat_guard`, hk_Draw / hk_DrawIdx): a draw about to go flat whose pieces all
+  belong to world markers asks the rule above (+ the 400 ms hold). Was needed: the box's first frame came through routes that return
+  "flat" before the owner rule was asked (run mkr8: 4 of 7 reappearances still flat with NEWOUT alone).
+- Runs (same launch each: A still 30 s / A spin / B control newout 0 / C newout 1 again), owner 204 flat frames:
+  | build | A-still | A-spin | B control (off) | C on again |
+  |---|---|---|---|---|
+  | fa401fcc NEWOUT only (run mkr8) | 0 | 5 | 7 | 4 |
+  | f0fbd56c + GUARD (mkr8b) | 0 | 3 | 8 | 3 |  (left out 1 frame, then flat the 2nd: the point needs 2 frames)
+  | **fec370a6 + wait up to 6 frames (mkr8c)** | **0** | **0** (out 7) | 6 | **0** (out 5) |
+- Installed (mine slot + root): XINPUT9_1_0 fec370a6, 632,832 B; dinput8 59600fae unchanged. Backups in
+  akvr/diagnostics/before-MKR2-20261210/ (fa4de590 = JJ's before MKR7, 6863e3d0, 4f124924, fa401fcc, f0fbd56c). E: 113 GB free.
+- Open (not visible at the sim spot): diamonds 201-203 and the distance number in JJ's headset. The rule is per owner, so it
+  covers them if they flash for the same reason; MKRFLICK lines will say if not.
+
+## TEST PLAN MKR-8 (one launch, JJ drives, mine, fec370a6; I read the log live, spoken cues)
+| # | command | proves | judge |
+|---|---|---|---|
+| T1 | none (defaults), JJ at a spot with the distance marker + diamonds, head still 10 s, then looks around 30 s | the fix | JJ: no marker drops to the flat sheet; MKRFLICK/s 201-204 flat frames 0 |
+| T2 | `mkr newout 0` 15 s, then `mkr newout 1` 15 s, spoken "One"/"Two" | A/B | JJ: One or Two; MKRFLICK flat frames in One only |
+| T3 | JJ turns so diamonds sit at the view edge and back, 20 s | edge markers | MKRFLICK; MKPIN anchored/s |
+| T4 | `mkr rec 3` | per piece outcome | census P column: no F for 2xx owners |
+Outcomes of T1 and the next switch in the SAME launch:
+- (a) steady, flat frames 0 -> T2 (confirm A/B), T3, T4.
+- (b) flicker remains, MKRFLICK "why ... decision 0/2/3" with points > 0 and owner point -1 (point exists, not bound) -> `mkr ownreach 0.6`
+  15 s, then `mkr bind 0` 15 s; then T4 so the census names the piece.
+- (c) flicker remains with left-out frames rising (markers blink out instead) -> `mkr newframes 2` 15 s, then `mkr newframes 12`;
+  then T3.
+- (d) markers missing for long stretches -> `mkr newout 0` at once (old behaviour), then T4.
+- (e) number (text) flat while its box is in 3D -> MKRFLICK "no-owner ... text" > 0 = text without owner: `mkr textre 40`, then
+  `mkr entries 0` 15 s; resolver built from the dumps after the launch.
+- (f) crash -> log tail; restart with `mkr newout 0` first.
+
+### MKR-8 RESULTS (HEADSET, JJ 21:31-21:34, log re/jj_mkr8_headset_log.txt, census re/census_213404.csv)
+- MKRFLICK: box + diamonds 201-203 in 3D nearly all frames; JJ: "markers still popping onto the 2D sheet, but they're not leaving
+  the 3D position - duplicating or popping on for one frame".
+- Census frames 17320-17322: bundle of 25 entries (101-103 + 201-203 x6) drawn as a FULL 24-slot batch (05154232) + 1 single draw
+  (9938094a); the single draw read entry 0's owner (99 = not a world marker) instead of entry 24 (203) -> that piece FLAT while its
+  siblings were in 3D = the duplicate. No other same-frame 3D+flat case in the 336 recorded frames.
+- TEXTRE budget spent at start on K1 (main HUD) text, none on markers: number ownership still open.
+
+## MKR-9 build 33398a1b (633,344 B; dinput8 59600fae) - all ON, live switches
+- OVERFLOW (`mkr overflow 0|1`): draws after a full batch of the same bundle take the following entries (per bundle call offset).
+- Recorder: a single draw = 1 piece (was every entry of its bundle); HELDDROP split pieces classed X (left out) / F (flat), was "S".
+  Guard counts the same way.
+- TEXTRE only text pieces (`mkr textonly 0|1`), re-arm with `mkr textre 40` while markers are shown.
+- Keeps MKR-8 NEWOUT + GUARD (`mkr newout`, `mkr newframes`).
+
+## TEST PLAN MKR-9 (one launch, JJ drives; spoken cues; I read the log live)
+| # | command | proves | judge |
+|---|---|---|---|
+| T1 | defaults; markers in view, still 10 s, look around 30 s | overflow + newout | JJ: no duplicates / pops; MKRFLICK flat 0; "overflow: draws after a full batch/s" > 0 |
+| T2 | `mkr rec 5` during T1 look-around | per piece | census: no owner >= 100 F in any frame |
+| T3 | `mkr overflow 0` 15 s "One", `mkr overflow 1` 15 s "Two" | A/B | JJ: One or Two shows the duplicate |
+| T4 | `mkr textre 40` with markers + numbers in view | number ownership | TEXTRE lines: AKVR layer of the text = K2 marker? |
+Outcomes of T1 and next switch in the SAME launch:
+- (a) steady -> T3 confirm, T4, done.
+- (b) pops remain, overflow/s > 0 -> `mkr rec 5` at once (T2), I read the frame; then T3 to see if overflow changed anything.
+- (c) pops remain, overflow/s = 0 -> T2 census; `mkr newout 0` 15 s / `1` 15 s A/B (rules out NEWOUT).
+- (d) pieces of diamonds missing (wrong entries) -> `mkr overflow 0` at once, then T2.
+- (e) crash -> log tail; restart, send `mkr overflow 0` first.
+
+## MKR-10 build d70ccf51 (UNKMARK + POPREC), 2026-12-10 night - written 2026-12-11 from HANDOFF_MKR_2026-12-10_night.md
+- Installed d70ccf51 (UNKMARK: unknown owner + colour mark -> nearest marker; POPREC: `ringauto` HUD ring dumps). HEADSET (JJ): only the
+  distance NUMBER pops flat (1-2 frames every ~5-10 frames), box + "m" stay 3D; JJ "Neither" for OVERFLOW / GLOWOWN / UNKMARK A/B.
+- `ringauto 2000` froze the game up to 16 s per dump (JJ: "The game just keeps freezing") - never use it again; the ring BMPs moved to
+  re/poprec_2026-12-10c_raw/.
+
+## MKR-11 2026-12-11 (JJ: "Use reverse engineering ... find the real cause and owner of the digit draws ... all diagnosis and fixing on the headless fake headset")
+Looked up: HANDOFF_MKR_2026-12-10_night.md; NOTES MKR-7..MKR-9; memories scaleform-draw-owner-bundle-entries, ak-markers-redesign-decision,
+fake-headset-one-session-at-a-time, sim-never-touch-running-game, sim-runs-keep-mouse-free, evidence-recorders-cost-fps, soaks-max-10-min,
+ghidra-launch-if-down (Ghidra was down: launched), runner-liveness-judge-presents.
+### Re-reading the MKR-10 evidence (STATIC, census_220103 + re/poprec_2026-12-10c_raw)
+- The 11 early fd60f2d7 single draws (draw index 1-11) are in ALL 500 census frames at FIXED positions (x -0.27..-0.42 / 0.0, y 0.18-0.28)
+  while 204's box (05154232 batch) moves with the head: they are static HUD text, not the number. Their cb carries the colour mark in only
+  7 of 500 frames (19226-7, 19282, 19304, 19477, 19517, 19658) - a stale value in their constants, not a pop signature. The MKR-10
+  conclusion "the game draws the number separately as early singles" was WRONG.
+- No censused draw lands at the flat "290" in any frame: every fd60 draw near 204 is decision 3 (eyes). The pop (raw ring dump 4 frame 6:
+  "290" alone on the HUD sheet) therefore comes through a path the census does not record: candidates (SOURCE, probe.cpp): the
+  whole-draw fallbacks inside mk_eye_exec (GS: `else draw()` when the cb shadow does not match; non-GS: c_mkEyeFail; split: no sub
+  buffers), the HUD-sheet copy of a batch's non-marker slots (a stale slot = the number), and instanced draws (hk_DrawI / hk_DrawII are
+  never routed or censused). Static: the Scaleform HAL range 0x690000-0x6C0000 calls only DrawIndexed (capstone), but its draws go through
+  the engine RHI, so instanced use cannot be ruled out statically - counted live instead.
+### Build MKR11 POPCNT (XINPUT9_1_0 4dfd425a, 644,608 B; dinput8 unchanged 59600fae) - recorder only, routing unchanged
+- At the end of each HUD frame (just before the sheet clear) the flat sheet's patch around each placed marker's drawn pieces (MKDRAWN
+  + 0.07 margin, max 448x320 px) is copied to a staging texture and read 3 frames later with DO_NOT_WAIT (never stalls). Lit px
+  (alpha > 48) per owner; a 1- or 2-frame jump >= `mkr popthr` (60 px) over both neighbours = FLATMARK pop. Patch kept up to 60 frames
+  while the marker has no routed piece.
+- Per frame (ring of 8) every HUD draw: api (Draw / DrawIndexed / instanced), routing decision, MKEYE kind, bundle kind, owners, the
+  path bits it took onto the HUD sheet anyway (POP_PATH 0 whole flat, 1 GS shadow fallback, 2 GS non-marker copy, 3 copy, 4 split HUD
+  part, 5 eye skipped), cb rows 6/7 position, 8-deep call stack. On a pop (max 1 / 2 s, `mkr popdump n`, 12) the pop frame's draws are
+  logged with "*" on draws not in the frames before / after, plus their call stacks (MKR11 POPDRAWS / POPSTACK).
+- Per second: "MKR11 FLATMARK/s n (1-frame, 2-frame) | patches read, dropped | lit px now | fallback paths/s | instanced HUD draws/s".
+- Commands: `mkr popcnt 0|1`, `mkr popstack 0|1`, `mkr popdump n`, `mkr popthr px`.
+
+## TEST PLAN MKR-11 (fake headset, headless, JJ not needed; runner tools/Run-MKR11.ps1, mine + build 4dfd425a for the run only)
+| # | command / switch | what it proves | how to judge |
+|---|---|---|---|
+| T0 | start, street spot, 204 in view | recorder live, hooks | "3 of 3 bundle draws hooked"; FLATMARK/s lines with patches read/s ~ HUD fps, dropped ~0; present rate steady |
+| T1 | defaults, head still 40 s | the pop rate at the sim spot (control) | FLATMARK/s; POPDRAWS dumps name the draw + path |
+| T2 | defaults, spin 30 s | pops with head motion | same |
+| T3 | `marksheet 0` 6 s, `marksheet 1` | POSITIVE control: patch is placed where the marker is drawn flat | lit px jumps high during 0 and falls back |
+| T4 | `mkr newout 0` 25 s spin, `mkr newout 1` | POSITIVE control for the POP detector (MKR-8: newout 0 = 6-8 known 1-frame flat frames) | FLATMARK > 0 in T4, MKRFLICK flat frames agree |
+| T5 | `mkr popthr 25` still 20 s + spin 20 s | small pops (a 1-2 digit change) | FLATMARK; dumps |
+Outcomes of T1 and the next step in the SAME launch:
+- (a) FLATMARK > 0 with dumps -> T2-T5 run as planned (more dumps), the fix is built from the named path after the run.
+- (b) FLATMARK 0 -> T3 + T4 decide: both positive -> the detector works and the sim spot does not reproduce: T5 (more sensitive), then a
+  wide spin (amp 45, MKPIN edge path) 30 s; one negative -> the detector is wrong: lit lines + rect logged, fixed offline.
+- (c) game stalls (present rate < 5) -> `mkr popcnt 0` at once (the recorder), log tail; else crash -> restore, read log.
+### Run mkr11 (00:19-00:23): INVALID - the runner's $build parameter was lost, Copy-Item failed without stopping, the game ran JJ's
+d70ccf51 (log "build Dec 10 22:02"). Nothing new measured; files restored (d70ccf51 / 59600fae, settings identical). Runner now stops
+on a failed install and checks that "MKR11 FLATMARK/s" lines appear (= the test build runs) before any test.
+### RE (STATIC, Ghidra + capstone, 2026-12-11): what draws the number's pixels onto the sheet
+- 0x1406A9970 (called "the HAL draw" in MKR-0S/MKR-7 notes) is Scaleform's CACHED FILTER paste (perf events "GFxDrawCachedPreFilter" /
+  "GFxDrawCachedFilter"); 0x1406A8F80 is "GFxDrawFilter" (uncached). Both render the filtered object (the number + its glow) into a
+  scratch target (HAL vtbl+0xB0 alloc, +0xC0 push target, FUN_1406A6280 filter passes) and then PASTE it onto the current target with
+  ctx vtbl+0x68 Draw(6) - or ctx vtbl+0xA8 DrawInstanced(6, n) when the engine's instance count (+0x580) was left >= 2.
+- Our side (SOURCE): the paste goes to 3D only if it reads a scratch "marked" by MKGLOW (mk_scratch_write): a scratch is marked
+  while the LAST draw into it carried AKVR's colour mark, and any unmarked draw into it unmarks it. The number's glyphs often carry no
+  mark (MKR-7: only leftover slots did) -> in those frames the paste (whole number, crisp + glow) lands FLAT = the pop. DrawInstanced
+  pastes are never routed at all (hk_DrawI only counted).
+### Build MKR11b (XINPUT9_1_0 235c3887; dinput8 59600fae) = POPCNT recorder + FILTEROWN fix, all ON, live switches
+- FILTEROWN (`mkr filterown 0|1`, ON): a draw into a scratch target takes the exact OWNER of its Scaleform pieces (bundle entries ->
+  marker tag, as the 3D routing); a filter pass inherits the owner of the scratch it reads; an unresolved piece of the same object in
+  the same HUD frame keeps it; clears unmark (as before). A HUD-sheet draw without bundle that reads a fresh owned scratch = that
+  marker's paste: whole, at the owner's point (mkr_group_point, BIND), MKEYE2 rows for c9b47e60; no point -> owned no-point rule
+  (left out while held), never flat. Counters: "MKR11 FILTEROWN ... scratch owned/s, kept/s, pastes routed by owner/s, left out/s".
+### TEST PLAN MKR-11b (fake headset, Run-MKR11.ps1, replaces the T1-T6 above)
+| # | switch | proves | judge |
+|---|---|---|---|
+| T0 | start | test build live | "MKR11 FLATMARK/s" lines; patches read ~90/s |
+| T1/T2 | `mkr filterown 0` still 30 s / spin 25 s | CONTROL: the old paste rule - do pops reproduce on the sim? | FLATMARK > 0, POPDRAWS name a no-bundle draw (c9b47e60 or instanced) reading a scratch |
+| T3 | `marksheet 0` 6 s | positive control: patch placed right | lit px jumps |
+| T4 | `mkr filterown 1` still 30 s + spin 25 s | the FIX | FLATMARK 0; FILTEROWN pastes routed/s > 0 |
+| T5 | off 20 s / on 20 s spin | A/B in one launch | pops off > 0, on = 0 |
+| T6 | `mkr newout 0` spin 20 s | pop-detector positive control (MKR-8 known flashes) | FLATMARK > 0 |
+| T7 | defaults soak 3 min spin | stability, no stalls | FLATMARK 0, pairs/s steady ~90 |
+Outcomes of T1: (a) pops > 0 with a paste in POPDRAWS -> T4/T5 decide the fix. (b) pops 0 -> T3 + T6 tell whether the detector works;
+if both positive the sim spot does not trigger the paste rule: the fix is still judged by FILTEROWN counters (pastes routed/s > 0, left
+out ~0) and T7; then a wider spin. (c) stall (pairs/s < 5) -> `mkr popcnt 0`, then `mkr filterown 0`.
+### MKR-11b RESULTS (LIVE (sim), 00:24-00:32, build 235c3887, log re/run_2026-12-11_mkr11b/akn_log_mkr11.txt; steps.txt lost to a
+file lock from my own watcher - the console re/run_mkr11b_console.txt has every line)
+- Recorder: 90 patches read/s, 0 dropped, 90 pairs/s through the whole run (3-min soak included) = no stalls. Positive controls:
+  marksheet 0 gave NO patch (rects need routed pieces; useless as a control), newout 0 not judged (log-line budget spent).
+- FLATMARK caught the pop without pictures: owner 204, 1-frame jumps of ~1,060 lit px in a 53x32 px box at the box's flat spot
+  (sheet px 3120-3173, 1290-1322; 0 px before and after), ~1-4 per second, with FILTEROWN OFF AND ON (FILTEROWN never fired:
+  "pastes routed by owner/s 0") -> the filter-paste lead was not the cause at this spot.
+- POPDRAWS frame 2819 (and every 204 dump): in the pop frame EVERY draw after the static HUD text has NO owner (bundle kind 0, owner -1),
+  incl. 204's own batches; in the frames before/after the same draws are owned. The number's text batch (05154232, draw 18, at the
+  box's spot) took decision 0 = the flat pop.
+- POPSTACK 2819 (call stacks, no XINPUT frame = our bundle hooks were bypassed): 05154232 / 9938094a / 54cd897e via
+  BatmanAK+0x6A7423 (HAL 0x6A7190, complex meshes) <- 0x124D57A (FUN_14124D550) and 0x12E7DC0 <- 0x12E7E61 (FUN_1412E7E20).
+### RE (STATIC, Ghidra + capstone): the complex-mesh route
+- FUN_14124D550 = the draw entry (interface vtable slot, PTR 0x142CD11A0 at object+0x10) of the 0x80-byte LAYER object that
+  FUN_1412E8360 builds per text layer; FUN_1412E7E20 = TreeCacheText's own entry (interface at +0x38) that walks its layers
+  (+0x40 count / +0x48 data) via FUN_1412E7CF0. Both call FUN_14124D2D0(layer, ...) -> tail jump HAL vtbl+0x110
+  (DrawProcessedComplexMeshes, 0x6A7190). Only these two call 0x124D2D0.
+- The layer keeps the SAME bundle entries at +0x68 (array) / +0x70 (count): FUN_1412E8360 stores TreeCacheText+0x70 there.
+- So in some frames (~every 3rd here) Scaleform draws the marker through complex meshes instead of bundles; our owner link only
+  existed inside the three hooked bundle draws -> the whole frame unowned -> the old colour-mark rule -> the number flat.
+### Build MKR11c (XINPUT9_1_0 d52f505e, 648,192 B; dinput8 59600fae): + CXOWN, all ON
+- CXOWN (`mkr cxown 0|1`, ON): hook FUN_14124D2D0 (sig 48895c24084889742410574883ec2048); its draws resolve owners from layer+0x68/+0x70
+  with the same per-entry walk as bundles (owner_entries). Log "MKR11 CXOWN: complex-mesh draws/s, with an owner/s, none/s".
+- FILTEROWN kept (ON, harmless when it does not fire); POPCNT now counts only owned markers (unowned patches separate).
+### TEST PLAN MKR-11c (fake headset, Run-MKR11.ps1 -> re/run_2026-12-11_mkr11c)
+| # | switch | proves | judge |
+|---|---|---|---|
+| T0 | start | build live, hook in | "complex-mesh draw 0x124D2D0 hooked"; CXOWN draws/s > 0 with owner |
+| T1 | `mkr cxown 0`, `mkr filterown 0`; still 20 s + spin 20 s | CONTROL reproduces | FLATMARK/s > 0 (as 11b) |
+| T2 | `mkr cxown 1`, `mkr filterown 1`; still 20 s + spin 25 s | the FIX | FLATMARK/s 0; CXOWN with owner/s > 0, none/s ~0 |
+| T3 | cxown 0 / 1, 20 s spin each | A/B in one launch | pops only with 0 |
+| T4 | filterown 0 with cxown 1, 20 s | is FILTEROWN needed | pops 0 -> FILTEROWN stays as a guard, not the fix |
+| T5/T6 | wide spin 30 s; defaults soak 4 min spin | edges + stability | FLATMARK 0, pairs/s ~90 |
+Outcomes of T1: (a) pops > 0 -> T2..T6 as planned. (b) pops 0 (the complex route did not occur) -> T2 still checks "CXOWN with an owner"
+and T5 wide spin gives it more chances; judged on counters. (c) crash at hook time -> restored; next build with cxown default 0.
+### MKR-11c RESULTS (LIVE (sim), 00:37-00:45, build d52f505e; log re/run_2026-12-11_mkr11c/akn_log_mkr11.txt)
+- 90 pairs/s, 90 patches/s, 0 dropped, no stall. CXOWN hooked and works for part of the layers (owner/s ~450, none/s ~1000).
+- Pops per phase (1-frame, owner 204): T1 cxown0 34/43 s; T2 cxown1 67/49 s; T3a cxown0 15/24 s; T3b cxown1 24/24 s; T5 31/32 s;
+  T6 soak (defaults) 222/243 s -> CXOWN did NOT fix it (~1/s either way). cxown 0 is no clean control: it nulls the stale bundle item,
+  so the box's number stays flat for many frames (lit 1046 px before/after) instead of the 11b picture.
+- POPDRAWS 7631 (cxown 1): the box's pieces 13-15 (91e2b222, 54cd897e) owned by 204 through layers; 16 54cd897e + 17 05154232 (the
+  number, at 0.897,0.065) are complex-mesh draws whose layer gives NO owner (nOwn -1).
+- RE (STATIC): FUN_1412E87D0 walks a QUEUE of text nodes (+0x38, next +0xB8) and FUN_1412E8360 adds each into SHARED layers of a
+  container (+0x40/+0x48, matched by type +0x60 and key +0x20); the layer's +0x68 list gets TreeCacheText+0x70 of each text added in
+  that build. Both draw callers pass the layer itself (0x124D550: rcx-0x10; 0x12E7CF0: the layer from the container list).
+### Build MKR11d (XINPUT9_1_0 416352c2, 649,728 B): + CXDIAG (pop dumps print the frame BEFORE and the POP frame, per draw: layer,
+list count n, why w (0 owned, 1 no list, 2 entry unreadable, 3 no cache node, 4 no tree node, 5 walked to no marker), cache node c,
+tree node t) + CXMEM candidate (`mkr cxmem 0|1`, OFF): a layer with no owner reuses its owners of the last 2 frames.
+### TEST PLAN MKR-11d (fake headset, Run-MKR11.ps1 -> re/run_2026-12-11_mkr11d)
+| # | switch | proves | judge |
+|---|---|---|---|
+| T1 | `mkr cxmem 0`, popdump 8; still 20 + spin 30 | why the number's layer has no owner | POP vs BEFORE rows of draw 05154232 at the box: same layer L? n? w? |
+| T2 | `mkr cxmem 1`; still 20 + spin 30 | candidate | FLATMARK 0, "owners reused/s" > 0 |
+| T3 | cxmem 0 / 1, 25 s each | A/B | pops only with 0 |
+| T4/T5 | wide spin; 150 s soak cxmem 1 | edges, stability | FLATMARK 0, 90 pairs/s |
+Outcomes: (a) BEFORE row has the same layer with n>0 owned, POP row n=0 / w1 -> the layer is being rebuilt that frame; CXMEM is then a
+bridge, and the real fix is reading the layer's text from the build queue (next build). (b) POP row is a DIFFERENT layer (new address)
+with w3/w4 -> a fresh text mesh not yet linked to its tree node; the fix is the link the builder writes (lVar4+0x98 = text+0x70).
+(c) w5 -> the walk misses the marker; check tree node vs listed nodes.
+### MKR-11d RESULTS (LIVE (sim), 00:49-00:56, build 416352c2)
+- CXMEM never fired (owners reused/s 0 in every phase); pops unchanged (T2 cxmem1 67/53 s, soak 229/154 s). Every complex draw with no
+  owner is "no list" (none/s 991 = no list/s 991): those layers are another class (count reads as garbage, n-2).
+- POP vs BEFORE (frame 3806 and the others): the number's draws (05154232 + 54cd897e at the box, 0.939,0.062) are UNOWNED IN BOTH
+  frames, same layer address, same decision (mk 0 = sheet). The ONLY difference: the BEFORE frame has TWO 91e2b222 draws owned by 204
+  (sent to the eyes), the pop frame ONE. -> new lead: the number is drawn to the sheet every frame but normally hidden by a Scaleform
+  stencil mask; the mask draws are owned by 204 and routed to the eyes by our marker routing, so the sheet's mask is left to chance.
+  JJ asked (2026-12-11) to check that our earlier marker work is not causing this or conflicting -> MKR-11e audit.
+### Build MKR11e (cc7627c1, 650,240 B): + per draw stencil enable/func/pass/ref/write mask, depth-stencil bound, colour write mask in POPDRAWS
+### TEST PLAN MKR-11e (Run-MKR11.ps1 -plan audit): base `mkr popdump 12`; A0 control, A1-A14 each earlier switch flipped alone 25 s
+spin (same, unkmark, overflow, newout, bind, entries, cacheup, glowown, filterown, mkcarry, mkcont, tagfade, mksticky 1, ctxtwin 1), A99 control.
+Judge: pops/s per phase vs controls; dumps: are 91e2b222 stencil writers with colour writes off (m0) and the number stencil-tested?
+Outcomes: (a) mask confirmed -> fix: an owned marker piece that only writes stencil is ALSO drawn on the sheet (mask kept where its
+content draws), or the unowned content under an owned mask takes the mask's owner (stencil-scope ownership). (b) one switch changes
+the pop rate -> that feature is the conflict; fix it there. (c) neither -> the number is not masked; next lead from the S/m columns.
+### MKR-11e RESULTS (LIVE (sim), 01:19-01:29, build cc7627c1; first attempt 00:57 VOID: game never started its log - launched from a
+bash background job; the runner then read the previous run's lines; folder run_2026-12-11_mkr11e_void_nolog)
+- Head moves all failed in the valid run (stale fake-headset state.json from the void run, cmdSeq 1229) -> every phase was a STILL
+  camera. Pops still ~1/s -> the pop needs no head motion.
+- AUDIT (JJ's question): pops/s A0 control 1.07 | same0 1.14 | unkmark0 1.14 | overflow0 1.11 | newout0 0.90 | bind0 1.21 |
+  entries0 1.00 | cacheup0 1.11 | glowown0 0.75 | filterown0 0.86 | mkcarry0 1.17 | mkcont0 1.00 | tagfade0 1.03 | mksticky1 0.93 |
+  ctxtwin1 0.82 | A99 control 1.19. No earlier marker feature causes or changes the pop (all within the controls' spread).
+- MASK lead DISPROVEN: the box's draws have stencil OFF (S0) and colour writes ON (mf); only the HUD's own clip draws use stencil.
+- Frame 3439: the pop frame lacks draw 16 = fd60f2d7 single at the number's spot, owned 204, routed to the eyes (in 11d's dump the
+  missing one was a 91e2b222). New lead: when the number's text is rebuilt, its glyphs are drawn for one frame inside a SHARED text batch
+  (05154232 at the same spot, a complex-mesh layer of another class with no entry list, unowned -> sheet).
+- Runner fixed: deletes the fake headset's state.json/command.txt before launch; T0 needs a log written after launch.
+### Build MKR11f (cae18fdd, 651,264 B): POPDRAWS + index/vertex count (#n) per draw; POPLAYER lines = class (vtable) + first words of
+each listless layer in the pop frame; POPSTACK also for unowned listless draws.
+Plan MKR-11f: default diag phases (still + spin, popdump). Judge: the shared batch's #count larger in POP than BEFORE = the number's
+glyphs moved into it (lead confirmed) -> RE the POPLAYER class for its owner link. Same count -> the number is drawn elsewhere: compare stacks.
+### MKR-11f RESULTS (LIVE (sim), 01:32-01:39, build cae18fdd; head moves OK)
+- Shared-batch lead DISPROVEN: no batch grows in a pop frame (05154232 at the number stays #60 in every frame).
+- Every 204 pop frame lacks exactly ONE of 204's own routed pieces (91e2b222 #6/#24, 54cd897e #192/#1353, fd60f2d7 #6).
+- Listless layers are one class: vtable BatmanAK+0x2CC47A0.
+- DOUBT ON THE COUNTER ITSELF: the FLATMARK patch window follows the marker's ROUTED pieces (g_mkDrawn bounds); a missing piece moves
+  or shrinks the window, which can take in flat HUD pixels that are there every frame (the unowned 05154232 draw goes to the sheet
+  every frame). Must SEE the pixels before any more fixing.
+### Build MKR11g (4433261f): POPPIC - 6 pictures pop_<owner>_f<frame>.bmp (before / pop / after; colour over grey on top, alpha below;
+dark blue = outside that frame's window) + window per frame in the log (`mkr poppics n`).
+### MKR-11g RESULTS (LIVE (sim), 01:41-01:48, build 4433261f) - THE POP IS REAL, AND ITS CAUSE
+- POPPIC pictures (re/run_2026-12-11_mkr11g/pop_204_f*.png): the frame before and after are empty; the pop frame shows ONE piece of the
+  box alone on the flat sheet ("290" in f7488, "m" in f7752; f7752's window identical in all three frames = not a window artefact).
+- The popped piece is the one missing from the draw record = it was drawn by a function our hooks never saw.
+- Log: TABLEWATCH 60 switches (d3d11 swaps 19 context slots - draws, copies, clears - to its "locked" versions and back, as in
+  CTXTWIN 11-27) and EVERY swapped-in function: "CTXTWIN: slot N new function ... could NOT be hooked"; CTXTWIN calls caught 0.
+  Same lines in every log back to Dec 10 22:09 (JJ's runs included).
+- ROOT CAUSE (SOURCE): CTXTWIN2 (11-30) passed `g_twThunk[i]` (the address of the slot's ARRAY of 4 thunks = data) to MH_CreateHook
+  instead of `g_twThunk[i][k]`, and no original pointer -> MinHook refused every hook (not executable). Since 11-30 every table swap
+  let the HUD draws of that moment past the marker routing onto the flat sheet. TABLEWATCH only looks once per eye render, so most
+  swaps are short and unlogged; one piece per swap = one piece per pop.
+- The earlier MKR-11 leads (complex-mesh owners, filter pastes, CXOWN/CXMEM, masks) were all real side facts but not the pop.
+### Build MKR11h (0e9b2e38, 653,312 B): CTXTWIN install fixed (thunk k + its own original; MinHook codes logged on failure).
+Switch: `ctxtwin 2` (default, game's context through the marker hooks) / `ctxtwin 0` (old: swaps pass by = control) / `ctxtwin 1`.
+### TEST PLAN MKR-11h (Run-MKR11.ps1 -plan twin): H1 ctxtwin 2 still 20 + spin 40 | H2 ctxtwin 0 spin 40 (control) | H3 ctxtwin 2
+spin 40 | H4 ctxtwin 1 30 | H5 soak 4 min defaults; poppics 6.
+Judge: log has "CTXTWIN: 19 new context functions hooked (ok)"; FLATMARK 204 pops 0 in H1/H3/H5, > 0 in H2; "CTXTWIN calls caught" > 0;
+90 pairs/s. Outcomes: (a) as judged -> install + JJ headset check. (b) pops remain with hooks in -> pictures + POPDRAWS of the
+remaining pops (draws now recorded) name the next path. (c) hook failure codes logged -> fix by code.
+### MKR-11h RESULTS (LIVE (sim), 01:50-01:59, build 0e9b2e38) - FIXED ON THE FAKE HEADSET
+- "CTXTWIN: 16 new context functions hooked (ok, 75 ms)"; calls caught 975,723 (23,079 while the HUD sheet was bound); TABLEWATCH 100 switches.
+- FLATMARK 204 pops: H1 fix 0 / 62 s | H2 control ctxtwin 0: 53 / 43 s | H3 fix 0 / 44 s (its 3 = the control's last second, logged
+  before the switch took effect) | H4 ctxtwin 1: 0 / 34 s | H5 soak defaults 0 / 242 s. 90 pairs/s, head moves all OK.
+- INSTALLED 02:00 (game closed): root + akvr_versions\mine XINPUT9_1_0.dll = 0e9b2e38 (653,312 B), md5 verified; dinput8 59600fae
+  unchanged; backup of the previous d70ccf51 verified (diagnostics/before-MKR2-20261210/); copy of the new one kept there too.
+  POPCNT / CXOWN / FILTEROWN stay on (in every tested run); CXMEM off. No commit (JJ tests first).
+### TEST PLAN MKR-12 (JJ headset, ~3 min, one launch; JJ drives, I watch the log and speak the cues)
+| # | what JJ does | switch (I send) | judge |
+|---|---|---|---|
+| T1 | play 60 s near an objective with the distance box, look at it, turn the head | defaults (ctxtwin 2) | JJ: no pops; log FLATMARK/s 0 |
+| T2 | keep looking 20 s, then 20 s | `ctxtwin 0` then `ctxtwin 2` | pops return in the first 20 s only (proves the switch) |
+Outcomes of T1: (a) no pops + counter 0 -> T2 A/B, then done. (b) pops seen + counter > 0 -> `mkr poppics 6` + `mkr popdump 6` (pictures and
+draw lists of the new path) and `ctxtwin 1` for 30 s in the same launch. (c) pops seen + counter 0 -> the pop is not on the flat sheet
+(eye layers): `mkr census 600` while he looks, then `ctxtwin 0`/`2` A/B to tell whether it is the same cause.
+
+### MKR-12 RESULTS (HEADSET, JJ 2026-12-11)
+- First launch: Windows "Bad Image 0xc000012f" on XINPUT9_1_0.dll before the mod logged anything. File checked right after: same md5
+  0e9b2e38 / 653,312 B as the build, maps as an image (LoadLibraryEx), no CodeIntegrity / Defender / disk events, version switch did
+  not copy (active=mine). Treated as a one-off read failure; the relaunch ran.
+- JJ: "I think that it's fixed now" - the distance-number pops are gone in the headset with build 0e9b2e38 (CTXTWIN hooks installed,
+  ctxtwin 2 default). The T2 ctxtwin 0/2 A/B was not run in the headset (sim A/B: 53 pops/43 s vs 0).
+- Open (not needed for the fix): which component turns on d3d11's locked function set. Notes 11-30 (CTXTWIN2) saw the locked
+  functions in constant use by another multithread-protected D3D11 context in the process (lead: the runtime's / DLSS helper's own
+  device), plus the game's brief swaps once per eye render.
+
+## JJ 2026-12-11 ~11:10 (HEADSET): "one extra HUD element near the grappling hook reticle that says RB (tooltip for pressing the right
+## button) ... should be at the same world space distance as the reticle itself, but currently it's on the 2D HUD sheet."
+Looked up: lookup.py "grapple prompt button RB" + "button prompt reticle": Batman City progress log (RB-prompt backing piece 09549989 =
+drawn with the reticle there), Asylum A2h (button prompts with grapple rings), AKN NOTES 1494 (RB icon jitter, MKSAMEFRAME, 10-11 =
+the RB icon WAS on a marker card then), 1933 PROMPTCAP (prompts may be routed to marker layers; capmk saves mk layers). Current routing
+= owner rule (mkr route 1): a draw is a world marker only if its Scaleform owner walks to an AKVR marker node with a world point.
+Causes, ranked: (1) the RB prompt is its own widget (not a child of the reticle's marker node) -> owner none / other -> flat;
+(2) it is a child of the reticle node but its draws come through a path whose owner lookup fails (no list / glyph single, cf. MKR10);
+(3) its node is marked but placed by the script (not Canvas.Project) so it has no world point of its own.
+
+### TEST PLAN RBP-1 (JJ's game already running, build 0e9b2e38; JJ drives, I send command.txt; no relaunch)
+| # | JJ | command | proves | judge |
+|---|---|---|---|---|
+| T1 | stand still facing a grapple point, RB shown, 10 s | `capmk rbp1` then `mkr owner 30` | where RB lands (sheet vs mk layers) + each RB draw's owner path and route decision | capture: RB on hud sheet? census O rows of the draws at RB's sheet box |
+| T2 | same, then turn the camera slowly | `mkr projseq 300` | does the RB widget's object call Canvas.Project (own world point) | projseq lines naming the prompt clip |
+| T3 | same | `mkr stack 40` | the Scaleform chain drawing RB vs the reticle | stack lines for draws at RB's box |
+Outcomes of T1 -> next in the SAME session: (a) RB owner = the reticle's node but routed flat -> read the census decision column; T3 for
+the path. (b) RB owner none / another node -> cause 1: T2 (own point?) + T3; fix = attach the prompt node to the nearest reticle marker
+(like UNKMARK, owner-based). (c) RB not in the census -> T3 (+ `mkr popstack 1`) to find the path. All fixes need a rebuild = next launch.
+
+### RBP-1 RESULTS (LIVE, JJ's headset session 11:12-11:23, build 0e9b2e38)
+- capmk rbp1 (HEADSET capture): reticle in the eye marker layers, "RB" alone on the flat HUD sheet just right of the reticle centre.
+- census_111244: reticle = complex-mesh batch 05154232 (kind 4, owner unknown -> UNKMARK colour mark -> nearest point, decision 3);
+  RB = complex-mesh single vs 91e2b222 / ps 3ce3aa6b, colour-marked, piece owner P:99 = "owned, but not a world marker" (MKRCOMPASS:
+  an owner id >= 100 whose instance key is not g_markKey). Log: "colour-marked but not a marker (kept on the room HUD)" ~176/s.
+- T2 projseq / T3 stack: nothing decisive (RB not in the 40 stacked draws; JJ had moved).
+- T4 `mkr markkey any` + capmk rbp4: RB in the eye marker layer beside the reticle, flat sheet clear (compass flicker risk).
+  T5 `mkr markkey K2/0.0.0.0.1.0.0.0` + capmk rbp5: RB + reticle in the eye layer, compass (K2/...0.0.2) on the flat sheet. Restored.
+- CAUSE (LIVE): RB's owner node belongs to instance K2/0.0.0.0.1.0.0.0 (the reticle/prompt part); only K2/...0.0.1 (world markers) was
+  allowed off the flat HUD since MKRCOMPASS (12-10).
+- FIX RBPROMPT (mkr_probe.inl mark_inst): g_markKey is a comma-separated list, default "K2/0.0.0.0.1.0.0.1,K2/0.0.0.0.1.0.0.0"
+  (compass .2 still flat). Live switch `mkr markkey K2/0.0.0.0.1.0.0.1` = before. BUILT XINPUT9_1_0.dll 52eb98dd (653,824 B), not
+  installed (game running). Fork (akvr_prmerge) mkr_probe.inl already differed (MKR-11 edits only in mine) - not changed.
+
+### TEST PLAN RBP-2 (JJ headset, one launch, ~3 min; also covers the MKR-12 A/B left over)
+| # | JJ | command | judge |
+|---|---|---|---|
+| T1 | on foot facing a grapple point (RB shown), then turn the head | defaults + `capmk rbp6` | JJ: RB at the reticle's depth; capture: RB in mk layers, not on the sheet |
+| T2 | same, 10 s + 10 s | `mkr markkey K2/0.0.0.0.1.0.0.1` then back to the default list | RB flat in the first 10 s only (proves the switch) |
+| T3 | look at the compass and the rest of the HUD 30 s, normal play | defaults | nothing else jumps off the flat HUD; log "owned but not a world marker" unchanged vs RBP-1 |
+| T4 | objective distance box in view 20 s + 20 s | `ctxtwin 0` then `ctxtwin 2` | pops only in the first 20 s (MKR-12 T2) |
+T5 (same launch, at the grapple point): `hddump 2`, then again 1 s and 2 s later (3 animation phases) + `mkr popdump 6` - the HD redraw's source.
+Outcomes of T1: (a) RB in 3D -> T2, T3, T4. (b) RB still flat -> `mkr owner 5` (F rows: instance keys this session - path changed?) +
+`mkr markkey any` + capmk rbp7. (c) another HUD piece now off the flat sheet -> `mkr markkey K2/0.0.0.0.1.0.0.1` + capmk rbp8 to name it,
+then decide (narrower key for the reticle part).
+
+## HDRET (JJ 2026-12-11 ~11:27): "create an HD upscaled version of the reticle elements and the RB HUD element. They look way too soft in
+## the headset ... the reticle one is animated, so I think it's got several layers ... Recreate them exactly, but at higher resolution.
+## If you need to reverse engineer to get their exact shapes, do that."
+Looked up: Batman City RETICLEHD (BATMAN_CITY_PLAN.md progress log 2026-10-09: grapple reticle = ~9 small BC1/BC3 pictures; markers.cpp
+fingerprints each piece texture once (RGBA8 render + read-back, FNV-1a) and swaps in tools/reticle_hd.py 8x redraws - rings redrawn as
+perfect circles, arrow core sharpened with its halo kept, arcs crisped; panel "sharp grapple reticle"); memory magnific-upscaling (AI
+upscale route for pictures). AK difference: Scaleform 4 - the reticle is a complex-mesh batch (05154232, 7 pieces) and RB a single (91e2b222):
+they may be TEXTURED quads (swap the texture like City) or VECTOR meshes (EdgeAA fills: then the softness is the sheet / marker-layer
+resolution, not a texture) - unknown until dumped.
+Plan:
+- S1 evidence (built 0383daec, hd_reticle.inl): `hddump <frames>` -> akn\hddump_<time>\ = per draw routed to the marker layer or with the
+  reticle / RB VS: textures (DDS mip 0), vertices + indices, VS/PS constants, blend, sampler. Sim self-check run_2026-12-11_hdret1
+  (markers in view; grapple reticle rarely in sim view), then in JJ's RBP-2 launch at a grapple point: `hddump 2` x3 a second apart
+  (animation phases).
+- S2 offline RE: decode the textures / meshes; for each layer write an exact 8x redraw (geometry measured from the dump: circle radii,
+  tick angles, arc spans, the RB plate's rounded rect + glyphs) -> akn\hd\<fingerprint>.dds.
+- S3 swap (switch `hdret 0|1`, default on): textured pieces -> bind our HD texture (same UVs, trilinear + mips); vector pieces -> draw
+  our HD texture quad in place of the mesh (or raise the marker layer's resolution for those pieces if S1 shows vector fills).
+
+### HDRET S1 sim self-check (run_2026-12-11_hdret1, build 0383daec, LIVE (sim))
+- `hddump 2` twice: 18 draws per dump, files valid, 90 -> 91 pairs/s, no stall. Back to 52eb98dd after the run.
+- Reticle-shader draws (vs 05154232) sample t0 = the HUD ATLAS 2048x1984 BC3 (all icons / rings / ticks on one sheet, each reticle piece
+  ~100-200 atlas px -> soft when the marker card is big); RB-shader draws (vs 91e2b222) sample t0 = 1024x1024 R8 = Scaleform's live
+  GLYPH CACHE (text, incl. "(F)" - the keyboard prompt in the sim). Vertex strides 12 / 20 B (Scaleform TexTG: UVs from position via
+  matrices in the VS constants - to decode). => textured pieces (City RETICLEHD route), plus glyphs for prompt letters.
+- NEW side effect of RBPROMPT (sim): owner 104 (instance ...0.0.0) is now a tracked marker: 90 frames/s in 3D, but 8 one-frame flat pops
+  of the "(F)" prompt in the first ~15 s after loading (11:31:39-54), 0 in the next ~90 s of turning. Routing counters show nothing sent
+  flat on purpose then (an escape, not a decision); 6 of 8 came before the first d3d11 table swap was seen. Open - measure in the headset
+  (POPCNT now covers the prompt owners).
+
+### RBP-2 RESULTS (2026-12-11 14:52-14:56, JJ headset launch, mine 0383daec)
+- T1 LIVE (HEADSET launch): capmk rbp6: reticle + RB plate on the marker layer (mk_left_rbp6), flat sheet holds only the compass bar (hud_rgb_rbp6). RB placed beside the reticle. JJ verdict on depth pending.
+- T2 LIVE: markkey .1 only -> marker pieces/s 0, owned-not-marker 772; default list back -> 180 / 592. The switch moves the reticle + prompt pieces as expected.
+- T3 LIVE: 45 s of play at grapple points: FLATMARK 0, owner 104 lit px 0 every second. The sim's (F) load-time pops did not show here.
+- T4 LIVE: ctxtwin 0 (20 s): 13 one-frame pops; ctxtwin 2 (20 s): 0 (the 2 counted at the boundary are at 14:55:40.458, before the switch at 40.525). CTXTWIN2 confirmed again, other contexts 0.
+- T5: hddump_145252/145254/145256 (12 draws each): reticle = d00 DrawIndexed 210 (vs 0515 / ps a0ef, stride 12, route 3) + 60-index pieces d03/d04 (route 0); RB = two 6-index quads d01/d02 (vs 91e2 / ps 3ce3, stride 20, route 3). Input for HDRET S2. popdump 6 armed during T4.
+
+## HDRET S2 RESULTS (2026-12-11, from RBP-2 headset dumps; files akvr_native/re/run_2026-12-11_rbp2/)
+- Reticle = ONE batched draw (vs 05154232f7872d0d, 56 verts, cb0 56 rows = 14 + 6 x 7 entries). VS layout (ShaderFixesDM txt): entry =
+  COLOR.z byte; rows 14+6e: +0 cxform add, +1 mul, +2/+3 position, +4/+5 TEXGEN (uv = dot(pos,row)) into t0 = HUD atlas 2048x1984 BC3.
+  Vertices are +-32765 (EdgeAA fringe +-32300); VB stride 12 = COLOR u8x4 + POSITION float2.
+  e0 dotted ring 130x130 @atlas(1525,1277) a 0.55 | e1/e2 soft dark donut 66x66 @(1913,1773) a 0.40/0.20 | e3 grey bracket 98x98
+  @(1000,1407) | e4-e6 needle 27x67 @(2021,0) (cxform -> white), three rotations.
+- Dotted ring: 72 dots every 5 deg exactly, circle fit rms 0.06 px, dot r 1.01 px, white core (232,247,255) + faint blue halo.
+- RB = glyph U+F00E of the game's font "DIN Next LT Pro Condensed" (fonts_en.upk -> zlib chunks at 506/131624 -> CFX at 34 -> GFX v17
+  DefineFont3; PUA F000-F046 = every button icon: A B X Y dpad LB LT RT RB L R ... PS icons, mouse). Glyph cache slot 51x35
+  @(1,865) of the R8 1024x1024 cache; shadow (blurred) slot 58x44 @(54,865). Vertex layout stride 20: COLOR u8x4, UV float2, POS float2.
+  Vector fit to the cache slot: rms 0.044, scale 0.0019422, offset (-1.807, 30.965) - exact.
+- Tools: tools/hd_decode.py (entries, atlas crops), tools/hdret_make.py (8x redraws: dots from the measured dot profile, donut radial
+  profile, bracket local-peak edges, needle mirrored crisp), tools/gfxfont.py (DefineFont3 reader; sheet / render / fit).
+- Not possible here: Gildor extract.exe (download blocked from running) - the package was decompressed in Python instead.
+
+## TEST PLAN HDRET-S3 (sim first, by me; then JJ headset)
+Design: reticle - in the marker batch path (mk_eye_exec kind 2 copyKeep + kind 1), when the VS is 0515 and every kept entry's texgen
+rect matches a known atlas piece: texgen rows remapped into our 8x sheet (mips), sheet bound at PS t0 for that draw, restored after.
+RB - a wrapper pixel shader (uv inside the verified RB slot -> 8x outline, else the cache) for vs 91e2 draws reading the glyph cache;
+slot found by async read-back of the plate draw's 4 vertices + the slot's pixels vs the reference. Switch `hdret 0|1` (default 1),
+`hdret rb 0|1`. Shader code saved at start (akvr_shader_save) for a0ef / 3ce3 / 0515 / 91e2 into akn\hd\.
+| # | switch | proves | judge |
+|---|---|---|---|
+| S1 | (start) | sheet + RB files loaded, shaders saved | log "HDRET loaded", 4 .txt files |
+| S2 | hdret 1 at a grapple point, capmk | reticle drawn from the sheet | log swaps/s > 0, capture sharp vs hdret 0 capture |
+| S3 | hdret 0 / 1 A/B | same size, place, colour, animation | capture diff: only edge sharpness differs |
+| S4 | hdret rb 1 | RB slot verified, wrapper active | log slot rect + verified 1, capture sharp RB |
+| S5 | hdret rb 0/1 A/B | other texts unchanged | distance box pixels identical with rb 0/1 |
+| S6 | 60 s soak | no stall, pairs/s same | pairs/s within 2 of hdret 0 |
+Outcomes S2: swaps 0 -> log the unmatched rects (hdret why) and widen tolerance live (`hdret tol 3`); swaps > 0 but picture wrong ->
+`hdret 0` and read the dump of the remapped rows (`hdret dump`). S4: verified 0 -> `hdret rb why` logs the read-back rect + score.
+- BUILD fed7dbc8 (2026-12-11 15:34): S3a reticle swap (mk_eye_exec kind 2 copyKeep + kind 1 copy; hdret::remap/bind/unbind) + S3b-0 RB slot
+  detection (async VB/IB/slot read-back, DO_NOT_WAIT, logs "HDRET RB: plate slot ...") + shader save at load (akvr_shader_save -> akn\hd\).
+  Installed root + akvr_versions\mine (0383daec backed up to akvr/diagnostics/before-HDRET-20261211), akn\hd\ files from hdpack. Not
+  run yet (JJ rule: no fake-headset runs by me) -> headset launch HDRET-H1 below.
+### TEST PLAN HDRET-H1 (JJ headset, ~4 min, one launch)
+T1 at a grapple point: log "HDRET loaded" + "shader code saved 4 of 4"; capmk hd1 (on); hdret 0 + capmk hd0; JJ: "One or two" sharper.
+  (a) swaps > 0, pictures right -> T2-T4. (b) swaps 0, unmatched > 0 -> hdret why, hdret tol 3, capmk hd2. (c) swaps 0, unmatched 0 ->
+  hddump 1 (route of the batch) + hdret stat; continue T2-T4 for the RB data. (d) reticle wrong -> hdret 0 at once, capmk hdbad, hddump 1.
+T2 RB: hdret stat after 10 s at the grapple point -> slot + verified 1 (else read-back counts say which step failed).
+T3 pairs/s hdret 1 vs 0, 20 s each, while JJ moves. T4 shader files in akn\hd\ (for the RB wrapper build).
+### HDRET-H1 RESULTS (JJ ran it himself 15:38-15:40, HEADSET): JJ "Looks great" (sharp reticle). Log: loaded, shader code saved 4 of 4,
+  reticle swaps from the first draw; one other batch (atlas rect 1469.7,299.5-1503.3,379.5) left as the game's (not a reticle piece);
+  RB plate slot 35,721 (moved from 1,865 last session) verified with mean difference 0.00 -> the slot moves per session, detection works.
+- PS 3ce3aa6b34037e95 (text): o.rgb = exp(log(saturate(col.rgb)) * cb0[7].x); o.a = t0.Sample(uv).r * col.a.
+- BUILD 7d2eccd5 (15:55): S3b RB wrapper PS (t12 outline 408x280 R8 mipmapped, cb12 slot uv; inside slot -> outline, else cache),
+  RbSwap RAII around the DrawIndexed hook; slot re-checked once a second; `hdret rb 0|1`. fxc gate passed. Installed root + mine
+  (fed7dbc8 kept in before-HDRET-20261211).
+
+## JJ 2026-12-11 16:0x: "make it so that the grappling hook reticles appear at the grappling hook locations as you move your head around,
+## not just when you move the camera ... I think we did this with Arkham City."
+Looked up: City BATMAN_CITY_PLAN LOOKSTEER / MARKERSTEER / MARKERLAG / MARKERPIN (head steers the controller -> the game's own pick follows;
+markers then needed the steered reference view + frame-delay match + pin); AKN NOTES 2809-2839 HEADSTEER (built 11-27: AKVR CAMRESTORE keeps
+the head in the rotation the game reads back on foot; sim HS1: no drift / spin, mouse still turns; grapple pick NOT proven) + 2845 (JJ never
+switched it on). Panel VIEW > On foot "grapple points follow your head", command headsteer 0|1, rotlog 0|1. Nothing new to build first.
+### TEST PLAN HS2 (JJ headset, one launch with HDRET-H2, ~5 min)
+| # | step | switch | judge |
+|---|---|---|---|
+| H1 | grapple point in view | hdret stat after 10 s | RB outline swaps > 0; JJ: RB sharp |
+| H2 | same | hdret rb 0 / 1 (8 s each) | JJ "one or two" sharper RB |
+| H3 | grapple area, stick still, look up/around with the head | headsteer 1 + rotlog 1 | JJ: reticle jumps to points he looks at; rotlog head offset != 0 |
+| H4 | same | headsteer 0 / 1 (10 s each) | JJ "one or two": which follows his head |
+| H5 | turn / nod past a ledge end | headsteer 1 | marker stays on the point (no City-style jitter) |
+| H6 | Batmobile in + out once (pop-prone, last) | headsteer 1 | camera pop? |
+Outcomes H3: (a) follows -> H4-H6. (b) pick follows but marker off the point / jittering -> capmk hs1 + hddump 1, keep going H6, MARKERPIN-
+style fix next build. (c) nothing changes, rotlog shows head in the read-back -> the pick reads another rotation: READWATCH-style RE next
+(headsteer 0, carry on with H6 skipped). (d) nothing changes and no head offset in rotlog -> CAMRESTORE path not active on foot: log lines
+saved, fix next build. (e) spin / drift -> headsteer 0 at once (spoken), rotlog kept.
+
+### HS2 RESULTS (HEADSET, JJ, 2026-12-11 18:06-18:12; log copy akvr_native/re/akn_log_HS2.txt)
+- H1 LIVE: RB verified (slot 725,961, score 0.00), RB outline swaps 4302 in ~30 s. H2 HEADSET: JJ "2 is sharper" (= outline on) "but it
+  looked a bit aliased" -> next: soften the outline edge (wider coverage ramp / supersampled mips) and sample it with our own trilinear sampler.
+- H3 HEADSET: headsteer 1 -> reticles do NOT follow the head ("only following the camera"). LIVE: HEADSTEER 2 lines every second, head
+  offset in the read-back (yaw -48..72, pitch 7..53) while the game's own yaw/pitch stayed put = outcome (c).
+- Extra check HEADSET: head turned left + stick forward -> Batman walks where the CAMERA looks, not the head. So on foot the game's
+  movement AND the grapple pick do not read the camera rotation we leave the head in (the Batmobile weapon does - AIMHEAD). They read an
+  upstream rotation (most likely the controller's own rotation that the camera is built from). H4-H6 skipped; headsteer 0 again.
+- City precedent (BATMAN_CITY_PLAN LA1/MS1): what finally worked there = LOOKSTEER steering the CONTROLLER pitch (yaw optional; with yaw the
+  stick walks him where he looks) + MARKERSTEER (marker reference view takes the steered camera) + MARKERLAG + MARKERPIN. HUDLOOK / camera
+  record writes did nothing there either.
+- JJ 18:1x: "the new HD reticle looks like it's been traced from the old one and it has wobbly edges." Preview check: the white bracket
+  piece (strokes_local trace) has lumpy edges; ring dots, shadow, needle are geometric. Next: rebuild the bracket as vector arcs (fitted
+  concentric radii, angular extents, steps, the three dashes).- JJ: the wobbly parts are "the arcs and the rings" = the bracket arcs AND the dotted ring's small circles. Both get exact geometric redraws next.
+
+## BUILD 0670A262 (2026-12-11 18:3x; installed root + mine, previous 7d2eccd5 + sheet AB6944B5 in akvr/diagnostics/before-HDRET2-20261211)
+- BRACKET v2: tools/hdret_bracket.py fits the bracket as geometry (3 segments 120 deg apart: outer arc R1 40.84 w 2.68 with pointed
+  ends + loop = arc R2 40.1, inner arc ri 33.3, two straight diagonals, w 2.5; loop angles per segment - they are not placed alike;
+  three dashes) to the atlas crop: rms 11.1 -> 4.05 / 255. Drawn at 8x with a one-pixel analytic edge (no trace). Bottom segment kept
+  ~23 % dimmer like the source (JJ: "match the original"; --even makes them equal). Sheet F3814D25 (manifest / RB files unchanged).
+- RBSOFT: the RB outline is sampled with our own trilinear sampler (s12, no LOD clamp) + live mip bias `hdret rb soft <tenths>`
+  (default 5). Shader fxc-checked.
+- HSFIND: `hsfind` lists every rotator equal to the game camera's pitch/yaw in the PlayerController and the objects it points to;
+  `hsnudge <ptr off hex|-1> <off hex> <deg>` adds yaw once there (rotlog shows if the game camera follows = the controller's aim).
+
+### TEST PLAN HS3 (JJ headset, one launch, ~5 min; command.txt one per tick, spoken cues)
+| # | step | switch | judge |
+|---|---|---|---|
+| R1 | grapple reticle in view | hdret 0 / 1 (8 s each) | JJ: bracket edges smooth in "two"; no wobble |
+| R2 | RB in view | hdret rb soft 0 / 5 / 10 / 15 (6 s each) | JJ picks the number: smooth, not blurry |
+| F1 | on foot, stick still | rotlog 1, hsfind | candidates listed (LIVE) |
+| F2 | JJ turns with the stick, stops | hsfind | candidates that moved with the camera = live copies |
+| F3 | stick still | hsnudge <best> 20, then -20 | rotlog: game camera yaw jumps ~20 = controller aim found; JJ: view turns 20 deg and back |
+Outcomes R1: smooth -> keep; still wobbly -> capmk + hddump 1 (is our sheet drawn? hdret stat swaps) -> next build. R2: a number -> make it
+the default; all aliased -> the jaggies come from the HUD layer's own resolution, not the RB: capture + check the HUD size. F1: no
+candidates -> scan wider next build (pawn via controller, 0x2000 bytes); several -> F2 narrows them. F3: camera turns -> next build
+steers the controller (pitch default, yaw option) only during the game's tick, taken off before the camera update (no double turn, no
+boom swing); no turn -> nudge the next candidate; none -> static RE of the grapple search next.
+### HS3 RESULTS (HEADSET + LIVE, 2026-12-11 18:42-18:46; log akvr_native/re/akn_log_HS3.txt)
+- R1 HEADSET: hdret 0/1 shown twice, JJ: "2 is so much better" (= the geometric bracket v2). Kept.
+- R2 HEADSET: soft 0/5/10/15, JJ chose the one left on = soft 5 (the default). Kept.
+- F1 LIVE: hsfind at camera pitch 20.39 yaw 8.61 -> exact matches: controller +0xD0 (the controller's Rotation), controller ptr +0x478
+  (= the camera object: +0x580 is AKVR's OFF_PITCH, plus +0xD0, +0x5A0, +0x5CC, +0x7B8, +0x7E4 copies), ptr +0x490 +0xD0.
+- F3 LIVE: hsnudge -1 D0 +20 -> the game camera yaw went 8.61 -> 28.61 on the next second and back with -20 = controller +0xD0 IS
+  the aim the camera is built from (pitch at +0xD0, yaw +0xD4, int units 65536 = 360 deg). F2 not needed.
+- Open: whether the grapple pick reads the controller or the camera (both move together here). Next build: HEADTICK - head offset
+  into controller +0xD0/+0xD4 only during the game's tick, taken off before the camera update; needs the tick start / UpdateCamera
+  hook points (static RE).
+## BUILD AAA4CF4A HEADTICK (2026-12-11; installed root + mine, previous 0670a262 in akvr/diagnostics/before-HDRET2-20261211)
+Looked up: City BATMAN_CITY_PLAN HL1/LA1/MS1 (world tick runs UpdateCamera at its end; LOOKSTEER steered the controller and needed the
+boom held + MARKERSTEER/LAG/PIN); HS2/HS3 above. STATIC: UWorld::Tick 0x140AA9960 end loop 0x140AAA394-0x3EA: per controller, CallEvent
+0x140F79150(pc->+0x478 camera, FName [0x143120728] = UpdateCamera, &DeltaTime) at 0x140AAA3DB; FillCameraCache 0x140129720 is called
+from script (exec thunk 0x140B3B920). SOURCE (head_tick.inl): MinHook on CallEvent; for the player camera's UpdateCamera: take our
+head offset out of controller +0xD0/+0xD4, run the update, put the current head offset (akvr_game_rot head part) back in. Mode
+`headtick 0|1|2` (default 1 = pitch only; 2 = + yaw, Batman walks where you look). On foot only (akvr_character_pos), steered pitch
+kept within +-70 deg. Status line "HEADTICK m: camera updates/s, head put into the aim/s (pitch, yaw), not on foot/s, clamped/s".
+
+### TEST PLAN HT1 (JJ headset, one launch, ~5 min)
+| # | step | switch | judge |
+|---|---|---|---|
+| T1 | on foot near grapple points, stick still, look up / around with the head | headtick 1 (default), rotlog 1 | JJ: reticles appear where he looks (up/down); log: updates/s ~fps, applied/s ~fps, game camera yaw/pitch steady |
+| T2 | same, look left / right | headtick 2 | JJ: side points appear; stick forward walks where he looks |
+| T3 | A/B | headtick 0 / 1 (10 s each) | JJ "one or two" follows the head |
+| T4 | turn / nod past a ledge end | headtick 1 | marker stays on its point (no City-style jitter) |
+| T5 | Batmobile in + out (last) | headtick 1 | no camera pop; "not on foot/s" while driving |
+Outcomes T1: (a) follows -> T2-T5. (b) no change, applied/s > 0 -> the pick reads the camera cache, not the controller: `headsteer 1`
+on top (head also in the camera read-back) and look again; still nothing -> static RE of the grapple search next. (c) points chosen but
+the marker off / flat / missing when looking far up -> capmk ht1 + hddump 1, MARKERSTEER-style fix next build. (d) drift / spin ->
+headtick 0 at once. (e) "HOOK NOT INSTALLED" / 0 updates/s -> read the hook line, headsteer test skipped, fix next build.
+### HT1 RESULTS (HEADSET + LIVE, 2026-12-11 18:58-19:02; build AAA4CF4A)
+- LIVE: hook works - "camera updates/s 90, head put into the aim/s 90", on foot.
+- HEADSET (JJ): "the game camera is lifting up when I'm looking up with my head" -> headtick 0 at once. First burst LIVE: steered pitch ran
+  away (-96 .. +75 deg, clamped 40-90/s) = feedback: the head reached the camera, the camera's change came back as more head offset.
+  Bursts 2-3 (8 s, 15 s): pitch 4-42 deg, no clamping, but JJ: the camera still lifted.
+- HEADSET (JJ): looking up at a ledge with the head only (stick still), "a new reticle popped up on it" = steering the CONTROLLER makes
+  the game's own grapple search follow the head. Main goal mechanism confirmed.
+- Cause of the lift (SOURCE reasoning): the camera's UpdateCamera does not read controller +0xD0 directly (or not only): a copy made
+  during the tick (pawn / controller field holding the aim) still carries the head when we take +0xD0 out. Next: HTCOPY - find every
+  copy of the steered aim at UpdateCamera time and take the head out of those too (put back after).
+## BUILD C0D7584A HT2 (2026-12-11; installed root + mine, previous aaa4cf4a in akvr/diagnostics/before-HDRET2-20261211)
+- HTCOPY: while steering >= 3 deg, the first 60 camera updates scan the controller + every object it points at (not the camera) for an
+  int pair = steered pitch + yaw; places in >= 80 % = aim copies, logged ("HTCOPY place ..."); the head is taken out of them before
+  UpdateCamera and put back after. `headtick copies 0|1` (default 1), `headtick find`.
+- HTSHORT: modes 3 / 4 = head in the aim only from after UpdateCamera to the start of the next UWorld::Tick (MinHook 0x140AA9960):
+  the tick can not copy it into the camera; works only if the grapple choice happens outside the tick (HUD draw). Default now 3.
+- Status line adds "copies N (out/s)".
+
+### TEST PLAN HT2 (JJ headset, one launch, ~6 min; each phase ~10 s, spoken)
+| # | switch | JJ does | judge |
+|---|---|---|---|
+| H1 | headtick 3 (default) | stick still, look up at a ledge with the head | JJ: new reticle pops up? camera lifts? (lift impossible by design) |
+| H2 | headtick 1 (+ copies auto-found) | same, look up / down for ~3 s first (search) | log HTCOPY list; JJ: reticle pops up AND camera steady? |
+| H3 | headtick copies 0 / 1 (10 s each) | same | JJ "one or two" lifts (proves the copies are the leak) |
+| H4 | best of 1/3 -> 2 or 4 | look sideways + stick forward | side points; walks where he looks |
+| H5 | best mode | ledge end, nod past it | marker stays on its point |
+| H6 | best mode | Batmobile in / out (last) | no pop; not on foot/s while driving |
+Outcomes: H1 pops + no lift -> short window is the fix: H4 with 4, H5, H6 (skip H2-H3 except as a check). H1 no pop -> the pick runs in
+the tick: H2. H2 copies found + no lift + pops -> H3 to confirm, then H4 (2), H5, H6. H2 no copies found or still lifts -> headtick 0;
+the camera reads the aim through something we cannot see by value (smoothed / float copy): capture HTCOPY lines + rotlog, next build
+compensates the camera instead (subtract the measured lift). Any spin -> headtick 0 at once.
+### HT2 RESULTS (HEADSET + LIVE, 2026-12-11 19:05-19:08; build C0D7584A, log akvr_native/re/akn_log_HT2.txt)
+- H1 headtick 3 (short window, head only from after UpdateCamera to the next tick start): JJ "Neither" - no reticle pops up, no lift.
+  => the grapple choice is made INSIDE the tick from the controller aim.
+- H2 headtick 1 + HTCOPY: 0 copies found (no int pair equal to the steered aim in the controller or anything it points at, camera
+  excluded). JJ: camera lifted and reticles popped up, same as HT1.
+- LIVE measurement (rotlog): with the head held ~15 deg up, the game's own camera pitch was -19.45; switching headtick off -> -34.97
+  the next second. The camera carries EXACTLY the steer (15.5 deg) although +0xD0 is unsteered during UpdateCamera = the camera's
+  rotation is decided earlier in the tick (from the steered aim), not in UpdateCamera. Taking the head out at UpdateCamera is too late.
+- Next: steer stays in for the tick (the pick needs it); compensate the CAMERA instead: the leak is exactly the steer of that tick
+  (deterministic), so the drawn camera gets -steer in pitch (and yaw) and its position is rotated back on its orbit around Batman
+  by the same angle (AKVR finalize, like tp_orbit_limit), with AKVR's head offset then measured against the compensated base.
+## BUILD 2D0C6EF2 HT3 (2026-12-11; installed root + mine, previous c0d7584a in akvr/diagnostics/before-HDRET2-20261211)
+- HTFIX: MinHook on FillCameraCache 0x140129720 (entry; AKVR's stub at +0x24 untouched). While the player camera's UpdateCamera runs
+  with a steer s (modes 1/2), a COPY of the view passed in gets pitch/yaw -s and its position moved back along the orbit (pivot = point
+  of the steered view ray nearest Batman's head via akvr_character_pos, 30-3000 units; same distance along the unsteered direction).
+  `headtick fix 0|1` (default 1). Default mode back to 1 (pitch steer inside the tick). Status adds "camera put back/s (orbit/s)".
+### TEST PLAN HT3 (JJ headset, one launch, ~5 min)
+| # | switch | JJ does | judge |
+|---|---|---|---|
+| F1 | headtick 1 + fix 1 (default), rotlog 1 | stick still, look up at a ledge | JJ: reticle pops up, camera does NOT lift; LIVE: put back/s ~fps, orbit/s ~fps; game camera pitch steady while the head moves |
+| F2 | headtick fix 0 / 1 (8 s each) | hold the head up | JJ "one or two" lifts (proves the fix) |
+| F3 | headtick 2 | look sideways, stick forward | side points pop up; walks where he looks; no sideways swing |
+| F4 | best | nod / turn quickly | no wobble / bounce of the world (lag mismatch would show as a dip) |
+| F5 | best | Batmobile in / out (last) | no pop |
+Outcomes F1: (a) pops + steady -> F2-F5. (b) pops, rotation steady but the view still rises/falls (position) -> orbit pivot wrong: log
+orbit/s; if 0 -> CHARPOS missing (try FP off / "not on foot"); keep, next build fixes the pivot. (c) over-corrects (camera dips when
+looking up) -> the camera smooths toward the aim: `headtick fix 0` and note; next build measures the camera's own lag. (d) put back/s 0
+-> FillCameraCache not under UpdateCamera: headtick 0, next build hooks the script thunk. (e) spin -> headtick 0.
+### HT3 RESULTS (HEADSET + LIVE, 2026-12-11 19:11-19:23; build 2D0C6EF2, log akvr_native/re/akn_log_HT3.txt)
+- LIVE: hooks run - camera updates 90/s, head into the aim 90/s, camera put back 90/s, orbit 90/s. First minute: game camera pitch
+  steady (-24.43) while the head pitch went -5..+54 = the rotation correction works.
+- HEADSET (JJ): reticles pop up where he looks, but (1) "the camera wobbles a bit as you look up and down"; (2) a reticle out of the
+  game camera's view stays "tiny"; with the stick lowered it gets smaller and "more oval, wider than higher"; (3) "the reticle needs to
+  rotate to face the camera ... a perfect circle no matter which way I look" - mkfacecam 1 (game camera) and 0 (eyes): "Neither are
+  perfect"; (4) high reticles: the RB splits from the reticle and stays lower; looking down moves the reticle to the top edge, where it
+  "falls off onto the 2D HUD sheet briefly"; (5) "I can completely flip the camera by moving up and / or down with the stick".
+- LIVE (5): 19:21:48-19:22:36 the stub's base pitch ran to +-160 deg and AKVR's head pitch offset to 85-123 deg = RUNAWAY: the steer
+  is taken from AKVR's head offset, which is composed against the (corrected) base; when the camera clamps own+steer at its pitch
+  limit, the full steer taken back over-corrects past 90 deg, the base flips, the composed head offset becomes garbage, the steer grows.
+  headtick 0 at 19:22:37 (spoken).
+### Next (plan, not built)
+- A (flip / runaway): steer from the RAW headset pitch/yaw relative to the recentre (not AKVR's composed offset); steer limited to
+  +-40 deg; own + steer kept inside the camera's real pitch range (measure it: stick full up / down, rotlog); correction = the steer
+  actually applied after the game's clamp.
+- B (wobble): per-frame recorder for 2 s of nodding: camera pitch before the fix minus the controller's own pitch vs the steer -> if the
+  camera lags (smooths) the aim, correct by the measured leak, not the steer.
+- C (markers tiny / oval / falling to the 2D sheet / RB split): the HUD chooses + sizes markers from the game camera, which is now the
+  corrected (unsteered) one, so a head-found point sits near / past its screen edge. City's MARKERSTEER answer: give the marker
+  reference view the STEERED camera (the head's look). For AKN: which view the Scaleform marker projection uses (hk_Proj / execProject
+  MKR M0) and the per-eye card facing (MKGS) need the steered look; "perfect circle" = card perpendicular to the eye->marker line.
+## BUILD 3AB1F511 HT4 (2026-12-11; installed root + mine, previous 14fea7e6 (= 2D0C6EF2 with headtick default 0) in before-HDRET2)
+- Flip (SOURCE bug): put_in's +-70 clamp set dp = lim - base, which turned the steer into the OPPOSITE direction when the stick had the
+  aim past the limit. Now: steer capped +-45 deg, may only shrink toward 0 to keep own + steer inside +-75; yaw steer capped +-45.
+  hk_fcc: the corrected pitch never passes +-85.
+- Wobble: `headtick fix 2` (default): the view is set back to the controller's OWN aim of this tick (read after take_out) when view -
+  own is within 12 deg of the steer (HS3: camera = aim exactly on foot), else fix 1 (take the steer off; counted "fallback").
+  `htrec N` logs N camera updates: view / own / steer / leak.
+- Markers (plan, existing switch): `headsteer 1` (AKVR CAMRESTORE keeps the head in the camera read-back; HS2: no feedback) - if the
+  game's marker projection reads that cache, reticles are sized / placed / faced from the head's look (City MARKERSTEER).
+- headtick still default 0.
+### TEST PLAN HT4 (JJ headset, one launch, ~6 min; spoken; headtick 0 at once on any spin)
+| # | switch | JJ does | judge |
+|---|---|---|---|
+| G1 | headtick 1 (fix 2), rotlog 1, htrec 180 during a nod | stick still: nod up / down slowly, then look at a ledge | JJ: camera steady (no wobble), reticle pops up; LIVE: leak = steer each frame (or lags), fallback ~0 |
+| G2 | stick full up / down while looking up / down | - | no flip; clamped/s counts; camera pitch stays inside +-85 |
+| G3 | headsteer 1 on top | look up at a high reticle, nod past it, lower the camera with the stick | JJ: reticle round + normal size, RB stays with it, no drop to the flat HUD |
+| G4 | headsteer 0 / 1 (10 s each) | same | JJ "one or two" rounder / bigger |
+| G5 | headtick 2 | look sideways, stick forward | side points; walks where he looks; no sideways wobble |
+| G6 | best set | Batmobile in / out (last) | no pop; not on foot/s while driving |
+Outcomes G1: steady -> G2..G6. Wobble remains + HTREC leak lags the steer -> `headtick fix 1` A/B (8 s each) to tell which wobbles
+less, next build filters by the measured lag. Wobble + fallback counts climbing -> the camera is off the aim (special camera): note the
+place, G3 next. Flip in G2 -> headtick 0, HTREC lines kept. G3 no change -> the HUD projects from another camera: capmk + hddump 1,
+next build finds the marker projection's view (execProject / FSceneView::Project).
+### HT4 RESULTS (2026-12-11 19:31-19:40, HEADSET; log akvr_native/re/akn_log_HT4.txt)
+- htrec: the camera's leak = the steer exactly, fallback 0 -> the rotation fix is exact (LIVE).
+- JJ (head tick 1): "the camera is lifting up at an angle as I look up [with the head]" = the boom POSITION, not the rotation.
+- JJ: reticles "still shrinking and squashing when they get near the top edge, and they still pop off onto the 2D HUD sheet".
+  His panel recordings: 193715/193718 (drop), 193736/193740 (squash). hudrec: the game laid marker 0 out at y 0.31 while the
+  eyes saw it at 0.86-1.06 (past the eye's top edge); missReach burst (9 in one frame) as it crossed = the drop. mk_left 193736:
+  reticle 134 x 227 px (0.59 as tall as wide); 193715/718: RB about 650 px BELOW the reticle (the split JJ saw).
+- Cause (SOURCE): the game lays markers out from the head-free camera (MARKERBASE answers Canvas.Project from g_mkVbase), so a
+  target picked by the head sits near / past the game's screen edge: the game's own edge shrink / pin + our card fit, which copied
+  the flat game's off-centre stretch (height cos, width cos^2 ... of the angle from centre) onto the card.
+- headsteer 1 A/B: ambiguous (own yaw jumped per second; JJ unsure), switched off.
+
+### BUILD ABFF4800 HT5 (2026-12-11 20:21; installed root + mine, previous 3AB1F511 backed up)
+- HUDSTEER (probe.cpp mk_build, City MARKERSTEER): g_mkVhud = head-free camera turned by the steer HEADTICK put into the aim;
+  used for the Canvas.Project answers (RA 0x86DC0D) and the pair's marker reference view (bvp). Lighting / gloss / sprites keep
+  g_mkVbase. "hudsteer 0|1|2" (default 1; 2 = head pitch reversed, sign test). Only active while headtick 1/2 steers.
+- MKROUND: card size = the game's centre-of-view size at that distance, equal both ways (perfect circle facing the viewer);
+  "mkround 0|1|2" (default 1 = face the game camera's position; 2 = face the eyes; 0 = old fit).
+- BOOMHOLD (head_tick.inl): every on-foot camera update learns the camera's offset from Batman (yaw-local, 3 deg pitch bins, by
+  the pitch the camera was really built with); the fix moves the camera by boom(own pitch) - boom(built pitch). "headtick pos
+  0|1|2" (2 default = learnt boom, orbit until known; 1 = orbit; 0 = rotation only), "headtick pos reset".
+- Log: "BOOMHOLD pos ..: camera moved by the learnt boom/s, samples/s, pitch bins known | HUDSTEER: marker views turned/s | MKROUND".
+- headtick stays default 0 (OFF).
+
+## TEST PLAN HT5 (JJ drives, on foot outdoors with grapple points above; I send command.txt, one command per tick)
+| # | command | JJ does | judge |
+|---|---|---|---|
+| 0 | (none, headtick 0) | stick the camera up/down a few times (teaches the boom bins) | log: bins known rising |
+| 1 | headtick 1 | look up and down WITH THE HEAD at grapple points | camera does not lift; reticle round, steady size near the top, no flat-sheet drop, RB beside it |
+| 2 | (same) | head looking up, push the STICK fully up then down | no flip; reticle stays round |
+| 3 | mkround 2, then mkround 1 | head still, then turn head | pick the rounder / steadier (one or two) |
+| 4 | headtick 2 (crash-free, yaw too) | look left/right with the head | reticle follows; Batman walks where you look (City option) |
+Outcomes of test 1 and the next switch in the SAME launch:
+- camera still lifts -> "headtick pos 1" (orbit) vs "headtick pos 0"; htrec 40 shows "boom" lines? none = bins unknown -> stick sweep, repeat.
+- reticles land at wrong places / move opposite the head -> "hudsteer 2" (sign); still wrong -> "hudsteer 0" (back to HT4 look).
+- reticle oval -> "mkround 2"; still oval -> capture + "mkround 0" for comparison.
+- still drops to the flat sheet -> panel record + MKMISS line; "mkr wide 1" vs 1.6 comparison.
+- RB still apart -> panel record (RB owner), compare hudsteer 0/1.
+
+### HT5 RESULTS (2026-12-12 19:29-19:43, HEADSET, build ABFF4800)
+- HUDSTEER + MKROUND: JJ "they seem to be facing the camera properly"; with headtick 1 only up/down picks work -> headtick 2 (yaw too)
+  "looks good so far". MKROUND A/B: JJ chose 2 (face the eyes) after a mix-up -> make 2 the default.
+- Camera position: pos 2 (learnt boom) "bounces" (htrec: table diffs of 1-7 units jitter frame to frame, bins learnt while Batman
+  moves); pos 1 (orbit) "moves up a little as you look up, returns at centre, and up a bit as you look down" = a U (error ~ steer^2:
+  the boom's distance changes with pitch, the orbit keeps it fixed). Next: a smooth fit (distance + height vs pitch, heavy smoothing,
+  learnt only while Batman stands still) or a quadratic correction on the orbit.
+- RB: "attached sometimes, detached other times". Panel recordings 194145/148 (detached), 194159/202 (attached), census in akn/mkr.
+  Lead: small pieces d10/d11 (vs fd60f2d7, owner -1) sit at the SAME layout point (-0.005 / 0.009, 0.201) in every frame while
+  the reticle's point moves (0.00,0.25 / -0.11,0.03 / 0.01,0.09) - if that is RB, the game places it from a point our HUDSTEER
+  answer does not reach (another projection path). To confirm: identify the RB draw (HD RB slot / glyph shader) in the census.
+
+### BUILD 8DF5870D HT6 (2026-12-12; installed root + mine; previous ABFF4800 backed up)
+JJ HT5: "You're not smoothing out a broken camera, are you? I don't want it to move at all when I'm moving my head up and down."
+= root cause, not a correction: the head must reach ONLY the grapple search, never the camera (HT1-3: both run in the tick before
+UpdateCamera, so the window has to be the search FUNCTION).
+- HTWATCH "htwatch <s>": hardware read/write watch on the aim (PC +0xD0 / +0xD4), every thread, auto-off; logs each code site with
+  its function start, thread, inside/outside UpdateCamera, and the exe return addresses (+ their function starts) on its stack.
+- HTWIN "htwin <hex>": wraps the exe function containing that address (unwind table -> start; up to 6, live; "htwin off").
+  Machine-code thunk: saves rcx/rdx/r8/r9/xmm0-3, head in, original runs with the caller's stack untouched (return address swapped),
+  head out, original rax/xmm0 returned. Unit-tested standalone (scratchpad thk/t.cpp: 8-arg double/float + 5-arg int64 calls equal,
+  pre/post 2/2, depth 0). "headtick 5" = up/down, "headtick 6" = + left/right, ONLY inside the wrapped functions (no steer after
+  UpdateCamera, no camera fix). HUDSTEER uses the last window steer.
+- BOOMFIT (fallback only): smooth cubic of the camera offset vs pitch, learnt while Batman stands still ("headtick pos 2"; 3 = always).
+- MKROUND default 2 (JJ HT5 choice: face the eyes).
+
+## TEST PLAN HT6 (JJ drives: on foot, outdoors, grapple points above and to the sides; command.txt one per tick)
+| # | command | JJ does | judge |
+|---|---|---|---|
+| 1 | headtick 2, then htwatch 8 | look up/down and left/right WITH THE HEAD at grapple points, 8 s | log: aim sites OUTSIDE the camera update + their functions |
+| 2 | headtick 6 + htwin <best candidate> | same | reticles pop up where the head looks (game picks) AND the camera does not move with the head |
+| 3 | htwin <next candidates> (htwin off between) | same | first candidate that picks without moving the camera = the search |
+| 4 | (winner) | grapple to a head-picked point (RB) | Batman grapples to the point looked at |
+| 5 | RB check | look around | RB with the reticle? panel record if not |
+Outcomes of test 1 and the next step in the SAME launch:
+- sites outside UpdateCamera found -> rank by: game thread, called once per frame, stack holds a function also on the camera's path
+  (shared tick) -> htwin each in turn (test 2/3); reticle check after each.
+- only sites inside UpdateCamera -> the pick reads a copy: htwatch again during a jump/glide, and "htwin" on the outer stack
+  functions (the tick children 0x140AA9960 calls) one at a time.
+- a candidate wraps but the camera still moves -> it reads the aim for the camera too: htwin a deeper function from its stack.
+- crash on htwin (thunk) -> relaunch, headtick 2 (HT5 behaviour) remains; tested standalone so unlikely.
+
+### BUILD DF5D876E HT6b (2026-12-12; replaces the HT6 plan - JJ: no more data-gathering tests for him)
+STATIC (exe native table 0x143034990..): ARGrappleGun execUpdateGrappleGunTarget 0x14050E0A0 (-> vtable +0x9F8),
+execFindGrapplePointMultipleConesNative 0x140564F90 (-> vtable +0x9E8); names found as "ARGrappleGunexec..." strings, table
+entry {name, fn}. Camera cached view (FillCameraCache 0x140129720): cam +0x574 location, +0x580 pitch, +0x584 yaw, +0x58C fov.
+- "htwin grapple" wraps both script entries; "htwin cam 0|1|2" = head into the aim / aim + cached view / cached view only,
+  inside the window. First call of each window logs the object's +0x9E8 / +0x9F8 functions (to wrap them directly).
+- Thunk now passes (return address, this, window index); unit test re-run: self/idx correct, results equal, depth 0.
+
+## TEST PLAN HT6b (JJ: on foot outdoors, grapple points above and to the sides; looks around WITH THE HEAD as normal play)
+| # | command | judge |
+|---|---|---|
+| 1 | headtick 6, htwin grapple | log "HTWIN windows 2, head put in/s > 0"; JJ: reticles pop where he looks? camera still? |
+| 2 | (per outcome below) | |
+| 3 | grapple (RB) to a head-picked point | Batman goes there |
+Outcomes of test 1 and the next switch in the SAME launch:
+- pops + camera still -> done; test 3; RB check.
+- head put in/s > 0 but no pops -> the search reads the camera's view: "htwin cam 1", then "htwin cam 2".
+- head put in/s = 0 (the C++ calls the class functions directly) -> silently "htwatch 5" while JJ keeps looking (no extra action), then
+  "htwin <function from the watch>"; also the +0x9E8/+0x9F8 functions if logged.
+- camera moves with the head -> "htwin off", headtick 0; read which window ran inside UpdateCamera (htwatch 5 silent).
+- crash -> relaunch; headtick stays off by default.
+- BUILD 7A78C338 (2026-12-12, installed): JJ "turn it on by default" - headtick 6 + the two grapple windows installed at start
+  (prologues checked; mismatch -> head steering off with a log line). Live switches unchanged (headtick 0 = off, htwin cam 0|1|2).
+
+### HT6b RESULTS (2026-12-12 20:04-20:17, HEADSET, build 7A78C338)
+- The script entries 0x14050E0A0 / 0x140564F90 are NOT called (head put in/s 0) -> no pick, reticles not spinning (JJ).
+- htwatch 5 (silent): 21 aim sites, all game thread. Window on 0x140513730 (the grapple gun's per-frame tick; object = the gun):
+  picks follow the head, but the camera moved + "adds extra pitch" (it runs camera code: site fn 0x1401220D0 under it).
+- The gun's class functions (logged at the first call): UpdateGrappleGunTarget impl 0x14011A260 (called ~88/s from 0x14022C0DE),
+  FindGrapplePointMultipleCones impl 0x140112DD0. Windows on these two: picks follow the head, camera still (JJ: "the camera
+  appears to be staying still") = THE ROUTE. Make these the defaults (replace the script entries).
+- Open (JJ): (1) some points found only with the stick - log: the steer hit the 45 deg cap ("pitch clamped/s 43" at 45.0) -> raise
+  the cap (camera no longer sees the head); "htwin cam 1" (cached view too) did NOT help. (2) reticles already full size when they
+  come into view - JJ wants the game's grow-in as in the flat game (MKROUND centre size hides the game's edge scaling?). (3) RB not
+  attached. (4) the game's off-screen indicator (reticle pinned to the top edge when a point is above) sits at the very top of the
+  headset view, only peripheral - pull edge-pinned markers inside the comfortable view.
+
+## BUILD 962F95DB HT7 (2026-12-12, installed root + mine, md5 verified; 7A78C338 backed up to akvr/diagnostics/before-HDRET2-20261211)
+- Grapple search windows on the class impls 0x14011A260 (UpdateGrappleGunTarget) + 0x140112DD0 (FindGrapplePointMultipleCones), sig-checked, on by default.
+- Head steer limits inside the window: pitch +-85 (`headtick lim P Y`), yaw +-150 (was 45/45 because put_in ran with g_mode 1/2; fixed by g_inWinPut).
+- PINPULL: edge pointer ray pulled in to 0.62 of the rim (`mkpinpull f`).
+- RBGLUE (default on, `rbglue 0|1`, `rbglue reach f` 0.06): unowned text piece (kVsTxt) goes to the marker whose DRAWN box (MKDRAWN) is nearest; it does not grow that box. Status: "RBGLUE: text glued/s, moved".
+- Grow-in: no new code; live A/B with `mkr wide 1.0|1.2|1.6` and `mkround 0|2`.
+
+## TEST PLAN HT7 (JJ drives, one launch; all live switches, cues spoken)
+| # | switch | proves | judge |
+|---|---|---|---|
+| 1 | defaults | head finds points to the sides/up; RB attached | JJ; status "head put in/s" > 0, "RBGLUE glued/s" > 0 |
+| 2 | `rbglue 0` then `rbglue 1` (8 s each) | RBGLUE is the fix | JJ: which one keeps RB on its reticle |
+| 3 | `mkpinpull 0.45` / `0.62` / `0.8` | edge pointer in view | JJ picks |
+| 4 | `mkr wide 1.0` / `1.2` / `1.6` | grow-in as points enter view | JJ picks the one that grows like flat |
+| 5 | `mkround 0` vs `2` | grow-in blocked by the face-eyes size | JJ |
+Outcomes: 1 no points found with head -> `headtick lim 85 150` check log "head put in/s"; if 0 -> `htwin grapple` re-add, read "could NOT". 2 both detached -> `rbglue reach 0.12`; glued/s 0 -> text is owned, not unowned: switch to recording owner ids (static log only). 4 none grows -> try 5; 5 also none -> grow-in comes from the 2D sheet scale, next build reads it (no JJ test).
+
+### HT7 RESULTS (2026-12-12, HEADSET, JJ)
+- `htwin cam 1`: camera stays flat, edge arrow now visible (PINPULL ok). Head still finds only ONE point; the others appear only with the stick.
+- `headtick 2` (old whole-aim mode): camera spun out of control -> back to 6 at once. Not usable any more.
+- Grow-in A/B (mkr wide 1.0/1.3/1.6) run; JJ: grow-in is low priority, head finding comes first.
+- RBGLUE glued/s 0 all session = never engaged (RB pieces are not "unowned" in byOwn mode).
+- Game closed 20:32 before `htwin 140218b80` arrived (command file cleared).
+- STATIC finding (root cause): the HT6 windows 0x14011A260 / 0x140112DD0 are the CONTROLLER's vtable +0x9F8/+0x9E8 (rotation input
+  code, pitch clamps +0x81C/+0x820), not the gun's. The gun (vtable 0x141D61CB0) +0x9F8 = 0x140218B80 = the real UpdateGrappleGunTarget:
+  builds search cones (0x4C stride) from camera +0x7B8 rotation (int) and +0x7D8 location, calls +0x9E8 = 0x14020D0E0 (multi-cone search);
+  +0xA10 = 0x1403E8C90 picks from the candidate list (+0xC00 count, +0xE04 array, "-= Grapple Checks =-").
+
+## BUILD 478CC908 GUNVIEW (2026-12-12, installed root + mine, md5 verified; 962F95DB backed up)
+- Third window on 0x140218B80 (sig-checked, default on); inside it the head goes into camera +0x7B8/+0x7BC, restored on return if unchanged.
+  `htwin gunview 0|1`. Status: "GUNVIEW 1: search cones turned/s" (should be ~frame rate when a head offset exists).
+- RBGLUE mode 2 (`rbglue 2`): every RB text piece to the nearest drawn reticle box, whatever its owner.
+
+## TEST PLAN GUNVIEW (one launch, JJ drives)
+| # | switch | proves | judge |
+|---|---|---|---|
+| 1 | defaults | head finds ALL points, camera flat | JJ; "search cones turned/s" > 0 |
+| 2 | `htwin gunview 0` then `1` (8 s each) | GUNVIEW is what finds them | JJ: points with head only in 1 |
+| 3 | `rbglue 2`, then `rbglue 1` | RB attached | JJ; "text glued/s" > 0 in 2 |
+Outcomes: 1 all found -> T2 confirm, then T3. 1 cones/s 0 -> log "could NOT be matched"/window first call; fall back to `htwin 14020d0e0` (multi-cone search) live.
+1 cones/s > 0 but still only stick -> the candidates are also screen-gated: next `htwin cam 1` on top (cache view), then static RE of 0x14020D0E0.
+1 camera moves -> `htwin gunview 0` at once (camera +0x7B8 is the render rotation) and next build writes a copy instead.
+3 RB still off in 2 -> RB is drawn before its reticle (box empty): next build uses last frame's boxes.
+
+### GUNVIEW RESULTS (2026-12-12, HEADSET, JJ)
+- GUNVIEW: "working much better" - head finds the points (search cones turned/s ~55-63).
+- RBGLUE 1 never engages (0/s); `rbglue 2` engages (~500-630/s, ~290/s moved) and RB stays on - "looking great".
+- New: existing reticles bounce slightly (vertical) each time head-found reticles pop on/off. `rbglue 1`: still bounces. `mkr unkreach 0.05`:
+  no change (restored 0.12). `htwin gunview 0` + stick only: NO bounce. -> caused by head steering (suspect: the HT6 controller windows feed
+  the head into the rotation / aim-assist code; or the aim offset inside the gun window).
+
+## BUILD 9C537077 CTLWIN (2026-12-12, installed root + mine, md5 verified; 478CC908 backed up): rbglue default 2; `htwin ctl 0|1` (default 0 = controller windows pass through);
+`htwin gunview 2` = head into the search cones only, aim untouched.
+## TEST PLAN CTLWIN
+| # | switch | proves | judge |
+|---|---|---|---|
+| 1 | defaults (ctl 0, gunview 1) | bounce gone, points still found | JJ |
+| 2 | `htwin ctl 1` (8 s) then `htwin ctl 0` | controller windows cause the bounce | JJ: bounce only in ctl 1 |
+| 3 | `htwin gunview 2` vs `1` | aim offset in the gun window causes it | JJ |
+Outcomes: T1 no bounce + found -> T2 confirm, done. T1 bounce -> T3 (gunview 2). T3 still bounces -> it is the target change itself (aim-assist camera
+drag toward an off-centre target, EnableCameraDrag in 0x140108AE0): next build blocks the drag while the target is head-found. T1 points lost -> `htwin ctl 1`.
+
+### CTLWIN RESULTS (2026-12-12, HEADSET, JJ): points found, RB attached (rbglue 2 default), but existing reticles still bounce at every
+target appear / move / disappear with ctl 0 AND with `htwin gunview 2`. JJ: stop guessing. (ctl / gunview 2 were untraced guesses.)
+Census recording was blocked (JJ's no-data-tests rule) -> static only.
+- Facts: no bounce with the head search off (gunview 0, stick). Bounce needs the camera turned inside 0x140218B80. STATIC: that function
+  derives more than the cones from camera +0x7B8: the free-aim target point (+0xA1C via FUN_1401B4F80 +0x990 from the camera direction,
+  when no point is found) and the 0x235 dot test. Not proven which of these feeds the HUD; mode 3 removes ALL of them by design.
+
+## BUILD DD5BB238 CONEVIEW (2026-12-12, installed root + mine, md5 verified; 9C537077 backed up)
+- GUNVIEW 3 (default): camera and aim untouched; window on the multi-cone search 0x14020D0E0 (gun vtable +0x9E8, nested in the gun update);
+  cones whose int rotation == camera +0x7B8/+0x7BC get the head added (the caller's local array). Thunk now passes the original rdx as
+  win_pre's 4th argument. Status: "cones turned/s". `htwin gunview 1` = previous (camera-turn) mode.
+## TEST PLAN CONEVIEW
+| # | switch | judge |
+|---|---|---|
+| 1 | defaults | points found with head; no bounce; RB attached; "cones turned/s" > 0 |
+| 2 | `htwin gunview 1` 8 s, back to 3 | bounce only in 1 (proves the camera-derived side effects were the cause) |
+Outcomes: T1 found + no bounce -> T2 to confirm. T1 cones/s 0 -> `htwin gunview 1` (back to working), log "could NOT". T1 cones/s > 0 but points
+not found -> the search also gates by the camera elsewhere: `htwin gunview 1`; next RE inside 0x14020D0E0. T1 still bounces -> not the camera
+side effects: the bounce comes from HUD placement for head-found targets -> static RE of the HUD path (no JJ data test).
+
+### CONEVIEW RESULTS (2026-12-12, HEADSET, JJ): points found with head (cones turned ~155/s, camera turned 0), RB attached, still bounces;
+JJ: the shown reticles bounce TOWARD the reticle that appears / moves / disappears (any direction, not only vertical).
+- LIVE (this session's log, no new test): MKR7 BIND per second - owner's own world point missing up to 48/s, re-tied to the NEAREST other
+  point up to 14/s; MKRFLICK owners 203/204 "point changes" 2-5/s. Mechanism: a reticle whose point is missing for a frame is drawn on
+  ANOTHER marker's card (nearest) = a jump toward it. Fits JJ's direction description. (Why the point goes missing: not yet traced.)
+- Camera side effects ruled out as the cause (mode 3 touches no camera and still bounces).
+
+## BUILD 6DD7BD40 BIND2 (installed root + mine, md5 verified; DD5BB238 backed up; session log saved re/akn_log_CONEVIEW.txt): `mkr bind 2` default - an owner with a point in the last 30 HUD frames never takes another; missing
+own point = left out this frame (mkr_leave_out). Status "bind 2: left out instead of moved/s". `mkr bind 1` = old.
+## TEST PLAN BIND2
+| # | switch | judge |
+|---|---|---|
+| 1 | defaults | no bounce toward appearing reticles; watch for blinks |
+| 2 | `mkr bind 1` 8 s then `mkr bind 2` | bounce only in 1 |
+Outcomes: T1 clean -> T2 confirm. T1 blinks instead -> the missing-point frames are now visible: next trace why the point goes missing
+(MKOFFVIEW "no drawn widget to anchor" 87/s and "behind the game camera" 15/s are the candidates - read from the saved log
+akvr_native/re/akn_log_CONEVIEW.txt, no JJ test). T1 still bounces -> the bounce is not owner re-tying: `mkr bind 1` back.
+
+### BIND2 RESULTS (2026-12-12, HEADSET, JJ "still popping"): bind 2 = left out 15-94/s (owner's point gone 15-94/s) -> blinking. Back to
+`mkr bind 1` live. So re-tying was a symptom: the owner's point goes MISSING far too often.
+- LIVE (MKJUMP, consecutive HUD frames): the SAME world point's Canvas.Project answer R jumps hugely frame to frame (W -32789 -107757 1410:
+  R x 1.02 -> 1.98 -> 7.72; W -13244 ... R y 1.15 -> -4.57 -> back) = the STEERED layout view (HUDSTEER g_mkVhud) is not steady per frame
+  while head-found reticles show. Off-layout R -> marker skipped (MKOFFVIEW) -> owner's point gone -> rebind (bind 1) / blink (bind 2).
+- OPEN, next (static, no JJ test): why g_mkVhud swings - is "now / before" a consecutive pair; is mk_build run more than once per frame
+  with different steers; does hud_steer's g_lastP/g_lastY (set in put_in inside the cone window, ~2 calls per frame) differ per call
+  (clamp lo/hi depends on the aim pitch at that moment); is R from a frame whose steer differs from the frame the pieces were drawn in.
+
+## ROOT CAUSE (STATIC from logs, 2026-12-12) + BUILD 3DF41832 HUDPUB (installed root + mine, md5 verified; 6DD7BD40 backed up)
+- Logs, MKJUMP consecutive HUD frames, same world point: R flips to the MIRRORED spot and back ((0.878 0.732) -> (-0.670 -0.733) ->
+  (0.878 0.732)) = projected through a view with the point BEHIND it (the un-steered camera while the head looks far off).
+  Mirrored pairs: sessions WITHOUT head steering (run_2026-12-10_mkr0s*, 794 pairs) 0; every head-steer session (HS2 44, HT2 19, HT4 6,
+  HT5 24, CONEVIEW 19, BIND2 34). A mirrored R -> off layout -> marker dropped that frame -> its owner's point "gone" -> rebound to the
+  nearest other point (bind 1 = jump toward it) or left out (bind 2 = blink). Matches every JJ report today.
+- Two code paths produce an un-steered answer: mk_build wrote g_mkVhud in two steps (base copy, then steer) while Canvas.Project could
+  read it (another thread), or a view whose mk_build failed (g_mkBaseOk 0) let the game's own projection through.
+- HUDPUB: steered view built locally, published whole with the game projection under a lock; Canvas.Project answers from the last
+  published pair (< 250 ms). `hudpub 0` = old path (A/B). Status "HUDPUB: published/s | would-have-been game's own/s | other thread/s".
+  Defaults: gunview 3, rbglue 2, mkr bind 1.
+## TEST PLAN HUDPUB
+| # | switch | judge |
+|---|---|---|
+| 1 | defaults | no bounce / no blink while head finds points; RB attached |
+| 2 | `hudpub 0` 8 s then `hudpub 1` | bounce only in 0 |
+Passive check (log only): mirrored MKJUMP pairs with hudpub 1 should be 0; the HUDPUB counters say which path it was.
+Outcomes: T1 clean -> T2 confirm. T1 still bounces + mirrored pairs 0 -> a remaining non-mirror jump: compare MKJUMP deltas (script) and
+`mkr bind 2` live. T1 still bounces + mirrored pairs > 0 -> a third un-steered source (other Project caller / second view): read PROJ ra list.
+
+### HUDPUB RESULTS (2026-12-12, HEADSET, JJ "still bouncing"): HUDPUB counters game's-own 0/s, other-thread 0/s, stale 0/s = neither
+suspected path ever fired (hypothesis WRONG); mirrored MKJUMP pairs still 11/454; on-layout points still jump up to ~1 per HUD frame.
+So the STEERED view itself swings. Log saved re/akn_log_HUDPUB.txt.
+## BUILD 701C170A STEERREC (installed root + mine, md5 verified; 3DF41832 backed up). JJ allowed one passive 20 s recording.
+`steerrec 1600` -> akn\steerrec_<time>.csv: P rows (each put_in: head yaw/pitch read, aim pitch, steer after clamp), B rows (each
+mk_build: steer used for the HUD view, base pitch/yaw), H rows (each HUD frame: W/R points, markers placed, g_mkC).
+Plan: JJ looks around with his head as before; 1 command; analysis offline (does the steer jump? does it differ between P and B? do the
+H points jump with the steer or without it?).
+
+### STEERREC RESULTS (2026-12-12, passive, JJ OK'd): re/steerrec/steerrec_212051.csv (head, gunview 3) + _212119.csv (stick, gunview 0).
+- Head recording: the HUD answers R are SMOOTH (on-screen point steps median 0.003, p95 0.016, max 0.196 / HUD frame) - the MKJUMP "swings"
+  were not the bounce. Points on screen vs placed: placed >= on-screen almost every frame. The steer itself steps 0.24 deg median.
+- Log during it: MKMISS "marked marker pieces left on the flat sheet - out of reach" 70-160/s the whole time = JJ's "reticle falling off
+  its 3D position"; MKR7 BIND re-ties 2-14/s. `mkr bind 0` vs 1 live: JJ "None" (no difference). JJ: no more guessed switches.
+- Layout map (xf) is read from the movie's own matrices each frame (akvr earlyres.cpp TARGETSCALE / MAPROOT) - not fitted.
+## BUILD FF2342FA PLACEREC (installed root + mine, md5 verified; 701C170A backed up): STEERREC gains Q rows - per marker piece: owner, sheet point, marker chosen + why (K kept, R lost
+-> re-tied, N first pick, X none, S same frame, - nearest path), lost distances, routed, and its left-eye NDC through that marker's map.
+Plan: one passive 20 s head look-around (`steerrec 1600`); offline: track an existing reticle's left-eye position frame to frame, find
+the frames where it jumps / falls flat, read which input changed (marker index, why, W, C, sheet point).
+Launch plan: T1 `steerrec 1600` head look-around (20 s). If the file has Q rows -> T2 `steerrec 1600` again, JJ aiming at the spot where a
+reticle falls flat (more samples). If no Q rows / file fails -> `mkr census 1200` in the same launch (pieces with owners, older recorder).
+
+### PLACEREC RESULTS (2026-12-12, recordings re/steerrec/steerrec_212913.csv (look-around) + _212941.csv (where reticles drop); LIVE HEADSET data, analysed offline)
+- **Bounce = MKCONT hold (proven in data + code).** A grapple point that blinks out and back counts as a "new" point; MKCONT held it 3
+  HUD frames and meanwhile replaced the WHOLE point list with the last accepted one (probe.cpp mk_eye_frame) = every reticle's layout spot R
+  frozen 2 frames while the game kept drawing them where the camera now put them -> offset grows, snaps back on release. Same-point reticle
+  jumps > 0.05 eye NDC: rec1 91 of 92 on held/release frames (591+290 steps) vs 1 in 7723 normal steps; rec2 32 of 33. Held runs: 63 / 69 per
+  1600 HUD frames (head-found points blink far more than stick-found ones = why gunview 0 + stick did not bounce).
+- **"Different, wrong 3D position for some frames" (JJ) = edge route at |R| > 1.2.** rec1 seq 3688-3696: a point at layout x 1.201 drawn by the
+  game at sheet 0.718 = exactly R's own spot (not clamped), but crossing 1.2 sent it through MKOFFVIEW/MKPIN2: R = the group's spot, W = the
+  PINPULL ray at the object's distance (-38924 -125779 4714 instead of -32617 -133680 3454) -> left-eye x 2.43 <-> 0.92 each crossing.
+- Other marker switches: list order changes only (same world point kept, why K) = harmless. RB glue jumps = the game moving its RB prompt.
+### BUILD CONTLIVE/EDGETRUE (2026-12-12)
+- `mkcont live 1` (default): a held frame keeps known points with THIS frame's values, holds back only the new point (its pieces still left out
+  by HELDDROP until confirmed). `mkcont live 0` = old freeze.
+- `mkedgetrue 1` (default): an off-layout point whose marker group the game drew at R's own sheet spot (mkr_group_at, 0.03) stays a normal
+  marker. `mkedgetrue 0` = old edge route at 1.2.
+- Log: "CONTLIVE %d: held frames with known points kept live/s | EDGETRUE %d: past-edge points the game drew in place, kept normal/s".
+## TEST PLAN CL1 (one launch, JJ drives, look-around where the reticles popped)
+| # | switch | proves | judge |
+|---|---|---|---|
+| 1 | defaults (live 1, edgetrue 1) | bounce + wrong-spot gone | JJ; log CONTLIVE count > 0 (trigger fired) |
+| 2 | `mkcont live 0` ~15 s, then `mkcont live 1` | A/B: bounce comes back with 0 = cause confirmed | JJ names which one bounced |
+| 3 | `mkedgetrue 0` ~15 s at the right-hand reticle, then 1 | A/B for the wrong-spot jumps | JJ; EDGETRUE count |
+Follow-ups: T1 still bounces -> `steerrec 1600` recording at once (same analysis, q3.py) + `mkcont 0` (no hold at all) as the next A/B;
+T1 clean -> T2/T3 A/B, then `steerrec 1600` soak to show zero held-frame jumps.
+### CL1 RESULTS (2026-12-12, HEADSET JJ + steerrec_213717.csv)
+- Bounce GONE (JJ). Held/release-frame jumps 2 of 13 steps (was 91 of 881). CONTLIVE fires (0-15/s).
+- Still "flicker onto a different 3D position" (JJ). Data: 10 switches to the made-up pin point in 18 s, runs of 1-3 frames, all during FAST
+  turns where the game drew the reticle in place (piece = R's sheet spot) - EDGETRUE compared THIS frame's R with LAST frame's drawn group
+  (moved ~0.1 per frame, reach 0.03) -> missed -> pin route. Fix EDGETRUE2 (`mkedgetrue 2`, default): compare with the point's own R of last
+  HUD frame (g_epPrev, saved at MKJUMP). `mkedgetrue 1` = CL1 behaviour.
+- Also seen (not yet explained, rec 6034-6038): an owner flipping between marker 0 (R y -2.0) and 1 (R x 3.7) both off-layout.
+## TEST PLAN CL2: T1 defaults look around fast | outcomes: clean -> `mkedgetrue 1` A/B 15 s then 2; still flickers -> `steerrec 1600` at once
+  + `mkoffview 1` (no pin route at all) as next A/B.
+### CL2 RESULTS (2026-12-12, HEADSET JJ + steerrec_225554/225645, census re/drawown_2026-12-12/census_230024.csv)
+- EDGETRUE2 cut switches to the made-up edge point ~209 -> 15 frames, but JJ: still flickers; `mkoffview 1` (no edge route) A/B: still
+  flickers -> edge route NOT the cause (JJ: "wrong tree"). Circle AND RB text flicker (JJ).
+- Out-and-back jump census per piece (q4.py): dominant = shader f7872d0d (VS 05154232 batch) pieces with owner -1 -> each piece took its
+  OWN nearest point; three grapple points sit 0.03 apart on the sheet, so arms of one circle went to a neighbour's point (thousands of
+  units away) and swapped as points moved.
+- Owner lookup resolved 0 of ~1150 pieces/s; census O rows: every 05154232 reticle draw kind 4 (complex-mesh 0x124D2D0) "nobundle";
+  CXOWN "no list" ~1100/s = MKR-11f's listless layer class (vtable 0x2CC47A0).
+- RE (STATIC, Ghidra): FUN_14127AC40 makes a 0xA8 mesh bundle (vtable 0x142CCF5F0; FUN_14127A820) and its layer at bundle+0x48
+  (FUN_1411DA280, vtable 0x142CC47A0). Entries: bundle+0x10 array / +0x18 count; entry+0x12 slot, entry+0x28 bundle, linked via +8
+  (FUN_14127BB00 / A1C0 / BAA0) = the same BundleEntry type as text bundles -> owner_entries works on it.
+### BUILD CA549504 CXBUNDLE (installed root + mine, md5 verified; FAC44CCF backed up)
+- `mkr cxbundle 1` (default): owner_layer reads a listless layer's entries from its mesh bundle (layer-0x48, both vtables checked).
+  Log "CXBUNDLE %d: grapple reticle layers read through their mesh bundle/s"; CXOWN "with an owner/s" should rise, "no list/s" fall.
+- `mkdrawtie 0|1` (default 0 now): data-only fallback (pieces of a draw near its first piece share its point) - kept as a switch only.
+## TEST PLAN CL3 (JJ drives, same spot)
+| # | switch | proves | judge |
+|---|---|---|---|
+| 1 | defaults | reticle pieces get owners 2xx | log CXBUNDLE > 0, CXOWN no list ~0, MKRFLICK lists the reticle owners; JJ: no flicker |
+| 2 | `mkr cxbundle 0` 15 s, then 1 | A/B | JJ hears the cue and names which flickers |
+Outcomes T1: (a) owners resolved + JJ clean -> T2 A/B, steerrec soak. (b) owners resolved, still flicker -> `steerrec 1600` + q4.py at once.
+(c) CXBUNDLE 0/s (vtable or offsets wrong live) -> `mkr textre 40` + `mkr textonly 0` dump with the bundle words; `mkdrawtie 1` as the
+interim A/B in the same launch. (d) crash -> restart, `mkr cxbundle 0` first.
+### CL3 RESULTS (2026-12-12, HEADSET JJ "mostly working, the circular part breaks off" + steerrec_230746, census_230748)
+- CXBUNDLE works LIVE: 1633 layers/s read; CXOWN no list 1100/s -> 0; each reticle's 6 pieces one owner + one point (census P column).
+- Remaining: owners 101-104 = the SELECTED reticle (+ RB). seq 6215-6216 / 6222-6223: the game moves it to another grapple point (first
+  piece 0.032 -> 0.177 off the kept point); the new point held back by MKCONT, BIND kept the old one (reach 0.35) -> drawn on the old
+  point's card 2 frames, then 'R' re-tie.
+### BUILD MOVEGUARD (installed on close): `mkr moveguard 1` (default): a first piece that jumps > `mkr movejump` (0.05) past last frame's
+  distance drops its kept point; takes a point within its usual distance, else left out (route 1 hold: never flat). Log "MOVEGUARD".
+## TEST PLAN CL4: T1 defaults at the spot JJ found | clean -> `mkr moveguard 0` 15 s A/B then 1; still breaks -> `steerrec 600` +
+  `mkr rec 3` at once, then `mkcont 0` 15 s (no new-point hold) as the next A/B.
+### CL3b (2026-12-12, JJ: "the circular part of the reticle splitting off to a part lower than the interior"; JJ's F2 capture
+re/drawown_2026-12-12/cap_jj/*c231215*): marker layer mk_left: the selected reticle's arms + RB at one place, its RING far below = the
+ring piece (own owner) on another marker point. Record: 2 points on screen. Same cause as seq 6215: each owner of the selected reticle
+(101 ring / 102 / 103 arms / 104 RB) keeps its old point by BIND while within reach 0.35; with both points still listed a part can stay
+on the old point for good. MOVEGUARD fixed + made persistent (after "left out" the old point stays refused until the new one comes).
+An earlier capture (cap/hud_rgb_ring) showed a soft ring on the FLAT sheet at the screen-centre target: SCRKEEP built but OFF (not
+proven); GLOWLOG (40 lines, passive) logs every glow paste + scratch owner for the next launch.
+### BUILD 740B962A (install on close): MOVEGUARD on (`mkr moveguard 0|1`, `mkr movejump f`), SCRKEEP off (`mkscrkeep 1`), GLOWLOG 40.
+## TEST PLAN CL4 (JJ at the ACE Chemicals tower spot, two grapple points close)
+| # | switch | judge |
+|---|---|---|
+| 1 | defaults; JJ switches the selected point between the two several times | JJ: ring stays with its arms; log MOVEGUARD > 0 |
+| 2 | `mkr moveguard 0` 20 s, then 1 | JJ: split comes back only with 0 |
+Outcomes T1: (a) clean -> T2, then `steerrec 1600` soak. (b) ring still splits -> F2 capture by JJ + `steerrec 600` at once (owner 101 rows),
+then `mkr movejump 0.03` 20 s. (c) reticle blinks out when switching -> `mkr movejump 0.1` 20 s; then T2. (d) crash -> `mkr moveguard 0` first.
+### BUILD D03FD02C (installed root + mine, md5 verified; 740B962A backed up): + CAPREC - JJ's F2 / panel capture (capmk) also starts
+STEERREC 300 frames (per-piece owner, sheet spot, point, why). JJ's three captures 23:12:07/12/15 show the same steady split for 8 s
+(arms + RB at one spot, ring on the second point). JJ: RB splits too at other head angles; any fix must cover RB and the reticle alike
+(MOVEGUARD runs per owner through mkr_group_point = ring 101, centre 102, arms 103, RB 104 alike).
+Plan CL4 unchanged + every JJ capture now carries the explaining recording.
+
+### SPLIT RESULTS (2026-12-12, evidence akvr_native/re/split_2026-12-12/: JJ's F2 captures c232005/13/16/37/41 + their 300-frame steerrecs, 20 s steerrec_232211)
+- LIVE (headset recording, JJ's captures): captures 1-3 = ring + middle piece (owners 101/102) on the OLD point, arms + RB (103/104) on the
+  new one. Their steerrecs: EVERY frame (299/173/1) the ring is BIND-kept ('K') on the old point at d 0.31-0.33 (< g_mkrOwnReach 0.35)
+  while its sheet spot is within 0.002 of the new point. All 6 recordings: the ring is ALWAYS < 0.002 from a point or >= 0.05 (point not
+  listed), never between; 592 frames had an exact point and used another.
+- 20 s recording frames 17870-17915: game moved the selected reticle; arms re-tied at d 0.350, ring 46 frames later. Frames 18066 / 18177
+  ("RB between"): ring + arms left out 2 frames (new point not yet listed) but RB (d 0.040 -> 0.076, under MOVEGUARD's 0.05 jump) stayed
+  kept on the old point = drawn at the new sheet offset from the old point.
+- SOURCE (akvr/src/mkr_tree.inl mkr_subtree): AKVR's tag = instance id x 100 + child -> 101-104 are ONE game marker instance. Our groups were
+  per tag, so each child kept its own point = the root cause of every ring / RB split.
+- Order: instance 1's first drawn piece is the ring in 2952 / 2952 frames.
+### INSTGROUP + EXACT (build 50C66D5A, installed 2026-12-12; backup diagnostics/before-INSTGROUP-20261212 = D03FD02C)
+- mkr_gkey(): groups by instance (tag/100*100, ids 1-63 only); used in mkr_group_point / mkr_group_cur / mkr_leave_out / mkr_flat_guard.
+- EXACT: first piece within g_mkrExactD (0.005) of a point takes it, before BIND; Q-row why 'E'. Log line "INSTGROUP .. EXACT".
+- Commands: `mkr instgroup 0|1`, `mkr exact 0|1`, `mkr exactd f`. Both on by default.
+- STATIC replay of all 6 recordings with the rule: 26712 instance-1 pieces, 0 off their normal offset (< 0.06); 84 frames whole reticle
+  left out (2-frame gaps, RB included).
+## TEST PLAN INST1 (JJ drives; I send command.txt + spoken cues + recordings)
+| # | command / switch | what it proves | how to judge |
+|---|---|---|---|
+| 1 | defaults; JJ looks around grapple points + moves the selection between two adjacent points; `steerrec 1800` | fix holds live | no Q row of a 1xx piece > 0.06 from the chosen point; JJ: no split, no RB between |
+| 2 | `mkr instgroup 0` + `mkr exact 0` (cue "old rule"), 10 s, then both 1 (cue "new rule") | the switch is the cause | split / RB-between returns with the old rule at the same spot, gone with the new |
+| 2b (if 1 fails) | `mkr census 300` + steerrec at the split | which route places the far piece (glue G, scratch path) | the far piece's route + why letter |
+| 2c (if reticle blinks) | `mkr exactd 0.01`; then `mkr exact 0` (instgroup only) | blink = the 2-frame left-out gaps | blink goes / stays |
+### INST1 RESULTS (2026-12-12, LIVE headset, evidence akvr_native/re/inst1_2026-12-12/)
+- 50C66D5A INSTGROUP: JJ "primary distance marker sliding away + shrinking". steerrec_233123: instance 2 = FOUR distance markers
+  (201-204, 0.18-0.85 apart, each on its own point) forced onto 201's point. AKVR instance != one marker. `mkr instgroup 0` live:
+  JJ "distance marker fine, reticle splitting again" (EXACT alone: ring right, arms still BIND-kept) = both halves of the cause confirmed.
+### INSTGROUP2 (build 31A63E60, built 2026-12-12, not yet installed)
+- A child joins its instance's point only when the instance was placed by an EXACT piece, the child's first piece is within
+  g_mkrJoinD 0.06 of that point AND that point is the child's nearest; joined in the last 30 frames + instance without point = left out
+  (Q why 'J'); joined pieces why 'I'. Command `mkr joind f`; log "INSTGROUP2 ... parts joined/s, left out with it/s".
+- STATIC replay of all 7 recordings: reticle parts 101-104 join in every frame with a ring point; no distance marker ever joins another
+  marker's point (the 13/62 "202 join" frames = 202 itself the deciding piece, exactly on its own point).
+- Next: TEST PLAN INST1 rows 1-2 with this build (row 2 old rule = `mkr instgroup 0`); also watch the primary distance marker.
+### INST2 RESULTS (2026-12-12, LIVE headset 31A63E60, evidence akvr_native/re/inst2_2026-12-12/, JJ: "still happening" + "green box from the compass split off")
+- steerrec_233631 4285-4306: the selected reticle's point -17979 is in the (post-filter) list only every other few frames (n 5/4/5/4),
+  always FIRST when present. Frames without it: instance decided by K/N (0.33-0.35, old point), parts fall back to their own keep = split.
+  Code: MKCONT (probe.cpp ~2224) drops a missing known point at once and holds its return 3 frames. Raw game list not yet recorded (open).
+- Compass box: steerrec_233123 owner 99 (owned, not a world marker), text shader 5bf3ea04, kind G routed to a point 0.024 behind the
+  compass = RBGLUE mode 2 glues every RB-shader piece. Cause proven by the row.
+### BUILD 74FD6F58 (2026-12-12): GLUEOWN rbglue default 1 (unowned pieces only; `rbglue 2` = old) | JOINOUT (`mkr joinout`, on): a reticle
+  part joined lately is left out whole when the instance has no EXACT point | RAWPTS: H rows add `A w r` (raw chosen buffer) and `O w r`
+  (other buffer) | MKMERGE (`mkmerge 1`, off): add other-buffer points missing from this one.
+## TEST PLAN INST3
+| # | command | proves | judge |
+|---|---|---|---|
+| 1 | defaults + `steerrec 1800` at the grapple spot, reticle moved between 2 points; compass in view | split gone (reticle may blink); compass box flat | no 1xx parts on different points; no owner-99 G rows; A/O columns say whether -17979 is in the raw list |
+| 2a (raw list has it in O when missing in A) | `mkmerge 1` + steerrec 900 | buffer choice loses it | missing-point frames -> 0, reticle steady (no blink) |
+| 2b (absent from both) | `mkcont 0` 10 s + steerrec | MKCONT's hold is not the cause / the game drops it | if still absent: game's own projection skips it -> next: carry W re-projected |
+| 3 | `rbglue 2` 10 s then `rbglue 1` | compass box split = glue mode 2 | JJ: box splits only in mode 2 |
+### INST3 RESULTS (2026-12-12, HEADSET, build 74FD6F58, defaults): JJ "much better, not seeing it fall off anymore, locked in" - reticle
+  ring / RB split fixed (INSTGROUP2 + EXACT + JOINOUT), compass box (GLUEOWN rbglue 1) not reported again. No switches were needed.
+  Open (JJ next): the off-screen grapple pointer (circle + triangle, flat game: under the compass centre) - JJ asks to show it flat
+  on the HUD sheet; existing switch `mkoffview 0` (current 2 = MKPIN: unseen markers in 3D where the game drew them).
+### PINFLAT (build F69617E6, 2026-12-12, not installed yet - game running)
+- JJ: the off-view grapple pointer (circle + triangle; flat game: under the compass centre) should sit flat on the HUD sheet.
+- SOURCE: MKPIN (mkoffview 2) already finds the pinned marker's own drawn group (mkr_group_edge, now reports its tag g_edgeTag). A
+  marker instance is a grapple reticle when its pieces came through the game's mesh bundle (CXBUNDLE `listed`, g_mkrRetSeq). Such a
+  pinned reticle: not placed, instance flat this frame (mkr_group_point 'F' -> -1, mkr_leave_out false, flat_guard skips) = drawn by
+  the game on the HUD sheet. Distance-marker edge arrows: unchanged (MKPIN in 3D). Switch `mkpinflat 0|1` (on). Log "PINFLAT".
+- Not covered: a pointer whose point is BEHIND the game camera takes the old route (no group lookup) - log tells if it happens.
+## TEST PLAN PF1
+| # | command | proves | judge |
+|---|---|---|---|
+| 1 | defaults; JJ turns away from all grapple points (pointer under compass), distance marker off to a side; `steerrec 300` | pointer flat, edge arrows still 3D | JJ: pointer under the compass, flat; log PINFLAT flat/s > 0, other pinned kept/s > 0 when a distance arrow is off view |
+| 2 (1 ok) | `mkpinflat 0` 10 s (cue "old pointer"), then 1 ("new pointer") | the switch is what moved it | pointer back in 3D only while 0 |
+| 2b (1: still 3D; flat/s 0, "without a known marker" > 0) | `mkoffview 0` (all off-view markers flat) + steerrec 300 | pin came via AKVR target points, not the group | pointer flat with mkoffview 0; next build keys on the target point |
+| 2c (1: pointer blinks / vanishes) | `mkpinflat 0` + steerrec 300 | the flat hand-over drops pieces | Q rows why F / J around the switch |
+### PF1 RESULTS (2026-12-13, HEADSET, build F69617E6; evidence akvr_native/re/pf1_2026-12-13/)
+- JJ: pointer still in 3D at the top of the view. Log: PINFLAT flat 4-21/s, "pinned without a known marker" 21-37/s, MKPIN2 misses
+  "none at the sheet edge" 14-29/s = the group lookup only searches the sheet EDGE; the game draws the pointer under the compass.
+- Live `mkoffview 0` (all off-view markers flat): JJ "flat, but not right under the compass". steerrec_000026: pointer pieces at sheet
+  (0.001, 0.520) = the game's own clamp spot; compass bar on JJ's sheet at ~0.48 (hud capture). JJ's akvr_settings hudlayers move
+  K1/0 (scale 0.8, x +0.01, y -0.135) and K9/0 (y -0.135): the compass layer was moved down 0.135 -> game position ~0.62, pointer 0.1
+  under it in the flat game; on our sheet the pointer now sits ON / above the moved compass.
+- Build CE03B50F (not installed): PINFLAT2 - the AKVR target point's sheet spot -> the group drawn there (mkr_group_tag_at, reach
+  `mkpinflat reach f` 0.08); a flat pointer stays flat 15 HUD frames (no blink in frames with no widget).
+- Open: move the flat pointer by the compass layer's move (AKVR HUDLAYERS SetMatrix on the reticle instance node while flat, or an
+  AKN viewport shift). Which K is the compass: K1 or K9 (both y -0.135).
+- CORRECTION (2026-12-13): the compass is NOT moved by JJ's part layout - it is K2/0.0.0.0.1.0.0.2 (akvr/CLAUDE_HANDOFF.md), no move
+  in hudlayers; K1/K9 are other parts (K1 holds the drone scan box). Cause: AKVR's HUD size sliders hudscale 600 / hudscalev 670
+  (JJ's settings AND install/files/akvr_settings.ini) shrink every HUD movie's viewport toward the centre (earlyres.cpp ~1743): the
+  compass ~0.72 (flat game) -> 0.48; the marker movie (pointer) is not shrunk, stays at the flat game's 0.52 = now above the compass.
+- Plan PINSHRINK: a flat pointer gets the same shrink as the HUD (position + size about the sheet centre, x by hudscale, y by
+  hudscalev, read live from AKVR - needs an export) so it follows the sliders. Batched pointer pieces need the split draw (pointer
+  pieces only under the shrunk viewport).

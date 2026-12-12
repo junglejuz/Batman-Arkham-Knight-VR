@@ -1,7 +1,11 @@
 # AKN handoff — Arkham Knight VR without geo-11 (engine stereo + DLSS)
 
+**Marker number pops (open, 2026-12-10 night): start at `HANDOFF_MKR_2026-12-10_night.md`.**
+
 Last updated 2026-10-09 22:50 (SteamVR route + suit gloss). Read this first, then the last sections of `NOTES.md` (full run log) and `DLSS_PLAN.md`.
 Workspace rules: `VR_ESSENTIALS.md`, `VR_HUD_GUIDE.md`, `VR_WORLD_MARKERS_GUIDE.md`.
+
+**2026-12-10: read [HANDOVER_2026-12-10.md](HANDOVER_2026-12-10.md) FIRST** - new VR panel, rebuilt-eye DLSS once per frame + presets (Balanced default, ~90 pairs/s), other-eye-edge slider, fork menu crash fixed, PR #3 to the fork; OPEN: marker REDESIGN (plan MKR, awaiting JJ's go), headset checks RECONPOST-1 / BIGSCREEN3D-1.
 
 **2026-12-09: FPARMS - first-person arm ghosting in Fast mode (recon), FIX INSTALLED in both versions (mine AKN 0e7eb7b8, fork AKN d47d658a - into akvr_versions\mine|fork), JJ headset A/B pending** - the gap search
 (51 px) was far narrower than the gap beside an arm (100-160 px), so the arm counted as the background and its two-frame-old copy filled the gap.

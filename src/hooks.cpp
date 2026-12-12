@@ -1052,6 +1052,7 @@ namespace
         fprintf(f, "recon_history=%d\nrecon_lf=%d\nrecon_nearcm=%d\nrecon_moved=%d\nrecon_shine=%d\n",   // KNIGHTPANEL (AKN recon.cpp akn_recon_load)
                 g_reconHist, g_reconLf, g_reconClean ? 15 : 0, g_reconClean, g_reconClean);
         { const int rp = akn_query("akn_recon_preset"); if (rp >= 0) fprintf(f, "recon_preset=%d\n", rp); }   // RECONPOST (AKN reads it last: it wins)
+        { const int ga = akn_query("akn_grapple_aim"); if (ga >= 0 && ga <= 2) fprintf(f, "grapple_aim=%d\n", ga); }   // GRAPPLEAIM (AKN afw.cpp reads it at start)
         fprintf(f, "engineshape=%d\n",  akvr_engine_shape());
         fprintf(f, "geo11shape=%d\n",   akvr_geo11_shape());   // read by earlyres.cpp at load
         fprintf(f, "hudscale=%d\n",     (int)(akvr_hud_scale() * 1000.0f + 0.5f));
@@ -1585,6 +1586,7 @@ namespace
     // working copies of the traces into akvr_captures\. The game folder keeps only akvr_settings.ini and
     // akvr_startup_log.txt.
     ULONGLONG g_capLaterAt = 0;   // KNIGHTPANEL: "save a capture in 3 seconds"
+    ULONGLONG g_recSegAt = 0, g_recSegEnd = 0;   // MKRREC (JJ 2026-12-10: "add a record segment ... into the VR panel help section"): start, end capture
     std::wstring g_capDir;   // relative to the game folder, with a trailing backslash; the latest F2's folder
     void capture_all()
     {
@@ -1648,6 +1650,11 @@ namespace
         // menu mode off, so the game can never be left with a blanked pad behind a
         // hidden panel â€” the invariant is "pad is blanked only while the panel shows."
         if (g_capLaterAt && GetTickCount64() >= g_capLaterAt) { g_capLaterAt = 0; capture_all(); }   // KNIGHTPANEL
+        if (g_recSegAt && GetTickCount64() >= g_recSegAt)
+        {   // MKRREC: a capture now, every HUD draw's owner + decision for 3 s (akn\mkr\census_<time>.csv), a capture at the end
+            g_recSegAt = 0; capture_all(); akn_command("mkr rec 3"); g_recSegEnd = GetTickCount64() + 3100;
+        }
+        if (g_recSegEnd && GetTickCount64() >= g_recSegEnd) { g_recSegEnd = 0; capture_all(); }
         static bool f8Held = false;
         bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         if (f8Down && !f8Held) { g_showOverlay = !g_showOverlay; if (!g_showOverlay) akvr_gamepad_set_menu(false); }

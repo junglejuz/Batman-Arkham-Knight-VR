@@ -1019,3 +1019,57 @@ baseline versions). Needs JJ: where the 2026-09-26 update came from, or an in-ga
   akn\ cape/forearm/hand-pose files, BmGame\Scripts\AKVRRoomscale\. Full list: Win64\akvr_versions\fork_files_installed.txt.
 - BmGame\Localization\INT\GFxUI.int: four AkvrGrapnelPad lines added (their installer's helper); original GFxUI.int.akvr-original.
 - Fork settings start from their tested akvr_settings.ini with JJ's value for every key both versions share.
+
+## 2026-12-13 - FORKPORT: today's marker fixes merged into the fork (JJ's request), installed in akvr_versions\fork
+- Merge: 3-way, base 7f85ba9 (the PR branch's common start), fork = akvr_prmerge working tree, mine = akvr working tree; line endings
+  normalised (mine CRLF, fork LF). probe.cpp 28 conflicts resolved by hand (scratch forkmerge): fork kept - its includes / akvr_module(),
+  MKCONT default OFF (fork's tested choice), CBSHADOW 4096-slot cache, attachment_capture / cowl trace / playable_head draw hooks,
+  ringdump/ringauto in their own if-chain, first-person "tracked layout" (wins over HUDSTEER when on); mine - all marker fixes
+  (CXBUNDLE, CONTLIVE, EDGETRUE, MOVEGUARD, INSTGROUP2, EXACT, JOINOUT, GLUEOWN, PINFLAT/2, RAWPTS, MKMERGE, HUDSTEER/HUDPUB, STEERREC,
+  HDRET, HEADTICK, HSFIND). AKVR src: 5 conflicts, the fork already had its own version of each -> fork kept.
+- Every GetModuleHandleW(L"dinput8.dll") in the new AKN code -> akvr_module() (dinput8.dll is the ASI loader in the fork). Found a
+  fork bug on the way: MKOFFVIEW's akvr_hud_target_pts lookup used dinput8.dll = never worked in the fork; fixed by the same change.
+- Backups: akvr_prmerge/diagnostics/before-PORT-20261213 (sources), akvr/diagnostics/before-FORKPORT-20261213 (fork DLLs 4feb39c3 /
+  bd7a4f5d). Installed: fork\XINPUT9_1_0.dll a2b87ae8, fork\dinput8Hooked.dll 8ec753b4 (dinput8.dll = ASI loader untouched).
+  active.txt stays "mine"; AKVR-Fork-Launch-VR.bat switches. Not committed (JJ tests first).
+
+## 2026-12-13 - FORK HEADAIM: my grapple head aim OFF by default in the fork, panel switch in TESTS (JJ's request)
+- Why: the fork's own integrations/Roomscale/HeadsetGaze.cs already aims the grapple search by head (camera turned for the search
+  only); my HEADTICK (head_tick.inl) duplicated it and moves the controller aim + corrects the camera, which would muddy JJ's
+  compass-with-head check. Fork head_tick.inl g_mode default 6 -> 0 (mine unchanged at 6). New AKN export akn_headtick_mode().
+- AKVR fork panel: TESTS section row "Grapple aim: add JJ's version" (B_HeadAimJJ) -> akn_command("headtick 6" / "headtick 0");
+  shows only with an AKN that has the export; not saved (off at every start). command.txt "headtick 6/0" does the same.
+- Backup: akvr/diagnostics/before-HEADAIM-20261213 (fork a2b87ae8 / 8ec753b4). Installed: fork\XINPUT9_1_0.dll ca586c8a,
+  fork\dinput8Hooked.dll 32f3a0c7. Not committed (JJ tests first).
+
+## 2026-12-13 - FORK HEADAIM2: fork's latest scripts installed; TESTS choice fork's / JJ's / neither grapple aim (JJ's request)
+- Found (LIVE log): the fork's own grapple aim never ran in JJ's setup - fork akvr_settings.ini had headset_gaze=8 (direct head
+  only; the grapple bit 2 off) - and the game's BmGame\Scripts\AKVRRoomscale was the 6 Dec copy (fork source has 3 newer commits:
+  15 new scripts, 31 of 63 changed). andyalpa/main 19bd02c = same content as our base bf065d7 (nothing newer upstream).
+- Installed the fork's integrations/Roomscale/*.cs (63) the way its Install-AKVR.ps1 does. The ASI plugins (AkvrArmRegistration,
+  AkvrSprintSteering) have no source in the repo: left as installed (6 Dec). These are loaded only by the fork's ASI loader.
+- Panel TESTS: the on/off row became a choice "Grapple points found by head": Fork's (headset_gaze bit 2 on, headtick 0) / JJ's
+  (bit 2 off, headtick 6) / Neither. Saved: headset_gaze= and new grapple_aim_jj= (AKN afw.cpp load_settings -> akn_headtick_load).
+- Fork akvr_settings.ini: headset_gaze 8 -> 10, grapple_aim_jj=0 added (= starts with the fork's aim).
+- Backup: akvr/diagnostics/before-HEADAIM2-20261213 (DLLs ca586c8a / 32f3a0c7, ini, old scripts folder). Installed:
+  fork\XINPUT9_1_0.dll 58ab7d31, fork\dinput8Hooked.dll 148dd091. Not committed (JJ tests first).
+
+## 2026-12-13 - HEADAIM2 REVERTED (JJ): fork back to the first build of the night
+- JJ with the latest fork scripts: the title-screen Batman swam against head movement, then the picture showed in a 2D square window.
+  JJ: revert, stay on the markers. Not investigated (his fork's behaviour, JJ: "let's not get sidetracked").
+- Restored from before-HEADAIM2-20261213: fork\XINPUT9_1_0.dll ca586c8a, fork\dinput8Hooked.dll 32f3a0c7, fork akvr_settings.ini
+  (headset_gaze=8), BmGame\Scripts\AKVRRoomscale = the 6 Dec 48 scripts (the 15 new ones removed). The reverted state is kept in
+  akvr/diagnostics/reverted-HEADAIM2-20261213. Sources in akvr_prmerge still carry HEADAIM2 (uncommitted).
+
+## 2026-12-13 - GRAPPLEAIM / FORKAIM in JJ's own version (JJ: "get his script version of the grappling hook reticles into mine")
+- Port of andyalpa's HeadsetGaze.cs UpdateGrappleGunTarget method WITHOUT BmSDK: headtick 7 (FORKAIM, head_tick.inl). While the
+  player's grapple gun (gun +0x9A0 == player controller) runs its target update 0x140218B80 (already wrapped by HTWIN), camera
+  +0x7AC current position, +0x7B8 current rotation (pitch/yaw), +0x7D8 actual position = the camera's cached view (+0x574 position,
+  +0x580 rotation = the head-tracked view AKVR's stub writes; FillCameraCache 0x140129720), restored right after (only what still
+  holds our value). STATIC: decompile of 0x140218B80 reads exactly those three fields; the fork's script sets the same three.
+  Aim, camera view and markers untouched (hud_steer returns false in mode 7). Log "FORKAIM on: ... /s"; STEERREC rows "F,...".
+- Panel TESTS: "Grapple points found by head": Fork's method (headtick 7) / JJ's (6) / Neither (0); saved as grapple_aim= in
+  akvr_settings.ini, read by AKN afw.cpp at start (akn_headtick_load). Default without the key stays 6.
+- The AKN build also carries PINFLAT2 (built earlier as CE03B50F, never installed).
+- Backup: akvr/diagnostics/before-GRAPPLEAIM-20261213 (mine dinput8 59600fae, XINPUT f69617e6, ini). Installed into
+  akvr_versions\mine: XINPUT9_1_0.dll b1fbed67, dinput8.dll 128c3ca5. Not committed (JJ tests first).

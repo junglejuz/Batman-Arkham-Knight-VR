@@ -19,6 +19,7 @@
 
 void akn_log(const char* fmt, ...);   // probe.cpp
 void akn_recon_load(const char* buf);   // recon.cpp
+extern "C" void akn_grapple_aim_load(int v);   // GRAPPLEAIM (head_tick.inl, grapple_aim=)
 #define logf akn_log
 
 namespace {
@@ -63,6 +64,7 @@ void load_settings()
         FILE* f = nullptr; _wfopen_s(&f, ini, L"rb");
         if (f) { static char buf[1 << 16]; const size_t n = fread(buf, 1, sizeof(buf) - 1, f); fclose(f); buf[n] = 0;
             akn_recon_load(buf);   // RECON: stereo=recon + recon_<key>= (recon.cpp)
+            { const int ga = read_int(buf, "grapple_aim", -1); if (ga >= 0) akn_grapple_aim_load(ga); }   // GRAPPLEAIM (head_tick.inl)
             on = read_int(buf, "afw", 0) ? 1 : 0; const int m = read_int(buf, "afwmode", 3); g_mode = m >= 1 && m <= 3 ? m : 3; } }
     g_on = on;
     logf("AFW: %s at start, warp mode %ld (akvr_settings.ini afw= / afwmode=)", on ? "ON" : "off", g_mode);

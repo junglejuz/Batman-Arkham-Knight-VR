@@ -43,12 +43,14 @@ enum I : int {   // choices
     I_ReconPreset, // RECONPOST presets: 0 custom, 1 best picture, 2 balanced, 3 fastest
     I_MirrorRate,  // 30, 60, 0 = every frame (fork)
     I_MoveDir,     // 0 native, 1 head-oriented (fork)
+    I_GrappleAim,  // GRAPPLEAIM 2026-12-13 (TESTS): grapple points found by head - 0 the fork's way, 1 JJ's, 2 neither
     I_COUNT
 };
 enum A : int {
     A_Recentre, A_Capture, A_CaptureLater, A_ResetCam, A_WorldScale1, A_HudFar, A_FloatScreenToggle,
     A_ChestPreset, A_ResetCockpit, A_CalibrateArms, A_CancelCalib, A_ResetArmCalib,
     A_CalHandles, A_CalWheel, A_CalBattle, A_CalRoof,
+    A_RecordSeg,   // MKRREC (JJ 2026-12-10)
     A_COUNT
 };
 enum T : int {   // live lines the game formats

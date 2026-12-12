@@ -275,6 +275,7 @@ void section_help(PanelApi& a, int n) {
     focus_next();
     btn(a, A_Capture, "Save a capture now", "Both eyes, the HUD and the settings, into the captures folder.  Key: F2", "Save", "CAPTURE SAVED");
     btn(a, A_CaptureLater, "Save a capture in 3 seconds", "Close the panel and look at the problem.", "In 3 s", "CAPTURE IN 3 S");
+    btn(a, A_RecordSeg, "Record 3 seconds of a flicker", "Starts in 3 s: close the panel and look at it. A capture at the start and at the end.", "Record", "RECORDING IN 3 S");
     if (*a.text(T_CaptureLast)) th::info_row("Last capture", a.text(T_CaptureLast));
     th::group("CONTROLS");
     th::info_row("Open or close this panel", "Hold both sticks  /  F8");
@@ -294,6 +295,13 @@ void section_tests(PanelApi& a) {
     th::begin_card(th::card_w(), th::card_h(), "TESTS", "Tests", "Only when Claude asks. Below: the full classic list of every switch.");
     focus_next();
     tog(a, B_ShowTests, "Show test options", "Adds the test switches and numbers to the list below.");
+    {   // GRAPPLEAIM 2026-12-13 (JJ: swap between the fork's and JJ's grapple aim here)
+        static const char* gn[]{"Fork's way", "JJ's", "Neither"};
+        static const char* gs[]{"best", "older", "stick only"};
+        static const int gv[]{0, 1, 2};
+        pick(a, I_GrappleAim, "Grapple points found by head",
+             "Finds grapple points where you look. Fork's way: steadier, markers read correctly. Kept for the next start.", gn, gs, gv, 3);
+    }
     ImGui::Dummy(ImVec2(0, 8));
     ImGui::PushFont(th::F(), th::kDesc);
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.42f);

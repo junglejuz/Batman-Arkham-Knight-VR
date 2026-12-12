@@ -55,8 +55,8 @@ struct GamePanel final : kp::PanelApi {
             if (id == kp::F_FovScale || id == kp::F_FpTorsoRaise || id == kp::F_FpTorsoLift || (id >= kp::F_CockpitFwd && id <= kp::F_CockpitUp) || id >= kp::F_RoomLean) return false;
             if (id == kp::F_MarkerSize) return akvr_engine_stereo();
             return true;
-        case kp::K_I: return id != kp::I_MirrorRate && id != kp::I_MoveDir;
-        case kp::K_A: return id < kp::A_ChestPreset;
+        case kp::K_I: return id != kp::I_MirrorRate && id != kp::I_MoveDir && (id != kp::I_GrappleAim || akn_query("akn_grapple_aim") >= 0);
+        case kp::K_A: return id < kp::A_ChestPreset || (id == kp::A_RecordSeg && akvr_engine_stereo());   // MKRREC: engine stereo only (the marker census lives in AKN)
         case kp::K_R: return id == kp::R_HudParts || (id == kp::R_FrameRate && akvr_xr_native());
         }
         return false;
@@ -228,6 +228,7 @@ struct GamePanel final : kp::PanelApi {
         case kp::I_MipBias: return mipBias;
         case kp::I_ResPreset: return akvr_engine_res();
         case kp::I_ReconDebug: return reconDebug;
+        case kp::I_GrappleAim: { const int m = akn_query("akn_grapple_aim"); return m == 1 ? 0 : m == 2 ? 1 : m == 0 ? 2 : -1; }   // GRAPPLEAIM: AKN's live choice (-1 = none lit)
         case kp::I_ReconPreset:   // RECONPOST: AKN's live preset; Custom when the edge slider no longer matches it
         {
             static const float edge[4]{1.0f, 1.0f, 0.75f, 0.50f};
@@ -257,6 +258,7 @@ struct GamePanel final : kp::PanelApi {
         case kp::I_MipBias: mipBias = v; snprintf(c, sizeof(c), "mipbias %d", v); akn_command(c); return;
         case kp::I_ResPreset: set_h(v); settings_save(); return;
         case kp::I_ReconDebug: reconDebug = v; snprintf(c, sizeof(c), "recon debug %d", v); akn_command(c); return;
+        case kp::I_GrappleAim: akn_command(v == 0 ? "grappleaim 1" : v == 1 ? "grappleaim 2" : "grappleaim 0"); settings_save(); return;   // GRAPPLEAIM (saved as grapple_aim=)
         case kp::I_ReconPreset:   // RECONPOST: AKN sets its own keys; the edge slider is ours (doc 9.15: 1.00 / 0.75 / 0.50)
         {
             static const float edge[4]{1.0f, 1.0f, 0.75f, 0.50f};
@@ -277,6 +279,7 @@ struct GamePanel final : kp::PanelApi {
         case kp::A_Recentre: akvr_head_recenter(); break;
         case kp::A_Capture: capture_all(); break;
         case kp::A_CaptureLater: g_capLaterAt = GetTickCount64() + 3000; break;
+        case kp::A_RecordSeg: g_recSegAt = GetTickCount64() + 3000; g_recSegEnd = 0; break;   // MKRREC
         case kp::A_ResetCam: akvr_head_shoulder_set(0.0f); akvr_head_offset_up_set(0.0f); akvr_head_offset_fwd_set(0.0f); settings_save(); break;
         case kp::A_WorldScale1: set_world_scale(1.0f); if (akvr_xr_native() && !akvr_engine_stereo()) akvr_geo11conv_commit(); settings_save(); break;
         case kp::A_HudFar: akvr_geo11_hud_dist_set(0.0f); settings_save(); break;

@@ -50,7 +50,8 @@
 #include "camera.h"
 #include "xr.h"
 #include "hud_projection.h"
-#include "gamepad.h"   // AIMHUD: akvr_gamepad_left_trigger_ms
+#include "gamepad.h"
+#include "mkr_shared.h"   // MKR M0 (marker redesign probes)   // AIMHUD: akvr_gamepad_left_trigger_ms
 void akvr_hud_layers_hook_vtable(void** vt);   // HUDLAYERS, defined below
 void akvr_hud_layers_discover();
 void akvr_hud_layers_discover_quick();
@@ -4261,6 +4262,9 @@ namespace
         ReleaseSRWLockShared(&g_layerLock);
     }
 
+#define MKR_TREE_PART 1
+#include "mkr_tree.inl"
+#undef MKR_TREE_PART
     typedef uintptr_t (*MovieSlot27Fn)(void* view, uintptr_t flag);
     MovieSlot27Fn g_orig27 = nullptr;
     void**        g_vt27 = nullptr;
@@ -4272,6 +4276,7 @@ namespace
         if (g_steady > 0.001f || g_steadyTx != 0.0f || g_steadyTy != 0.0f)
             if (RootState* rs = root_state(view, false)) if (rs->want) apply_root(view, false);
         apply_layers(view);                      // before the frame is captured
+        mkr_tree_frame(view);                    // MKR M0: marker instance table + z mark (after the layers, before capture)
         const uintptr_t r27 = g_orig27 ? g_orig27(view, flag) : 0;
         if (g_scanKillOn && g_scanBoxNode && g_scanOn && g_scanLineOn && g_treeSetVisible)   // SCANLINE4: after the movie's own update too (off since SCANBOX)
         {
@@ -5188,4 +5193,6 @@ const char* akvr_engine_res_diag()
     return s;
 }
 // PANELTIDY5 2026-10-11: DOFSWITCH / DOFQUICK / DOFLIVE removed (depth of field stays on, the game's own look).
-
+#define MKR_TREE_PART 2
+#include "mkr_tree.inl"
+#undef MKR_TREE_PART
